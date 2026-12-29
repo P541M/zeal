@@ -1686,6 +1686,95 @@ fn normalize_workspace_key(path: &str) -> String {
     }
 }
 
+/// Computes the horizontal scroll offset for the right-pane tab strip so the
+/// active tab range `[active.start, active.end)` remains visible within
+/// `width` logical pixels.
+#[must_use]
+pub fn tab_strip_offset(width: f32, active: std::ops::Range<f32>, offset: f32) -> f32 {
+    let width = width.max(0.0);
+    let mut next = offset.max(0.0);
+    let active_len = (active.end - active.start).max(0.0);
+    if active_len >= width {
+        return active.start.max(0.0);
+    }
+    if active.end > next + width {
+        next = active.end - width;
+    }
+    if active.start < next {
+        next = active.start;
+    }
+    next.max(0.0)
+}
+
+/// Computes the shortest distinguishing suffix for each open file path when
+/// multiple `Files` tabs share the same basename.
+fn shortest_unique_filename(path: &str, all_paths: &[&str]) -> String {
+    let parts: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(&base) = parts.last() else {
+        return path.to_string();
+    };
+    let same_base: Vec<Vec<&str>> = all_paths
+        .iter()
+        .filter(|other| **other != path)
+        .map(|other| {
+            other
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|other_parts| other_parts.last().copied() == Some(base))
+        .collect();
+    if same_base.is_empty() {
+        return base.to_string();
+    }
+    for take in 2..=parts.len() {
+        let candidate = &parts[parts.len() - take..];
+        let collides = same_base.iter().any(|other| {
+            other.len() >= take && &other[other.len() - take..] == candidate
+        });
+        if !collides {
+            return candidate.join("/");
+        }
+    }
+    parts.join("/")
+}
+
+/// Consistent human-readable base label for a right-pane tool kind.
+#[must_use]
+pub const fn right_pane_tab_base_label(tab: RightPaneTab) -> &'static str {
+    match tab {
+        RightPaneTab::Diffs => "Review",
+        RightPaneTab::Files => "Files",
+        RightPaneTab::Terminal => "Terminal",
+        RightPaneTab::Browser => "Browser",
+        RightPaneTab::SideChat => "Side Chat",
+        RightPaneTab::Checkpoints => "History",
+    }
+}
+
+/// Reserved width inside the tab bar for the overflow (`▾`) and `+` buttons,
+/// gaps, and outer padding.
+pub const TAB_BAR_CONTROLS_RESERVE_PX: f32 = 82.0;
+
+/// Space reserved for optional terminal quick actions when a terminal is active.
+pub const TAB_BAR_TERMINAL_ACTIONS_RESERVE_PX: f32 = 104.0;
+
+/// Returns the scrollable viewport width left for tabs after reserving fixed
+/// overflow and `+` controls so the active tab's close button never collides.
+#[must_use]
+pub fn tab_strip_viewport_width(pane_width: f32, has_terminal_actions: bool) -> f32 {
+    let reserve = TAB_BAR_CONTROLS_RESERVE_PX
+        + if has_terminal_actions {
+            TAB_BAR_TERMINAL_ACTIONS_RESERVE_PX
+        } else {
+            0.0
+        };
+    (pane_width - reserve).max(0.0)
+}
+
 /// Aggregate state for the tabbed Right Pane, including per-session terminals
 /// and ID-keyed multi-instance tabs for Terminal, Side Chat, Files, and Review.
 #[derive(Debug)]
@@ -1701,6 +1790,12 @@ pub struct RightPaneState {
     /// Whether the right pane is showing the centered tool launcher list instead
     /// of an open tab's view (e.g. on initial open or after clicking `+`).
     pub launcher_open: bool,
+    /// Whether the keyboard-accessible tab overflow menu is open.
+    pub tab_overflow_open: bool,
+    /// Highlighted row in the open tab overflow menu.
+    pub tab_overflow_selected: usize,
+    /// Current horizontal scroll offset (logical px) for the tab strip.
+    pub tab_strip_offset_px: f32,
     pub checkpoints: CheckpointsPanelState,
     /// ID-keyed per-tab state for repeatable tools (never swapped on focus).
     side_chats: HashMap<u64, SideChatPanelState>,
@@ -1725,6 +1820,9 @@ impl Default for RightPaneState {
             active_tab_id: None,
             next_tab_id: 1,
             launcher_open: true,
+            tab_overflow_open: false,
+            tab_overflow_selected: 0,
+            tab_strip_offset_px: 0.0,
             checkpoints: CheckpointsPanelState::default(),
             side_chats: HashMap::new(),
             files_map: HashMap::new(),
@@ -2160,6 +2258,94 @@ impl RightPaneState {
             return Self::terminal_key_for_entry(session_id, entry);
         }
         session_id.to_string()
+    }
+
+    /// Returns the display label for `entry`, keeping stable ordinal numbers
+    /// (e.g. `"Side Chat 2"`) and disambiguating duplicate open filenames.
+    #[must_use]
+    pub fn tab_display_label(&self, entry: RightPaneTabEntry) -> String {
+        if entry.kind == RightPaneTab::Files
+            && let Some(path) = self.open_file_path_for_tab(entry)
+        {
+            let all_paths: Vec<&str> = self
+                .tab_entries
+                .iter()
+                .filter(|e| e.kind == RightPaneTab::Files)
+                .filter_map(|e| self.open_file_path_for_tab(*e))
+                .collect();
+            return sanitize_single_line(&shortest_unique_filename(path, &all_paths));
+        }
+        let base = right_pane_tab_base_label(entry.kind);
+        if entry.instance > 1 {
+            format!("{base} {}", entry.instance)
+        } else {
+            base.to_string()
+        }
+    }
+
+    /// Returns the full tooltip name for `entry`.
+    #[must_use]
+    pub fn tab_full_tooltip(&self, entry: RightPaneTabEntry) -> String {
+        if entry.kind == RightPaneTab::Files
+            && let Some(path) = self.open_file_path_for_tab(entry)
+        {
+            return sanitize_single_line(path);
+        }
+        self.tab_display_label(entry)
+    }
+
+    /// Toggles the tab overflow popover, focusing the active tab row when opened.
+    pub fn toggle_tab_overflow(&mut self) {
+        self.tab_overflow_open = !self.tab_overflow_open;
+        if self.tab_overflow_open {
+            self.tab_overflow_selected = self
+                .active_tab_id
+                .and_then(|id| self.tab_entries.iter().position(|e| e.id == id))
+                .unwrap_or(0);
+        }
+    }
+
+    /// Closes the tab overflow popover if open, returning whether state changed.
+    pub fn close_tab_overflow(&mut self) -> bool {
+        if self.tab_overflow_open {
+            self.tab_overflow_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves the highlight inside the tab overflow popover.
+    pub fn move_tab_overflow_selection(&mut self, delta: isize) {
+        if self.tab_entries.is_empty() {
+            self.tab_overflow_selected = 0;
+            return;
+        }
+        let len = self.tab_entries.len() as isize;
+        let next = (self.tab_overflow_selected as isize + delta).rem_euclid(len);
+        self.tab_overflow_selected = next as usize;
+    }
+
+    /// Adjusts `tab_strip_offset_px` so the active tab fits inside `viewport_width`.
+    pub fn reveal_active_tab(&mut self, viewport_width: f32, tab_widths: &[f32], gap: f32) {
+        let Some(active_idx) = self
+            .active_tab_id
+            .and_then(|id| self.tab_entries.iter().position(|e| e.id == id))
+        else {
+            self.tab_strip_offset_px = 0.0;
+            return;
+        };
+        let mut x = 0.0f32;
+        let mut active_range = 0.0..0.0;
+        for (i, w) in tab_widths.iter().copied().enumerate() {
+            if i == active_idx {
+                active_range = x..(x + w);
+                break;
+            }
+            x += w + gap;
+        }
+        self.tab_strip_offset_px =
+            tab_strip_offset(viewport_width, active_range, self.tab_strip_offset_px);
     }
 
     /// Returns the open file path (if any) for a specific `Files` tab entry.

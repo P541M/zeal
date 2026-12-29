@@ -2477,3 +2477,49 @@ fn drafts_follow_tab_ids() {
         }]
     );
 }
+
+#[test]
+fn active_tab_stays_visible() {
+    use zeal_gui::right_pane::{tab_strip_offset, tab_strip_viewport_width};
+
+    let mut right = zeal_gui::right_pane::RightPaneState::default();
+    let _files = right.open_new_tab(RightPaneTab::Files);
+    let side1 = right.open_new_tab(RightPaneTab::SideChat);
+    let third = right.open_new_tab(RightPaneTab::SideChat);
+
+    let side2_entry = right
+        .tab_entries
+        .iter()
+        .copied()
+        .find(|e| e.id == third)
+        .expect("Side Chat 2 entry");
+    let label = right.tab_display_label(side2_entry);
+    assert_eq!(label, "Side Chat 2");
+
+    // Closing the first Side Chat never renumbers the second.
+    right.close_tab_id(side1);
+    assert_eq!(right.tab_display_label(side2_entry), "Side Chat 2");
+
+    // At 365 px total right-pane width, reserve overflow + `+` before measuring strip.
+    let overflow_left = tab_strip_viewport_width(365.0, false);
+    assert!(overflow_left < 365.0);
+    let widths = [120.0, 120.0, 120.0];
+    let gap = 4.0;
+    let third_start = 120.0 + gap + 120.0 + gap;
+    let third_end = third_start + widths[2];
+    let offset = tab_strip_offset(overflow_left, third_start..third_end, 0.0);
+    let close_right = third_end - offset;
+    assert!(close_right <= overflow_left, "{close_right} > {overflow_left}");
+    let visible_left = third_start - offset;
+    assert!(visible_left >= 0.0);
+
+    // Duplicate open filenames disambiguate with the shortest parent path.
+    let f1 = right.open_new_tab(RightPaneTab::Files);
+    let f2 = right.open_new_tab(RightPaneTab::Files);
+    right.files_mut(f1).unwrap().open_path = Some("crates/alpha/Cargo.toml".to_string());
+    right.files_mut(f2).unwrap().open_path = Some("crates/beta/Cargo.toml".to_string());
+    let e1 = *right.tab_entries.iter().find(|e| e.id == f1).unwrap();
+    let e2 = *right.tab_entries.iter().find(|e| e.id == f2).unwrap();
+    assert_eq!(right.tab_display_label(e1), "alpha/Cargo.toml");
+    assert_eq!(right.tab_display_label(e2), "beta/Cargo.toml");
+}

@@ -2514,6 +2514,39 @@ impl ZealGuiApp {
         if target == KeyTarget::Terminal {
             return;
         }
+        if self.state.right_pane.tab_overflow_open {
+            match key {
+                "escape" => {
+                    self.state.right_pane.close_tab_overflow();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.state.right_pane.move_tab_overflow_selection(-1);
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.state.right_pane.move_tab_overflow_selection(1);
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if let Some(entry) = self
+                        .state
+                        .right_pane
+                        .tab_entries
+                        .get(self.state.right_pane.tab_overflow_selected)
+                        .copied()
+                    {
+                        self.state.right_pane.close_tab_overflow();
+                        self.activate_right_tab_id(entry.id, cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key == "escape" && self.state.handle_activity_escape() {
             cx.notify();
             return;
@@ -3060,6 +3093,9 @@ impl Render for ZealGuiApp {
                         app.reasoning_dragging = false;
                         app.reasoning_drag_fraction = None;
                         app.reasoning_drag_preview_level = None;
+                        changed = true;
+                    }
+                    if app.state.right_pane.close_tab_overflow() {
                         changed = true;
                     }
                     if app.state.dismiss_transient_activity() {

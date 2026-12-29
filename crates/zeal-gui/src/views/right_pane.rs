@@ -10,7 +10,7 @@ use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::ReasoningLevel;
 use crate::right_pane::{
     ChangesViewState, DiffRow, FileRow, FileTreeRow, MAX_LISTED_ENTRIES, RightPaneTab,
-    RightPaneTabEntry,
+    RightPaneTabEntry, tab_strip_viewport_width,
 };
 use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::TerminalCell;
@@ -73,7 +73,7 @@ const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
     RightPaneOptionMeta {
         tab: RightPaneTab::SideChat,
         icon: Icon::MessageSquarePlus,
-        launcher_label: "Side Question",
+        launcher_label: "Side Chat",
         tab_label: "Side Chat",
         keycap: "5",
     },
@@ -94,23 +94,7 @@ fn tab_meta(tab: RightPaneTab) -> &'static RightPaneOptionMeta {
 }
 
 fn dynamic_tab_title(app: &ZealGuiApp, entry: RightPaneTabEntry) -> String {
-    if entry.kind == RightPaneTab::Files
-        && let Some(path) = app.state.right_pane.open_file_path_for_tab(entry)
-    {
-        let name = std::path::Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty());
-        if let Some(name) = name {
-            return sanitize_single_line(&name);
-        }
-    }
-    let base = tab_meta(entry.kind).tab_label;
-    if entry.instance > 1 {
-        format!("{base} {}", entry.instance)
-    } else {
-        base.to_string()
-    }
+    app.state.right_pane.tab_display_label(entry)
 }
 
 pub(crate) fn render_right_pane(
@@ -135,10 +119,24 @@ pub(crate) fn render_right_pane(
             0
         };
         let term_running = terminal_active && app.is_shell_running();
+        let strip_viewport = tab_strip_viewport_width(width, terminal_active);
+        let estimated_widths: Vec<f32> = tab_entries
+            .iter()
+            .map(|e| {
+                let len = app.state.right_pane.tab_display_label(*e).chars().count() as f32;
+                (len * 7.2 + 52.0).clamp(100.0, 152.0)
+            })
+            .collect();
+        app.state
+            .right_pane
+            .reveal_active_tab(strip_viewport, &estimated_widths, 4.0);
+        let overflow_open = app.state.right_pane.tab_overflow_open;
+        let overflow_selected = app.state.right_pane.tab_overflow_selected;
 
         let mut tabs_row = div()
             .id("right-tab-strip")
-            .flex_1()
+            .w(px(strip_viewport))
+            .flex_shrink_0()
             .min_w_0()
             .overflow_x_scroll()
             .flex()
@@ -148,6 +146,7 @@ pub(crate) fn render_right_pane(
         for (idx, entry) in tab_entries.iter().copied().enumerate() {
             let meta = tab_meta(entry.kind);
             let title = dynamic_tab_title(app, entry);
+            let full_tip = app.state.right_pane.tab_full_tooltip(entry);
             let is_active = !launcher_open && active_tab_id == Some(entry.id);
             let icon_color = if is_active {
                 tokens.text_primary
@@ -159,21 +158,24 @@ pub(crate) fn render_right_pane(
 
             tabs_row = tabs_row.child(
                 div()
-                    .id(("right-tab", idx))
+                    .id(("right-tab", tab_id))
                     .group(tab_grp.clone())
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .min_w(px(100.0))
+                    .min_w(px(if strip_viewport < 160.0 {
+                        strip_viewport.max(64.0)
+                    } else {
+                        100.0
+                    }))
                     .max_w(px(152.0))
                     .h(px(28.0))
                     .px_2p5()
                     .rounded(px(radius::ROW))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
+                    .tooltip(text_tooltip(full_tip, tokens))
                     .when(is_active, |el| {
                         el.bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_b_2()
+                            .border_color(ThemeTokens::color(tokens.accent))
                     })
                     .when(!is_active, |el| {
                         el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
@@ -259,7 +261,148 @@ pub(crate) fn render_right_pane(
                 app.toggle_right_launcher(cx);
             }));
 
+        let overflow_btn = div()
+            .id("right-pane-overflow-btn")
+            .cursor_pointer()
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex_shrink_0()
+            .rounded(px(radius::ROW))
+            .when(overflow_open, |el| {
+                el.bg(ThemeTokens::color(tokens.surface_active_item))
+            })
+            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(lucide_icon(
+                Icon::ChevronDown,
+                13.5,
+                if overflow_open {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                },
+            ))
+            .tooltip(text_tooltip("All open tabs", tokens))
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                cx.stop_propagation();
+                app.state.right_pane.toggle_tab_overflow();
+                cx.notify();
+            }));
+
+        let overflow_menu = if overflow_open {
+            let mut menu = div()
+                .id("right-pane-overflow-menu")
+                .absolute()
+                .top(px(38.0))
+                .right(px(8.0))
+                .w(px(220.0))
+                .p_1p5()
+                .rounded(px(radius::POPOVER))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0040).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(0.0),
+                }])
+                .flex()
+                .flex_col()
+                .gap_0p5();
+            for (idx, entry) in tab_entries.iter().copied().enumerate() {
+                let tid = entry.id;
+                let label = app.state.right_pane.tab_display_label(entry);
+                let is_active = !launcher_open && active_tab_id == Some(tid);
+                let is_sel = idx == overflow_selected;
+                menu = menu.child(
+                    div()
+                        .id(("right-overflow-row", tid))
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded(px(radius::ROW))
+                        .when(is_sel || is_active, |el| {
+                            el.bg(ThemeTokens::color(if is_sel {
+                                tokens.surface_active_item
+                            } else {
+                                tokens.surface_subtle
+                            }))
+                        })
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .tooltip(text_tooltip(
+                            app.state.right_pane.tab_full_tooltip(entry),
+                            tokens,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(lucide_icon(
+                                    tab_meta(entry.kind).icon,
+                                    13.0,
+                                    if is_active {
+                                        tokens.text_primary
+                                    } else {
+                                        tokens.text_secondary
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(ThemeTokens::color(if is_active {
+                                            tokens.text_primary
+                                        } else {
+                                            tokens.text_secondary
+                                        }))
+                                        .child(label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("right-overflow-close", tid))
+                                .cursor_pointer()
+                                .p_0p5()
+                                .rounded_full()
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                                .tooltip(text_tooltip("Close tab", tokens))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    app.close_right_tab_id(tid, cx);
+                                })),
+                        )
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.right_pane.close_tab_overflow();
+                            app.activate_right_tab_id(tid, cx);
+                        })),
+                );
+            }
+            Some(menu)
+        } else {
+            None
+        };
+
         let bar = div()
+            .relative()
             .h(px(40.0))
             .flex_shrink_0()
             .flex()
@@ -274,6 +417,7 @@ pub(crate) fn render_right_pane(
                     .flex()
                     .items_center()
                     .gap_0p5()
+                    .child(overflow_btn)
                     .child(new_tab_btn)
                     .when(terminal_active, |row| {
                         row.when(term_scroll_offset > 0, |actions| {
@@ -333,7 +477,8 @@ pub(crate) fn render_right_pane(
                             )
                         })
                     }),
-            );
+            )
+            .when_some(overflow_menu, |bar, menu| bar.child(menu));
         Some(bar)
     } else {
         None
