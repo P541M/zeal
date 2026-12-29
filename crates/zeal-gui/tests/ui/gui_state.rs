@@ -13,6 +13,14 @@ fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
     }
 }
 
+fn type_text(state: &mut GuiState, text: &str) {
+    zeal_gui::text_cursor::insert_at_selection(
+        &mut state.composer_text,
+        &mut state.composer_selection,
+        text,
+    );
+}
+
 #[test]
 fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
     let stream = vec![
@@ -2898,9 +2906,7 @@ fn session_drafts_isolate_text_cursor_selection_attachments_and_mentions() {
     let file_a_late = zeal_gui::state::AttachedFile::from_path("late_a.txt".into());
     let file_b = zeal_gui::state::AttachedFile::from_path("b.txt".into());
 
-    state.insert_composer_text("Check the blue button in the sidebar @side");
-    state.set_composer_selection(6, 14);
-    state.set_composer_cursor(10);
+    type_text(&mut state, "Check the blue button in the sidebar @side");
     state.composer_selection = Some((6, 14));
     state.attach_files(vec![file_a.path.clone()]);
     state.mark_mention_query_in_flight("A", "side");
@@ -2932,7 +2938,6 @@ fn session_drafts_isolate_text_cursor_selection_attachments_and_mentions() {
     state.select_session("B".to_string());
     replay_done(&mut state, "B");
     assert!(state.composer_text.is_empty());
-    assert_eq!(state.composer_cursor, 0);
     assert_eq!(state.composer_selection, None);
     assert!(state.attached_files.is_empty());
     assert!(state.mention_suggestions.is_empty());
@@ -2941,7 +2946,7 @@ fn session_drafts_isolate_text_cursor_selection_attachments_and_mentions() {
     assert!(!state.slash_open);
 
     // Late mention response from A must not leak into B even if B types the same @query.
-    state.insert_composer_text("Draft for B @side");
+    type_text(&mut state, "Draft for B @side");
     state.apply_event(env(
         "",
         0,
@@ -2965,8 +2970,6 @@ fn session_drafts_isolate_text_cursor_selection_attachments_and_mentions() {
     assert!(state.attached_files.is_empty());
 
     // Give B its own cursor, selection, and attachment.
-    state.set_composer_selection(0, 5);
-    state.set_composer_cursor(5);
     state.composer_selection = Some((0, 5));
     state.attach_files(vec![file_b.path.clone()]);
 
@@ -2977,7 +2980,6 @@ fn session_drafts_isolate_text_cursor_selection_attachments_and_mentions() {
         state.composer_text,
         "Check the blue button in the sidebar @side"
     );
-    assert_eq!(state.composer_cursor, 10);
     assert_eq!(state.composer_selection, Some((6, 14)));
     assert_eq!(state.attached_files, vec![file_a, file_a_late]);
     assert_eq!(state.mention_suggestions.len(), 2);
@@ -2987,7 +2989,6 @@ fn session_drafts_isolate_text_cursor_selection_attachments_and_mentions() {
     assert_eq!(state.navigate_forward().as_deref(), Some("B"));
     replay_done(&mut state, "B");
     assert_eq!(state.composer_text, "Draft for B @side");
-    assert_eq!(state.composer_cursor, 5);
     assert_eq!(state.composer_selection, Some((0, 5)));
     assert_eq!(state.attached_files, vec![file_b]);
     assert!(state.mention_suggestions.is_empty());
@@ -3010,13 +3011,13 @@ fn pending_and_failed_session_switch_blocks_send_and_preserves_old_draft() {
     // Seed B with its own saved draft first.
     state.select_session("B".to_string());
     replay_done(&mut state, "B");
-    state.insert_composer_text("Draft for B");
+    type_text(&mut state, "Draft for B");
     state.attach_files(vec!["b.txt".into()]);
 
     // Switch to A and compose a private draft.
     state.select_session("A".to_string());
     replay_done(&mut state, "A");
-    state.insert_composer_text("Secret for A");
+    type_text(&mut state, "Secret for A");
     state.attach_files(vec!["secret.txt".into()]);
     assert!(state.can_submit_composer());
 
@@ -3091,26 +3092,26 @@ fn new_chat_and_side_chat_preserve_session_draft_isolation() {
 
     state.select_session("A".to_string());
     replay_done(&mut state, "A");
-    state.insert_composer_text("Keep A draft");
-    state.set_composer_cursor(4);
+    type_text(&mut state, "Keep A draft");
+    state.composer_selection = Some((4, 4));
     state.attach_files(vec!["a.txt".into()]);
 
     // Opening side chat and drafting there must not affect A's main draft.
     let side_tab = state.open_side_from_message(1, Some("quoted".to_string()));
     state.right_pane.side_mut(side_tab).unwrap().draft = "Side question".to_string();
     assert_eq!(state.composer_text, "Keep A draft");
-    assert_eq!(state.composer_cursor, 4);
+    assert_eq!(state.composer_selection, Some((4, 4)));
     assert_eq!(state.attached_files.len(), 1);
 
     // Starting a new chat saves A's draft, clears the composer, and blocks send until SessionCreated.
     state.begin_new_session();
     assert!(state.awaiting_session_create);
     assert!(state.composer_text.is_empty());
-    assert_eq!(state.composer_cursor, 0);
+    assert_eq!(state.composer_selection, None);
     assert!(state.attached_files.is_empty());
 
     // Typing while SessionCreated is still in flight belongs to the new chat, but cannot send yet.
-    state.insert_composer_text("New chat prompt");
+    type_text(&mut state, "New chat prompt");
     assert!(!state.can_submit_composer());
     assert_eq!(state.composer_send_command(), None);
 
@@ -3131,7 +3132,7 @@ fn new_chat_and_side_chat_preserve_session_draft_isolation() {
     state.select_session("A".to_string());
     replay_done(&mut state, "A");
     assert_eq!(state.composer_text, "Keep A draft");
-    assert_eq!(state.composer_cursor, 4);
+    assert_eq!(state.composer_selection, Some((4, 4)));
     assert_eq!(state.attached_files.len(), 1);
 
     state.select_session("C".to_string());
@@ -3165,7 +3166,7 @@ fn late_mention_reply_leaves_the_same_query_of_the_next_session_in_flight() {
                 last_seq: 1,
             },
         ));
-        state.insert_composer_text("@side");
+        type_text(&mut state, "@side");
         state.mark_mention_query_in_flight(sid, "side");
     }
 
@@ -3179,7 +3180,7 @@ fn late_mention_reply_leaves_the_same_query_of_the_next_session_in_flight() {
 fn text_and_files_without_a_session_survive_until_the_next_new_chat() {
     let mut state = GuiState::new("/repo".to_string());
     state.begin_new_session();
-    state.insert_composer_text("not yet assigned");
+    type_text(&mut state, "not yet assigned");
     // The picker was opened before SessionCreated.
     state.select_session("A".to_string());
     state.attach_files_for_session(None, vec!["early.txt".into()]);
@@ -3217,7 +3218,7 @@ fn drafts_are_dropped_only_when_their_session_is_removed() {
     };
     state.apply_event(env("", 0, listed(&["A", "B"])));
     state.select_session("A".to_string());
-    state.insert_composer_text("draft A");
+    type_text(&mut state, "draft A");
     state.select_session("B".to_string());
 
     // Until the list drops the session, the delete is not confirmed.
@@ -3231,7 +3232,7 @@ fn drafts_are_dropped_only_when_their_session_is_removed() {
     assert!(state.composer_text.is_empty());
 
     // Removing a project drops the drafts of its sessions.
-    state.insert_composer_text("draft in a removed project");
+    type_text(&mut state, "draft in a removed project");
     state.select_session("B".to_string());
     state.request_confirmation(zeal_gui::actions::PendingConfirmation::DeleteProject {
         workspace_root: "/repo".to_string(),

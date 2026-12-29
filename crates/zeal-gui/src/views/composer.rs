@@ -12,6 +12,7 @@ use crate::anim::{
 use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
 use crate::settings_model::{SettingsSection, format_compact_number};
+use crate::text_cursor::caret_index;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
@@ -254,44 +255,36 @@ pub(crate) fn render_composer(
                         let layout = styled.layout().clone();
                         *app.composer_layout.borrow_mut() = Some(layout.clone());
                         let show_caret = focused && selection.is_none() && app.caret_visible;
-                        let cursor_index = state.composer_cursor_clamped();
-                        let caret_color = ThemeTokens::color(tokens.text_primary);
+                        let caret_idx = caret_index(&state.composer_text, state.composer_selection);
+                        let caret_color = ThemeTokens::color(tokens.accent);
                         div()
                             .relative()
                             .w_full()
                             .min_w_0()
                             .pl(px(2.0))
-                            .child(div().w_full().min_w_0().child(styled))
-                            .when(show_caret, |container| {
-                                container.child(
+                            .child(styled)
+                            .when(show_caret, |el| {
+                                el.child(
                                     canvas(
-                                        |_bounds, _window, _cx| {},
-                                        move |bounds: Bounds<Pixels>, (), window, _cx| {
-                                            if let Some(pos) =
-                                                layout.position_for_index(cursor_index)
+                                        |_bounds, _window, _cx| (),
+                                        move |_bounds, (), window, _cx| {
+                                            if let Some(pos) = layout.position_for_index(caret_idx)
                                             {
-                                                let line_h = layout.line_height();
-                                                let caret_h = (line_h - px(2.0)).max(px(14.0));
-                                                let y_offset = (line_h - caret_h) / 2.0;
-                                                let max_x =
-                                                    (bounds.right() - px(1.5)).max(bounds.left());
-                                                let caret_x = pos.x.clamp(bounds.left(), max_x);
+                                                let height = layout.line_height();
                                                 window.paint_quad(quad(
-                                                    Bounds::new(
-                                                        point(caret_x, pos.y + y_offset),
-                                                        size(px(1.5), caret_h),
-                                                    ),
-                                                    Corners::all(px(0.75)),
+                                                    Bounds::new(pos, size(px(1.5), height)),
+                                                    Corners::default(),
                                                     caret_color,
                                                     Edges::default(),
                                                     gpui::transparent_black(),
-                                                    gpui::BorderStyle::Solid,
+                                                    gpui::BorderStyle::default(),
                                                 ));
                                             }
                                         },
                                     )
                                     .absolute()
-                                    .inset_0(),
+                                    .inset_0()
+                                    .size_full(),
                                 )
                             })
                             .into_any_element()
@@ -311,20 +304,20 @@ pub(crate) fn render_composer(
                                 app.caret_visible = true;
                                 let len = app.state.composer_text.len();
                                 if len == 0 {
-                                    app.state.set_composer_cursor(0);
+                                    app.state.composer_selection = None;
                                     app.composer_selecting = false;
                                 } else if ev.click_count >= 3 {
-                                    app.state.set_composer_selection(0, len);
+                                    app.state.composer_selection = Some((0, len));
                                     app.composer_selecting = false;
                                 } else {
                                     let idx = app.composer_index_for_position(ev.position);
                                     if ev.click_count == 2 {
                                         let (start, end) =
                                             word_bounds_at(&app.state.composer_text, idx);
-                                        app.state.set_composer_selection(start, end);
+                                        app.state.composer_selection = Some((start, end));
                                         app.composer_selecting = false;
                                     } else {
-                                        app.state.set_composer_selection(idx, idx);
+                                        app.state.composer_selection = Some((idx, idx));
                                         app.composer_selecting = true;
                                     }
                                 }
@@ -1853,7 +1846,6 @@ fn render_slash_popover(
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.composer_text = format!("{cmd_owned} ");
-                    app.state.composer_cursor = app.state.composer_text.len();
                     app.state.composer_selection = None;
                     app.state.slash_open = false;
                     cx.notify();

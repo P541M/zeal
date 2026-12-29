@@ -4,7 +4,7 @@ use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
-use crate::browser_model::{complete_url, key_to_input};
+use crate::browser_model::{DEFAULT_BROWSER_HOME_URL, complete_url, key_to_input};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
@@ -26,11 +26,11 @@ use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
-    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode,
-    CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage, LlmProviderKind,
-    MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
-    ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch, SessionSummary,
-    SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserPhase,
+    CheckoutMode, CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage,
+    LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
+    ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch,
+    SessionSummary, SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -577,7 +577,7 @@ impl RecoveryBlock {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComposerDraft {
     pub text: String,
-    pub cursor: usize,
+    /// `(anchor, head)` in the [`crate::text_cursor`] model; `None` puts the caret at the end.
     pub selection: Option<(usize, usize)>,
     pub attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
@@ -1874,7 +1874,7 @@ pub struct GuiState {
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
     pub composer_text: String,
-    pub composer_cursor: usize,
+    /// Composer caret and selection as `(anchor, head)`; see [`crate::text_cursor`].
     pub composer_selection: Option<(usize, usize)>,
     pub attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
@@ -2053,7 +2053,6 @@ impl GuiState {
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
-            composer_cursor: 0,
             composer_selection: None,
             attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
@@ -2917,7 +2916,6 @@ impl GuiState {
     pub fn apply_starter_prompt_suggestion(&mut self) -> bool {
         if self.composer_text.trim().is_empty() {
             self.composer_text = ONBOARDING_STARTER_PROMPT.to_string();
-            self.composer_cursor = self.composer_text.len();
             self.composer_selection = None;
             self.setup.show_starter_suggestion = false;
             self.input_focus = InputFocus::Composer;
@@ -3063,7 +3061,6 @@ impl GuiState {
         } else if !pending.raw_input.is_empty() {
             self.composer_text = format!("{}\n\n{}", pending.raw_input, self.composer_text);
         }
-        self.composer_cursor = self.composer_text.len();
         self.composer_selection = None;
         for file in &pending.attached_files {
             if !self.attached_files.contains(file) {
@@ -3086,7 +3083,6 @@ impl GuiState {
             && self.attached_files == pending.attached_files
         {
             self.composer_text.clear();
-            self.composer_cursor = 0;
             self.composer_selection = None;
             self.attached_files.clear();
         }
@@ -5985,13 +5981,74 @@ impl GuiState {
         self.input_focus = InputFocus::BrowserAddress;
     }
 
+    /// Navigates a genuinely fresh, user-opened Browser tab to the default home page once.
+    pub fn fresh_browser_open_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        let is_fresh = browser.phase == BrowserPhase::Closed
+            && browser.url.is_empty()
+            && !browser.no_browser
+            && browser.address_text().is_empty()
+            && browser.message.is_none()
+            && !browser.home_navigated;
+        if !is_fresh {
+            return None;
+        }
+        browser.home_navigated = true;
+        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    }
+
+    /// Navigates the visible Browser tab to the default home page.
+    pub fn navigate_home_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        browser.address_reset();
+        browser.overflow_open = false;
+        browser.home_navigated = true;
+        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
+        self.input_focus = InputFocus::Composer;
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    }
+
+    /// Retries the last URL (or current URL, or default home page) in the visible Browser tab.
+    pub fn retry_browser_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        let target = browser
+            .last_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .or_else(|| (!browser.url.is_empty()).then_some(browser.url.as_str()))
+            .unwrap_or(DEFAULT_BROWSER_HOME_URL)
+            .to_string();
+        browser.overflow_open = false;
+        browser.home_navigated = true;
+        browser.last_url = Some(target.clone());
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: target.into(),
+        })
+    }
+
     /// The command that opens what was typed into the URL bar.
     pub fn navigate_command(&mut self) -> Option<ClientCommand> {
         let typed = self.right_pane.browser.take_address();
         self.input_focus = InputFocus::Composer;
         let url = complete_url(typed?.expose());
         let session_id = self.visible_browser_session()?.to_string();
-        (!url.is_empty()).then(|| ClientCommand::BrowserNavigate {
+        if url.is_empty() {
+            return None;
+        }
+        self.right_pane.browser.home_navigated = true;
+        self.right_pane.browser.last_url = Some(url.clone());
+        Some(ClientCommand::BrowserNavigate {
             session_id,
             url: url.into(),
         })
@@ -6070,143 +6127,9 @@ impl GuiState {
         }
     }
 
-    /// Clamps `self.composer_cursor` to a valid UTF-8 byte offset in `self.composer_text`.
-    #[must_use]
-    pub fn composer_cursor_clamped(&self) -> usize {
-        clamp_utf8_boundary(&self.composer_text, self.composer_cursor)
-    }
-
-    /// Returns the normalized non-empty selected byte range in `composer_text`.
-    #[must_use]
-    pub fn composer_selected_range(&self) -> Option<std::ops::Range<usize>> {
-        let (a, b) = self.composer_selection?;
-        let a = clamp_utf8_boundary(&self.composer_text, a);
-        let b = clamp_utf8_boundary(&self.composer_text, b);
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        (start < end).then_some(start..end)
-    }
-
-    /// Sets the composer insertion point to `offset` (clamped to a char boundary) and clears selection.
-    pub fn set_composer_cursor(&mut self, offset: usize) {
-        self.composer_cursor = clamp_utf8_boundary(&self.composer_text, offset);
-        self.composer_selection = None;
-    }
-
-    /// Sets the composer selection range `(anchor, head)` and updates the insertion point to `head`.
-    pub fn set_composer_selection(&mut self, anchor: usize, head: usize) {
-        let a = clamp_utf8_boundary(&self.composer_text, anchor);
-        let h = clamp_utf8_boundary(&self.composer_text, head);
-        self.composer_selection = Some((a, h));
-        self.composer_cursor = h;
-    }
-
-    /// Replaces any non-empty selection in `composer_text` with `replacement`.
-    /// Returns `true` if a non-empty selection was replaced.
-    pub fn replace_composer_selection(&mut self, replacement: &str) -> bool {
-        let Some(range) = self.composer_selected_range() else {
-            return false;
-        };
-        let start = range.start;
-        self.composer_text.replace_range(range, replacement);
-        self.composer_cursor = start + replacement.len();
-        self.composer_selection = None;
-        true
-    }
-
-    /// Inserts `text` at the current composer insertion point (replacing any active selection).
-    pub fn insert_composer_text(&mut self, text: &str) {
-        if self.replace_composer_selection(text) {
-            return;
-        }
-        let at = self.composer_cursor_clamped();
-        self.composer_text.insert_str(at, text);
-        self.composer_cursor = at + text.len();
-        self.composer_selection = None;
-    }
-
-    /// Deletes the active selection or the character immediately before `composer_cursor`.
-    pub fn backspace_composer(&mut self) {
-        if self.replace_composer_selection("") {
-            return;
-        }
-        let at = self.composer_cursor_clamped();
-        if at == 0 {
-            self.composer_cursor = 0;
-            self.composer_selection = None;
-            return;
-        }
-        let prev_len = self.composer_text[..at]
-            .chars()
-            .next_back()
-            .map_or(0, char::len_utf8);
-        let start = at - prev_len;
-        self.composer_text.replace_range(start..at, "");
-        self.composer_cursor = start;
-        self.composer_selection = None;
-    }
-
-    /// Deletes the active selection or the character immediately after `composer_cursor`.
-    pub fn delete_composer(&mut self) {
-        if self.replace_composer_selection("") {
-            return;
-        }
-        let at = self.composer_cursor_clamped();
-        if at >= self.composer_text.len() {
-            self.composer_cursor = self.composer_text.len();
-            self.composer_selection = None;
-            return;
-        }
-        let next_len = self.composer_text[at..]
-            .chars()
-            .next()
-            .map_or(0, char::len_utf8);
-        self.composer_text.replace_range(at..at + next_len, "");
-        self.composer_cursor = at;
-        self.composer_selection = None;
-    }
-
-    /// Moves `composer_cursor` by one [`crate::text_cursor::CursorStep`] and clears selection.
-    pub fn move_composer_cursor(&mut self, step: crate::text_cursor::CursorStep) {
-        let mut at = self.composer_cursor_clamped();
-        match step {
-            crate::text_cursor::CursorStep::Left => {
-                if let Some(range) = self.composer_selected_range() {
-                    at = range.start;
-                } else if at > 0 {
-                    at -= self.composer_text[..at]
-                        .chars()
-                        .next_back()
-                        .map_or(0, char::len_utf8);
-                }
-            }
-            crate::text_cursor::CursorStep::Right => {
-                if let Some(range) = self.composer_selected_range() {
-                    at = range.end;
-                } else if at < self.composer_text.len() {
-                    at += self.composer_text[at..]
-                        .chars()
-                        .next()
-                        .map_or(0, char::len_utf8);
-                }
-            }
-            crate::text_cursor::CursorStep::LineStart => {
-                at = self.composer_text[..at].rfind('\n').map_or(0, |i| i + 1);
-            }
-            crate::text_cursor::CursorStep::LineEnd => {
-                at = self.composer_text[at..]
-                    .find('\n')
-                    .map_or(self.composer_text.len(), |rel| at + rel);
-            }
-            crate::text_cursor::CursorStep::Up | crate::text_cursor::CursorStep::Down => {}
-        }
-        self.composer_cursor = at;
-        self.composer_selection = None;
-    }
-
-    /// Clears the active composer text, cursor, selection, attachments, mentions, and slash state.
+    /// Clears the active composer text, selection, attachments, mentions, and slash state.
     pub fn clear_composer(&mut self) {
         self.composer_text.clear();
-        self.composer_cursor = 0;
         self.composer_selection = None;
         self.attached_files.clear();
         self.mention_suggestions.clear();
@@ -6297,13 +6220,6 @@ impl GuiState {
     }
 
     fn snapshot_composer_draft(&self) -> ComposerDraft {
-        let cursor = self.composer_cursor_clamped();
-        let selection = self.composer_selection.map(|(a, b)| {
-            (
-                clamp_utf8_boundary(&self.composer_text, a),
-                clamp_utf8_boundary(&self.composer_text, b),
-            )
-        });
         let mention_selected = if self.mention_suggestions.is_empty() {
             0
         } else {
@@ -6312,8 +6228,7 @@ impl GuiState {
         };
         ComposerDraft {
             text: self.composer_text.clone(),
-            cursor,
-            selection,
+            selection: self.composer_selection,
             attached_files: self.attached_files.clone(),
             mention_suggestions: self.mention_suggestions.clone(),
             mention_selected,
@@ -6322,13 +6237,6 @@ impl GuiState {
     }
 
     fn apply_composer_draft(&mut self, draft: ComposerDraft) {
-        let cursor = clamp_utf8_boundary(&draft.text, draft.cursor);
-        let selection = draft.selection.map(|(a, b)| {
-            (
-                clamp_utf8_boundary(&draft.text, a),
-                clamp_utf8_boundary(&draft.text, b),
-            )
-        });
         let mention_selected = if draft.mention_suggestions.is_empty() {
             0
         } else {
@@ -6337,8 +6245,7 @@ impl GuiState {
                 .min(draft.mention_suggestions.len() - 1)
         };
         self.composer_text = draft.text;
-        self.composer_cursor = cursor;
-        self.composer_selection = selection;
+        self.composer_selection = draft.selection;
         self.attached_files = draft.attached_files;
         self.mention_suggestions = draft.mention_suggestions;
         self.mention_selected = mention_selected;
@@ -7040,7 +6947,6 @@ impl GuiState {
             && self.attached_files.is_empty()
         {
             self.composer_text = pending.raw_input;
-            self.composer_cursor = self.composer_text.len();
             self.composer_selection = None;
             self.attached_files = pending.attached_files;
         }
@@ -7066,7 +6972,6 @@ impl GuiState {
         updated.push_str(insert_text);
         updated.push(' ');
         self.composer_text = updated;
-        self.composer_cursor = self.composer_text.len();
         self.composer_selection = None;
         self.mention_suggestions.clear();
         self.mention_selected = 0;
@@ -8821,14 +8726,6 @@ fn same_workspace(a: &str, b: &str) -> bool {
     } else {
         na == nb
     }
-}
-
-fn clamp_utf8_boundary(s: &str, index: usize) -> usize {
-    let mut i = index.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
 }
 
 /// Finds a trailing `@query` token at the end of `input`, rejecting email-like
