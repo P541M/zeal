@@ -3099,3 +3099,106 @@ fn new_chat_and_side_chat_preserve_session_draft_isolation() {
     assert_eq!(state.composer_text, "New chat prompt");
     assert!(state.attached_files.is_empty());
 }
+
+fn mention_reply(query: &str, label: &str) -> ServerEvent {
+    ServerEvent::MentionSuggestions {
+        query: query.to_string(),
+        items: vec![zeal_protocol::MentionSuggestion {
+            kind: zeal_protocol::MentionSuggestionKind::File,
+            label: label.to_string(),
+            detail: String::new(),
+            insert_text: format!("@{label}"),
+        }],
+    }
+}
+
+#[test]
+fn late_mention_reply_leaves_the_same_query_of_the_next_session_in_flight() {
+    let mut state = GuiState::new("/repo".to_string());
+    for sid in ["A", "B"] {
+        state.select_session(sid.to_string());
+        state.apply_event(env(
+            sid,
+            0,
+            ServerEvent::ReplayComplete {
+                session_id: sid.to_string(),
+                last_seq: 1,
+            },
+        ));
+        state.insert_composer_text("@side");
+        state.mark_mention_query_in_flight(sid, "side");
+    }
+
+    state.apply_event(env("", 0, mention_reply("side", "from_a.rs")));
+    assert!(state.mention_suggestions.is_empty());
+    state.apply_event(env("", 0, mention_reply("side", "from_b.rs")));
+    assert_eq!(state.mention_suggestions[0].label, "from_b.rs");
+}
+
+#[test]
+fn text_and_files_without_a_session_survive_until_the_next_new_chat() {
+    let mut state = GuiState::new("/repo".to_string());
+    state.begin_new_session();
+    state.insert_composer_text("not yet assigned");
+    // The picker was opened before SessionCreated.
+    state.select_session("A".to_string());
+    state.attach_files_for_session(None, vec!["early.txt".into()]);
+    assert!(state.composer_text.is_empty());
+    assert!(state.attached_files.is_empty());
+
+    state.begin_new_session();
+    assert_eq!(state.composer_text, "not yet assigned");
+    assert_eq!(state.attached_files.len(), 1);
+
+    // Picked before SessionCreated, returned after it.
+    state.apply_event(env(
+        "C",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "C".to_string(),
+            title: "New chat".to_string(),
+        },
+    ));
+    state.select_session("A".to_string());
+    state.attach_files_for_session(None, vec!["late.txt".into()]);
+    assert!(state.attached_files.is_empty());
+    state.select_session("C".to_string());
+    assert_eq!(state.attached_files.len(), 2);
+}
+
+#[test]
+fn drafts_are_dropped_only_when_their_session_is_removed() {
+    let mut state = GuiState::new("/repo".to_string());
+    let listed = |ids: &[&str]| ServerEvent::SessionList {
+        sessions: ids
+            .iter()
+            .map(|id| summary(id, "/repo", false, 0))
+            .collect(),
+    };
+    state.apply_event(env("", 0, listed(&["A", "B"])));
+    state.select_session("A".to_string());
+    state.insert_composer_text("draft A");
+    state.select_session("B".to_string());
+
+    // Until the list drops the session, the delete is not confirmed.
+    state.apply_event(env("", 0, listed(&["A", "B"])));
+    state.select_session("A".to_string());
+    assert_eq!(state.composer_text, "draft A");
+
+    state.select_session("B".to_string());
+    state.apply_event(env("", 0, listed(&["B"])));
+    state.select_session("A".to_string());
+    assert!(state.composer_text.is_empty());
+
+    // Removing a project drops the drafts of its sessions.
+    state.insert_composer_text("draft in a removed project");
+    state.select_session("B".to_string());
+    state.request_confirmation(zeal_gui::actions::PendingConfirmation::DeleteProject {
+        workspace_root: "/repo".to_string(),
+        display_name: "repo".to_string(),
+        session_ids: vec!["A".to_string()],
+    });
+    let _ = state.confirm_pending_action();
+    state.select_session("A".to_string());
+    assert!(state.composer_text.is_empty());
+}

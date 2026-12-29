@@ -240,17 +240,48 @@ pub(crate) fn render_composer(
                         } else {
                             StyledText::new(text_display)
                         };
-                        *app.composer_layout.borrow_mut() = Some(styled.layout().clone());
+                        let layout = styled.layout().clone();
+                        *app.composer_layout.borrow_mut() = Some(layout.clone());
+                        let show_caret = focused && selection.is_none() && app.caret_visible;
+                        let cursor_index = state.composer_cursor_clamped();
+                        let caret_color = ThemeTokens::color(tokens.text_primary);
                         div()
+                            .relative()
                             .w_full()
                             .min_w_0()
                             .pl(px(2.0))
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .child(div().min_w_0().child(styled))
-                            .when(focused && selection.is_none(), |row| {
-                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
+                            .child(div().w_full().min_w_0().child(styled))
+                            .when(show_caret, |container| {
+                                container.child(
+                                    canvas(
+                                        |_bounds, _window, _cx| {},
+                                        move |bounds: Bounds<Pixels>, (), window, _cx| {
+                                            if let Some(pos) =
+                                                layout.position_for_index(cursor_index)
+                                            {
+                                                let line_h = layout.line_height();
+                                                let caret_h = (line_h - px(2.0)).max(px(14.0));
+                                                let y_offset = (line_h - caret_h) / 2.0;
+                                                let max_x =
+                                                    (bounds.right() - px(1.5)).max(bounds.left());
+                                                let caret_x = pos.x.clamp(bounds.left(), max_x);
+                                                window.paint_quad(quad(
+                                                    Bounds::new(
+                                                        point(caret_x, pos.y + y_offset),
+                                                        size(px(1.5), caret_h),
+                                                    ),
+                                                    Corners::all(px(0.75)),
+                                                    caret_color,
+                                                    Edges::default(),
+                                                    gpui::transparent_black(),
+                                                    gpui::BorderStyle::Solid,
+                                                ));
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
                             })
                             .into_any_element()
                     };

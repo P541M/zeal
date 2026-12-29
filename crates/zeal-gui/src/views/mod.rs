@@ -870,6 +870,7 @@ impl ZealGuiApp {
             if self.state.palette.is_open()
                 && let Some(session_id) = self.state.active_session_id.clone()
             {
+                self.state.note_mention_query_sent(&session_id, &query);
                 let _ = self.bridge.send(ClientCommand::ResolveMentionQuery {
                     session_id,
                     query,
@@ -1176,7 +1177,6 @@ impl ZealGuiApp {
         if self.state.visible_browser_session() == Some(session_id.as_str()) {
             self.close_browser_watch();
         }
-        self.state.discard_session_draft(&session_id);
         self.send(ClientCommand::DeleteSession { session_id });
         if deleting_active {
             if let Some(next_id) = next_session {

@@ -1867,8 +1867,11 @@ pub struct GuiState {
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
     mention_query_session_id: Option<String>,
+    pending_mention_queries: std::collections::VecDeque<(String, String)>,
     pub slash_open: bool,
     session_drafts: HashMap<String, ComposerDraft>,
+    unassigned_draft: Option<ComposerDraft>,
+    unassigned_adopted_by: Option<String>,
     pub autonomy_menu_open: bool,
     pub model_menu_open: bool,
     pub model_search_query: String,
@@ -2014,8 +2017,11 @@ impl GuiState {
             mention_selected: 0,
             mention_query_in_flight: None,
             mention_query_session_id: None,
+            pending_mention_queries: std::collections::VecDeque::new(),
             slash_open: false,
             session_drafts: HashMap::new(),
+            unassigned_draft: None,
+            unassigned_adopted_by: None,
             autonomy_menu_open: false,
             model_menu_open: false,
             model_search_query: String::new(),
@@ -2334,6 +2340,7 @@ impl GuiState {
             self.back_stack.push(current);
         }
         self.forward_stack.clear();
+        self.unassigned_adopted_by = None;
         self.leave_session();
         self.awaiting_session_create = true;
         self.session_switch_failed = false;
@@ -2359,7 +2366,7 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.context_gauge = ContextGauge::default();
         self.sync_context_window_for_active_model();
-        self.clear_composer();
+        self.load_unassigned_composer_draft();
         self.pending_file_requests.clear();
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
@@ -2382,8 +2389,7 @@ impl GuiState {
         if self.active_session_id.as_deref() == Some(session_id.as_str()) {
             return;
         }
-        self.save_active_composer_draft();
-        if let Some(current) = self.active_session_id.take() {
+        if let Some(current) = self.active_session_id.clone() {
             self.back_stack.push(current);
         }
         self.forward_stack.clear();
@@ -2393,8 +2399,7 @@ impl GuiState {
     /// Navigates to the previous session in `back_stack`, returning its ID.
     pub fn navigate_back(&mut self) -> Option<String> {
         let prev = self.back_stack.pop()?;
-        self.save_active_composer_draft();
-        if let Some(current) = self.active_session_id.take() {
+        if let Some(current) = self.active_session_id.clone() {
             self.forward_stack.push(current);
         }
         self.reset_for_session(prev.clone());
@@ -2404,8 +2409,7 @@ impl GuiState {
     /// Navigates to the next session in `forward_stack`, returning its ID.
     pub fn navigate_forward(&mut self) -> Option<String> {
         let next = self.forward_stack.pop()?;
-        self.save_active_composer_draft();
-        if let Some(current) = self.active_session_id.take() {
+        if let Some(current) = self.active_session_id.clone() {
             self.back_stack.push(current);
         }
         self.reset_for_session(next.clone());
@@ -3152,6 +3156,7 @@ impl GuiState {
         }
         self.mention_query_in_flight = None;
         self.mention_query_session_id = None;
+        self.pending_mention_queries.clear();
         self.update_check_pending = false;
         self.invalidate_changes();
         self.invalidate_pulls_generation();
@@ -5759,6 +5764,9 @@ impl GuiState {
                 ..
             } => {
                 self.left_pane.forget_project(workspace_root);
+                for session_id in session_ids {
+                    self.discard_session_draft(session_id);
+                }
                 if let Some(active_id) = self.active_session_id.as_deref()
                     && session_ids.iter().any(|id| id == active_id)
                 {
@@ -5928,18 +5936,40 @@ impl GuiState {
     }
 
     /// Appends local file paths to the draft owned by `target_session_id`, even if the
-    /// user switched sessions while the file picker was open.
+    /// user switched sessions or `SessionCreated` arrived while the file picker was open.
     pub fn attach_files_for_session(
         &mut self,
         target_session_id: Option<&str>,
         paths: Vec<std::path::PathBuf>,
     ) {
-        if self.active_session_id.as_deref() == target_session_id {
-            self.attach_files(paths);
+        if paths.is_empty() {
             return;
         }
-        if let Some(sid) = target_session_id {
-            let draft = self.session_drafts.entry(sid.to_string()).or_default();
+        let resolved_target = match target_session_id {
+            Some(sid) => Some(sid.to_string()),
+            None => {
+                if self.active_session_id.is_none() {
+                    self.attach_files(paths);
+                    return;
+                }
+                self.unassigned_adopted_by.clone()
+            }
+        };
+        if let Some(sid) = resolved_target {
+            if self.active_session_id.as_deref() == Some(sid.as_str()) {
+                self.attach_files(paths);
+            } else {
+                let draft = self.session_drafts.entry(sid).or_default();
+                for path in paths {
+                    if !draft.attached_files.iter().any(|f| f.path == path) {
+                        draft.attached_files.push(AttachedFile::from_path(path));
+                    }
+                }
+            }
+        } else {
+            let draft = self
+                .unassigned_draft
+                .get_or_insert_with(ComposerDraft::default);
             for path in paths {
                 if !draft.attached_files.iter().any(|f| f.path == path) {
                     draft.attached_files.push(AttachedFile::from_path(path));
@@ -6110,6 +6140,9 @@ impl GuiState {
     /// Drops any saved in-memory draft for `session_id` (and clears the active composer if it matches).
     pub fn discard_session_draft(&mut self, session_id: &str) {
         self.session_drafts.remove(session_id);
+        if self.unassigned_adopted_by.as_deref() == Some(session_id) {
+            self.unassigned_adopted_by = None;
+        }
         if self.active_session_id.as_deref() == Some(session_id) {
             self.clear_composer();
         }
@@ -6119,6 +6152,17 @@ impl GuiState {
     pub fn mark_mention_query_in_flight(&mut self, session_id: &str, query: &str) {
         self.mention_query_session_id = Some(session_id.to_string());
         self.mention_query_in_flight = Some(query.to_string());
+        self.note_mention_query_sent(session_id, query);
+    }
+
+    /// Records a sent `ResolveMentionQuery`. Replies carry no session ID and arrive in
+    /// send order, so this order identifies which session each reply belongs to.
+    pub fn note_mention_query_sent(&mut self, session_id: &str, query: &str) {
+        if self.pending_mention_queries.len() >= 32 {
+            self.pending_mention_queries.pop_front();
+        }
+        self.pending_mention_queries
+            .push_back((session_id.to_string(), query.to_string()));
     }
 
     /// Clears any tracked in-flight mention query.
@@ -6212,19 +6256,30 @@ impl GuiState {
     }
 
     fn save_active_composer_draft(&mut self) {
-        let Some(sid) = self.active_session_id.clone() else {
-            return;
-        };
         let draft = self.snapshot_composer_draft();
-        if draft.is_empty() {
-            self.session_drafts.remove(&sid);
+        if let Some(sid) = self.active_session_id.clone() {
+            if draft.is_empty() {
+                self.session_drafts.remove(&sid);
+            } else {
+                self.session_drafts.insert(sid, draft);
+            }
+        } else if draft.is_empty() {
+            self.unassigned_draft = None;
         } else {
-            self.session_drafts.insert(sid, draft);
+            self.unassigned_draft = Some(draft);
         }
     }
 
     fn load_session_composer_draft(&mut self, session_id: &str) {
         if let Some(draft) = self.session_drafts.remove(session_id) {
+            self.apply_composer_draft(draft);
+        } else {
+            self.clear_composer();
+        }
+    }
+
+    fn load_unassigned_composer_draft(&mut self) {
+        if let Some(draft) = self.unassigned_draft.take() {
             self.apply_composer_draft(draft);
         } else {
             self.clear_composer();
@@ -6787,8 +6842,12 @@ impl GuiState {
                     self.setup.created_project_dir = None;
                 }
                 let matches_active = self.active_session_id.as_deref() == Some(session_id.as_str());
-                let should_adopt = self.awaiting_session_create || self.active_session_id.is_none();
+                let was_unassigned = self.active_session_id.is_none();
+                let should_adopt = self.awaiting_session_create || was_unassigned;
                 if matches_active || should_adopt {
+                    if was_unassigned {
+                        self.unassigned_adopted_by = Some(session_id.clone());
+                    }
                     self.active_session_id = Some(session_id);
                     self.awaiting_session_create = false;
                     self.session_switch_failed = false;
@@ -6840,6 +6899,17 @@ impl GuiState {
                 self.finish_streaming_assistant();
             }
             ServerEvent::SessionList { sessions } => {
+                let removed_ids: Vec<String> = self
+                    .sessions
+                    .iter()
+                    .filter(|old| !sessions.iter().any(|s| s.session_id == old.session_id))
+                    .map(|old| old.session_id.clone())
+                    .collect();
+                for removed_id in removed_ids {
+                    self.discard_session_draft(&removed_id);
+                }
+                self.session_drafts
+                    .retain(|sid, _| sessions.iter().any(|s| s.session_id == *sid));
                 if let Some(active) = self.active_session_id.as_deref()
                     && let Some(s) = sessions.iter().find(|s| s.session_id == active)
                 {
@@ -7493,6 +7563,18 @@ impl GuiState {
                             .map(|item| item.label.clone()),
                     );
                 }
+                let queued_owner = if envelope.session_id.is_empty() {
+                    self.pending_mention_queries
+                        .iter()
+                        .position(|(_, q)| q == &query)
+                        .and_then(|pos| self.pending_mention_queries.remove(pos))
+                        .map(|(sid, _)| sid)
+                } else {
+                    None
+                };
+                let queued_owner_matches = queued_owner
+                    .as_deref()
+                    .is_none_or(|sid| self.active_session_id.as_deref() == Some(sid));
                 let query_matches_in_flight = match (
                     self.mention_query_session_id.as_deref(),
                     self.mention_query_in_flight.as_deref(),
@@ -7505,6 +7587,7 @@ impl GuiState {
                     _ => false,
                 };
                 if session_matches
+                    && queued_owner_matches
                     && !self.replaying
                     && !self.session_switch_failed
                     && query_matches_in_flight
@@ -7512,8 +7595,6 @@ impl GuiState {
                 {
                     self.mention_suggestions = items;
                     self.mention_selected = 0;
-                    self.mention_query_in_flight = None;
-                    self.mention_query_session_id = None;
                 }
             }
             ServerEvent::WorkspaceInfo {
