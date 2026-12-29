@@ -927,7 +927,7 @@ fn render_side_chat_tab(
         .into_any_element()
 }
 
-fn middle_elide(text: &str, max_chars: usize) -> String {
+pub(crate) fn middle_elide(text: &str, max_chars: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars || max_chars < 5 {
         return text.to_string();

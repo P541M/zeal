@@ -1,5 +1,6 @@
 //! GPUI views composing the 3-Pane Mission Control desktop shell.
 
+mod activity;
 mod browser;
 mod chat;
 mod composer;
@@ -20,9 +21,9 @@ use crate::actions::{
     route_terminal_key, sanitize_single_line,
 };
 use crate::anim::{
-    CARET_BLINK_INTERVAL, CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, REASONING_THUMB_DURATION,
-    SmoothValue, THERMAL_SHIMMER_PERIOD_SECS, caret_is_visible, nearest_stop_index,
-    slider_fraction_from_x, stop_fraction,
+    CARET_BLINK_INTERVAL, CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, POPUP_ENTER_DURATION,
+    REASONING_THUMB_DURATION, SmoothValue, THERMAL_SHIMMER_PERIOD_SECS, caret_is_visible,
+    nearest_stop_index, slider_fraction_from_x, stop_fraction,
 };
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::icons::{Icon, lucide_icon};
@@ -31,7 +32,9 @@ use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
 use crate::shortcuts::{Movement, ShortcutAction, scrolled};
-use crate::state::{GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments};
+use crate::state::{
+    ActivityAction, GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments,
+};
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb, radius};
@@ -202,6 +205,7 @@ pub struct ZealGuiApp {
     pub(crate) project_header_bounds: Rc<RefCell<Vec<(String, f32, f32)>>>,
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
+    activity_anim: SmoothValue,
     context_gauge_anim: SmoothValue,
     pub(crate) context_ring_fill: f32,
     reasoning_thumb_anim: SmoothValue,
@@ -361,6 +365,7 @@ impl ZealGuiApp {
             project_header_bounds: Rc::new(RefCell::new(Vec::new())),
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
+            activity_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
             context_ring_fill: gauge_init,
             reasoning_thumb_anim: SmoothValue::new(0.0, REASONING_THUMB_DURATION),
@@ -427,6 +432,8 @@ impl ZealGuiApp {
                                 KeyTarget::Terminal
                                     | KeyTarget::BrowserPage
                                     | KeyTarget::Confirmation
+                                    | KeyTarget::ActivityTrigger
+                                    | KeyTarget::ActivityPanel
                             )
                         {
                             CARET_BLINK_INTERVAL
@@ -1847,6 +1854,39 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn toggle_activity(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.toggle_activity() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_activity_pin(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_activity_pin();
+        cx.notify();
+    }
+
+    pub(crate) fn collapse_activity(&mut self, cx: &mut Context<Self>) {
+        self.state.collapse_activity();
+        cx.notify();
+    }
+
+    pub(crate) fn close_activity(&mut self, cx: &mut Context<Self>) {
+        self.state.close_activity();
+        cx.notify();
+    }
+
+    pub(crate) fn dispatch_activity_action(
+        &mut self,
+        action: ActivityAction,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.state.apply_activity_action(action) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn select_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
@@ -2123,6 +2163,8 @@ impl ZealGuiApp {
             | KeyTarget::Terminal
             | KeyTarget::BrowserAddress
             | KeyTarget::BrowserPage
+            | KeyTarget::ActivityTrigger
+            | KeyTarget::ActivityPanel
             | KeyTarget::Conversation => return,
         }
         cx.notify();
@@ -2403,6 +2445,22 @@ impl ZealGuiApp {
             return;
         }
         if target == KeyTarget::Terminal {
+            return;
+        }
+        if key == "escape" && self.state.handle_activity_escape() {
+            cx.notify();
+            return;
+        }
+        if target == KeyTarget::ActivityTrigger {
+            if matches!(key, "enter" | "space") && !event.is_held {
+                self.toggle_activity(cx);
+            } else if key == "escape" {
+                self.state.focus_composer();
+                cx.notify();
+            }
+            return;
+        }
+        if target == KeyTarget::ActivityPanel {
             return;
         }
 
@@ -2831,20 +2889,6 @@ impl Render for ZealGuiApp {
             self.project_expand_values.insert(key, val);
         }
 
-        let any_animating = self.left_pane_anim.is_animating(now)
-            || self.right_pane_anim.is_animating(now)
-            || self.context_gauge_anim.is_animating(now)
-            || self.reasoning_thumb_anim.is_animating(now)
-            || wave_active
-            || any_project_anim;
-        self.left_pane_anim.settle_if_done(now);
-        self.right_pane_anim.settle_if_done(now);
-        self.context_gauge_anim.settle_if_done(now);
-        self.reasoning_thumb_anim.settle_if_done(now);
-        if any_animating {
-            window.request_animation_frame();
-        }
-
         let tokens = self.state.resolved_theme_tokens();
         let vp = window.viewport_size();
         let left_visible = left_progress > 0.005;
@@ -2863,6 +2907,49 @@ impl Render for ZealGuiApp {
         } else {
             8.0
         };
+        let titlebar_h = if self.state.appearance.density.is_compact() {
+            34.0
+        } else {
+            38.0
+        };
+        let pane_handles =
+            if left_visible { 8.0 } else { 0.0 } + if right_visible { 8.0 } else { 0.0 };
+        let outer_h_pad = if left_visible { 8.0 } else { 16.0 };
+        let conversation_w =
+            (f32::from(vp.width) - rendered_left_w - rendered_right_w - pane_handles - outer_h_pad)
+                .max(0.0);
+        let conversation_h = (f32::from(vp.height) - titlebar_h - 8.0).max(0.0);
+        self.state.activity.sync_constraints(
+            conversation_w,
+            conversation_h,
+            !self.state.pending_approvals.is_empty(),
+        );
+        self.activity_anim.set_target_at(
+            if self.state.activity.is_expanded() {
+                1.0
+            } else {
+                0.0
+            },
+            now,
+            reduced_motion,
+        );
+        let activity_progress = self.activity_anim.value_at(now);
+
+        let any_animating = self.left_pane_anim.is_animating(now)
+            || self.right_pane_anim.is_animating(now)
+            || self.activity_anim.is_animating(now)
+            || self.context_gauge_anim.is_animating(now)
+            || self.reasoning_thumb_anim.is_animating(now)
+            || wave_active
+            || any_project_anim;
+        self.left_pane_anim.settle_if_done(now);
+        self.right_pane_anim.settle_if_done(now);
+        self.activity_anim.settle_if_done(now);
+        self.context_gauge_anim.settle_if_done(now);
+        self.reasoning_thumb_anim.settle_if_done(now);
+        if any_animating {
+            window.request_animation_frame();
+        }
         let is_resizing = self.resizing_pane.is_some();
         let resizing_left = self.resizing_pane == Some(PaneResizeSide::Left);
         let resizing_right = self.resizing_pane == Some(PaneResizeSide::Right);
@@ -2906,6 +2993,9 @@ impl Render for ZealGuiApp {
                         app.reasoning_dragging = false;
                         app.reasoning_drag_fraction = None;
                         app.reasoning_drag_preview_level = None;
+                        changed = true;
+                    }
+                    if app.state.dismiss_transient_activity() {
                         changed = true;
                     }
                     if changed {
@@ -3199,6 +3289,7 @@ impl Render for ZealGuiApp {
                             })
                             .child(
                                 div()
+                                    .relative()
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
@@ -3209,7 +3300,18 @@ impl Render for ZealGuiApp {
                                     .bg(ThemeTokens::color(tokens.surface_canvas))
                                     .flex()
                                     .flex_col()
-                                    .child(body),
+                                    .child(body)
+                                    .when_some(
+                                        activity::render_activity_popover(
+                                            self,
+                                            conversation_w,
+                                            conversation_h,
+                                            activity_progress,
+                                            &tokens,
+                                            cx,
+                                        ),
+                                        |el, popover| el.child(popover),
+                                    ),
                             )
                             .when(right_visible && rendered_right_w > 0.0, |el| {
                                 let can_resize =

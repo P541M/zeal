@@ -1864,3 +1864,367 @@ fn one_card_per_pull() {
     );
     assert!(!state.link_pr_open);
 }
+
+#[test]
+fn activity_yields_to_decisions() {
+    let mut state = session_state();
+    // Open a Terminal tab in the right pane and enter a composer draft.
+    state.right_pane_open = true;
+    state.right_pane.open_tab(RightPaneTab::Terminal);
+    let previous_tab = state.right_pane.active_tab;
+    assert_eq!(previous_tab, RightPaneTab::Terminal);
+    let original_draft = "keep this draft untouched".to_string();
+    state.composer_text = original_draft.clone();
+
+    // Pin Activity open.
+    state.activity.open = true;
+    state.activity.pinned = true;
+    state.activity.collapsed = false;
+
+    // Shrink the conversation viewport below header + 1 row above composer.
+    state.activity.sync_constraints(400.0, 180.0, false);
+    assert!(
+        state.activity.collapsed,
+        "narrow/short viewport must auto-collapse Activity"
+    );
+    assert!(
+        state.activity.pinned,
+        "auto-collapse must preserve pinned state"
+    );
+
+    // Expand in a spacious viewport, then deliver a PermissionRequested event.
+    state.activity.expand();
+    assert!(!state.activity.collapsed);
+    state.apply_event(env(
+        "s1",
+        10,
+        ServerEvent::PermissionRequested {
+            request_id: "perm-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "cargo test".to_string(),
+            detail: "{}".to_string(),
+        },
+    ));
+    state
+        .activity
+        .sync_constraints(800.0, 720.0, !state.pending_approvals.is_empty());
+    assert!(
+        state.activity.collapsed,
+        "pending permission decision must auto-collapse pinned Activity"
+    );
+    assert!(state.activity.pinned);
+    assert_eq!(state.right_pane.active_tab, previous_tab);
+    assert_eq!(state.composer_text, original_draft);
+
+    // Escape on transient (unpinned) Activity closes it and returns focus to trigger
+    // without cancelling a running turn.
+    state.streaming = true;
+    state.activity.open = true;
+    state.activity.pinned = false;
+    state.activity.collapsed = false;
+    state.input_focus = InputFocus::ActivityPanel;
+    assert!(state.handle_activity_escape());
+    assert!(!state.activity.open);
+    assert!(!state.activity.pinned);
+    assert_eq!(state.input_focus, InputFocus::ActivityTrigger);
+    assert!(
+        state.streaming,
+        "Escape on transient Activity must not cancel a running turn"
+    );
+    assert_eq!(state.composer_text, original_draft);
+}
+
+#[test]
+fn activity_priority_hiding_cost_label_and_session_switch_reset() {
+    use zeal_gui::state::{
+        ActivityAction, ActivityRow, ActivityState, ActivityStatusKind, format_elapsed,
+    };
+
+    let mut state = session_state();
+    // Absent/empty session sections are hidden, while LinkPr stays offered.
+    let initial_rows = state.activity_rows();
+    assert!(
+        initial_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::LinkPr))
+    );
+    assert!(
+        !initial_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Changes { .. }))
+    );
+    assert!(
+        !initial_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Subagent { .. }))
+    );
+    assert!(
+        !initial_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Tasks { .. }))
+    );
+    assert!(
+        !initial_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Verification { .. }))
+    );
+    assert!(
+        !initial_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::ContextAndUsage { .. }))
+    );
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Idle);
+
+    // Running turn shows Working + recorded elapsed time.
+    let start = std::time::Instant::now();
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::UserMessage {
+            content: "run tests".to_string(),
+        },
+    ));
+    state.turn_started_at = Some(start);
+    let rows = state.activity_rows_at(start + std::time::Duration::from_secs(134));
+    assert!(rows.iter().any(|r| matches!(
+        r,
+        ActivityRow::Status {
+            kind: ActivityStatusKind::Working,
+            elapsed_secs: Some(134),
+            ..
+        }
+    )));
+    assert_eq!(format_elapsed(134), "2m 14s");
+
+    // Verification failure outranks Working.
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::VerificationFailed {
+            hook: "cargo-test".to_string(),
+            attempt: 1,
+            max_attempts: 2,
+            feedback: "1 failed".to_string(),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Failed);
+
+    // Pending approval outranks Failure and Working.
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::PermissionRequested {
+            request_id: "p1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "cargo test".to_string(),
+            detail: "{}".to_string(),
+        },
+    ));
+    assert_eq!(
+        state.activity_status().0,
+        ActivityStatusKind::WaitingApproval
+    );
+
+    // Changes, subagents, tasks, verification, and Est. cost usage appear when evidence exists.
+    let cmd = state.request_changes(None);
+    let ClientCommand::GetSessionChanges { generation, .. } = cmd else {
+        panic!("expected GetSessionChanges");
+    };
+    state.apply_event(global_env(ServerEvent::SessionChanges {
+        session_id: "s1".to_string(),
+        generation,
+        checkout: SessionCheckoutIdentity {
+            mode: CheckoutMode::Worktree,
+            worktree_id: Some("wt-1".to_string()),
+            path: Some("E:\\repo-wt".to_string()),
+            branch: Some("fix-timeout".to_string()),
+            base_oid: Some("abc".to_string()),
+            unborn: false,
+            baseline_known: true,
+        },
+        status: SessionChangesStatus::Summary {
+            files: vec![SessionChangeEntry {
+                path: "src/lib.rs".to_string(),
+                old_path: None,
+                kind: ChangeFileKind::Modified,
+                untracked: false,
+                index_only: false,
+                added_lines: Some(12),
+                removed_lines: Some(4),
+                unavailable: None,
+                attribution: ChangeAttribution::ChangedDuringSession,
+            }],
+            partial: false,
+        },
+    }));
+    state.left_pane.upsert_subagent(SubagentSummary {
+        agent_id: "agent-1".to_string(),
+        parent_agent_id: None,
+        session_id: "s1".to_string(),
+        backend: BackendKind::Claude,
+        worktree_id: None,
+        branch: Some("reviewer".to_string()),
+        autonomy_mode: AutonomyMode::Supervised,
+        status: "waiting for input".to_string(),
+    });
+    state.left_pane.set_tasks(vec![
+        TaskSummary {
+            id: "t1".to_string(),
+            workspace_root: "E:\\repo".to_string(),
+            prompt: "a".to_string(),
+            backend: None,
+            acp_agent: None,
+            isolation: TaskIsolation::Worktree,
+            autonomy_mode: AutonomyMode::Supervised,
+            status: TaskStatus::Done,
+            session_id: Some("s1".to_string()),
+            worktree_id: None,
+            error: None,
+            created_at: 1,
+            finished_at: None,
+        },
+        TaskSummary {
+            id: "t2".to_string(),
+            workspace_root: "E:\\repo".to_string(),
+            prompt: "b".to_string(),
+            backend: None,
+            acp_agent: None,
+            isolation: TaskIsolation::Worktree,
+            autonomy_mode: AutonomyMode::Supervised,
+            status: TaskStatus::Running,
+            session_id: Some("s1".to_string()),
+            worktree_id: None,
+            error: None,
+            created_at: 1,
+            finished_at: None,
+        },
+    ]);
+    state.apply_event(env(
+        "s1",
+        4,
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(80_000),
+            cached_tokens: None,
+            output_tokens: Some(4_000),
+            cost_micros: Some(840_000),
+        },
+    ));
+    let rich_rows = state.activity_rows();
+    assert!(rich_rows.iter().any(|r| matches!(
+        r,
+        ActivityRow::Changes {
+            file_count: 1,
+            added_lines: 12,
+            removed_lines: 4,
+            ..
+        }
+    )));
+    assert!(rich_rows.iter().any(|r| matches!(
+        r,
+        ActivityRow::Subagent {
+            agent_id,
+            is_waiting_or_failed: true,
+            ..
+        } if agent_id == "agent-1"
+    )));
+    assert!(rich_rows.iter().any(|r| matches!(
+        r,
+        ActivityRow::Tasks {
+            completed: 1,
+            total: 2,
+            failed: 0
+        }
+    )));
+    assert!(rich_rows.iter().any(|r| matches!(
+        r,
+        ActivityRow::ContextAndUsage {
+            estimated_cost_label: Some(label),
+            context_percent: Some(42),
+            ..
+        } if label == "Est. cost $0.84"
+    )));
+
+    // Keep Activity pinned across session switch; session-scoped evidence resets immediately.
+    state.activity.open = true;
+    state.activity.pinned = true;
+    state.activity.collapsed = false;
+    state.select_session("s2".to_string());
+    assert!(state.activity.open && state.activity.pinned && !state.activity.collapsed);
+    assert!(state.latest_verification.is_none());
+    assert!(state.turn_started_at.is_none());
+    let s2_rows = state.activity_rows();
+    assert!(
+        !s2_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Changes { .. }))
+    );
+    assert!(
+        !s2_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Subagent { .. }))
+    );
+    assert!(
+        !s2_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Tasks { .. }))
+    );
+    assert!(
+        !s2_rows
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Verification { .. }))
+    );
+
+    // Narrow 1080px window with both panes open keeps Activity width clamped inside conversation.
+    let (left_w, right_w) = compute_pane_widths(1080.0, true, true);
+    let conversation_w = 1080.0 - left_w - right_w - 16.0;
+    let pop_w = ActivityState::popover_width(conversation_w);
+    assert!(pop_w > 0.0 && pop_w <= 320.0 && pop_w < conversation_w);
+    assert!(conversation_w >= 440.0);
+
+    // OpenReview navigates to Diffs without losing composer draft.
+    state.composer_text = "keep draft".to_string();
+    let _ = state.apply_activity_action(ActivityAction::OpenReview);
+    assert!(state.right_pane_open);
+    assert_eq!(state.right_pane.active_tab, RightPaneTab::Diffs);
+    assert_eq!(state.composer_text, "keep draft");
+}
+
+#[test]
+fn activity_keyboard_toggle_pin_collapse_escape_and_close_transitions() {
+    let mut state = session_state();
+    // Closed -> toggle opens & focuses panel.
+    let _ = state.toggle_activity();
+    assert!(state.activity.is_expanded());
+    assert!(!state.activity.pinned);
+    assert_eq!(state.key_target(), KeyTarget::ActivityPanel);
+
+    // Pin keeps panel open on Escape, only returning focus to trigger.
+    state.toggle_activity_pin();
+    assert!(state.activity.pinned);
+    assert!(state.handle_activity_escape());
+    assert!(state.activity.is_expanded());
+    assert_eq!(state.key_target(), KeyTarget::ActivityTrigger);
+
+    // Collapse retains pinned state.
+    state.input_focus = InputFocus::ActivityPanel;
+    state.collapse_activity();
+    assert!(state.activity.open);
+    assert!(state.activity.collapsed);
+    assert!(state.activity.pinned);
+    assert_eq!(state.key_target(), KeyTarget::ActivityTrigger);
+
+    // Toggle while collapsed re-expands and focuses panel.
+    let _ = state.toggle_activity();
+    assert!(state.activity.is_expanded());
+    assert!(state.activity.pinned);
+    assert_eq!(state.key_target(), KeyTarget::ActivityPanel);
+
+    // Explicit close clears open, pinned, and collapsed, restoring trigger focus.
+    state.close_activity();
+    assert!(!state.activity.open);
+    assert!(!state.activity.pinned);
+    assert!(!state.activity.collapsed);
+    assert_eq!(state.key_target(), KeyTarget::ActivityTrigger);
+}
