@@ -1579,11 +1579,49 @@ impl GuiState {
         Some(now.saturating_duration_since(started).as_secs())
     }
 
-    /// Returns pull-request overview entries for the active session.
-    /// Hook kept empty until #95 merges `session_pulls`.
+    /// Returns pull-request overview entries derived from the active session's linked PRs.
     #[must_use]
     pub fn activity_pull_overviews(&self) -> Vec<ActivityPullOverview> {
-        Vec::new()
+        use zeal_protocol::{PullChecksState, PullState};
+
+        self.pulls
+            .iter()
+            .map(|rec| {
+                let key_label = format!("{}/{}", rec.link.key.owner, rec.link.key.repo);
+                let number = rec.link.key.number;
+                let (title, status_label) = match rec.metadata.as_ref() {
+                    Some(meta) => {
+                        let state_text = match meta.state {
+                            PullState::Draft => "Draft",
+                            PullState::Open => "Open",
+                            PullState::Merged => "Merged",
+                            PullState::Closed => "Closed",
+                        };
+                        let ci_text = match meta.checks {
+                            PullChecksState::Passed => " · CI passed",
+                            PullChecksState::Failed => " · CI failed",
+                            PullChecksState::Pending => " · CI pending",
+                            PullChecksState::Unavailable => "",
+                        };
+                        let stale_text = if meta.stale { " · Stale" } else { "" };
+                        let title = if meta.title.trim().is_empty() {
+                            format!("Pull request #{number}")
+                        } else {
+                            crate::actions::sanitize_single_line(&meta.title)
+                        };
+                        (title, format!("{state_text}{ci_text}{stale_text}"))
+                    }
+                    None => (format!("Pull request #{number}"), "Unverified".to_string()),
+                };
+                ActivityPullOverview {
+                    key_label,
+                    number,
+                    title,
+                    status_label,
+                    url: rec.link.key.canonical_url(),
+                }
+            })
+            .collect()
     }
 
     /// Computes the highest-priority session status for the Activity trigger
@@ -1897,13 +1935,15 @@ impl GuiState {
                 self.request_summary_refresh()
             }
             ActivityAction::OpenPull(_url) => {
-                // Handled externally (e.g. cx.open_url) once #95 supplies validated PR URLs.
+                // External URL launch is executed by the GPUI shell in `dispatch_activity_action`.
                 None
             }
             ActivityAction::LinkPull => {
-                // Placeholder hook wired to the Link PR flow once #95 merges.
-                self.status_message =
-                    Some("Link PR will connect once pull-request tracking is enabled.".to_string());
+                if !self.activity.pinned {
+                    self.activity.open = false;
+                    self.activity.collapsed = false;
+                }
+                self.open_link_pr();
                 None
             }
             ActivityAction::FocusAgent(agent_id) => {

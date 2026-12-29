@@ -1858,6 +1858,13 @@ impl ZealGuiApp {
         if let Some(cmd) = self.state.toggle_activity() {
             self.send(cmd);
         }
+        if self.state.activity.is_expanded()
+            && self.state.active_session_id.is_some()
+            && (!self.state.pulls.is_empty() || self.state.pull_discovery_enabled)
+        {
+            let cmd = self.state.request_pulls(false);
+            self.send(cmd);
+        }
         cx.notify();
     }
 
@@ -1881,8 +1888,25 @@ impl ZealGuiApp {
         action: ActivityAction,
         cx: &mut Context<Self>,
     ) {
+        let open_url = match &action {
+            ActivityAction::OpenPull(url) if url.starts_with("https://github.com/") => {
+                Some(url.clone())
+            }
+            _ => None,
+        };
+        let is_refresh = matches!(action, ActivityAction::Refresh);
         if let Some(cmd) = self.state.apply_activity_action(action) {
             self.send(cmd);
+        }
+        if is_refresh
+            && self.state.active_session_id.is_some()
+            && (!self.state.pulls.is_empty() || self.state.pull_discovery_enabled)
+        {
+            let cmd = self.state.request_pulls(true);
+            self.send(cmd);
+        }
+        if let Some(url) = open_url {
+            cx.open_url(&url);
         }
         cx.notify();
     }

@@ -2221,7 +2221,102 @@ fn activity_keyboard_toggle_pin_collapse_escape_and_close_transitions() {
     assert!(state.activity.pinned);
     assert_eq!(state.key_target(), KeyTarget::ActivityPanel);
 
+    // Linked pull requests surface in Activity rows with state/CI labels (never green for unavailable).
+    {
+        use zeal_gui::state::ActivityRow;
+        use zeal_protocol::{
+            PullChecksState, PullKey, PullLink, PullLookupOutcome, PullMetadata, PullRecord,
+            PullSource, PullState,
+        };
+
+        let pulls_cmd = state.request_pulls(false);
+        let ClientCommand::GetSessionPulls { generation, .. } = pulls_cmd else {
+            panic!("expected GetSessionPulls");
+        };
+        state.apply_event(global_env(ServerEvent::SessionPulls {
+            session_id: "s1".to_string(),
+            generation,
+            discovery_enabled: false,
+            origin: Some(("P541M".to_string(), "zeal".to_string())),
+            branch: Some("feat/activity".to_string()),
+            pulls: vec![
+                PullRecord {
+                    link: PullLink {
+                        key: PullKey {
+                            owner: "P541M".to_string(),
+                            repo: "zeal".to_string(),
+                            number: 94,
+                        },
+                        first_seq: 1,
+                        source: PullSource::Manual,
+                    },
+                    metadata: Some(PullMetadata {
+                        title: "Session activity panel".to_string(),
+                        head_branch: "feat/activity".to_string(),
+                        base_branch: "main".to_string(),
+                        state: PullState::Open,
+                        checks: PullChecksState::Unavailable,
+                        checked_at_unix: 100,
+                        stale: false,
+                    }),
+                    outcome: Some(PullLookupOutcome::Ok),
+                    url: "https://github.com/P541M/zeal/pull/94".to_string(),
+                },
+                PullRecord {
+                    link: PullLink {
+                        key: PullKey {
+                            owner: "P541M".to_string(),
+                            repo: "zeal".to_string(),
+                            number: 95,
+                        },
+                        first_seq: 2,
+                        source: PullSource::BranchConfirmed,
+                    },
+                    metadata: Some(PullMetadata {
+                        title: "Track session PRs".to_string(),
+                        head_branch: "feat/prs".to_string(),
+                        base_branch: "main".to_string(),
+                        state: PullState::Merged,
+                        checks: PullChecksState::Passed,
+                        checked_at_unix: 200,
+                        stale: true,
+                    }),
+                    outcome: Some(PullLookupOutcome::Offline),
+                    url: "https://github.com/P541M/zeal/pull/95".to_string(),
+                },
+            ],
+            suggestions: Vec::new(),
+            discovery_outcome: None,
+        }));
+        let pr_rows: Vec<_> = state
+            .activity_rows()
+            .into_iter()
+            .filter_map(|r| match r {
+                ActivityRow::PullRequest(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pr_rows.len(), 2);
+        assert_eq!(pr_rows[0].number, 94);
+        assert_eq!(pr_rows[0].status_label, "Open");
+        assert!(!pr_rows[0].status_label.contains("CI passed"));
+        assert_eq!(pr_rows[0].url, "https://github.com/P541M/zeal/pull/94");
+        assert_eq!(pr_rows[1].number, 95);
+        assert_eq!(pr_rows[1].status_label, "Merged · CI passed · Stale");
+    }
+
+    // Triggering LinkPull opens the Link PR input and routes keyboard focus to it.
+    // Unpin first so transient Activity dismisses cleanly to reveal the Link PR input.
+    state.toggle_activity_pin();
+    state.open_activity();
+    assert!(!state.activity.pinned);
+    let _ = state.apply_activity_action(zeal_gui::state::ActivityAction::LinkPull);
+    assert!(state.link_pr_open);
+    assert_eq!(state.key_target(), KeyTarget::LinkPrInput);
+    assert!(!state.activity.open);
+
     // Explicit close clears open, pinned, and collapsed, restoring trigger focus.
+    state.open_activity();
     state.close_activity();
     assert!(!state.activity.open);
     assert!(!state.activity.pinned);
