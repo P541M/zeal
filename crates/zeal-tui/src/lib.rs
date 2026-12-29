@@ -1,6 +1,7 @@
 //! Interactive ratatui terminal frontend for Zeal.
 
 pub mod app;
+mod composer;
 pub mod diff_view;
 mod keys;
 pub mod markdown;
@@ -23,8 +24,8 @@ pub use trust_view::{TrustReview, escape_untrusted};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -133,8 +134,18 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter() -> Result<Self, TuiError> {
         enable_raw_mode()?;
-        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
-            let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+        if let Err(err) = execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        ) {
+            let _ = execute!(
+                io::stdout(),
+                DisableBracketedPaste,
+                DisableMouseCapture,
+                LeaveAlternateScreen
+            );
             let _ = disable_raw_mode();
             return Err(TuiError::Io(err));
         }
@@ -144,7 +155,12 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
     }
 }
@@ -197,6 +213,13 @@ impl Drop for InputThreadGuard {
 /// transitions and [`UiAction`]s.
 pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
     match event {
+        Event::Paste(text) => {
+            if matches!(app.active_modal(), ActiveModal::None) {
+                app.handle_paste(&text);
+            }
+            UiAction::None
+        }
+
         Event::Mouse(mouse) => match mouse.kind {
             MouseEventKind::ScrollUp => {
                 app.scroll_up_by(MOUSE_WHEEL_LINES);
@@ -674,6 +697,26 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 }
                 KeyCode::Backspace => {
                     app.handle_backspace();
+                    UiAction::None
+                }
+                KeyCode::Delete => {
+                    app.handle_delete();
+                    UiAction::None
+                }
+                KeyCode::Left => {
+                    app.move_cursor_left();
+                    UiAction::None
+                }
+                KeyCode::Right => {
+                    app.move_cursor_right();
+                    UiAction::None
+                }
+                KeyCode::Home => {
+                    app.move_cursor_home();
+                    UiAction::None
+                }
+                KeyCode::End => {
+                    app.move_cursor_end();
                     UiAction::None
                 }
                 KeyCode::Up => {
@@ -2433,5 +2476,63 @@ mod tests {
             handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
             assert_eq!(app.input(), "x", "composer unreachable after `{name}`");
         }
+    }
+
+    #[test]
+    fn paste_inserts_editable_multiline_draft_without_submitting() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        assert_eq!(
+            handle_terminal_event(&mut app, Event::Paste("line1\r\nline2".to_string())),
+            UiAction::None
+        );
+        assert_eq!(app.input(), "line1\nline2");
+
+        // Edit pasted content with cursor keys, backspace, and typing before submitting.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Left, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Backspace, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('X'), KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::End, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('!'), KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, Event::Resize(30, 12)),
+            UiAction::None
+        );
+        assert_eq!(app.input(), "line1\nlinX2!");
+
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Enter, KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::SendPrompt {
+                session_id: "s1".to_string(),
+                content: "line1\nlinX2!".to_string(),
+            })
+        );
+        assert_eq!(app.input(), "");
+        assert_eq!(app.input_cursor(), 0);
+    }
+
+    #[test]
+    fn paste_is_ignored_while_modal_is_open() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.open_settings_modal(SettingsTab::Config);
+        assert_eq!(
+            handle_terminal_event(&mut app, Event::Paste("secret".to_string())),
+            UiAction::None
+        );
+        assert_eq!(app.input(), "");
     }
 }

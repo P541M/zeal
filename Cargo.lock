@@ -8355,6 +8355,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "unicode-segmentation",
+ "unicode-width",
  "uuid",
  "zeal-agents",
  "zeal-core",

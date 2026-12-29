@@ -12,6 +12,8 @@ zeal-daemon.workspace = true
 zeal-protocol.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
