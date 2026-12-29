@@ -13,8 +13,8 @@ use zeal_protocol::{
     PluginInfo, ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus, ReviewFinding,
     ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
     SkillState, SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation, TaskStatus,
-    TaskSummary, UsageRow, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
-    WorktreeSummary, read_frame, write_frame,
+    TaskSummary, TurnFailureKind, UsageRow, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState,
+    WorktreeStatus, WorktreeSummary, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -73,7 +73,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -546,7 +546,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -726,7 +726,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -843,7 +843,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -1013,7 +1013,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1172,7 +1172,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1367,7 +1367,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1471,7 +1471,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1657,7 +1657,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2120,8 +2120,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_22() {
-    assert_eq!(PROTOCOL_VERSION, 22);
+fn protocol_version_is_23() {
+    assert_eq!(PROTOCOL_VERSION, 23);
 }
 
 #[tokio::test]
@@ -2490,7 +2490,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2577,7 +2577,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -2719,7 +2719,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3271,7 +3271,7 @@ async fn roundtrip_tool_activity_and_output_paging() {
 async fn roundtrip_live_task_plan_and_subagent_v19() {
     use zeal_protocol::{PlanEntry, PlanEntryStatus};
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
     let cmds = [
@@ -3537,7 +3537,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         TurnUsageSummary,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 23);
 
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
@@ -3663,4 +3663,69 @@ async fn roundtrip_turn_summary_and_helpers() {
         let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
         assert_eq!(decoded, Some(ev));
     }
+}
+
+#[tokio::test]
+async fn v23_recovery_and_queue_types_roundtrip_and_privilege_gating() {
+    let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+
+    let retry = ClientCommand::RetryTurn {
+        session_id: "sess-1".to_string(),
+        turn_seq: 7,
+    };
+    assert!(retry.is_privileged(), "RetryTurn must be privileged (D18)");
+    write_frame(&mut client, &retry).await.unwrap();
+    let decoded_cmd: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+    assert_eq!(decoded_cmd, Some(retry));
+
+    let events = [
+        (
+            ServerEvent::TurnInterrupted {
+                turn_seq: 7,
+                kind: TurnFailureKind::RateLimit,
+                reason: "Rate limit reached.".to_string(),
+                hint: Some("Wait for reset or switch provider.".to_string()),
+                reset_at_unix: Some(1_798_500_000),
+                has_partial_output: true,
+                had_side_effects: true,
+                ambiguous_tools: false,
+                affected_tools: vec!["write_file".to_string()],
+            },
+            false,
+        ),
+        (
+            ServerEvent::TurnQueued {
+                user_seq: 9,
+                position: 1,
+            },
+            false,
+        ),
+    ];
+
+    for (ev, expected_priv) in events {
+        assert_eq!(ev.is_privileged(), expected_priv);
+        write_frame(&mut server, &ev).await.unwrap();
+        let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(ev));
+    }
+
+    // Minimal TurnInterrupted JSON with only required fields must deserialize with defaults.
+    let minimal: ServerEvent = serde_json::from_str(
+        r#"{"type":"turn_interrupted","kind":"auth","reason":"Authentication failed"}"#,
+    )
+    .expect("minimal TurnInterrupted");
+    assert_eq!(
+        minimal,
+        ServerEvent::TurnInterrupted {
+            turn_seq: 0,
+            kind: TurnFailureKind::Auth,
+            reason: "Authentication failed".to_string(),
+            hint: None,
+            reset_at_unix: None,
+            has_partial_output: false,
+            had_side_effects: false,
+            ambiguous_tools: false,
+            affected_tools: Vec::new(),
+        }
+    );
 }

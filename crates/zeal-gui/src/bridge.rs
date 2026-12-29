@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, warn};
 use zeal_core::{CoreEngine, InProcessClient, ZealPaths};
-use zeal_daemon::DaemonClient;
+use zeal_daemon::{DaemonClient, DaemonError};
 use zeal_protocol::{ClientCommand, ClientKind, EventEnvelope};
 
 const COMMAND_CAPACITY: usize = 256;
@@ -140,7 +140,7 @@ impl GuiBridge {
                                 };
                                 if let Err(err) = transport.send_command(cmd).await {
                                     warn!(error = %err, "failed to send command from zeal-gui bridge");
-                                    let _ = event_tx.send(BridgeEvent::Disconnected(err.to_string())).await;
+                                    let _ = event_tx.send(BridgeEvent::Disconnected(err.recovery_guidance())).await;
                                     notify_ui();
                                     break;
                                 }
@@ -156,13 +156,15 @@ impl GuiBridge {
                                     }
                                     Ok(None) => {
                                         debug!("zeal-gui bridge transport closed by peer");
-                                        let _ = event_tx.send(BridgeEvent::Disconnected("daemon connection closed".to_string())).await;
+                                        let _ = event_tx.send(BridgeEvent::Disconnected(
+                                            GuiError::Daemon(DaemonError::Closed).recovery_guidance(),
+                                        )).await;
                                         notify_ui();
                                         break;
                                     }
                                     Err(err) => {
                                         warn!(error = %err, "zeal-gui bridge transport recv error");
-                                        let _ = event_tx.send(BridgeEvent::Disconnected(err.to_string())).await;
+                                        let _ = event_tx.send(BridgeEvent::Disconnected(err.recovery_guidance())).await;
                                         notify_ui();
                                         break;
                                     }

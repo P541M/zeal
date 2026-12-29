@@ -257,7 +257,13 @@ pub fn build_conversation(events: &[EventEnvelope], turn_seq: u64, prompt: &str)
                     assistant_buf.push('\n');
                 }
             }
-            ServerEvent::TurnCompleted if !assistant_buf.is_empty() => {
+            // The prompt of this turn is sent again, so the reply starts over.
+            ServerEvent::TurnInterrupted { turn_seq: seq, .. } if *seq == turn_seq => {
+                assistant_buf.clear();
+            }
+            ServerEvent::TurnCompleted | ServerEvent::TurnInterrupted { .. }
+                if !assistant_buf.is_empty() =>
+            {
                 push_assistant_text(&mut messages, std::mem::take(&mut assistant_buf));
             }
             _ => {}

@@ -37,16 +37,18 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use std::io::{self, Write as _};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::debug;
-use zeal_core::{CoreError, InProcessClient};
+use zeal_core::{CoreError, InProcessClient, ZealPaths};
 use zeal_daemon::{DaemonClient, DaemonError};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, EventEnvelope, PermissionScope, ServerEvent,
+    AutonomyMode, BackendKind, ClientCommand, ClientKind, EventEnvelope, PermissionScope,
+    ServerEvent,
 };
 
 /// Poll interval for the background terminal input thread.
@@ -68,6 +70,15 @@ pub struct TuiLaunchOptions {
     pub acp_agent: Option<String>,
     pub autonomy_mode: Option<AutonomyMode>,
     pub explicit_backend: bool,
+    /// How to connect again after the daemon connection is lost. `None` ends the TUI then.
+    pub reconnect: Option<TuiReconnectConfig>,
+}
+
+/// What a new daemon connection needs.
+#[derive(Debug, Clone)]
+pub struct TuiReconnectConfig {
+    pub paths: ZealPaths,
+    pub exe_path: PathBuf,
 }
 
 /// High-level action produced by [`handle_terminal_event`].
@@ -78,6 +89,8 @@ pub enum UiAction {
     SendCommand(ClientCommand),
     SwitchSession(String),
     CreateNewSession,
+    /// Connect to the daemon again.
+    Reconnect,
 }
 
 /// Errors returned by `zeal-tui` transport and terminal rendering operations.
@@ -772,17 +785,34 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     return UiAction::None;
                 }
+                ActiveModal::ConfirmRetry => {
+                    let command = match key.code {
+                        KeyCode::Esc => {
+                            app.close_modal();
+                            None
+                        }
+                        KeyCode::Char('c') => app.continue_turn(),
+                        KeyCode::Char('r') => app.confirm_retry_turn(),
+                        _ => None,
+                    };
+                    return command.map_or(UiAction::None, UiAction::SendCommand);
+                }
                 ActiveModal::None | ActiveModal::Settings => {}
             }
 
             // Esc cancels an active turn when no modal is open.
             if key.code == KeyCode::Esc {
-                if app.agent_state() != "idle"
-                    && let Some(sid) = app.session_id().map(str::to_string)
-                {
-                    return UiAction::SendCommand(ClientCommand::CancelTurn { session_id: sid });
+                return app
+                    .stop_turn()
+                    .map_or(UiAction::None, UiAction::SendCommand);
+            }
+
+            // Nothing can be sent, so Enter connects again and the draft stays.
+            if app.is_disconnected() && key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                if app.input().trim() == "/reconnect" {
+                    app.take_input();
                 }
-                return UiAction::None;
+                return UiAction::Reconnect;
             }
 
             // Permission approval controls require Ctrl (or Tab/BackTab for cycling),
@@ -875,6 +905,36 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 app.open_tool_inspector();
                                 return UiAction::None;
                             }
+                            slash::SlashInput::Stop => {
+                                app.take_input();
+                                let command = app.stop_turn();
+                                if command.is_none() {
+                                    app.show_notice("Nothing is running.");
+                                }
+                                return command.map_or(UiAction::None, UiAction::SendCommand);
+                            }
+                            slash::SlashInput::Retry => {
+                                app.take_input();
+                                return app
+                                    .retry_turn()
+                                    .map_or(UiAction::None, UiAction::SendCommand);
+                            }
+                            slash::SlashInput::Continue => {
+                                app.take_input();
+                                return app
+                                    .continue_turn()
+                                    .map_or(UiAction::None, UiAction::SendCommand);
+                            }
+                            slash::SlashInput::Handoff => {
+                                app.take_input();
+                                app.open_handoff_modal();
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::Reconnect => {
+                                app.take_input();
+                                app.show_notice("Already connected.");
+                                return UiAction::None;
+                            }
                             slash::SlashInput::OpenModelMode => {
                                 app.take_input();
                                 app.open_model_mode_modal();
@@ -929,6 +989,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 let content = app.take_input();
                                 let trimmed = content.trim();
                                 if !trimmed.is_empty() {
+                                    app.track_submission(&sid, trimmed);
                                     return UiAction::SendCommand(ClientCommand::SendPrompt {
                                         session_id: sid,
                                         content: trimmed.to_string(),
@@ -1007,25 +1068,100 @@ trait TuiTransport {
     fn recv_event(
         &mut self,
     ) -> impl std::future::Future<Output = Result<Option<EventEnvelope>, TuiError>>;
+    /// Whether [`Self::reconnect`] can replace a lost connection.
+    fn can_reconnect(&self) -> bool {
+        false
+    }
+    /// Replaces a lost connection. The new one is subscribed to nothing.
+    fn reconnect(&mut self) -> impl std::future::Future<Output = Result<(), TuiError>> {
+        async { Ok(()) }
+    }
 }
 
-impl TuiTransport for ClientConnection {
+/// The connection of the TUI and what it takes to open it again.
+struct Transport {
+    conn: ClientConnection,
+    reconnect: Option<TuiReconnectConfig>,
+}
+
+impl TuiTransport for Transport {
     fn mode(&self) -> ConnectionMode {
-        ClientConnection::mode(self)
+        self.conn.mode()
     }
 
     async fn send_command(&self, cmd: ClientCommand) -> Result<(), TuiError> {
-        ClientConnection::send_command(self, cmd).await
+        self.conn.send_command(cmd).await
     }
 
     async fn recv_event(&mut self) -> Result<Option<EventEnvelope>, TuiError> {
-        ClientConnection::recv_event(self).await
+        self.conn.recv_event().await
+    }
+
+    fn can_reconnect(&self) -> bool {
+        self.reconnect.is_some()
+    }
+
+    async fn reconnect(&mut self) -> Result<(), TuiError> {
+        if let Some(config) = &self.reconnect {
+            let client =
+                DaemonClient::connect_or_spawn(&config.paths, &config.exe_path, ClientKind::Tui)
+                    .await?;
+            self.conn = ClientConnection::Daemon(client);
+        }
+        Ok(())
     }
 }
 
+/// Keeps the TUI open after a connection failure that the user can repair.
+fn connection_lost<T: TuiTransport>(
+    conn: &T,
+    app: &mut TuiApp,
+    err: TuiError,
+) -> Result<(), TuiError> {
+    let guidance = match &err {
+        TuiError::Daemon(daemon) if daemon.can_reconnect() => daemon.recovery_guidance(),
+        _ => return Err(err),
+    };
+    if !conn.can_reconnect() {
+        return Err(err);
+    }
+    app.set_disconnected(guidance);
+    Ok(())
+}
+
+async fn send_or_disconnect<T: TuiTransport>(
+    conn: &T,
+    app: &mut TuiApp,
+    cmd: ClientCommand,
+) -> Result<(), TuiError> {
+    if app.is_disconnected() {
+        app.show_notice("Not connected. Press Enter to reconnect first.");
+        return Ok(());
+    }
+    match conn.send_command(cmd).await {
+        Ok(()) => Ok(()),
+        Err(err) => connection_lost(conn, app, err),
+    }
+}
+
+fn draw<B>(terminal: &mut Terminal<B>, app: &TuiApp) -> Result<(), TuiError>
+where
+    B: Backend,
+    B::Error: std::fmt::Display,
+{
+    terminal
+        .draw(|frame| app.render(frame))
+        .map(|_| ())
+        .map_err(|err| TuiError::Io(io::Error::other(err.to_string())))
+}
+
 /// Runs the interactive ratatui shell over `conn` until the user detaches
-/// (`Ctrl+C`) or the backend connection closes.
-pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Result<(), TuiError> {
+/// (`Ctrl+C`) or a connection that cannot be opened again closes.
+pub async fn run_tui(conn: ClientConnection, opts: TuiLaunchOptions) -> Result<(), TuiError> {
+    let mut conn = Transport {
+        conn,
+        reconnect: opts.reconnect.clone(),
+    };
     let backend = CrosstermBackend::new(io::stdout());
     run_tui_with(CrosstermOps, backend, &mut conn, opts, || {
         let (input_tx, input_rx) = mpsc::unbounded_channel::<Event>();
@@ -1070,16 +1206,7 @@ where
         .await?;
         subscribed_session = Some(sid);
     } else {
-        conn.send_command(ClientCommand::CreateSession {
-            workspace_root: opts.workspace_root.clone(),
-            title: None,
-            backend: opts.backend,
-            model: opts.model.clone(),
-            autonomy_mode: opts.autonomy_mode,
-            acp_agent: opts.acp_agent.clone(),
-            reasoning_effort: None,
-        })
-        .await?;
+        conn.send_command(create_session_command(&opts)).await?;
     }
     conn.send_command(ClientCommand::CheckProviderHealth)
         .await?;
@@ -1090,81 +1217,151 @@ where
 
     loop {
         for command in app.take_commands() {
-            conn.send_command(command).await?;
+            // Follow-up requests of a lost connection have no use.
+            if !app.is_disconnected() {
+                send_or_disconnect(conn, &mut app, command).await?;
+            }
         }
-        terminal
-            .draw(|frame| app.render(frame))
-            .map_err(|err| TuiError::Io(io::Error::other(err.to_string())))?;
+        draw(&mut terminal, &app)?;
 
-        tokio::select! {
-            recv_res = conn.recv_event() => {
+        let action = tokio::select! {
+            recv_res = conn.recv_event(), if !app.is_disconnected() => {
                 match recv_res {
                     Ok(Some(envelope)) => {
-                        if let ServerEvent::SessionCreated {
-                            session_id: ref created_sid,
-                            ..
-                        } = envelope.event
-                            && subscribed_session.is_none()
-                        {
-                            let sid = created_sid.clone();
-                            conn.send_command(ClientCommand::SubscribeSession {
-                                session_id: sid.clone(),
-                                last_seen_seq: envelope.seq,
-                            })
-                            .await?;
-                            subscribed_session = Some(sid);
-                        }
+                        let created = match &envelope.event {
+                            ServerEvent::SessionCreated { session_id, .. }
+                                if subscribed_session.is_none() =>
+                            {
+                                Some((session_id.clone(), envelope.seq))
+                            }
+                            _ => None,
+                        };
                         app.apply_event(envelope);
+                        if let Some((sid, seq)) = created {
+                            subscribed_session = Some(sid.clone());
+                            send_or_disconnect(
+                                conn,
+                                &mut app,
+                                ClientCommand::SubscribeSession {
+                                    session_id: sid,
+                                    last_seen_seq: seq,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    Ok(None) if conn.can_reconnect() => {
+                        connection_lost(conn, &mut app, DaemonError::Closed.into())?;
                     }
                     Ok(None) => {
                         debug!("backend event stream closed");
                         return Ok(());
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => connection_lost(conn, &mut app, err)?,
                 }
+                UiAction::None
             }
 
             maybe_ev = input_rx.recv() => {
                 let Some(ev) = maybe_ev else {
                     return Ok(());
                 };
+                handle_terminal_event(&mut app, ev)
+            }
 
-                match handle_terminal_event(&mut app, ev) {
-                    UiAction::None => {}
-                    UiAction::Quit => return Ok(()),
-                    UiAction::SendCommand(cmd) => {
-                        conn.send_command(cmd).await?;
+            // The time until a usage limit resets counts down.
+            () = tokio::time::sleep(Duration::from_secs(1)), if app.shows_countdown() => {
+                UiAction::None
+            }
+        };
+
+        match action {
+            UiAction::None => {}
+            UiAction::Quit => return Ok(()),
+            UiAction::SendCommand(cmd) => {
+                send_or_disconnect(conn, &mut app, cmd).await?;
+            }
+            UiAction::SwitchSession(sid) => {
+                app.reset_for_session(Some(sid.clone()));
+                subscribed_session = Some(sid.clone());
+                // Not `SubscribeSession`, which sends nothing again that this
+                // connection has already received.
+                send_or_disconnect(
+                    conn,
+                    &mut app,
+                    ClientCommand::ResyncSession { session_id: sid },
+                )
+                .await?;
+            }
+            UiAction::CreateNewSession => {
+                app.reset_for_session(None);
+                app.set_initial_session_backend(
+                    opts.backend,
+                    opts.model.clone(),
+                    opts.acp_agent.clone(),
+                );
+                subscribed_session = None;
+                send_or_disconnect(conn, &mut app, create_session_command(&opts)).await?;
+            }
+            UiAction::Reconnect => {
+                app.set_reconnecting();
+                draw(&mut terminal, &app)?;
+                let connected = {
+                    // Starting a daemon takes seconds, in which the user can still leave.
+                    let reconnect = conn.reconnect();
+                    tokio::pin!(reconnect);
+                    loop {
+                        tokio::select! {
+                            connected = &mut reconnect => break connected,
+                            maybe_ev = input_rx.recv() => {
+                                let Some(ev) = maybe_ev else {
+                                    return Ok(());
+                                };
+                                if handle_terminal_event(&mut app, ev) == UiAction::Quit {
+                                    return Ok(());
+                                }
+                                draw(&mut terminal, &app)?;
+                            }
+                        }
                     }
-                    UiAction::SwitchSession(sid) => {
-                        app.reset_for_session(Some(sid.clone()));
-                        subscribed_session = Some(sid.clone());
-                        // Not `SubscribeSession`, which sends nothing again that this
-                        // connection has already received.
-                        conn.send_command(ClientCommand::ResyncSession { session_id: sid })
-                            .await?;
-                    }
-                    UiAction::CreateNewSession => {
-                        app.reset_for_session(None);
-                        app.set_initial_session_backend(
-                            opts.backend,
-                            opts.model.clone(),
-                            opts.acp_agent.clone(),
-                        );
-                        subscribed_session = None;
-                        conn.send_command(ClientCommand::CreateSession {
-                            workspace_root: opts.workspace_root.clone(),
-                            title: None,
-                            backend: opts.backend,
-                            model: opts.model.clone(),
-                            autonomy_mode: opts.autonomy_mode,
-                            acp_agent: opts.acp_agent.clone(),
-                            reasoning_effort: None,
-                        })
-                        .await?;
+                };
+                if let Err(err) = connected {
+                    connection_lost(conn, &mut app, err)?;
+                    continue;
+                }
+                app.connection_restored();
+                subscribed_session = app.session_id().map(str::to_string);
+                let open_session = match subscribed_session.clone() {
+                    // The new connection has received nothing, so the history comes again.
+                    Some(session_id) => ClientCommand::SubscribeSession {
+                        session_id,
+                        last_seen_seq: 0,
+                    },
+                    None => create_session_command(&opts),
+                };
+                for command in [
+                    open_session,
+                    ClientCommand::CheckProviderHealth,
+                    ClientCommand::GetSettings,
+                ] {
+                    if !app.is_disconnected() {
+                        send_or_disconnect(conn, &mut app, command).await?;
                     }
                 }
             }
         }
+    }
+}
+
+fn create_session_command(opts: &TuiLaunchOptions) -> ClientCommand {
+    ClientCommand::CreateSession {
+        workspace_root: opts.workspace_root.clone(),
+        title: None,
+        backend: opts.backend,
+        model: opts.model.clone(),
+        autonomy_mode: opts.autonomy_mode,
+        acp_agent: opts.acp_agent.clone(),
+        reasoning_effort: None,
     }
 }
 
@@ -3216,6 +3413,7 @@ mod tests {
             acp_agent: None,
             autonomy_mode: None,
             explicit_backend: false,
+            reconnect: None,
         }
     }
 
@@ -3369,6 +3567,277 @@ mod tests {
                 OpCall::DisableRaw,
             ]
         );
+    }
+
+    /// Loses its first connection when `events` ends and continues with `after_reconnect`.
+    struct FlakyTransport {
+        events: mpsc::UnboundedReceiver<EventEnvelope>,
+        after_reconnect: Option<mpsc::UnboundedReceiver<EventEnvelope>>,
+        sent: mpsc::UnboundedSender<ClientCommand>,
+    }
+
+    impl TuiTransport for FlakyTransport {
+        fn mode(&self) -> ConnectionMode {
+            ConnectionMode::Daemon
+        }
+
+        async fn send_command(&self, cmd: ClientCommand) -> Result<(), TuiError> {
+            let _ = self.sent.send(cmd);
+            Ok(())
+        }
+
+        async fn recv_event(&mut self) -> Result<Option<EventEnvelope>, TuiError> {
+            Ok(self.events.recv().await)
+        }
+
+        fn can_reconnect(&self) -> bool {
+            true
+        }
+
+        async fn reconnect(&mut self) -> Result<(), TuiError> {
+            self.events = self.after_reconnect.take().expect("reconnects once");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_keeps_the_tui_open_and_enter_restores_the_session() {
+        let (ops, _log) = FakeOps::new(false);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let (first_tx, first_rx) = mpsc::unbounded_channel();
+        let (_second_tx, second_rx) = mpsc::unbounded_channel();
+        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let mut transport = FlakyTransport {
+            events: first_rx,
+            after_reconnect: Some(second_rx),
+            sent: sent_tx,
+        };
+        drop(first_tx);
+        let run = run_tui_with(
+            ops,
+            backend,
+            &mut transport,
+            default_launch_opts(),
+            move || (None, input_rx),
+        );
+        let drive = async {
+            // Subscribe, health and settings of the first connection.
+            for _ in 0..3 {
+                sent_rx.recv().await.expect("startup command");
+            }
+            // The loop reads the closed connection before the key, or connects on a later one.
+            let subscribe = loop {
+                let _ = input_tx.send(press(KeyCode::Enter, KeyModifiers::NONE));
+                tokio::task::yield_now().await;
+                if let Ok(cmd) = sent_rx.try_recv() {
+                    break cmd;
+                }
+            };
+            let _ = input_tx.send(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+            subscribe
+        };
+        let (result, subscribe) = tokio::join!(run, drive);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            subscribe,
+            ClientCommand::SubscribeSession {
+                session_id: "s1".to_string(),
+                last_seen_seq: 0,
+            }
+        );
+    }
+
+    fn failed_turn(turn_seq: u64, had_side_effects: bool) -> ServerEvent {
+        ServerEvent::TurnInterrupted {
+            turn_seq,
+            kind: zeal_protocol::TurnFailureKind::RateLimit,
+            reason: "429 too many requests".to_string(),
+            hint: None,
+            reset_at_unix: None,
+            has_partial_output: true,
+            had_side_effects,
+            ambiguous_tools: had_side_effects,
+            affected_tools: if had_side_effects {
+                vec!["Bash".to_string()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn feed(app: &mut TuiApp, events: impl IntoIterator<Item = (u64, ServerEvent)>) {
+        for (seq, event) in events {
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq,
+                event,
+            });
+        }
+    }
+
+    fn state_event(state: &str) -> ServerEvent {
+        ServerEvent::AgentStateChanged {
+            state: state.to_string(),
+        }
+    }
+
+    #[test]
+    fn failed_turns_can_be_retried_once_and_warn_about_side_effects() {
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            crate::Theme::monochrome(),
+        );
+        let retry = |turn_seq| {
+            UiAction::SendCommand(ClientCommand::RetryTurn {
+                session_id: "s1".to_string(),
+                turn_seq,
+            })
+        };
+        feed(
+            &mut app,
+            [
+                (
+                    0,
+                    ServerEvent::ReplayComplete {
+                        session_id: "s1".to_string(),
+                        last_seq: 0,
+                    },
+                ),
+                (
+                    1,
+                    ServerEvent::UserMessage {
+                        content: "first".to_string(),
+                    },
+                ),
+                (2, state_event("streaming")),
+                (
+                    3,
+                    ServerEvent::Error {
+                        message: "429 too many requests".to_string(),
+                    },
+                ),
+                (4, failed_turn(1, false)),
+                (5, state_event("idle")),
+            ],
+        );
+        let shown = draw_app(&app, 110, 24);
+        assert!(shown.contains("[!] Usage limit reached"), "{shown}");
+        assert!(shown.contains("/continue") && shown.contains("/retry"));
+        // The raw error is not shown a second time.
+        assert_eq!(shown.matches("429 too many requests").count(), 1);
+
+        assert_eq!(type_and_enter(&mut app, "/retry"), retry(1));
+        assert_eq!(type_and_enter(&mut app, "/retry"), UiAction::None);
+
+        // Tools ran in the second attempt, so a retry asks first.
+        feed(
+            &mut app,
+            [
+                (6, state_event("streaming")),
+                (7, failed_turn(1, true)),
+                (8, state_event("idle")),
+            ],
+        );
+        assert_eq!(type_and_enter(&mut app, "/retry"), UiAction::None);
+        assert_eq!(*app.active_modal(), ActiveModal::ConfirmRetry);
+        assert!(draw_app(&app, 110, 24).contains("not all finished: Bash"));
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE)),
+            retry(1)
+        );
+        assert_eq!(*app.active_modal(), ActiveModal::None);
+    }
+
+    #[test]
+    fn a_prompt_sent_during_a_turn_is_labelled_until_it_runs() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let message = |content: &str| ServerEvent::UserMessage {
+            content: content.to_string(),
+        };
+        feed(
+            &mut app,
+            [
+                (1, message("first")),
+                (2, state_event("streaming")),
+                (3, message("second")),
+                (
+                    4,
+                    ServerEvent::TurnQueued {
+                        user_seq: 3,
+                        position: 1,
+                    },
+                ),
+            ],
+        );
+        let shown = draw_app(&app, 100, 24);
+        assert!(shown.contains("You [queued]: second"), "{shown}");
+        assert!(shown.contains("queued after the current turn"), "{shown}");
+        feed(
+            &mut app,
+            [(5, state_event("idle")), (6, state_event("streaming"))],
+        );
+        assert!(draw_app(&app, 100, 24).contains("You: second"));
+    }
+
+    #[test]
+    fn a_prompt_that_did_not_arrive_returns_to_the_composer() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        feed(
+            &mut app,
+            [(
+                1,
+                ServerEvent::SessionCreated {
+                    session_id: "s1".to_string(),
+                    title: "t".to_string(),
+                },
+            )],
+        );
+        let history = |app: &mut TuiApp, prompt: Option<&str>| {
+            app.connection_restored();
+            let created = ServerEvent::SessionCreated {
+                session_id: "s1".to_string(),
+                title: "t".to_string(),
+            };
+            feed(app, [(1, created)]);
+            if let Some(content) = prompt {
+                let content = content.to_string();
+                feed(app, [(2, ServerEvent::UserMessage { content })]);
+            }
+            feed(
+                app,
+                [(
+                    0,
+                    ServerEvent::ReplayComplete {
+                        session_id: "s1".to_string(),
+                        last_seq: 2,
+                    },
+                )],
+            );
+        };
+
+        // It arrived just before the connection was lost.
+        assert!(matches!(
+            type_and_enter(&mut app, "ship it"),
+            UiAction::SendCommand(ClientCommand::SendPrompt { .. })
+        ));
+        app.set_disconnected("lost".to_string());
+        assert_eq!(app.input(), "ship it");
+        assert!(draw_app(&app, 80, 24).contains("[DISCONNECTED] lost"));
+        history(&mut app, Some("ship it"));
+        assert_eq!(app.input(), "");
+
+        // It did not arrive.
+        type_and_enter(&mut app, "and test it");
+        app.set_disconnected("lost".to_string());
+        history(&mut app, Some("ship it"));
+        assert_eq!(app.input(), "and test it");
+        // It is not sent by itself, and Enter sends it now.
+        assert!(matches!(
+            handle_terminal_event(&mut app, press(KeyCode::Enter, KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::SendPrompt { .. })
+        ));
     }
 
     #[test]

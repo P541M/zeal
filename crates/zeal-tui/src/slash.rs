@@ -20,6 +20,12 @@ pub(crate) enum SlashInput {
     OpenHelp,
     OpenToolInspector,
     OpenModelMode,
+    /// Recovery from a stopped or failed turn, or a lost connection.
+    Stop,
+    Retry,
+    Continue,
+    Handoff,
+    Reconnect,
     ShowTheme,
     SetTheme(String),
     ResetTheme,
@@ -250,6 +256,16 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                 SlashInput::Usage("usage: /help")
             }
         }
+        "/stop" if rest.is_empty() => SlashInput::Stop,
+        "/stop" => SlashInput::Usage("usage: /stop"),
+        "/retry" if rest.is_empty() => SlashInput::Retry,
+        "/retry" => SlashInput::Usage("usage: /retry"),
+        "/continue" if rest.is_empty() => SlashInput::Continue,
+        "/continue" => SlashInput::Usage("usage: /continue"),
+        "/handoff" if rest.is_empty() => SlashInput::Handoff,
+        "/handoff" => SlashInput::Usage("usage: /handoff"),
+        "/reconnect" if rest.is_empty() => SlashInput::Reconnect,
+        "/reconnect" => SlashInput::Usage("usage: /reconnect"),
         "/tools" => {
             if rest.is_empty() {
                 SlashInput::OpenToolInspector

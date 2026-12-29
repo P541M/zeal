@@ -66,3 +66,31 @@ pub enum DaemonError {
     #[error("daemon transport closed")]
     Closed,
 }
+
+impl DaemonError {
+    /// What a client tells the user when it has no connection.
+    #[must_use]
+    pub fn recovery_guidance(&self) -> String {
+        match self {
+            Self::Updated => UPDATED_MESSAGE.to_string(),
+            Self::AuthRejected(_) => {
+                "The Zeal daemon did not accept this window. Reconnect to sign in again."
+                    .to_string()
+            }
+            Self::SpawnTimeout => {
+                "The Zeal daemon took too long to start. Try to reconnect again.".to_string()
+            }
+            Self::Closed | Self::Io(_) => {
+                "Lost the connection to the Zeal daemon. Reconnect to restore this chat."
+                    .to_string()
+            }
+            other => format!("Could not connect to the Zeal daemon: {other}"),
+        }
+    }
+
+    /// Whether connecting again can help. It cannot after an update.
+    #[must_use]
+    pub const fn can_reconnect(&self) -> bool {
+        !matches!(self, Self::Updated)
+    }
+}

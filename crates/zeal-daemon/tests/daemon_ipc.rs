@@ -807,6 +807,10 @@ async fn child_descendant_cannot_prompt_promote_or_restart() {
             session_id: session_id.clone(),
             content: "@github:pr/1".to_string(),
         },
+        ClientCommand::RetryTurn {
+            session_id: session_id.clone(),
+            turn_seq: 1,
+        },
         ClientCommand::SendSideChatMessage {
             session_id: session_id.clone(),
             content: "question".to_string(),

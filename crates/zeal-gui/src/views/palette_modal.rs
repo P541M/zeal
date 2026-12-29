@@ -28,6 +28,8 @@ fn icon_for_palette_action(action: &PaletteAction) -> Icon {
         PaletteAction::SwitchBackendHandoff => Icon::ArrowRight,
         PaletteAction::SetAutonomyMode(_) => Icon::Shield,
         PaletteAction::CompactSession => Icon::Archive,
+        PaletteAction::StopTurn => Icon::Square,
+        PaletteAction::ReconnectDaemon => Icon::RotateCcw,
         PaletteAction::OpenSettings
         | PaletteAction::OpenSettingsSection(_)
         | PaletteAction::OpenRawConfig
@@ -287,6 +289,10 @@ pub(crate) fn render_confirmation_modal(
         pending,
         crate::actions::PendingConfirmation::EnableAutoMode { .. }
     );
+    let offers_continue = matches!(
+        pending,
+        crate::actions::PendingConfirmation::RetryTurnWithSideEffects { .. }
+    );
 
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
@@ -373,6 +379,23 @@ pub(crate) fn render_confirmation_modal(
                                         cx.notify();
                                     })),
                             )
+                            .when(offers_continue, |row| {
+                                row.child(
+                                    div()
+                                        .id("confirm-continue-btn")
+                                        .cursor_pointer()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_lg()
+                                        .bg(ThemeTokens::color(tokens.accent))
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.surface_canvas))
+                                        .child("Continue Instead")
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.continue_turn(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("confirm-ok-btn")

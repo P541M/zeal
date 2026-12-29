@@ -1010,7 +1010,7 @@ mod tests {
             "{help_screen}"
         );
         assert!(help_screen.contains("[WARN] handoff:"), "{help_screen}");
-        for _ in 0..15 {
+        for _ in 0..20 {
             app.modal_move_down();
         }
         let (_, scrolled_help) = draw_text(&app, 80, 32);

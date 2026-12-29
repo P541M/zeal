@@ -22,13 +22,14 @@ use zeal_core::config::{
     TUI_THEMES, ZealConfig, reset_tui_shortcuts_toml, set_default_backend_toml, set_tui_theme_toml,
 };
 use zeal_core::parse_provider_and_model;
+use zeal_protocol::recovery::{QueuedMessages, continue_prompt, reset_text};
 use zeal_protocol::{
     ApiKeySource, AttachedItem, AutonomyMode, BackendAvailability, BackendKind, CheckpointKind,
     CheckpointSummary, ClientCommand, EventEnvelope, ExtensionScope, LlmProviderKind,
     McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
     PermissionRequestDetails, PinSource, PinnedItem, PluginInfo, ProviderHealthEntry,
     ProviderHealthStatus, ProviderKeyStatus, SecretText, ServerEvent, SessionSummary, SkillInfo,
-    SkillState, UsageRow, WorkspaceRef, WorkspaceTrustState,
+    SkillState, TurnFailureKind, UsageRow, WorkspaceRef, WorkspaceTrustState,
 };
 
 /// Minimum supported terminal width (columns) for the full TUI layout.
@@ -83,6 +84,8 @@ pub enum ActiveModal {
         selected: usize,
     },
     Queue,
+    /// Retrying the last turn can repeat what its tools did.
+    ConfirmRetry,
     /// Profile, skills, configuration, and storage.
     Settings,
     /// Keyboard shortcuts and slash-command reference.
@@ -493,12 +496,45 @@ impl ToolGroupItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TranscriptItem {
-    User(String),
+    User { content: String, seq: u64 },
     Assistant(String),
     Thinking(String),
     System(String),
     ToolGroup(ToolGroupItem),
     TurnSummary(Box<zeal_protocol::TurnSummary>),
+    Recovery(Box<FailedTurn>),
+}
+
+/// A turn that did not complete, with what the user can do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FailedTurn {
+    turn_seq: u64,
+    kind: TurnFailureKind,
+    reason: String,
+    hint: Option<String>,
+    reset_at_unix: Option<i64>,
+    has_partial_output: bool,
+    had_side_effects: bool,
+    ambiguous_tools: bool,
+    affected_tools: Vec<String>,
+}
+
+impl FailedTurn {
+    /// Whether the turn got far enough to go on from there.
+    const fn can_continue(&self) -> bool {
+        self.has_partial_output || self.had_side_effects
+    }
+}
+
+/// A prompt that was sent, until the session shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSubmission {
+    session_id: String,
+    content: String,
+    /// Only a later message can be this one.
+    baseline_seq: u64,
+    /// The composer shows it again. It can still turn out that it arrived.
+    restored: bool,
 }
 
 /// Pure UI state for the interactive Zeal terminal shell.
@@ -540,6 +576,18 @@ pub struct TuiApp {
     shortcuts: TuiShortcuts,
     settings: SettingsModalState,
     active_modal: ActiveModal,
+    /// Why there is no connection to the daemon.
+    disconnected: Option<String>,
+    reconnecting: bool,
+    /// Why the daemon said that it stops.
+    daemon_stopping: Option<String>,
+    queued_messages: QueuedMessages,
+    pending_submission: Option<PendingSubmission>,
+    /// A retry or continuation was sent and has not started yet.
+    recovery_sent: bool,
+    /// Lines about the error of the turn that is ending.
+    turn_error_items: Vec<usize>,
+    last_seq: u64,
     /// Commands that follow from received events, sent by the event loop.
     outbox: Vec<ClientCommand>,
     /// History is being replayed; only live events may trigger commands.
@@ -633,6 +681,14 @@ impl TuiApp {
             shortcuts: TuiShortcuts::default(),
             settings: SettingsModalState::default(),
             active_modal: ActiveModal::None,
+            disconnected: None,
+            reconnecting: false,
+            daemon_stopping: None,
+            queued_messages: QueuedMessages::default(),
+            pending_submission: None,
+            recovery_sent: false,
+            turn_error_items: Vec::new(),
+            last_seq: 0,
             outbox: Vec::new(),
             replaying: true,
             announced_update: None,
@@ -902,6 +958,8 @@ impl TuiApp {
     /// Clears transcript entries and pending state before switching sessions.
     pub fn reset_for_session(&mut self, session_id: Option<String>) {
         self.session_id = session_id;
+        self.pending_submission = None;
+        self.last_seq = 0;
         self.session_backend_known = false;
         self.acp_agent = None;
         self.trust = None;
@@ -919,6 +977,7 @@ impl TuiApp {
         self.replaying = true;
         self.agent_state = "idle".to_string();
         self.rate_limit_notice = None;
+        self.reset_turn_progress();
         self.plan_entries.clear();
         self.items.clear();
         self.side_chat.clear();
@@ -933,6 +992,172 @@ impl TuiApp {
         self.scroll_from_bottom.set(0);
         self.transcript_follow_bottom.set(true);
         self.last_wrapped_total.set(0);
+    }
+
+    fn reset_turn_progress(&mut self) {
+        self.recovery_sent = false;
+        self.turn_error_items.clear();
+        self.queued_messages.clear();
+    }
+
+    /// Whether the connection to the daemon is lost.
+    #[must_use]
+    pub const fn is_disconnected(&self) -> bool {
+        self.disconnected.is_some()
+    }
+
+    /// Shows a lost connection. The conversation and the draft stay on screen.
+    pub(crate) fn set_disconnected(&mut self, reason: String) {
+        self.disconnected = Some(match self.daemon_stopping.take() {
+            Some(stopping) => format!("The Zeal daemon stopped: {stopping}"),
+            None => reason,
+        });
+        self.reconnecting = false;
+        self.agent_state = "idle".to_string();
+        self.streaming_assistant = false;
+        self.streaming_thinking = false;
+        self.reset_turn_progress();
+        // Only the old connection could answer these.
+        self.pending_approvals.clear();
+        self.selected_approval = 0;
+        self.outbox.clear();
+        if matches!(
+            self.active_modal,
+            ActiveModal::PermissionReview { .. } | ActiveModal::ConfirmRetry
+        ) {
+            self.active_modal = ActiveModal::None;
+        }
+        self.restore_submission();
+    }
+
+    pub(crate) const fn set_reconnecting(&mut self) {
+        self.reconnecting = true;
+    }
+
+    /// Forgets what only the old connection knew. The conversation comes again.
+    pub(crate) fn connection_restored(&mut self) {
+        self.disconnected = None;
+        self.reconnecting = false;
+        self.daemon_stopping = None;
+        self.replaying = true;
+    }
+
+    /// Records a prompt that was just sent, so that it is not lost if it does not arrive.
+    pub(crate) fn track_submission(&mut self, session_id: &str, content: &str) {
+        self.pending_submission = Some(PendingSubmission {
+            session_id: session_id.to_string(),
+            content: content.to_string(),
+            baseline_seq: self.last_seq,
+            restored: false,
+        });
+    }
+
+    /// Puts a prompt that may not have arrived back into the composer, before any text that
+    /// was typed since.
+    fn restore_submission(&mut self) {
+        let Some(pending) = self.pending_submission.as_mut().filter(|p| !p.restored) else {
+            return;
+        };
+        pending.restored = true;
+        self.input = if self.input.trim().is_empty() {
+            pending.content.clone()
+        } else {
+            format!("{}\n\n{}", pending.content, self.input)
+        };
+        self.input_cursor = self.input.len();
+    }
+
+    /// The session shows a prompt. If it is the one that was sent, it needs no copy.
+    fn confirm_submission(&mut self, seq: u64, content: &str) {
+        let confirmed = self.pending_submission.take_if(|pending| {
+            seq > pending.baseline_seq
+                && pending.content == content
+                && self.session_id.as_deref() == Some(pending.session_id.as_str())
+        });
+        if let Some(pending) = confirmed
+            && pending.restored
+            && self.input == pending.content
+        {
+            self.take_input();
+        }
+    }
+
+    /// The command that stops the running turn and what waits behind it.
+    pub(crate) fn stop_turn(&self) -> Option<ClientCommand> {
+        if self.agent_state == "idle" || self.is_disconnected() {
+            return None;
+        }
+        self.session_id
+            .clone()
+            .map(|session_id| ClientCommand::CancelTurn { session_id })
+    }
+
+    /// The failure at the end of the conversation, while the user can act on it.
+    fn actionable_recovery(&self) -> Option<&FailedTurn> {
+        if self.agent_state != "idle"
+            || self.replaying
+            || self.recovery_sent
+            || self.is_disconnected()
+        {
+            return None;
+        }
+        self.items
+            .iter()
+            .rev()
+            .find(|item| !matches!(item, TranscriptItem::System(_)))
+            .and_then(|item| match item {
+                TranscriptItem::Recovery(failed) => Some(failed.as_ref()),
+                _ => None,
+            })
+    }
+
+    /// Retries the failed turn, or asks first if that can repeat what its tools did.
+    pub(crate) fn retry_turn(&mut self) -> Option<ClientCommand> {
+        match self.actionable_recovery() {
+            None => {
+                self.show_notice("There is no failed or stopped message to retry.");
+                None
+            }
+            Some(failed) if failed.had_side_effects => {
+                self.active_modal = ActiveModal::ConfirmRetry;
+                None
+            }
+            Some(_) => self.confirm_retry_turn(),
+        }
+    }
+
+    pub(crate) fn confirm_retry_turn(&mut self) -> Option<ClientCommand> {
+        self.active_modal = ActiveModal::None;
+        let session_id = self.session_id.clone()?;
+        let turn_seq = self.actionable_recovery()?.turn_seq;
+        self.recovery_sent = true;
+        Some(ClientCommand::RetryTurn {
+            session_id,
+            turn_seq,
+        })
+    }
+
+    /// Asks the agent to go on from where the failed turn ended.
+    pub(crate) fn continue_turn(&mut self) -> Option<ClientCommand> {
+        self.active_modal = ActiveModal::None;
+        let session_id = self.session_id.clone()?;
+        let Some(failed) = self.actionable_recovery() else {
+            self.show_notice("There is no failed or stopped response to continue.");
+            return None;
+        };
+        let content = continue_prompt(failed.ambiguous_tools, &failed.affected_tools);
+        self.recovery_sent = true;
+        Some(ClientCommand::SendPrompt {
+            session_id,
+            content,
+        })
+    }
+
+    /// Whether the screen shows a time that runs down.
+    pub(crate) fn shows_countdown(&self) -> bool {
+        self.actionable_recovery()
+            .and_then(|failed| failed.reset_at_unix)
+            .is_some_and(|reset| reset > unix_now())
     }
 
     /// Takes the commands that received events made necessary.
@@ -1159,7 +1384,8 @@ impl TuiApp {
         }
     }
 
-    /// Builds a `SetSessionBackend` command for the current session and optionally
+    /// Builds the command that changes the backend of the current session. A conversation
+    /// that has begun is handed over to another provider. It optionally
     /// queues an `UpdateSettings` command persisting the selection as the default.
     pub(crate) fn switch_backend_command(
         &mut self,
@@ -1180,6 +1406,21 @@ impl TuiApp {
                 resolved_model.as_deref(),
                 acp_agent.as_deref(),
             );
+        }
+        let has_history = self
+            .items
+            .iter()
+            .any(|item| matches!(item, TranscriptItem::User { .. }));
+        if has_history && (backend != self.active_backend || acp_agent != self.acp_agent) {
+            // Another provider knows nothing of the conversation without a handoff.
+            return Some(ClientCommand::SwitchBackend {
+                session_id: sid,
+                target_backend: backend,
+                target_model: resolved_model,
+                target_acp_agent: acp_agent,
+                target_reasoning_effort: None,
+                reason: Some("manual handoff".to_string()),
+            });
         }
         Some(ClientCommand::SetSessionBackend {
             session_id: sid,
@@ -1800,7 +2041,7 @@ impl TuiApp {
             }
             ActiveModal::DiffReview => self.diff_review.move_up(),
             ActiveModal::Queue => self.queue_drawer.move_up(),
-            ActiveModal::Settings => {}
+            ActiveModal::ConfirmRetry | ActiveModal::Settings => {}
         }
     }
 
@@ -1855,7 +2096,7 @@ impl TuiApp {
             }
             ActiveModal::DiffReview => self.diff_review.move_down(),
             ActiveModal::Queue => self.queue_drawer.move_down(),
-            ActiveModal::Settings => {}
+            ActiveModal::ConfirmRetry | ActiveModal::Settings => {}
         }
     }
 
@@ -1919,6 +2160,9 @@ impl TuiApp {
             return;
         }
 
+        let event_seq = envelope.seq;
+        self.last_seq = self.last_seq.max(event_seq);
+        self.queued_messages.apply(&envelope.event);
         match envelope.event {
             ServerEvent::SessionCreated { session_id, .. } => {
                 if self.session_id.as_deref() == Some(session_id.as_str()) {
@@ -1966,6 +2210,14 @@ impl TuiApp {
             }
             ServerEvent::ReplayComplete { .. } => {
                 self.replaying = false;
+                // The history is complete, so a prompt that it does not show never arrived.
+                if self.pending_submission.is_some() {
+                    self.restore_submission();
+                    self.pending_submission = None;
+                    self.push_system(
+                        "Your last message was not sent. It is back in the prompt.".to_string(),
+                    );
+                }
                 if let Some(line) = self.pending_update_line.take() {
                     self.push_system(line);
                 }
@@ -1975,13 +2227,25 @@ impl TuiApp {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
                 self.rate_limit_notice = None;
-                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
-                self.items.push(TranscriptItem::User(content));
+                self.recovery_sent = false;
+                self.confirm_submission(event_seq, &content);
+                // A message can arrive during a turn, which goes on.
+                if self.agent_state == "idle" {
+                    self.turn_error_items.clear();
+                    self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
+                }
+                self.items.push(TranscriptItem::User {
+                    content,
+                    seq: event_seq,
+                });
                 self.jump_to_bottom();
             }
             ServerEvent::AgentStateChanged { state } => {
                 if state == "idle" {
                     self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
+                } else if state == "streaming" {
+                    self.recovery_sent = false;
+                    self.turn_error_items.clear();
                 }
                 self.agent_state = state;
             }
@@ -2212,8 +2476,9 @@ impl TuiApp {
                 self.streaming_thinking = false;
                 self.rate_limit_notice = Some(format!("LIMIT:{}", backend.as_str()));
                 let reset_suffix = reset_at_unix
-                    .map(|ts| format!(" (resets at {ts})"))
+                    .map(|ts| format!(" ({})", reset_text(ts, unix_now())))
                     .unwrap_or_default();
+                self.turn_error_items.push(self.items.len());
                 self.items.push(TranscriptItem::System(format!(
                     "rate limit ({}): {message}{reset_suffix}",
                     backend.as_str()
@@ -2255,8 +2520,41 @@ impl TuiApp {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Failed);
+                self.turn_error_items.push(self.items.len());
                 self.items
                     .push(TranscriptItem::System(format!("error: {message}")));
+            }
+            ServerEvent::TurnQueued { .. } => {}
+            ServerEvent::TurnInterrupted {
+                turn_seq,
+                kind,
+                reason,
+                hint,
+                reset_at_unix,
+                has_partial_output,
+                had_side_effects,
+                ambiguous_tools,
+                affected_tools,
+            } => {
+                self.recovery_sent = false;
+                // This block says the same as the lines before it.
+                for idx in std::mem::take(&mut self.turn_error_items).into_iter().rev() {
+                    if matches!(self.items.get(idx), Some(TranscriptItem::System(_))) {
+                        self.items.remove(idx);
+                    }
+                }
+                self.items
+                    .push(TranscriptItem::Recovery(Box::new(FailedTurn {
+                        turn_seq,
+                        kind,
+                        reason,
+                        hint,
+                        reset_at_unix,
+                        has_partial_output,
+                        had_side_effects,
+                        ambiguous_tools,
+                        affected_tools,
+                    })));
             }
             ServerEvent::CommandRejected { reason } => {
                 self.clear_tool_loading_flags();
@@ -2267,6 +2565,8 @@ impl TuiApp {
                 }
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
+                self.recovery_sent = false;
+                self.restore_submission();
                 self.items.push(TranscriptItem::System(format!(
                     "command rejected: {reason}"
                 )));
@@ -2622,8 +2922,8 @@ impl TuiApp {
             | ServerEvent::PullDraftBuilt { .. }
             | ServerEvent::PullMutationPrepared { .. }
             | ServerEvent::PullMutationCancelled { .. }
-            | ServerEvent::PullMutationResult { .. }
-            | ServerEvent::DaemonStopping { .. } => {}
+            | ServerEvent::PullMutationResult { .. } => {}
+            ServerEvent::DaemonStopping { reason } => self.daemon_stopping = Some(reason),
         }
     }
 
@@ -2910,6 +3210,11 @@ impl TuiApp {
             self.input_tokens,
             self.output_tokens,
         );
+        let status_text = match &self.disconnected {
+            Some(_) if self.reconnecting => "[DISCONNECTED] Reconnecting…".to_string(),
+            Some(reason) => format!("[DISCONNECTED] {}", escape_untrusted(reason)),
+            None => status_text,
+        };
         let status_bar = Paragraph::new(status_text).style(self.theme.status_bar());
         frame.render_widget(status_bar, chunks[0]);
 
@@ -3088,6 +3393,7 @@ impl TuiApp {
         };
         let composer_title = composer::format_title(
             composer_inner_width,
+            self.agent_state != "idle",
             composer_layout.cursor_row,
             composer_layout.rows.len(),
             viewport_rows,
@@ -3149,6 +3455,7 @@ impl TuiApp {
             ActiveModal::Handoff { selected } => {
                 self.render_handoff_modal(frame, modal_bounds, selected);
             }
+            ActiveModal::ConfirmRetry => self.render_confirm_retry_modal(frame, modal_bounds),
             ActiveModal::Queue => {
                 let area = modal_rect(90, 80, modal_bounds);
                 self.queue_drawer.render_with_theme(frame, area, self.theme);
@@ -3290,6 +3597,13 @@ impl TuiApp {
         let sessions_key = self.shortcuts.label(TuiShortcutAction::Sessions);
         let settings_key = self.shortcuts.label(TuiShortcutAction::Settings);
         let text: String = match self.active_modal {
+            ActiveModal::None if self.is_disconnected() => {
+                if self.reconnecting {
+                    "Reconnecting… | Ctrl+C: quit".to_string()
+                } else {
+                    "Enter: reconnect | Ctrl+C: quit".to_string()
+                }
+            }
             ActiveModal::None => match self.pending_approval() {
                 Some(pending) if !pending.allows_session() => {
                     if width >= 72 {
@@ -3403,6 +3717,14 @@ impl TuiApp {
                     "Space/m/x | Esc:close | ^C:detach".to_string()
                 }
             }
+            ActiveModal::ConfirmRetry => {
+                if width >= 60 {
+                    "c: continue instead | r: retry anyway | Esc: close | Ctrl+C: detach"
+                        .to_string()
+                } else {
+                    "c:continue r:retry Esc:close".to_string()
+                }
+            }
             ActiveModal::Queue => {
                 if width >= 60 {
                     "Enter: open | c: cancel task | Esc: close | Ctrl+C: detach".to_string()
@@ -3426,11 +3748,16 @@ impl TuiApp {
         let mut lines = Vec::new();
         for item in &self.items {
             match item {
-                TranscriptItem::User(content) => {
+                TranscriptItem::User { content, seq } => {
+                    let label = if self.queued_messages.contains(*seq) {
+                        "You [queued]: "
+                    } else {
+                        "You: "
+                    };
                     for (idx, part) in content.split('\n').enumerate() {
                         if idx == 0 {
                             lines.push(Line::from(vec![
-                                Span::styled("You: ".to_string(), self.theme.success_bold()),
+                                Span::styled(label.to_string(), self.theme.success_bold()),
                                 Span::raw(part.to_string()),
                             ]));
                         } else {
@@ -3628,9 +3955,76 @@ impl TuiApp {
                 TranscriptItem::TurnSummary(summary) => {
                     self.push_turn_summary_lines(summary, &mut lines);
                 }
+                TranscriptItem::Recovery(failed) => {
+                    let actionable = self
+                        .actionable_recovery()
+                        .is_some_and(|current| current.turn_seq == failed.turn_seq);
+                    self.push_recovery_lines(failed, actionable, &mut lines);
+                }
             }
         }
         lines
+    }
+
+    fn push_recovery_lines(
+        &self,
+        failed: &FailedTurn,
+        actionable: bool,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        let mut heading = format!("[!] {}", failed.kind.title());
+        if let Some(explanation) = failed.kind.explanation() {
+            heading.push_str(&format!(": {explanation}"));
+        }
+        lines.push(Line::from(Span::styled(heading, self.theme.warning_bold())));
+        let reason = escape_untrusted(&failed.reason);
+        for part in reason.split('\n').filter(|part| !part.trim().is_empty()) {
+            lines.push(Line::from(format!("    {part}")));
+        }
+        if let Some(hint) = &failed.hint {
+            lines.push(Line::from(format!("    {}", escape_untrusted(hint))));
+        }
+        if let Some(reset) = failed.reset_at_unix {
+            lines.push(Line::from(format!("    {}", reset_text(reset, unix_now()))));
+        }
+        if failed.had_side_effects {
+            lines.push(Line::from(format!("    {}", side_effect_text(failed))));
+        }
+        if actionable {
+            let mut actions = Vec::new();
+            if failed.can_continue() {
+                actions.push("/continue: go on from here");
+            }
+            actions.push("/retry: send the message again");
+            actions.push("/handoff: use another provider");
+            lines.push(Line::from(Span::styled(
+                format!("    {}", actions.join(" | ")),
+                self.theme.accent_bold(),
+            )));
+        }
+    }
+
+    fn render_confirm_retry_modal(&self, frame: &mut Frame, bounds: Rect) {
+        let Some(failed) = self.actionable_recovery() else {
+            return;
+        };
+        let area = modal_rect(80, 60, bounds);
+        frame.render_widget(Clear, area);
+        let lines = vec![
+            Line::from(side_effect_text(failed)),
+            Line::from("A retry sends your message again, so this work can happen twice."),
+            Line::from(""),
+            Line::from("c    Continue instead: the agent goes on from where it stopped"),
+            Line::from("r    Retry anyway"),
+            Line::from("Esc  Close"),
+        ];
+        let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(self.theme.border_warning())
+                .title("Retry this message?"),
+        );
+        frame.render_widget(modal, area);
     }
 
     fn push_turn_summary_lines(
@@ -4405,6 +4799,26 @@ impl TuiApp {
             heading("Slash Commands"),
             entry("/help".to_string(), "Open this help overlay".to_string()),
             entry(
+                "/stop".to_string(),
+                "Stop the turn and queued messages".to_string(),
+            ),
+            entry(
+                "/retry".to_string(),
+                "Send a failed message again".to_string(),
+            ),
+            entry(
+                "/continue".to_string(),
+                "Go on after a stopped response".to_string(),
+            ),
+            entry(
+                "/handoff".to_string(),
+                "Continue with another provider".to_string(),
+            ),
+            entry(
+                "/reconnect".to_string(),
+                "Restore a lost connection".to_string(),
+            ),
+            entry(
                 "/settings".to_string(),
                 "Open settings (or /profile)".to_string(),
             ),
@@ -4441,6 +4855,22 @@ impl TuiApp {
         ]);
         lines
     }
+}
+
+/// Which tools of a failed turn may have changed something.
+fn side_effect_text(failed: &FailedTurn) -> String {
+    let tools = escape_untrusted(&failed.affected_tools.join(", "));
+    if failed.ambiguous_tools {
+        format!("These tools may have changed something, and not all finished: {tools}.")
+    } else {
+        format!("These tools may have changed something: {tools}.")
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 fn approval_action_line(base: &str, count: usize, inner_width: usize) -> String {

@@ -63,6 +63,26 @@ pub enum GuiError {
     Window(String),
 }
 
+impl GuiError {
+    /// What the user reads when there is no connection.
+    #[must_use]
+    pub fn recovery_guidance(&self) -> String {
+        match self {
+            Self::Daemon(err) => err.recovery_guidance(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Whether connecting again can help.
+    #[must_use]
+    pub const fn can_reconnect(&self) -> bool {
+        match self {
+            Self::Daemon(err) => err.can_reconnect(),
+            _ => true,
+        }
+    }
+}
+
 /// Options controlling how [`run_gui`] attaches to `zeal-daemon` (or runs
 /// in-process) and initializes its GPUI desktop window.
 pub struct GuiLaunchOptions {

@@ -13,6 +13,7 @@ use zeal_agents::{
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, PermissionDecision, PermissionScope, ServerEvent,
+    TurnFailureKind,
 };
 
 struct ScriptedBackend {
@@ -1322,6 +1323,30 @@ async fn turn_summary_records_execution_evidence_outcomes_and_crash_recovery() {
             },
         )
         .unwrap();
+    store
+        .append_event(
+            &session_id,
+            None,
+            &ServerEvent::PermissionRequested {
+                request_id: "dead-request".to_string(),
+                session_id: session_id.clone(),
+                tool_name: "run_shell".to_string(),
+                summary: "run cargo test".to_string(),
+                detail: String::new(),
+                details: None,
+            },
+        )
+        .unwrap();
+    let waiting_seq = store
+        .append_event(
+            &session_id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "never sent".to_string(),
+            },
+        )
+        .unwrap()
+        .seq;
 
     let subscribe = || ClientCommand::SubscribeSession {
         session_id: session_id.clone(),
@@ -1331,7 +1356,7 @@ async fn turn_summary_records_execution_evidence_outcomes_and_crash_recovery() {
     match engine.handle_command(subscribe(), true).await.unwrap() {
         CommandOutcome::Replay { events, .. } => assert!(matches!(
             events.last().map(|e| &e.event),
-            Some(ServerEvent::ToolCallStarted { .. })
+            Some(ServerEvent::UserMessage { .. })
         )),
         other => panic!("unexpected replay: {other:?}"),
     }
@@ -1362,4 +1387,263 @@ async fn turn_summary_records_execution_evidence_outcomes_and_crash_recovery() {
     ));
     assert_eq!(interrupted.checks.len(), 1);
     assert_eq!(interrupted.checks[0].outcome, TurnCheckOutcome::Aborted);
+
+    // Nothing waits for the permission any more, and both prompts say what became of them.
+    assert!(replay_events.iter().any(|e| matches!(
+        &e.event,
+        ServerEvent::PermissionResolved { request_id, decision: PermissionDecision::Deny, .. }
+            if request_id == "dead-request"
+    )));
+    let stopped: Vec<_> = replay_events
+        .iter()
+        .filter_map(|e| match &e.event {
+            ServerEvent::TurnInterrupted {
+                turn_seq,
+                kind: TurnFailureKind::DaemonRestarted,
+                ambiguous_tools,
+                affected_tools,
+                ..
+            } => Some((*turn_seq, *ambiguous_tools, affected_tools.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stopped,
+        [
+            (interrupted.turn_seq, true, vec!["run_shell".to_string()]),
+            (waiting_seq, false, Vec::new()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stopped_and_failed_turns_can_be_retried_without_a_second_prompt() {
+    struct RecoveryBackend {
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AgentBackend for RecoveryBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Echo
+        }
+
+        fn run_turn<'a>(
+            &'a self,
+            request: BackendTurnRequest,
+            events: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                let first_try = {
+                    let mut prompts = self.prompts.lock().expect("lock");
+                    let first = !prompts.contains(&request.prompt);
+                    prompts.push(request.prompt.clone());
+                    first
+                };
+                match request.prompt.as_str() {
+                    "hang" => {
+                        for event in [
+                            BackendEvent::TokenDelta("partial".to_string()),
+                            BackendEvent::ToolCallStarted {
+                                call_id: "write-1".to_string(),
+                                tool_name: "write_file".to_string(),
+                                input_summary: "a.txt".to_string(),
+                                target: None,
+                                detail: None,
+                            },
+                        ] {
+                            let _ = events.send(event).await;
+                        }
+                        cancel.cancelled().await;
+                        Err(AgentError::Cancelled)
+                    }
+                    "limited" if first_try => {
+                        let _ = events
+                            .send(BackendEvent::RateLimitHit {
+                                reset_at_unix: Some(4_000_000_000),
+                                message: "slow down".to_string(),
+                            })
+                            .await;
+                        Err(AgentError::Protocol("exit code 1".to_string()))
+                    }
+                    _ => Ok(()),
+                }
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(RecoveryBackend {
+        prompts: Arc::clone(&prompts),
+    }));
+    let engine = CoreEngine::with_backends(
+        EventStore::open(&tmp.path().join("state.db")).expect("open store"),
+        ZealConfig::default(),
+        tmp.path().to_path_buf(),
+        registry,
+        BackendKind::Echo,
+    );
+    let mut rx = engine.subscribe_broadcast();
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.to_string_lossy().into_owned(),
+                title: None,
+                backend: Some(BackendKind::Echo),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create session")
+    else {
+        panic!("the session was not created");
+    };
+    let run = |command| {
+        let engine = &engine;
+        async move { engine.handle_command(command, true).await.expect("command") }
+    };
+    let send = |content: &str| {
+        run(ClientCommand::SendPrompt {
+            session_id: session_id.clone(),
+            content: content.to_string(),
+        })
+    };
+    let retry = |turn_seq| {
+        run(ClientCommand::RetryTurn {
+            session_id: session_id.clone(),
+            turn_seq,
+        })
+    };
+    // Collects events up to and including the one that `last` accepts.
+    let mut until = async |last: &dyn Fn(&ServerEvent) -> bool| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut seen = Vec::new();
+            loop {
+                let envelope = rx.recv().await.expect("recv");
+                let done = last(&envelope.event);
+                seen.push(envelope);
+                if done {
+                    return seen;
+                }
+            }
+        })
+        .await
+        .expect("event")
+    };
+    let is_idle = |event: &ServerEvent| matches!(event, ServerEvent::AgentStateChanged { state } if state == "idle");
+    let user_seq = |events: &[zeal_protocol::EventEnvelope]| {
+        events
+            .iter()
+            .find(|e| matches!(e.event, ServerEvent::UserMessage { .. }))
+            .map(|e| e.seq)
+            .expect("user message")
+    };
+
+    // A message sent during a turn waits. Stopping ends the turn and drops what waits.
+    send("hang").await;
+    let started = until(&|e| matches!(e, ServerEvent::ToolCallStarted { .. })).await;
+    let hang_seq = user_seq(&started);
+    send("limited").await;
+    let queued = until(&|e| matches!(e, ServerEvent::TurnQueued { .. })).await;
+    let limited_seq = user_seq(&queued);
+    assert!(matches!(
+        queued.last().map(|e| &e.event),
+        Some(ServerEvent::TurnQueued { user_seq, position: 1 }) if *user_seq == limited_seq
+    ));
+    assert!(
+        matches!(retry(limited_seq).await, CommandOutcome::Rejected { .. }),
+        "a running session has nothing to retry"
+    );
+    run(ClientCommand::CancelTurn {
+        session_id: session_id.clone(),
+    })
+    .await;
+    let mut stopped = until(&is_idle).await;
+    stopped.extend(until(&is_idle).await);
+    let reports: Vec<_> = stopped
+        .iter()
+        .filter_map(|e| match &e.event {
+            ServerEvent::TurnInterrupted {
+                turn_seq,
+                kind: TurnFailureKind::Interrupted,
+                has_partial_output,
+                ambiguous_tools,
+                affected_tools,
+                ..
+            } => Some((
+                *turn_seq,
+                *has_partial_output,
+                *ambiguous_tools,
+                affected_tools.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            (hang_seq, true, true, vec!["write_file".to_string()]),
+            (limited_seq, false, false, Vec::new()),
+        ]
+    );
+    assert_eq!(*prompts.lock().expect("lock"), ["hang"]);
+
+    // Only the latest message can be retried. The first try hits a limit.
+    assert!(matches!(
+        retry(hang_seq).await,
+        CommandOutcome::Rejected { .. }
+    ));
+    assert!(matches!(
+        retry(limited_seq).await,
+        CommandOutcome::Accepted { .. }
+    ));
+    let limited = until(&is_idle).await;
+    assert!(limited.iter().any(|e| matches!(
+        &e.event,
+        ServerEvent::TurnInterrupted {
+            turn_seq,
+            kind: TurnFailureKind::RateLimit,
+            reset_at_unix: Some(4_000_000_000),
+            had_side_effects: false,
+            ..
+        } if *turn_seq == limited_seq
+    )));
+
+    // The second try completes, and then there is nothing left to retry.
+    assert!(matches!(
+        retry(limited_seq).await,
+        CommandOutcome::Accepted { .. }
+    ));
+    let completed = until(&is_idle).await;
+    assert!(
+        completed
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::TurnCompleted))
+    );
+    assert!(matches!(
+        retry(limited_seq).await,
+        CommandOutcome::Rejected { .. }
+    ));
+    assert_eq!(
+        *prompts.lock().expect("lock"),
+        ["hang", "limited", "limited"]
+    );
+    let stored = engine.events_since(&session_id, 0).await.expect("events");
+    let user_messages = stored
+        .iter()
+        .filter(|e| matches!(e.event, ServerEvent::UserMessage { .. }))
+        .count();
+    assert_eq!(user_messages, 2, "a retry must not add a user message");
 }
