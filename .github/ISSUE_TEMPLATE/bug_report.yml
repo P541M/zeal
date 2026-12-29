@@ -1,0 +1,110 @@
+name: Bug report
+description: Report an unexpected error, crash, or broken behavior in Zeal
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy and security notice:** Do **not** include API keys, OAuth tokens, GitHub PATs, control tokens, `.env` files, private project source code, or unredacted files from `~/.local/state/zeal/` (`zeal.db`, audit logs, shadow repos, or raw transcripts).
+        >
+        > If you found a **security vulnerability**, do not open a public issue. Review [SECURITY.md](https://github.com/P541M/zeal/blob/main/SECURITY.md) and submit a [private security advisory](https://github.com/P541M/zeal/security/advisories/new).
+
+  - type: input
+    id: version
+    attributes:
+      label: Zeal version or commit
+      description: Run `zeal --version`, or paste the Git commit SHA if built from source.
+      placeholder: "e.g., zeal 0.1.0 or 097a57e"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system and architecture
+      options:
+        - Windows 11 (x64)
+        - Windows 10 1903+ (x64)
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected surface
+      options:
+        - TUI (zeal)
+        - Desktop GUI (zeal gui)
+        - Headless CLI (zeal run / send)
+        - Daemon / IPC (zeal daemon)
+        - ACP Server (zeal acp-serve)
+        - Build / Packaging / Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: AI backend
+      options:
+        - Native Rust agent (Anthropic)
+        - Native Rust agent (OpenAI)
+        - Native Rust agent (Gemini)
+        - Claude Code (claude)
+        - Codex CLI (codex)
+        - ACP (agy / gemini / opencode / custom)
+        - Echo / None / N/A
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise summary of the bug.
+      placeholder: Describe the unexpected error, crash, or broken behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, flags, settings, and inputs needed to reproduce the issue.
+      placeholder: |
+        1. Run `...`
+        2. Trigger `...`
+        3. Observe `...`
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What you expected to happen, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics or logs (optional)
+      description: Paste relevant redacted `zeal health` output or log lines. Remove secrets, tokens, private paths, and private code first.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety_check
+    attributes:
+      label: Safety confirmation
+      options:
+        - label: I have removed credentials, tokens, `.env` contents, and private project data, and this is not a security vulnerability.
+          required: true
