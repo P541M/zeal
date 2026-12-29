@@ -319,6 +319,7 @@ pub(crate) fn render_titlebar(
                     status_kind,
                     ActivityStatusKind::WaitingApproval
                         | ActivityStatusKind::Failed
+                        | ActivityStatusKind::Interrupted
                         | ActivityStatusKind::Cancelled
                         | ActivityStatusKind::Working
                 );
@@ -336,6 +337,7 @@ pub(crate) fn render_titlebar(
             let trigger_text = match status_kind {
                 ActivityStatusKind::WaitingApproval => Some("Approval"),
                 ActivityStatusKind::Failed => Some("Failed"),
+                ActivityStatusKind::Interrupted => Some("Interrupted"),
                 ActivityStatusKind::Cancelled => Some("Cancelled"),
                 ActivityStatusKind::Working if state.activity.collapsed => Some("Working"),
                 _ => None,
