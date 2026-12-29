@@ -20,7 +20,7 @@ use crate::theme::{
 };
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zeal_core::AppearanceConfig;
 use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
 use zeal_protocol::TurnFailureKind;
@@ -32,6 +32,9 @@ use zeal_protocol::{
     ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch, SessionSummary,
     SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
+
+/// Duration of the brief subtle highlight on a revealed main-transcript message.
+pub const SOURCE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1600);
 
 /// Default context window budget assumed by the composer gauge ring before
 /// per-model metadata arrives from the daemon.
@@ -1820,6 +1823,14 @@ pub struct GuiState {
     pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
     pub chat_scroll_state: ChatScrollState,
+    /// Sequence of the keyboard-focused / revealed message target in the main transcript.
+    pub focused_message_seq: Option<u64>,
+    /// Sequence awaiting scroll reveal into the main transcript viewport.
+    pub pending_source_reveal_seq: Option<u64>,
+    /// Sequence currently displaying the brief subtle post-reveal highlight.
+    pub highlighted_source_seq: Option<u64>,
+    /// Timestamp when `highlighted_source_seq` started (used for ease-out fade).
+    pub highlighted_source_at: Option<Instant>,
     pub streaming: bool,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
@@ -1986,6 +1997,10 @@ impl GuiState {
             pending_worktree_prompt: None,
             blocks: Vec::new(),
             chat_scroll_state: ChatScrollState::default(),
+            focused_message_seq: None,
+            pending_source_reveal_seq: None,
+            highlighted_source_seq: None,
+            highlighted_source_at: None,
             streaming: false,
             turn_started_at: None,
             thinking_started_at: None,
@@ -2335,6 +2350,7 @@ impl GuiState {
         self.session_title = "New chat".to_string();
         self.blocks.clear();
         self.block_seqs.clear();
+        self.clear_source_reveal();
         self.reset_turn_progress();
         self.streaming = false;
         self.turn_started_at = None;
@@ -4908,6 +4924,7 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.blocks.clear();
         self.block_seqs.clear();
+        self.clear_source_reveal();
         self.reset_turn_progress();
         self.streaming = false;
         self.turn_started_at = None;
@@ -6145,19 +6162,97 @@ impl GuiState {
         if let Some(side) = self.right_pane.side_mut(tab_id) {
             side.quote = quote;
             side.source_seq = Some(source_seq);
+            side.source_session_id = self.active_session_id.clone();
+            side.source_notice = None;
         }
         self.input_focus = InputFocus::SideChatInput;
         tab_id
     }
 
-    /// Returns focus to the main transcript at `source_seq` if still present.
+    /// Clears any pending or active main-transcript source reveal state.
+    pub fn clear_source_reveal(&mut self) {
+        self.focused_message_seq = None;
+        self.pending_source_reveal_seq = None;
+        self.highlighted_source_seq = None;
+        self.highlighted_source_at = None;
+    }
+
+    /// Returns the subtle highlight intensity `[0.0, 1.0]` for `seq` at `now`,
+    /// or `None` once finished. Honors reduced motion with a static `Some(1.0)`
+    /// until cleared.
+    #[must_use]
+    pub fn source_highlight_opacity(&self, seq: u64, now: Instant) -> Option<f32> {
+        if self.highlighted_source_seq != Some(seq) {
+            return None;
+        }
+        if self.appearance.reduced_motion {
+            return Some(1.0);
+        }
+        let started_at = self.highlighted_source_at?;
+        let elapsed = now.saturating_duration_since(started_at);
+        if elapsed >= SOURCE_HIGHLIGHT_DURATION {
+            return None;
+        }
+        let progress = elapsed.as_secs_f32() / SOURCE_HIGHLIGHT_DURATION.as_secs_f32();
+        Some((1.0 - progress).powi(2).clamp(0.0, 1.0))
+    }
+
+    /// Reveals and focuses the main transcript message matching `source_seq` strictly by sequence.
+    /// Returns `Some(idx)` when found; leaves focus, scroll, and reveal state untouched when missing.
     pub fn return_to_source_message(&mut self, source_seq: u64) -> Option<usize> {
+        let idx = self.block_seqs.iter().position(|&s| s == source_seq)?;
         if self.can_focus_conversation() {
             self.focus_conversation();
         } else {
             self.focus_composer();
         }
-        self.block_seqs.iter().position(|&s| s == source_seq)
+        self.focused_message_seq = Some(source_seq);
+        self.pending_source_reveal_seq = Some(source_seq);
+        self.highlighted_source_seq = Some(source_seq);
+        self.highlighted_source_at = Some(Instant::now());
+        self.chat_scroll_state.pinned_to_bottom = false;
+        Some(idx)
+    }
+
+    /// Reveals the quoted source message for Side Chat tab `tab_id`, checking
+    /// originating session identity first. Keeps draft, attachments, quote, and
+    /// source metadata intact in all outcomes. Sets a calm inline `source_notice`
+    /// instead of jumping when the source is unavailable.
+    pub fn return_side_tab_to_source(&mut self, tab_id: u64) -> Option<usize> {
+        let (source_seq, source_session_id) = {
+            let side = self.right_pane.side(tab_id)?;
+            (side.source_seq, side.source_session_id.clone())
+        };
+        let Some(seq) = source_seq else {
+            if let Some(side) = self.right_pane.side_mut(tab_id) {
+                side.source_notice = Some("Original message is no longer available.".to_string());
+            }
+            return None;
+        };
+        if let Some(orig_session) = source_session_id.as_deref()
+            && self.active_session_id.as_deref() != Some(orig_session)
+        {
+            if let Some(side) = self.right_pane.side_mut(tab_id) {
+                side.source_notice =
+                    Some("Original message belongs to another conversation.".to_string());
+            }
+            return None;
+        }
+        match self.return_to_source_message(seq) {
+            Some(idx) => {
+                if let Some(side) = self.right_pane.side_mut(tab_id) {
+                    side.source_notice = None;
+                }
+                Some(idx)
+            }
+            None => {
+                if let Some(side) = self.right_pane.side_mut(tab_id) {
+                    side.source_notice =
+                        Some("Original message is no longer in this conversation.".to_string());
+                }
+                None
+            }
+        }
     }
 
     /// Removes the attached file at `index` if present.
@@ -6673,6 +6768,7 @@ impl GuiState {
                     self.blocks.clear();
                     self.focused_message_action = None;
                     self.copied_message = None;
+                    self.clear_source_reveal();
                     self.streaming = false;
                     self.reset_turn_progress();
                     self.turn_started_at = None;

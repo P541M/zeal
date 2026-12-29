@@ -2845,9 +2845,125 @@ fn open_side_chat_preserves_main() {
     );
     assert_eq!(state.return_to_source_message(5), Some(0));
     assert_eq!(state.key_target(), KeyTarget::Conversation);
-    // Missing source falls back to transcript focus gracefully.
+    // Missing source leaves focus, scroll, and reveal state untouched.
     assert_eq!(state.return_to_source_message(999), None);
     assert_eq!(state.key_target(), KeyTarget::Conversation);
+}
+
+#[test]
+fn side_chat_back_to_source_uses_seq_and_handles_missing_source() {
+    use std::time::Duration;
+    use zeal_gui::state::SOURCE_HIGHLIGHT_DURATION;
+
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.apply_event(env(
+        "s1",
+        10,
+        ServerEvent::UserMessage {
+            content: "Repeated message".to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        11,
+        ServerEvent::TokenDelta {
+            text: "Repeated message".to_string(),
+        },
+    ));
+    state.apply_event(env("s1", 12, ServerEvent::TurnCompleted));
+    state.apply_event(env(
+        "s1",
+        20,
+        ServerEvent::UserMessage {
+            content: "Repeated message".to_string(),
+        },
+    ));
+
+    // Open side chat targeting the second identical user message (seq 20), not seq 10 or 11.
+    let tab_id = state.open_side_from_message(20, None);
+    {
+        let side = state.right_pane.side_mut(tab_id).unwrap();
+        side.draft = "Keep this draft".to_string();
+        side.source_notice = Some("Old notice".to_string());
+    }
+    state.chat_scroll_state.pin_to_bottom();
+    state.shortcuts = zeal_gui::shortcuts::Shortcuts::from_config(
+        zeal_gui::shortcuts::Preset::Vim,
+        &std::collections::BTreeMap::new(),
+    );
+
+    // Reveal finds exact index 2 (seq 20), unpins bottom scroll, focuses conversation,
+    // and keeps side draft + quote + source metadata intact while clearing old notice.
+    assert_eq!(state.return_side_tab_to_source(tab_id), Some(2));
+    assert_eq!(state.focused_message_seq, Some(20));
+    assert_eq!(state.pending_source_reveal_seq, Some(20));
+    assert_eq!(state.highlighted_source_seq, Some(20));
+    assert!(!state.chat_scroll_state.pinned_to_bottom);
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
+    let side = state.right_pane.side(tab_id).unwrap();
+    assert_eq!(side.draft, "Keep this draft");
+    assert_eq!(side.quote.as_deref(), Some("Repeated message"));
+    assert_eq!(side.source_seq, Some(20));
+    assert_eq!(side.source_session_id.as_deref(), Some("s1"));
+    assert_eq!(side.source_notice, None);
+
+    // Highlight fades out when motion is enabled, and stays static under reduced motion.
+    let start = state.highlighted_source_at.unwrap();
+    assert_eq!(state.source_highlight_opacity(20, start), Some(1.0));
+    let mid = start + SOURCE_HIGHLIGHT_DURATION / 2;
+    let mid_alpha = state.source_highlight_opacity(20, mid).unwrap();
+    assert!(mid_alpha > 0.0 && mid_alpha < 1.0);
+    assert_eq!(
+        state.source_highlight_opacity(
+            20,
+            start + SOURCE_HIGHLIGHT_DURATION + Duration::from_millis(1)
+        ),
+        None
+    );
+    state.appearance.reduced_motion = true;
+    assert_eq!(
+        state.source_highlight_opacity(
+            20,
+            start + SOURCE_HIGHLIGHT_DURATION + Duration::from_secs(10)
+        ),
+        Some(1.0)
+    );
+    state.appearance.reduced_motion = false;
+
+    // Missing source in same session: does not steal focus from Side Chat or jump/unpin.
+    state.clear_source_reveal();
+    state.chat_scroll_state.pin_to_bottom();
+    state.input_focus = zeal_gui::state::InputFocus::SideChatInput;
+    state.right_pane.side_mut(tab_id).unwrap().source_seq = Some(999);
+    assert_eq!(state.return_side_tab_to_source(tab_id), None);
+    assert_eq!(state.key_target(), KeyTarget::SideChat);
+    assert_eq!(state.pending_source_reveal_seq, None);
+    assert!(state.chat_scroll_state.pinned_to_bottom);
+    let side = state.right_pane.side(tab_id).unwrap();
+    assert_eq!(
+        side.source_notice.as_deref(),
+        Some("Original message is no longer in this conversation.")
+    );
+    assert_eq!(side.draft, "Keep this draft");
+    assert_eq!(side.quote.as_deref(), Some("Repeated message"));
+
+    // Originating session mismatch: explains instead of jumping to another conversation's seq.
+    state.active_session_id = Some("s2".to_string());
+    state.right_pane.side_mut(tab_id).unwrap().source_seq = Some(20);
+    state.right_pane.side_mut(tab_id).unwrap().source_session_id = Some("s1".to_string());
+    assert_eq!(state.return_side_tab_to_source(tab_id), None);
+    assert_eq!(state.key_target(), KeyTarget::SideChat);
+    assert_eq!(state.pending_source_reveal_seq, None);
+    assert_eq!(
+        state
+            .right_pane
+            .side(tab_id)
+            .unwrap()
+            .source_notice
+            .as_deref(),
+        Some("Original message belongs to another conversation.")
+    );
 }
 
 #[test]
