@@ -2809,10 +2809,18 @@ fn a_prompt_survives_a_lost_connection_and_is_never_doubled() {
 #[test]
 fn a_refused_provider_change_shows_the_provider_that_still_runs() {
     let mut state = recovery_state([]);
-    let before = state.active_backend;
+    let before = (
+        state.active_backend,
+        state.model.clone(),
+        state.acp_agent.clone(),
+        state.reasoning_effort.clone(),
+    );
     state.snapshot_backend();
     state.active_backend = zeal_protocol::BackendKind::Codex;
-    assert_ne!(before, state.active_backend);
+    state.model = Some("gpt-5".to_string());
+    state.acp_agent = Some("codex-acp".to_string());
+    state.reasoning_effort = Some("high".to_string());
+    assert_ne!(before.0, state.active_backend);
     state.apply_event(env(
         "s1",
         0,
@@ -2820,7 +2828,19 @@ fn a_refused_provider_change_shows_the_provider_that_still_runs() {
             reason: "a turn is running".to_string(),
         },
     ));
-    assert_eq!(state.active_backend, before);
+    assert_eq!(
+        (
+            state.active_backend,
+            state.model.clone(),
+            state.acp_agent.clone(),
+            state.reasoning_effort.clone(),
+        ),
+        before
+    );
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Rejected: a turn is running")
+    );
 }
 
 #[test]

@@ -941,6 +941,7 @@ fn render_side_chat_tab(
     let can_send = has_side_input && !other_busy && !streaming && !quote_oversize;
     let quote_preview = side.quote.clone();
     let source_seq = side.source_seq;
+    let source_notice = side.source_notice.clone();
     let input_display = if side.draft.is_empty() {
         "Ask a side question…".to_string()
     } else {
@@ -1077,14 +1078,23 @@ fn render_side_chat_tab(
                                                     ))
                                                     .child("Quoted context (data only)"),
                                             )
-                                            .when_some(source_seq, |row, seq| {
+                                            .when_some(source_seq, |row, _seq| {
                                                 row.child(
                                                     div()
                                                         .id(("side-back-to-source", tab_id))
                                                         .cursor_pointer()
+                                                        .px_1()
+                                                        .rounded(px(radius::TRIGGER))
                                                         .text_size(px(font_size::CAPTION))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.accent_text,
+                                                        ))
+                                                        .hover(|s| {
+                                                            s.bg(ThemeTokens::color(tokens.bg_pill))
+                                                        })
+                                                        .tooltip(text_tooltip(
+                                                            "Reveal quoted message in main chat",
+                                                            tokens,
                                                         ))
                                                         .child("Back to source")
                                                         .on_click(cx.listener(
@@ -1092,7 +1102,9 @@ fn render_side_chat_tab(
                                                                 cx.stop_propagation();
                                                                 let _ = app
                                                                     .state
-                                                                    .return_to_source_message(seq);
+                                                                    .return_side_tab_to_source(
+                                                                        tab_id,
+                                                                    );
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -1114,6 +1126,7 @@ fn render_side_chat_tab(
                                                     app.state.right_pane.side_mut(tab_id)
                                                 {
                                                     side.quote = None;
+                                                    side.source_notice = None;
                                                 }
                                                 cx.notify();
                                             })),
@@ -1127,6 +1140,19 @@ fn render_side_chat_tab(
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(short),
                             )
+                            .when_some(source_notice, |card, notice| {
+                                card.child(
+                                    div()
+                                        .id(("side-source-notice", tab_id))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(lucide_icon(Icon::Info, 11.5, tokens.text_muted))
+                                        .child(notice),
+                                )
+                            })
                             .when(quote_oversize, |card| {
                                 card.child(
                                     div()
@@ -1325,9 +1351,11 @@ fn render_side_chat_tab(
                     )
                     .on_click(cx.listener(|app, _ev, _w, cx| {
                         cx.stop_propagation();
-                        app.state.model_menu_open = false;
-                        app.state.autonomy_menu_open = false;
-                        app.side_model_menu_open = !app.side_model_menu_open;
+                        if app.side_model_menu_open {
+                            app.dismiss_model_picker(false);
+                        } else {
+                            app.open_model_picker(super::ModelPickerOrigin::Side);
+                        }
                         cx.notify();
                     })),
             ),

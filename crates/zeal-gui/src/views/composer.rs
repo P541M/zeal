@@ -550,18 +550,10 @@ pub(crate) fn render_composer(
                                     MouseButton::Left,
                                     cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
                                         cx.stop_propagation();
-                                        app.state.model_menu_open = !app.state.model_menu_open;
                                         if app.state.model_menu_open {
-                                            app.model_selected_provider =
-                                                Some(app.state.active_model_spec().provider);
-                                            app.state.autonomy_menu_open = false;
-                                            app.state.slash_open = false;
-                                            app.state.mention_suggestions.clear();
+                                            app.dismiss_model_picker(false);
                                         } else {
-                                            app.reasoning_dragging = false;
-                                            app.reasoning_drag_fraction = None;
-                                            app.reasoning_drag_preview_level = None;
-                                            app.reasoning_hover_stop = None;
+                                            app.open_model_picker(super::ModelPickerOrigin::Main);
                                         }
                                         cx.notify();
                                     }),
@@ -717,10 +709,7 @@ pub(crate) fn render_composer(
                                         app.state.autonomy_menu_open =
                                             !app.state.autonomy_menu_open;
                                         if app.state.autonomy_menu_open {
-                                            app.state.model_menu_open = false;
-                                            app.reasoning_dragging = false;
-                                            app.reasoning_drag_fraction = None;
-                                            app.reasoning_drag_preview_level = None;
+                                            app.dismiss_model_picker(false);
                                             app.state.slash_open = false;
                                             app.state.mention_suggestions.clear();
                                         }
@@ -788,7 +777,9 @@ pub(crate) fn render_model_popover_anchored(
         has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
     let streaming = state.streaming;
     let popover_bg = tokens.popover_bg();
-    let search_focused = state.key_target() == KeyTarget::ModelSearch;
+    let search_focused = state.key_target() == KeyTarget::ModelSearch || app.side_model_menu_open;
+    let total_visible_rows: usize = visible_groups.iter().map(|g| g.models.len()).sum();
+    let focused_row_idx = super::clamp_picker_index(app.model_picker_selected, total_visible_rows);
 
     // Pinned top search input in a soft borderless pill (compact ~80% sizing)
     let search_bar = div()
@@ -846,7 +837,11 @@ pub(crate) fn render_model_popover_anchored(
                             .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                             .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
                             .on_click(cx.listener(|app, _ev, _w, cx| {
+                                cx.stop_propagation();
                                 app.state.model_search_query.clear();
+                                app.model_picker_selected = 0;
+                                app.model_picker_notice = None;
+                                app.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
                                 cx.notify();
                             })),
                     )
@@ -856,6 +851,7 @@ pub(crate) fn render_model_popover_anchored(
     // Compact single-column grouped model list (~80% height) so header & reasoning footer never clip
     let mut model_list = div()
         .id("model-selector-list")
+        .track_scroll(&app.model_list_scroll)
         .w_full()
         .max_h(px(176.0))
         .overflow_y_scroll()
@@ -917,6 +913,7 @@ pub(crate) fn render_model_popover_anchored(
                 let ctx_label = spec.context_window_label();
                 let id_idx = row_uid;
                 row_uid += 1;
+                let is_focused_row = !streaming && id_idx == focused_row_idx;
 
                 model_list = model_list.child(
                     div()
@@ -929,6 +926,9 @@ pub(crate) fn render_model_popover_anchored(
                         .when(selected, |el| {
                             el.bg(ThemeTokens::color(tokens.surface_active_item))
                         })
+                        .when(!selected && is_focused_row, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
                         .when(!streaming && !selected, |el| {
                             el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         })
@@ -936,7 +936,14 @@ pub(crate) fn render_model_popover_anchored(
                         .items_center()
                         .justify_between()
                         .gap_1p5()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
                         .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            cx.stop_propagation();
                             app.select_model_spec(&spec_for_click, cx);
                         }))
                         .child(
@@ -1056,15 +1063,28 @@ pub(crate) fn render_model_popover_anchored(
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .child("Models & Keys")
                             .on_click(cx.listener(|app, _ev, _w, cx| {
-                                app.state.model_menu_open = false;
-                                app.side_model_menu_open = false;
-                                app.state.model_search_query.clear();
+                                cx.stop_propagation();
+                                app.dismiss_model_picker(false);
                                 app.open_settings(SettingsSection::Models, cx);
                             })),
                     ),
             )
         })
-        .when(streaming, |card| {
+        .when_some(app.model_picker_notice.clone(), |card, notice| {
+            card.child(
+                div()
+                    .mx_2()
+                    .mb_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .text_size(px(10.5))
+                    .text_color(ThemeTokens::color(tokens.warning))
+                    .child(sanitize_single_line(&notice)),
+            )
+        })
+        .when(streaming && app.model_picker_notice.is_none(), |card| {
             card.child(
                 div()
                     .mx_2()
@@ -1193,6 +1213,7 @@ fn render_thermal_matrix_slider(
                 .text_color(ThemeTokens::color(stop_col))
                 .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
                     app.commit_reasoning_level(Some(stop), cx);
                 }))
                 .child(stop.tick_label()),

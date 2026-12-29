@@ -32,7 +32,10 @@ use crate::anim::{
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::connections::{HubConfirmation, HubFocus, HubOrigin};
 use crate::icons::{Icon, lucide_icon};
-use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel, clamp_reasoning_for_switch};
+use crate::models::{
+    ModelSpec, ProviderBrand, ProviderGroup, ReasoningLevel, clamp_reasoning_for_switch,
+    filter_provider_groups,
+};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
@@ -205,6 +208,10 @@ pub struct ZealGuiApp {
     pub(crate) ui_font_menu_open: bool,
     pub(crate) mono_font_menu_open: bool,
     pub(crate) side_model_menu_open: bool,
+    pub(crate) model_picker_selected: usize,
+    pub(crate) model_picker_origin: ModelPickerOrigin,
+    pub(crate) model_picker_notice: Option<String>,
+    pub(crate) model_list_scroll: ScrollHandle,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
@@ -363,6 +370,10 @@ impl ZealGuiApp {
             ui_font_menu_open: false,
             mono_font_menu_open: false,
             side_model_menu_open: false,
+            model_picker_selected: 0,
+            model_picker_origin: ModelPickerOrigin::Main,
+            model_picker_notice: None,
+            model_list_scroll: ScrollHandle::new(),
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
             project_expand_anims: HashMap::new(),
@@ -773,12 +784,79 @@ impl ZealGuiApp {
 
     /// Opens the model menu. A choice of another provider hands the conversation over.
     pub(crate) fn open_provider_menu(&mut self, cx: &mut Context<Self>) {
+        self.open_model_picker(ModelPickerOrigin::Main);
+        cx.notify();
+    }
+
+    /// Opens the main or side model picker with clean highlight, search, and notice state.
+    pub(crate) fn open_model_picker(&mut self, origin: ModelPickerOrigin) {
+        self.model_picker_origin = origin;
+        self.model_picker_selected = 0;
+        self.model_picker_notice = None;
+        self.state.model_search_query.clear();
         self.model_selected_provider = Some(self.state.active_model_spec().provider);
-        self.state.model_menu_open = true;
         self.state.autonomy_menu_open = false;
         self.state.slash_open = false;
         self.state.mention_suggestions.clear();
-        cx.notify();
+        self.reasoning_dragging = false;
+        self.reasoning_drag_fraction = None;
+        self.reasoning_drag_preview_level = None;
+        self.reasoning_hover_stop = None;
+        match origin {
+            ModelPickerOrigin::Main => {
+                self.state.model_menu_open = true;
+                self.side_model_menu_open = false;
+            }
+            ModelPickerOrigin::Side => {
+                self.state.model_menu_open = false;
+                self.side_model_menu_open = true;
+            }
+        }
+        self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    /// Dismisses whichever model picker is open, clears transient picker state, and
+    /// optionally restores keyboard focus to the originating composer.
+    pub(crate) fn dismiss_model_picker(&mut self, restore_focus: bool) {
+        let effective_origin = if self.side_model_menu_open {
+            ModelPickerOrigin::Side
+        } else {
+            self.model_picker_origin
+        };
+        self.state.model_menu_open = false;
+        self.side_model_menu_open = false;
+        self.state.model_search_query.clear();
+        self.model_picker_selected = 0;
+        self.model_picker_notice = None;
+        self.model_picker_origin = ModelPickerOrigin::Main;
+        self.reasoning_dragging = false;
+        self.reasoning_drag_fraction = None;
+        self.reasoning_drag_preview_level = None;
+        self.reasoning_hover_stop = None;
+        if restore_focus {
+            match effective_origin {
+                ModelPickerOrigin::Side
+                    if self.state.right_pane_open
+                        && self.state.right_pane.is_showing_tab(RightPaneTab::SideChat) =>
+                {
+                    self.state.input_focus = InputFocus::SideChatInput;
+                }
+                _ => {
+                    self.state.focus_composer();
+                }
+            }
+        }
+    }
+
+    fn visible_model_rows(&self) -> Vec<VisibleModelRow> {
+        let all_groups = self.state.visible_model_groups();
+        let search_query = self.state.model_search_query.trim();
+        let visible_groups = if search_query.is_empty() {
+            all_groups
+        } else {
+            filter_provider_groups(&all_groups, search_query)
+        };
+        flatten_visible_models(&visible_groups)
     }
 
     /// Connects again without blocking the window. Starting a daemon takes seconds.
@@ -1239,21 +1317,19 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn select_model_spec(&mut self, spec: &ModelSpec, cx: &mut Context<Self>) {
-        if self.state.streaming {
-            return;
-        }
         let current_spec = self.state.active_model_spec();
-        if current_spec.backend == spec.backend
-            && current_spec.id == spec.id
-            && current_spec.acp_agent == spec.acp_agent
-        {
-            self.state.model_menu_open = false;
-            self.side_model_menu_open = false;
-            self.reasoning_dragging = false;
-            self.reasoning_drag_fraction = None;
-            self.reasoning_drag_preview_level = None;
-            cx.notify();
-            return;
+        match classify_model_selection(self.state.streaming, &current_spec, spec) {
+            ModelSelectionOutcome::BlockedStreaming => {
+                self.model_picker_notice = Some(STREAMING_MODEL_SWITCH_NOTICE.to_string());
+                cx.notify();
+                return;
+            }
+            ModelSelectionOutcome::ReselectCurrent => {
+                self.dismiss_model_picker(true);
+                cx.notify();
+                return;
+            }
+            ModelSelectionOutcome::Switch => {}
         }
 
         let prev_backend = self.state.active_backend;
@@ -1273,9 +1349,7 @@ impl ZealGuiApp {
         self.state.acp_agent = wire_acp.clone();
         self.state.reasoning_effort = wire_effort.clone();
         self.state.sync_context_window_for_active_model();
-        self.reasoning_dragging = false;
-        self.reasoning_drag_fraction = None;
-        self.reasoning_drag_preview_level = None;
+        self.dismiss_model_picker(true);
 
         if let Some(session_id) = self.state.active_session_id.clone() {
             let needs_handoff = prev_backend != spec.backend && !self.state.blocks.is_empty();
@@ -3337,7 +3411,12 @@ impl ZealGuiApp {
                 edit(&mut self.state.link_pr_input);
                 self.state.refresh_link_pr_preview();
             }
-            KeyTarget::ModelSearch => edit(&mut self.state.model_search_query),
+            KeyTarget::ModelSearch => {
+                edit(&mut self.state.model_search_query);
+                self.model_picker_selected = 0;
+                self.model_picker_notice = None;
+                self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+            }
             KeyTarget::Composer => {
                 edit(&mut self.state.composer_text);
                 self.schedule_mention_refresh();
@@ -3542,22 +3621,78 @@ impl ZealGuiApp {
         let shift = ks.modifiers.shift;
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
         let mut target = self.state.key_target();
-        let menu_was_open = self.state.autonomy_menu_open || self.state.model_menu_open;
+        let menu_was_open = self.state.autonomy_menu_open
+            || self.state.model_menu_open
+            || self.side_model_menu_open;
         self.last_caret_activity = Instant::now();
         self.caret_visible = true;
         if self.state.autonomy_menu_open {
             self.state.autonomy_menu_open = false;
             cx.notify();
         }
-        if (self.state.model_menu_open || self.side_model_menu_open) && key == "escape" {
-            self.state.model_menu_open = false;
-            self.side_model_menu_open = false;
-            self.state.model_search_query.clear();
-            self.reasoning_dragging = false;
-            self.reasoning_drag_fraction = None;
-            self.reasoning_drag_preview_level = None;
-            cx.notify();
-            return;
+        if self.state.model_menu_open || self.side_model_menu_open {
+            match key {
+                "escape" => {
+                    self.dismiss_model_picker(true);
+                    cx.notify();
+                    return;
+                }
+                "up" | "down" => {
+                    let rows = self.visible_model_rows();
+                    let delta = if key == "up" { -1 } else { 1 };
+                    let next = move_picker_index(self.model_picker_selected, delta, rows.len());
+                    self.model_picker_selected = next;
+                    if let Some(row) = rows.get(next) {
+                        self.model_list_scroll.scroll_to_item(row.list_child_index);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if !event.is_held {
+                        let rows = self.visible_model_rows();
+                        let idx = clamp_picker_index(self.model_picker_selected, rows.len());
+                        if let Some(row) = rows.get(idx) {
+                            let spec = row.spec.clone();
+                            self.select_model_spec(&spec, cx);
+                        }
+                    }
+                    // Always consume Enter while a model picker is open so it cannot submit a draft.
+                    return;
+                }
+                "backspace" if self.side_model_menu_open && !self.state.model_menu_open => {
+                    self.state.model_search_query.pop();
+                    self.model_picker_selected = 0;
+                    self.model_picker_notice = None;
+                    self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                    return;
+                }
+                "space"
+                    if self.side_model_menu_open && !self.state.model_menu_open && !primary_mod =>
+                {
+                    self.state.model_search_query.push(' ');
+                    self.model_picker_selected = 0;
+                    self.model_picker_notice = None;
+                    self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                    return;
+                }
+                _ if self.side_model_menu_open && !self.state.model_menu_open && !primary_mod => {
+                    if let Some(text) = ks.key_char.as_deref()
+                        && !text.is_empty()
+                        && !text.chars().all(char::is_control)
+                    {
+                        self.state.model_search_query.push_str(text);
+                        self.model_picker_selected = 0;
+                        self.model_picker_notice = None;
+                        self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+                        cx.notify();
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
 
         if target == KeyTarget::Confirmation {
@@ -4036,6 +4171,8 @@ impl ZealGuiApp {
             _ => None,
         });
         if let Some(movement) = movement {
+            self.state.highlighted_source_seq = None;
+            self.state.highlighted_source_at = None;
             scroll_by(&self.chat_scroll, movement);
             let off = self.chat_scroll.offset();
             let max = self.chat_scroll.max_offset();
@@ -4071,6 +4208,9 @@ impl ZealGuiApp {
             }
         } else if matches!(key, "escape" | "enter") {
             // Only back to the composer: Enter must not send what waits there.
+            if key == "escape" {
+                self.state.clear_source_reveal();
+            }
             self.state.focus_composer();
         } else {
             return false;
@@ -4346,6 +4486,8 @@ impl Render for ZealGuiApp {
         let any_model_menu_open = self.state.model_menu_open || self.side_model_menu_open;
         if !any_model_menu_open {
             self.state.model_search_query.clear();
+            self.model_picker_selected = 0;
+            self.model_picker_notice = None;
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
@@ -4451,6 +4593,19 @@ impl Render for ZealGuiApp {
             .set_target_at(onboarding_dialog_target, now, reduced_motion);
         self.onboarding_progress_val = self.onboarding_anim.value_at(now);
 
+        let source_highlight_animating = self.state.highlighted_source_seq.is_some()
+            && !reduced_motion
+            && self
+                .state
+                .highlighted_source_at
+                .is_some_and(|t| t.elapsed() < crate::state::SOURCE_HIGHLIGHT_DURATION);
+        if self.state.highlighted_source_seq.is_some()
+            && !reduced_motion
+            && !source_highlight_animating
+        {
+            self.state.highlighted_source_seq = None;
+            self.state.highlighted_source_at = None;
+        }
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.activity_anim.is_animating(now)
@@ -4458,7 +4613,8 @@ impl Render for ZealGuiApp {
             || self.context_gauge_anim.is_animating(now)
             || self.reasoning_thumb_anim.is_animating(now)
             || wave_active
-            || any_project_anim;
+            || any_project_anim
+            || source_highlight_animating;
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.activity_anim.settle_if_done(now);
@@ -4564,12 +4720,7 @@ impl Render for ZealGuiApp {
                         changed = true;
                     }
                     if app.state.model_menu_open || app.side_model_menu_open {
-                        app.state.model_menu_open = false;
-                        app.side_model_menu_open = false;
-                        app.state.model_search_query.clear();
-                        app.reasoning_dragging = false;
-                        app.reasoning_drag_fraction = None;
-                        app.reasoning_drag_preview_level = None;
+                        app.dismiss_model_picker(false);
                         changed = true;
                     }
                     if app.state.close_message_menu() {
@@ -5107,10 +5258,189 @@ impl Render for ZealGuiApp {
     }
 }
 
+pub(crate) const STREAMING_MODEL_SWITCH_NOTICE: &str =
+    "Wait for the current turn to finish before switching models.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ModelPickerOrigin {
+    #[default]
+    Main,
+    Side,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelSelectionOutcome {
+    BlockedStreaming,
+    ReselectCurrent,
+    Switch,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VisibleModelRow {
+    pub(crate) spec: ModelSpec,
+    /// Exact flex-child index within `#model-selector-list`, accounting for group headers.
+    pub(crate) list_child_index: usize,
+}
+
+pub(crate) fn flatten_visible_models(groups: &[ProviderGroup]) -> Vec<VisibleModelRow> {
+    let mut rows = Vec::new();
+    let mut child_idx = 0usize;
+    for group in groups {
+        // Skip header child for this provider group.
+        child_idx += 1;
+        for spec in &group.models {
+            rows.push(VisibleModelRow {
+                spec: spec.clone(),
+                list_child_index: child_idx,
+            });
+            child_idx += 1;
+        }
+    }
+    rows
+}
+
+pub(crate) fn clamp_picker_index(idx: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { idx.min(len - 1) }
+}
+
+pub(crate) fn move_picker_index(current: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cur = current.min(len - 1) as isize;
+    let max = (len - 1) as isize;
+    (cur + delta).clamp(0, max) as usize
+}
+
+pub(crate) fn classify_model_selection(
+    streaming: bool,
+    current: &ModelSpec,
+    target: &ModelSpec,
+) -> ModelSelectionOutcome {
+    if streaming {
+        return ModelSelectionOutcome::BlockedStreaming;
+    }
+    if current.backend == target.backend
+        && current.id == target.id
+        && current.acp_agent == target.acp_agent
+    {
+        return ModelSelectionOutcome::ReselectCurrent;
+    }
+    ModelSelectionOutcome::Switch
+}
+
 fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
     while index > 0 && !text.is_char_boundary(index) {
         index -= 1;
     }
     index
+}
+
+#[cfg(test)]
+mod model_picker_tests {
+    use super::*;
+    use crate::models::{ProviderBrand, ReasoningLevel};
+    use zeal_protocol::BackendKind;
+
+    fn sample_spec(id: &str, name: &str, backend: BackendKind, brand: ProviderBrand) -> ModelSpec {
+        ModelSpec {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            description: String::new(),
+            provider: brand,
+            backend,
+            acp_agent: None,
+            supported_reasoning: vec![ReasoningLevel::Off, ReasoningLevel::Medium],
+            default_reasoning: Some(ReasoningLevel::Medium),
+            unset_display_reasoning: Some(ReasoningLevel::Medium),
+            context_window_tokens: 128_000,
+            speed: 3,
+            intelligence: 4,
+        }
+    }
+
+    #[test]
+    fn flatten_visible_models_tracks_header_offsets_for_scroll() {
+        let groups = vec![
+            ProviderGroup {
+                brand: ProviderBrand::Anthropic,
+                models: vec![
+                    sample_spec(
+                        "m1",
+                        "Model 1",
+                        BackendKind::Native,
+                        ProviderBrand::Anthropic,
+                    ),
+                    sample_spec(
+                        "m2",
+                        "Model 2",
+                        BackendKind::Native,
+                        ProviderBrand::Anthropic,
+                    ),
+                ],
+            },
+            ProviderGroup {
+                brand: ProviderBrand::OpenAi,
+                models: vec![sample_spec(
+                    "m3",
+                    "Model 3",
+                    BackendKind::Native,
+                    ProviderBrand::OpenAi,
+                )],
+            },
+        ];
+
+        let rows = flatten_visible_models(&groups);
+        assert_eq!(rows.len(), 3);
+        // Header 0 -> child 0, m1 -> 1, m2 -> 2, Header 1 -> child 3, m3 -> 4
+        assert_eq!(rows[0].spec.id, "m1");
+        assert_eq!(rows[0].list_child_index, 1);
+        assert_eq!(rows[1].spec.id, "m2");
+        assert_eq!(rows[1].list_child_index, 2);
+        assert_eq!(rows[2].spec.id, "m3");
+        assert_eq!(rows[2].list_child_index, 4);
+    }
+
+    #[test]
+    fn picker_index_moves_and_clamps_safely() {
+        assert_eq!(clamp_picker_index(5, 0), 0);
+        assert_eq!(clamp_picker_index(5, 3), 2);
+        assert_eq!(move_picker_index(0, -1, 0), 0);
+        assert_eq!(move_picker_index(0, 1, 0), 0);
+        assert_eq!(move_picker_index(0, -1, 3), 0);
+        assert_eq!(move_picker_index(0, 1, 3), 1);
+        assert_eq!(move_picker_index(1, 1, 3), 2);
+        assert_eq!(move_picker_index(2, 1, 3), 2);
+        assert_eq!(move_picker_index(2, -1, 3), 1);
+        assert_eq!(move_picker_index(99, -1, 3), 1);
+    }
+
+    #[test]
+    fn classify_model_selection_handles_streaming_reselect_and_switch() {
+        let a = sample_spec(
+            "claude-sonnet-4",
+            "Claude Sonnet 4",
+            BackendKind::Native,
+            ProviderBrand::Anthropic,
+        );
+        let b = sample_spec("gpt-5", "GPT-5", BackendKind::Native, ProviderBrand::OpenAi);
+
+        assert_eq!(
+            classify_model_selection(true, &a, &b),
+            ModelSelectionOutcome::BlockedStreaming
+        );
+        assert_eq!(
+            classify_model_selection(true, &a, &a),
+            ModelSelectionOutcome::BlockedStreaming
+        );
+        assert_eq!(
+            classify_model_selection(false, &a, &a),
+            ModelSelectionOutcome::ReselectCurrent
+        );
+        assert_eq!(
+            classify_model_selection(false, &a, &b),
+            ModelSelectionOutcome::Switch
+        );
+    }
 }
