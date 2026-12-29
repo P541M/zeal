@@ -14,6 +14,15 @@ use zeal_protocol::{
     ProviderLoginPhase,
 };
 
+/// Marks the button that Tab has reached.
+pub(super) fn focus_style(
+    tokens: &ThemeTokens,
+) -> impl FnOnce(gpui::StyleRefinement) -> gpui::StyleRefinement + 'static {
+    let border = ThemeTokens::color(tokens.border_focus);
+    let background = ThemeTokens::color(tokens.bg_pill);
+    move |style| style.border_1().border_color(border).bg(background)
+}
+
 fn action_button(
     id: (&'static str, usize),
     label: &'static str,
@@ -22,6 +31,8 @@ fn action_button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(focus_style(tokens))
         .cursor_pointer()
         .px_2p5()
         .py_1()
@@ -93,6 +104,7 @@ pub(crate) fn render_provider_login_panel(
                     .gap_2()
                     .child(
                         action_button(("pl-signout-cancel", id_salt), "Cancel", true, tokens)
+                            .track_focus(&app.sign_out_cancel_focus)
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 app.state.provider_login.cancel_sign_out_confirm(backend);
                                 cx.notify();
@@ -352,7 +364,7 @@ pub(crate) fn render_provider_login_panel(
                                         ),
                                     ),
                             )
-                            .when(is_codex, |col| {
+                            .when(is_codex && !is_sign_out, |col| {
                                 col.child(
                                     div()
                                         .text_size(px(font_size::TRIGGER))
@@ -420,8 +432,9 @@ pub(crate) fn render_provider_login_panel(
                 )
                 .child(
                     action_button(("pl-signout", id_salt), "Sign out", false, tokens).on_click(
-                        cx.listener(move |app, _ev, _w, cx| {
+                        cx.listener(move |app, _ev, window, cx| {
                             app.state.provider_login.request_sign_out_confirm(backend);
+                            app.sign_out_cancel_focus.focus(window);
                             cx.notify();
                         }),
                     ),

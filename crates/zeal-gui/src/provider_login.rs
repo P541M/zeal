@@ -13,6 +13,39 @@ enum PromptAction {
     FetchDeviceCode,
 }
 
+/// What a key does for the keyboard focus of the sign-in buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusKey {
+    Next,
+    Previous,
+    /// The focused button handles the key itself.
+    Activate,
+    /// Focus goes back to the window before Escape does its usual work.
+    Release,
+}
+
+/// Routes a key. `tab_cycles` is whether the view shows sign-in buttons and has
+/// no other use for Tab; `modified` is Ctrl, Alt or the platform key.
+#[must_use]
+pub fn focus_key(
+    key: &str,
+    shift: bool,
+    modified: bool,
+    tab_cycles: bool,
+    button_focused: bool,
+) -> Option<FocusKey> {
+    if modified {
+        return None;
+    }
+    match key {
+        "tab" if tab_cycles && shift => Some(FocusKey::Previous),
+        "tab" if tab_cycles => Some(FocusKey::Next),
+        "enter" | "space" if button_focused => Some(FocusKey::Activate),
+        "escape" if button_focused => Some(FocusKey::Release),
+        _ => None,
+    }
+}
+
 /// Per-backend desktop sign-in UI state.
 #[derive(Debug, Default)]
 pub struct BackendLoginState {
@@ -234,6 +267,15 @@ impl ProviderLoginState {
             return;
         };
 
+        // The end of an earlier login can arrive after the next one started.
+        if !is_active_phase(status.phase)
+            && slot.status.as_ref().is_some_and(|current| {
+                is_active_phase(current.phase) && current.login_id != status.login_id
+            })
+        {
+            return;
+        }
+
         let mut fetch_cmd = None;
         if !is_active_phase(status.phase) {
             slot.user_code = None;
@@ -424,10 +466,10 @@ pub fn phase_summary_text(status: &ProviderLoginStatus) -> &'static str {
 }
 
 fn extract_https_host(raw: &str) -> Option<String> {
-    if raw.len() < 8 || !raw[..8].eq_ignore_ascii_case("https://") {
+    if !raw.get(..8)?.eq_ignore_ascii_case("https://") {
         return None;
     }
-    let rest = &raw[8..];
+    let rest = raw.get(8..)?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return None;

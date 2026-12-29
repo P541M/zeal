@@ -3003,3 +3003,56 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
     );
     assert_eq!(cli_sign_in_label(&make_entry(None)), "Sign-in not verified");
 }
+
+#[test]
+fn provider_login_keyboard_focus_stale_end_and_disconnect() {
+    use zeal_gui::provider_login::{FocusKey, focus_key};
+    use zeal_protocol::{
+        BackendKind, ProviderLoginAction, ProviderLoginMethod, ProviderLoginPhase,
+        ProviderLoginStatus,
+    };
+
+    assert_eq!(
+        focus_key("tab", false, false, true, false),
+        Some(FocusKey::Next)
+    );
+    assert_eq!(
+        focus_key("tab", true, false, true, true),
+        Some(FocusKey::Previous)
+    );
+    // Enter and Escape belong to a focused button before they belong to the view.
+    assert_eq!(
+        focus_key("enter", false, false, true, true),
+        Some(FocusKey::Activate)
+    );
+    assert_eq!(
+        focus_key("escape", false, false, true, true),
+        Some(FocusKey::Release)
+    );
+    assert_eq!(focus_key("enter", false, false, true, false), None);
+
+    let status = |login_id: &str, phase| ProviderLoginStatus {
+        login_id: login_id.to_string(),
+        backend: BackendKind::Codex,
+        action: ProviderLoginAction::SignIn,
+        method: ProviderLoginMethod::Browser,
+        phase,
+        terminal_command: String::new(),
+    };
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state
+        .provider_login
+        .start_login(BackendKind::Codex, ProviderLoginMethod::Browser, None);
+    state
+        .provider_login
+        .apply_status(status("new", ProviderLoginPhase::Starting));
+    state
+        .provider_login
+        .apply_status(status("old", ProviderLoginPhase::Cancelled));
+    assert!(state.provider_login.codex.is_active());
+
+    state.disconnect("gone".to_string());
+    assert!(state.provider_login.codex.status.is_none());
+    assert!(!state.provider_login.codex.started_here);
+    assert!(state.provider_login.take_commands().is_empty());
+}

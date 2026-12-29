@@ -3118,6 +3118,8 @@ impl GuiState {
         self.latest_verification = None;
         self.pending_confirmation = None;
         self.in_flight = None;
+        // A login ends with its connection, so none of its state applies.
+        self.provider_login = ProviderLoginState::default();
         if std::mem::take(&mut self.worktree_pending)
             && let Some(pending) = self.pending_worktree_prompt.take()
         {

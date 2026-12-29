@@ -35,6 +35,7 @@ use crate::connections::{HubConfirmation, HubFocus, HubOrigin};
 use crate::icons::{Icon, lucide_icon};
 use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel, clamp_reasoning_for_switch};
 use crate::palette::{PaletteAction, build_palette_items};
+use crate::provider_login::{FocusKey, focus_key};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
 use crate::shortcuts::{Movement, ShortcutAction, scrolled};
@@ -178,6 +179,8 @@ pub struct ZealGuiApp {
     pub(crate) bridge: GuiBridge,
     pub(crate) state: GuiState,
     pub(crate) focus_handle: FocusHandle,
+    /// The Cancel button of the sign-out confirmation, focused when it opens.
+    pub(crate) sign_out_cancel_focus: FocusHandle,
     reconnect_paths: ZealPaths,
     reconnect_exe_path: PathBuf,
     no_daemon: bool,
@@ -273,6 +276,10 @@ impl ZealGuiApp {
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
+        let sign_out_cancel_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        // A focused button can disappear with its panel. Keys must still arrive.
+        cx.on_focus_lost(window, |app, window, _cx| app.focus_handle.focus(window))
+            .detach();
 
         state.setup.explicit_session_attach = opts.session_id.is_some();
         state.setup.launch_backend = opts.backend;
@@ -340,6 +347,7 @@ impl ZealGuiApp {
             bridge,
             state,
             focus_handle,
+            sign_out_cancel_focus,
             reconnect_paths: opts.paths.clone(),
             reconnect_exe_path: opts.exe_path.clone(),
             no_daemon: opts.no_daemon,
@@ -3528,16 +3536,63 @@ impl ZealGuiApp {
         }
     }
 
+    /// Keyboard focus for the sign-in buttons. Returns `true` if the key is used up.
+    fn handle_button_focus_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ks = &event.keystroke;
+        let settings = &self.state.settings;
+        let tab_cycles = (self.state.setup.open && self.state.setup.step == SetupStep::Agent)
+            || (settings.open
+                && !settings.raw_editor_open
+                && !matches!(
+                    settings.focus,
+                    SettingsFocus::RawToml
+                        | SettingsFocus::SkillEditor
+                        | SettingsFocus::NewSkillBody
+                ))
+            || (!settings.open && self.state.input_focus == InputFocus::Conversation);
+        let button_focused = window
+            .focused(cx)
+            .is_some_and(|focused| focused != self.focus_handle);
+        let modified = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
+        match focus_key(
+            &ks.key,
+            ks.modifiers.shift,
+            modified,
+            tab_cycles,
+            button_focused,
+        ) {
+            Some(FocusKey::Next) => window.focus_next(),
+            Some(FocusKey::Previous) => window.focus_prev(),
+            Some(FocusKey::Activate) => {}
+            Some(FocusKey::Release) => {
+                self.focus_handle.focus(window);
+                cx.notify();
+                return false;
+            }
+            None => return false,
+        }
+        cx.notify();
+        true
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let shift = ks.modifiers.shift;
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
+        if self.handle_button_focus_key(event, window, cx) {
+            return;
+        }
         let mut target = self.state.key_target();
         let menu_was_open = self.state.autonomy_menu_open || self.state.model_menu_open;
         self.last_caret_activity = Instant::now();
