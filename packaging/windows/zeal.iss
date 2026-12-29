@@ -22,6 +22,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 ChangesEnvironment=yes
+SetupIconFile=..\..\assets\brand\zeal.ico
 UninstallDisplayIcon={app}\zeal.exe
 OutputBaseFilename=zeal-{#AppVersion}-setup
 Compression=lzma2

@@ -291,6 +291,7 @@ create_app_bundle() {
   cp "$standalone_bin" "$app_dir/Contents/MacOS/zeal"
   chmod 755 "$app_dir/Contents/MacOS/zeal"
   render_info_plist "$app_dir/Contents/Info.plist"
+  cp "$REPO_ROOT/assets/brand/zeal.icns" "$app_dir/Contents/Resources/zeal.icns"
   printf 'APPL????' > "$app_dir/Contents/PkgInfo"
   cat > "$app_dir/Contents/Resources/README.txt" <<TXT
 Zeal $VERSION ($TARGET, $CHANNEL)
@@ -560,6 +561,7 @@ verify_artifacts() {
     esac
   fi
   [[ -f "$app_dir/Contents/Info.plist" ]] || die "missing Contents/Info.plist"
+  [[ -s "$app_dir/Contents/Resources/zeal.icns" ]] || die "missing Contents/Resources/zeal.icns"
   if command -v plutil >/dev/null 2>&1; then
     plutil -lint "$app_dir/Contents/Info.plist"
   else

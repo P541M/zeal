@@ -874,6 +874,7 @@ pub fn run_startup_error_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_background: ThemeTokens::window_background(SurfaceStyle::Solid),
+                    app_id: Some("zeal".into()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Zeal — Startup Error".into()),
                         appears_transparent: false,

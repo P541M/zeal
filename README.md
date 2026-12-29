@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/zeal-mark-light.svg">
+    <img src="assets/brand/zeal-mark.svg" alt="Zeal logo" width="96">
+  </picture>
+</p>
+
 # Zeal
 
 [![CI](https://github.com/P541M/zeal/actions/workflows/ci.yml/badge.svg)](https://github.com/P541M/zeal/actions/workflows/ci.yml)

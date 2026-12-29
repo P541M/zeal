@@ -132,6 +132,7 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_background: ThemeTokens::window_background(opts_cb.surface_style),
+                    app_id: Some("zeal".into()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Zeal".into()),
                         appears_transparent: true,

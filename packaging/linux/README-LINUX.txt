@@ -10,7 +10,7 @@ Lightweight CLI/TUI tarball (zeal-<version>-x86_64-unknown-linux-gnu-cli.tar.gz)
   ./install-cli.sh
 
 Both install to ~/.local/bin/zeal (desktop also installs
-~/.local/share/applications/zeal.desktop) and preserve ~/.config/zeal,
+~/.local/share/applications/zeal.desktop and the Zeal icon) and preserve ~/.config/zeal,
 ~/.local/state/zeal, and Secret Service keyring entries on upgrade.
 
 Uninstall:

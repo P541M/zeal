@@ -260,7 +260,7 @@ verify_artifacts() {
     local tar_listing
     tar_listing="$(tar -tzf "$desktop_tar")"
     local required
-    for required in zeal zeal.desktop install.sh uninstall.sh LICENSE-APACHE LICENSE-MIT README-LINUX.txt; do
+    for required in zeal zeal.desktop zeal.png install.sh uninstall.sh LICENSE-APACHE LICENSE-MIT README-LINUX.txt; do
       if ! printf '%s\n' "$tar_listing" | grep -qx "${desktop_name}/${required}"; then
         die "desktop tarball missing ${desktop_name}/${required}"
       fi
@@ -351,13 +351,14 @@ desktop_stage="$stage_root/$desktop_name"
 mkdir -p "$desktop_stage"
 cp "$desktop_bin" "$desktop_stage/zeal"
 cp "$script_dir/zeal.desktop" "$desktop_stage/zeal.desktop"
+cp "$repo_root/assets/brand/zeal-icon-512.png" "$desktop_stage/zeal.png"
 cp "$script_dir/install.sh" "$desktop_stage/install.sh"
 cp "$script_dir/uninstall.sh" "$desktop_stage/uninstall.sh"
 cp "$repo_root/LICENSE-APACHE" "$desktop_stage/LICENSE-APACHE"
 cp "$repo_root/LICENSE-MIT" "$desktop_stage/LICENSE-MIT"
 cp "$script_dir/README-LINUX.txt" "$desktop_stage/README-LINUX.txt"
 chmod 0755 "$desktop_stage/zeal" "$desktop_stage/install.sh" "$desktop_stage/uninstall.sh"
-chmod 0644 "$desktop_stage/zeal.desktop" "$desktop_stage/LICENSE-APACHE" "$desktop_stage/LICENSE-MIT" "$desktop_stage/README-LINUX.txt"
+chmod 0644 "$desktop_stage/zeal.desktop" "$desktop_stage/zeal.png" "$desktop_stage/LICENSE-APACHE" "$desktop_stage/LICENSE-MIT" "$desktop_stage/README-LINUX.txt"
 tar -C "$stage_root" -czf "$desktop_tar" "$desktop_name"
 
 sum_files=("$desktop_name" "${desktop_name}.tar.gz")
@@ -402,14 +403,17 @@ if [[ "$skip_deb" == false ]]; then
     mkdir -p "$deb_stage/DEBIAN" \
              "$deb_stage/usr/bin" \
              "$deb_stage/usr/share/applications" \
+             "$deb_stage/usr/share/icons/hicolor/512x512/apps" \
              "$deb_stage/usr/share/doc/zeal"
     cp "$desktop_bin" "$deb_stage/usr/bin/zeal"
     cp "$script_dir/zeal.desktop" "$deb_stage/usr/share/applications/zeal.desktop"
+    cp "$repo_root/assets/brand/zeal-icon-512.png" "$deb_stage/usr/share/icons/hicolor/512x512/apps/zeal.png"
     cp "$repo_root/LICENSE-APACHE" "$deb_stage/usr/share/doc/zeal/LICENSE-APACHE"
     cp "$repo_root/LICENSE-MIT" "$deb_stage/usr/share/doc/zeal/LICENSE-MIT"
     cp "$script_dir/README-LINUX.txt" "$deb_stage/usr/share/doc/zeal/README-LINUX.txt"
     chmod 0755 "$deb_stage/usr/bin/zeal"
     chmod 0644 "$deb_stage/usr/share/applications/zeal.desktop" \
+               "$deb_stage/usr/share/icons/hicolor/512x512/apps/zeal.png" \
                "$deb_stage/usr/share/doc/zeal/LICENSE-APACHE" \
                "$deb_stage/usr/share/doc/zeal/LICENSE-MIT" \
                "$deb_stage/usr/share/doc/zeal/README-LINUX.txt"
