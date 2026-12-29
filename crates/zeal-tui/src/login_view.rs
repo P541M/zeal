@@ -77,7 +77,6 @@ impl ProviderLoginModalState {
     }
 
     pub(crate) fn begin_sign_out_confirm(&mut self, backend: BackendKind) {
-        self.backend = Some(backend);
         self.confirm_sign_out = Some(backend);
         self.open_failed = false;
         self.pending_open_url = None;
@@ -115,8 +114,19 @@ impl ProviderLoginModalState {
         status: ProviderLoginStatus,
         outbox: &mut Vec<ClientCommand>,
     ) {
-        let is_same_backend = self.backend.is_none() || self.backend == Some(status.backend);
-        if !is_same_backend && !is_active_phase(status.phase) {
+        let current_active = self.active_login_id().is_some();
+        if self.backend.is_some_and(|b| b != status.backend) {
+            // Another provider's login must not replace the one on screen.
+            if self.started_here || current_active {
+                return;
+            }
+            self.host = None;
+            self.user_code = None;
+        } else if current_active
+            && !is_active_phase(status.phase)
+            && self.active_login_id() != Some(status.login_id.as_str())
+        {
+            // The end of an earlier login arrived after the next one started.
             return;
         }
         self.backend = Some(status.backend);
@@ -368,7 +378,7 @@ impl ProviderLoginModalState {
                                 "Run in a terminal: {}",
                                 status.terminal_command
                             )));
-                            if status.backend == BackendKind::Codex {
+                            if status.backend == BackendKind::Codex && !is_sign_out {
                                 lines.push(Line::from(
                                     "This signs out the current account before it starts.",
                                 ));
@@ -434,10 +444,10 @@ fn failure_sentence(reason: ProviderLoginFailure, backend: BackendKind) -> &'sta
 }
 
 pub(crate) fn extract_https_host(raw: &str) -> Option<String> {
-    if raw.len() < 8 || !raw[..8].eq_ignore_ascii_case("https://") {
+    if !raw.get(..8)?.eq_ignore_ascii_case("https://") {
         return None;
     }
-    let rest = &raw[8..];
+    let rest = raw.get(8..)?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return None;
@@ -448,4 +458,14 @@ pub(crate) fn extract_https_host(raw: &str) -> Option<String> {
         authority.split(':').next()?
     };
     (!host.is_empty()).then(|| host.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_https_host;
+
+    #[test]
+    fn malformed_url_has_no_host_and_does_not_panic() {
+        assert_eq!(extract_https_host("https:/é.test"), None);
+    }
 }

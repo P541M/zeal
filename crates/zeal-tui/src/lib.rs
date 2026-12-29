@@ -799,10 +799,15 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     };
                     return command.map_or(UiAction::None, UiAction::SendCommand);
                 }
-                ActiveModal::ProviderLogin => {
+                // A pending approval hides this modal, so it takes no keys then.
+                ActiveModal::ProviderLogin if app.pending_approval().is_none() => {
                     if app.is_confirming_provider_logout() {
                         let command = match key.code {
-                            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            KeyCode::Char('y') | KeyCode::Char('Y')
+                                if !key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                            {
                                 app.confirm_provider_logout()
                             }
                             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -825,7 +830,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     };
                     return command.map_or(UiAction::None, UiAction::SendCommand);
                 }
-                ActiveModal::None | ActiveModal::Settings => {}
+                ActiveModal::ProviderLogin | ActiveModal::None | ActiveModal::Settings => {}
             }
 
             // Esc cancels an active turn when no modal is open.
@@ -4116,6 +4121,92 @@ mod tests {
         // Esc closes the inspector.
         handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.active_modal(), &ActiveModal::None);
+    }
+
+    #[test]
+    fn approval_keys_pass_a_hidden_provider_modal_and_never_sign_out() {
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            Theme::monochrome(),
+        );
+        app.open_provider_logout_confirm(BackendKind::Codex);
+        // Ctrl or Alt with `y` is not the answer to the question.
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let action = handle_terminal_event(&mut app, press(KeyCode::Char('y'), modifiers));
+            assert!(matches!(action, UiAction::None), "{action:?}");
+        }
+
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-1".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "Bash".to_string(),
+                summary: "Run cargo test".to_string(),
+                detail: "{}".to_string(),
+                details: None,
+            },
+        });
+        assert!(!app.is_confirming_provider_logout());
+
+        // A modal opened while the request waits stays hidden and takes no keys.
+        let _ = app.start_provider_login(
+            BackendKind::Codex,
+            zeal_protocol::ProviderLoginMethod::Browser,
+        );
+        app.open_provider_logout_confirm(BackendKind::Codex);
+        assert!(!app.is_confirming_provider_logout());
+        let _ = draw_app(&app, 100, 30);
+        let action =
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(
+                action,
+                UiAction::SendCommand(ClientCommand::ApprovePermission { .. })
+            ),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn another_providers_login_does_not_replace_the_one_on_screen() {
+        use zeal_protocol::{
+            ProviderLoginAction, ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus,
+        };
+
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            Theme::monochrome(),
+        );
+        let _ = app.start_provider_login(BackendKind::Codex, ProviderLoginMethod::Browser);
+        for (backend, login_id, phase) in [
+            (BackendKind::Codex, "a", ProviderLoginPhase::Starting),
+            (BackendKind::Claude, "b", ProviderLoginPhase::Starting),
+        ] {
+            app.apply_event(EventEnvelope {
+                session_id: String::new(),
+                seq: 0,
+                event: ServerEvent::ProviderLoginUpdated {
+                    status: ProviderLoginStatus {
+                        login_id: login_id.to_string(),
+                        backend,
+                        action: ProviderLoginAction::SignIn,
+                        method: ProviderLoginMethod::Browser,
+                        phase,
+                        terminal_command: String::new(),
+                    },
+                },
+            });
+        }
+        assert_eq!(
+            app.cancel_provider_login(),
+            Some(ClientCommand::CancelProviderLogin {
+                login_id: "a".to_string()
+            })
+        );
     }
 
     #[test]

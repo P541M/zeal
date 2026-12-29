@@ -1702,6 +1702,11 @@ impl TuiApp {
 
     /// Opens the sign-out confirmation in the provider login modal.
     pub fn open_provider_logout_confirm(&mut self, backend: BackendKind) {
+        // The confirmation would open hidden and wait for a stray `y`.
+        if !self.pending_approvals.is_empty() {
+            self.show_notice("Answer the permission request first, then run /logout again.");
+            return;
+        }
         self.provider_login.begin_sign_out_confirm(backend);
         self.active_modal = ActiveModal::ProviderLogin;
     }
@@ -1859,6 +1864,7 @@ impl TuiApp {
             self.approval_max_scroll.set(0);
         }
         self.settings.close();
+        self.provider_login.cancel_sign_out_confirm();
         self.active_modal = ActiveModal::None;
     }
 
@@ -2472,6 +2478,13 @@ impl TuiApp {
                 details,
                 ..
             } => {
+                // The approval card hides the sign-out question, so withdraw it.
+                if self.is_confirming_provider_logout() {
+                    self.provider_login.cancel_sign_out_confirm();
+                    if self.active_modal == ActiveModal::ProviderLogin {
+                        self.active_modal = ActiveModal::None;
+                    }
+                }
                 if let Some(idx) = self
                     .pending_approvals
                     .iter()
@@ -3684,7 +3697,12 @@ impl TuiApp {
         let help_key = self.shortcuts.label(TuiShortcutAction::Help);
         let sessions_key = self.shortcuts.label(TuiShortcutAction::Sessions);
         let settings_key = self.shortcuts.label(TuiShortcutAction::Settings);
-        let text: String = match self.active_modal {
+        // A pending approval hides the sign-in modal and takes the keys.
+        let modal = match self.active_modal {
+            ActiveModal::ProviderLogin if !self.pending_approvals.is_empty() => ActiveModal::None,
+            other => other,
+        };
+        let text: String = match modal {
             ActiveModal::None if self.is_disconnected() => {
                 if self.reconnecting {
                     "Reconnecting… | Ctrl+C: quit".to_string()
