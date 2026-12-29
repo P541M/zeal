@@ -17,9 +17,10 @@ pub use app::{
     MIN_TERMINAL_WIDTH, MODEL_MODE_OPTIONS, ModelModeOption, TuiApp,
 };
 pub use diff_view::DiffReviewState;
+pub use keys::{TuiShortcutAction, TuiShortcuts};
 pub use queue_view::QueueDrawerState;
 pub use settings_view::{SettingsModalState, SettingsTab};
-pub use theme::{ColorMode, Theme};
+pub use theme::{ColorMode, Theme, ThemePreset};
 pub use trust_view::{TrustReview, escape_untrusted};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
@@ -324,106 +325,100 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 return UiAction::None;
             }
 
-            if matches!(key.code, KeyCode::Char(','))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                if matches!(app.active_modal(), ActiveModal::Settings) {
+            if matches!(app.active_modal(), ActiveModal::Settings) {
+                if (!app.settings_takes_text()
+                    || !app.shortcuts().is_customized(TuiShortcutAction::Settings))
+                    && app.shortcuts().matches(TuiShortcutAction::Settings, &key)
+                {
                     // Like Esc, so that no edited text gets lost.
                     app.settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
                 } else {
-                    app.open_settings_modal(SettingsTab::Config);
-                }
-                return UiAction::None;
-            }
-            if matches!(app.active_modal(), ActiveModal::Settings) {
-                app.settings_key(key);
-                return UiAction::None;
-            }
-
-            // Global modal toggles and tool tree toggle.
-            if key.code == KeyCode::F(1) {
-                if matches!(app.active_modal(), ActiveModal::Help { .. }) {
-                    app.close_modal();
-                } else {
-                    app.open_help_modal();
-                }
-                return UiAction::None;
-            }
-            if matches!(key.code, KeyCode::Char('o'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                app.toggle_tool_tree();
-                return UiAction::None;
-            }
-            if matches!(key.code, KeyCode::Char('b'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                if matches!(app.active_modal(), ActiveModal::Sessions { .. }) {
-                    app.close_modal();
-                    return UiAction::None;
-                }
-                app.open_sessions_modal();
-                return UiAction::SendCommand(ClientCommand::ListSessions);
-            }
-            if matches!(key.code, KeyCode::Char('p'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                if matches!(app.active_modal(), ActiveModal::ModelMode { .. }) {
-                    app.dismiss_model_mode_modal();
-                } else {
-                    app.open_model_mode_modal();
-                }
-                return UiAction::None;
-            }
-            if matches!(key.code, KeyCode::Char('h'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                if matches!(app.active_modal(), ActiveModal::Handoff { .. }) {
-                    app.close_modal();
-                } else {
-                    app.open_handoff_modal();
+                    app.settings_key(key);
                 }
                 return UiAction::None;
             }
 
-            if matches!(key.code, KeyCode::Char('r'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                if matches!(app.active_modal(), ActiveModal::Rewind { .. }) {
-                    app.close_modal();
-                } else {
-                    app.open_rewind_modal();
-                }
-                return UiAction::None;
-            }
-            if matches!(key.code, KeyCode::Char('t'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                app.request_trust_review();
-                return UiAction::None;
-            }
-            if matches!(key.code, KeyCode::Char('q'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                if matches!(app.active_modal(), ActiveModal::Queue) {
-                    app.close_modal();
-                    return UiAction::None;
-                }
-                app.open_queue_modal();
-                return UiAction::SendCommand(ClientCommand::ListTasks);
-            }
-            if matches!(key.code, KeyCode::Char('d'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                if matches!(app.active_modal(), ActiveModal::DiffReview) {
-                    app.close_modal();
-                    return UiAction::None;
-                }
-                app.open_diff_review_modal();
-                if let Some(sid) = app.session_id().map(str::to_string) {
-                    return UiAction::SendCommand(ClientCommand::ListWorktrees { session_id: sid });
-                }
-                return UiAction::None;
+            // Global customizable shortcuts (Ctrl+C and list movement run earlier).
+            if let Some(action) = app.shortcuts().action_for(&key) {
+                return match action {
+                    TuiShortcutAction::Settings => {
+                        app.open_settings_modal(SettingsTab::Config);
+                        UiAction::None
+                    }
+                    TuiShortcutAction::Help => {
+                        if matches!(app.active_modal(), ActiveModal::Help { .. }) {
+                            app.close_modal();
+                        } else {
+                            app.open_help_modal();
+                        }
+                        UiAction::None
+                    }
+                    TuiShortcutAction::ToolTree => {
+                        app.toggle_tool_tree();
+                        UiAction::None
+                    }
+                    TuiShortcutAction::Sessions => {
+                        if matches!(app.active_modal(), ActiveModal::Sessions { .. }) {
+                            app.close_modal();
+                            UiAction::None
+                        } else {
+                            app.open_sessions_modal();
+                            UiAction::SendCommand(ClientCommand::ListSessions)
+                        }
+                    }
+                    TuiShortcutAction::ModelMode => {
+                        if matches!(app.active_modal(), ActiveModal::ModelMode { .. }) {
+                            app.dismiss_model_mode_modal();
+                        } else {
+                            app.open_model_mode_modal();
+                        }
+                        UiAction::None
+                    }
+                    TuiShortcutAction::Handoff => {
+                        if matches!(app.active_modal(), ActiveModal::Handoff { .. }) {
+                            app.close_modal();
+                        } else {
+                            app.open_handoff_modal();
+                        }
+                        UiAction::None
+                    }
+                    TuiShortcutAction::Rewind => {
+                        if matches!(app.active_modal(), ActiveModal::Rewind { .. }) {
+                            app.close_modal();
+                        } else {
+                            app.open_rewind_modal();
+                        }
+                        UiAction::None
+                    }
+                    TuiShortcutAction::Trust => {
+                        app.request_trust_review();
+                        UiAction::None
+                    }
+                    TuiShortcutAction::Queue => {
+                        if matches!(app.active_modal(), ActiveModal::Queue) {
+                            app.close_modal();
+                            UiAction::None
+                        } else {
+                            app.open_queue_modal();
+                            UiAction::SendCommand(ClientCommand::ListTasks)
+                        }
+                    }
+                    TuiShortcutAction::DiffReview => {
+                        if matches!(app.active_modal(), ActiveModal::DiffReview) {
+                            app.close_modal();
+                            UiAction::None
+                        } else {
+                            app.open_diff_review_modal();
+                            if let Some(sid) = app.session_id().map(str::to_string) {
+                                UiAction::SendCommand(ClientCommand::ListWorktrees {
+                                    session_id: sid,
+                                })
+                            } else {
+                                UiAction::None
+                            }
+                        }
+                    }
+                };
             }
 
             // Modal-active navigation precedence.
@@ -739,6 +734,31 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                             slash::SlashInput::OpenModelMode => {
                                 app.take_input();
                                 app.open_model_mode_modal();
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::ShowTheme => {
+                                app.take_input();
+                                app.show_theme_status();
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::SetTheme(name) => {
+                                app.take_input();
+                                app.set_tui_theme(&name);
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::ResetTheme => {
+                                app.take_input();
+                                app.set_tui_theme("default");
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::ShowShortcuts => {
+                                app.take_input();
+                                app.show_shortcuts_status();
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::ResetShortcuts => {
+                                app.take_input();
+                                app.reset_tui_shortcuts();
                                 return UiAction::None;
                             }
                             slash::SlashInput::SwitchBackend {
