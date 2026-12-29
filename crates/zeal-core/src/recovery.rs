@@ -105,6 +105,37 @@ pub(crate) fn classify_turn_failure(
     let redacted = start_of(redact_secrets(raw_error).trim(), MAX_REASON_CHARS);
     let lower = redacted.to_ascii_lowercase();
 
+    let is_rejected_model = rate_limit.is_none()
+        && ([
+            "model_not_found",
+            "issue with the selected model",
+            "model is not supported when using codex",
+            "does not have access to model",
+            "do not have access to the model",
+            "unknown model",
+            "invalid model",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+            || (lower.contains("not_found_error") && lower.contains("model:"))
+            || (lower.contains("models/") && lower.contains("is not found")));
+
+    if is_rejected_model {
+        return ClassifiedFailure {
+            kind: TurnFailureKind::Other,
+            reason: if redacted.is_empty() {
+                "The selected model was rejected by the provider.".to_string()
+            } else {
+                redacted
+            },
+            hint: Some(
+                "Zeal kept your selection and did not switch models. Choose another model or the provider default, then retry."
+                    .to_string(),
+            ),
+            reset_at_unix: None,
+        };
+    }
+
     let is_auth = [
         "missing api key",
         "http 401",
@@ -359,6 +390,64 @@ mod tests {
             true,
         );
         assert_eq!(drop.kind, TurnFailureKind::Interrupted);
+    }
+
+    #[test]
+    fn a_rejected_model_is_not_a_sign_in_problem() {
+        let rejected_cases = [
+            (
+                BackendKind::Claude,
+                "There's an issue with the selected model (claude-bad-id).",
+            ),
+            (
+                BackendKind::Codex,
+                "The 'gpt-99' model is not supported when using Codex with a ChatGPT account.",
+            ),
+            (
+                BackendKind::Native,
+                "HTTP 403 Forbidden: Project does not have access to model `o3-pro` (model_not_found)",
+            ),
+            (
+                BackendKind::Native,
+                "HTTP 404: not_found_error: model: claude-nonexistent",
+            ),
+            (
+                BackendKind::Native,
+                "HTTP 404: models/gemini-99-ultra is not found for API version v1beta",
+            ),
+        ];
+        for (backend, msg) in rejected_cases {
+            let classified = classify_turn_failure(backend, msg, None, false);
+            assert_eq!(
+                classified.kind,
+                TurnFailureKind::Other,
+                "rejected model must not classify as Auth: {msg}"
+            );
+            assert!(
+                classified
+                    .hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("Zeal kept your selection")),
+                "missing actionable hint for: {msg}"
+            );
+        }
+
+        // Plain auth and rate-limit errors must still classify as before.
+        let auth = classify_turn_failure(
+            BackendKind::Native,
+            "HTTP 401 Unauthorized: invalid_api_key",
+            None,
+            false,
+        );
+        assert_eq!(auth.kind, TurnFailureKind::Auth);
+
+        let rl = classify_turn_failure(
+            BackendKind::Native,
+            "HTTP 429 Too Many Requests: model_not_found should not override active rate_limit",
+            Some(Some(1_800_000_000)),
+            false,
+        );
+        assert_eq!(rl.kind, TurnFailureKind::RateLimit);
     }
 
     #[test]

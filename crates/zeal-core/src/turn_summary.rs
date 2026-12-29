@@ -65,6 +65,10 @@ pub struct TurnRecorder {
     pull_requests: Vec<TurnPullRequestRef>,
     /// Finished calls of tools that can change something, except denied ones.
     side_effect_tools: Vec<String>,
+    /// Provider-reported model IDs in order of first use (cap 8).
+    models: Vec<String>,
+    /// Most recently reported model ID in this turn.
+    last_reported_model: Option<String>,
 }
 
 impl TurnRecorder {
@@ -86,7 +90,30 @@ impl TurnRecorder {
             checks: Vec::new(),
             pull_requests: Vec::new(),
             side_effect_tools: Vec::new(),
+            models: Vec::new(),
+            last_reported_model: None,
         }
+    }
+
+    /// Records a sanitized provider-reported model ID for this turn.
+    ///
+    /// Returns `true` if `model` differs from the previously reported model in this turn.
+    /// Unique model IDs are retained in order of first use (up to 8).
+    pub fn record_model(&mut self, model: &str) -> bool {
+        if self.last_reported_model.as_deref() == Some(model) {
+            return false;
+        }
+        self.last_reported_model = Some(model.to_string());
+        if self.models.len() < 8 && !self.models.iter().any(|m| m == model) {
+            self.models.push(model.to_string());
+        }
+        true
+    }
+
+    /// Returns the most recently reported model ID for this turn, if any.
+    #[must_use]
+    pub fn last_reported_model(&self) -> Option<String> {
+        self.last_reported_model.clone()
     }
 
     /// Returns `true` if any tool call started during this turn.
@@ -390,7 +417,7 @@ impl TurnRecorder {
             pre_shell_checkpoint_ids: self.pre_shell_checkpoint_ids,
             checkpoint_failed: self.checkpoint_failed,
             pull_requests,
-            models: Vec::new(),
+            models: self.models,
         }
     }
 }
@@ -651,9 +678,19 @@ pub fn reconcile_interrupted_summary(events: &[EventEnvelope]) -> Option<TurnSum
     // Shell commands that started and did not finish.
     let mut in_flight: HashMap<String, String> = HashMap::new();
     let mut checks: Vec<TurnCheckEntry> = Vec::new();
+    let mut models: Vec<String> = Vec::new();
 
     for env in tail {
         match &env.event {
+            ServerEvent::ModelReported { report } => {
+                let model = report.model.trim();
+                if !model.is_empty()
+                    && models.len() < 8
+                    && !models.iter().any(|m| m == model)
+                {
+                    models.push(model.to_string());
+                }
+            }
             ServerEvent::UsageUpdated {
                 input_tokens,
                 cached_tokens,
@@ -765,7 +802,7 @@ pub fn reconcile_interrupted_summary(events: &[EventEnvelope]) -> Option<TurnSum
         pre_shell_checkpoint_ids,
         checkpoint_failed,
         pull_requests: Vec::new(),
-        models: Vec::new(),
+        models,
     })
 }
 

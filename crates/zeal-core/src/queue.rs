@@ -714,7 +714,7 @@ impl TaskQueueScheduler {
         let store_msg = Arc::clone(&self.deps.store);
         let sid_msg = session_id.clone();
         let prompt_msg = task.prompt.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let user_msg_seq = tokio::task::spawn_blocking(move || {
             store_msg.append_event(
                 &sid_msg,
                 None,
@@ -723,7 +723,10 @@ impl TaskQueueScheduler {
                 },
             )
         })
-        .await;
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map_or(0, |env| env.seq);
 
         let available = self.deps.backends.kinds();
         let mut current_backend = initial_backend;
@@ -874,12 +877,47 @@ impl TaskQueueScheduler {
                 default_model: config.llm.default_model.clone(),
             };
 
+            let requested_model = zeal_protocol::explicit_model(task.model.as_deref())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    (current_backend == BackendKind::Native)
+                        .then(|| {
+                            zeal_protocol::explicit_model(Some(&config.llm.default_model))
+                                .map(ToString::to_string)
+                        })
+                        .flatten()
+                });
+
             let forward = tokio::spawn(async move {
                 let mut usage = TurnUsage::default();
+                let mut last_reported_model: Option<String> = None;
                 while let Some(ev) = ev_rx.recv().await {
                     activity::record_event(&store_ev, &sid_ev, rl_backend, &ev).await;
                     add_usage(&mut usage, &ev);
                     match ev {
+                        BackendEvent::ModelReported(raw) => {
+                            if let Some(model) =
+                                crate::engine::background::sanitize_reported_model(&raw)
+                                && last_reported_model.as_deref() != Some(model.as_str())
+                            {
+                                last_reported_model = Some(model.clone());
+                                emit_session_event(
+                                    &store_ev,
+                                    &write_lock,
+                                    &tx_ev,
+                                    &sid_ev,
+                                    ServerEvent::ModelReported {
+                                        report: zeal_protocol::ModelReport {
+                                            turn_seq: user_msg_seq,
+                                            backend: rl_backend,
+                                            requested: requested_model.clone(),
+                                            model,
+                                        },
+                                    },
+                                )
+                                .await;
+                            }
+                        }
                         BackendEvent::RateLimitHit {
                             reset_at_unix,
                             message,

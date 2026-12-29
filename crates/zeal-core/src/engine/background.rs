@@ -316,7 +316,27 @@ pub(crate) fn client_event(event: BackendEvent) -> Option<ServerEvent> {
             }
         }
         BackendEvent::ExternalSessionId(_)
+        | BackendEvent::ModelReported(_)
         | BackendEvent::RateLimitHit { .. }
         | BackendEvent::TurnCompleted => return None,
     })
+}
+
+/// Sanitizes a raw provider-reported model ID: redacts secrets, collapses to a single
+/// line, trims, and caps at 200 characters on a char boundary. Returns `None` if empty.
+pub(crate) fn sanitize_reported_model(raw: &str) -> Option<String> {
+    let clean = zeal_protocol::sanitize_single_line_text(&redact_secrets(raw));
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped = match trimmed.char_indices().nth(200) {
+        Some((end, _)) => trimmed[..end].trim_end(),
+        None => trimmed,
+    };
+    if capped.is_empty() {
+        None
+    } else {
+        Some(capped.to_string())
+    }
 }
