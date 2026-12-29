@@ -198,6 +198,8 @@ For visual hierarchy, component choices, motion and terminal equivalents, follow
 | Browser | `browser_model`, `state::apply_browser_event` | `views/browser` → `core/engine/browser` | `browser_state` |
 | Terminal | `actions::route_terminal_key`, `compute_terminal_grid`, `terminal_model` | `handle_terminal_key`, `views/right_pane` → `core/terminal` | `core/tests/workspace/workspace_files_and_terminal` |
 
+See the [Zeal motion reference](assets/brand/motion/README.md) for the approved thinking, loading and first-launch sequences.
+
 ### Shortcut map
 
 `gui/shortcuts::Shortcuts::from_config` applies overrides to the preset, reports invalid/conflicting assignments and falls back to preset bindings. `action_for` feeds `handle_global_shortcut`. Check focused controls and terminal routing before intercepting a new key. The TUI has its own movement logic in `tui/keys`.
@@ -1625,6 +1627,11 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `LICENSE-MIT` | MIT terms | — | — |
 | `README.md` | User introduction and setup | — | — |
 | `SECURITY.md` | SECURITY | — | — |
+| `assets/brand/motion/README.md` | README | — | — |
+| `assets/brand/motion/breath.gif` | breath | — | — |
+| `assets/brand/motion/relay.gif` | relay | — | — |
+| `assets/brand/motion/zeal-launch-v2.mp4` | zeal-launch-v2 | — | — |
+| `assets/brand/motion/zeal-motion.html` | zeal-motion | — | — |
 | `compat/xattr/Cargo.toml` | Package and target declarations for xattr | — | `Cargo.toml` |
 | `compat/xattr/src/lib.rs` | Forward zed-async-tar's only xattr operation until it supports xattr 1 | — | — |
 
