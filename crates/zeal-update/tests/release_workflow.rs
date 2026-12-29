@@ -67,8 +67,10 @@ fn build_and_nightly_jobs_have_no_secrets() {
     for job in [
         "  plan:",
         "  build-windows-nightly:",
+        "  build-linux-nightly:",
         "  publish-nightly:",
         "  build:",
+        "  build-linux-stable:",
     ] {
         let body = block(&text, job);
         assert!(!body.contains("secrets."), "{job} must not access secrets");
@@ -77,10 +79,18 @@ fn build_and_nightly_jobs_have_no_secrets() {
             "{job} must not enter the release environment"
         );
     }
-    let build = block(&text, "  build:");
-    assert!(!build.contains("contents: write"));
-    let nightly_build = block(&text, "  build-windows-nightly:");
-    assert!(!nightly_build.contains("contents: write"));
+    for build_job in [
+        "  build:",
+        "  build-windows-nightly:",
+        "  build-linux-nightly:",
+        "  build-linux-stable:",
+    ] {
+        let body = block(&text, build_job);
+        assert!(
+            !body.contains("contents: write"),
+            "{build_job} must not have contents: write"
+        );
+    }
     let nightly_pub = block(&text, "  publish-nightly:");
     assert!(nightly_pub.contains("--prerelease"), "{nightly_pub}");
     assert!(nightly_pub.contains("--latest=false"), "{nightly_pub}");

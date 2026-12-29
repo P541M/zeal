@@ -145,6 +145,35 @@ fn a_missing_target_is_no_package() {
 }
 
 #[test]
+fn linux_x86_64_target_uses_no_exe_suffix() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(TARGET, "x86_64-unknown-linux-gnu");
+
+    let kp = TestKeyPair::generate();
+    let hash = sha256_hex(b"zeal-linux-binary");
+    let target = "x86_64-unknown-linux-gnu";
+    let file = format!("zeal-0.2.0-{target}");
+    let bytes = sample_manifest_bytes("0.2.0", target, &file, 17, &hash);
+    let sig = kp.sign_base64(&bytes);
+
+    let manifest = verify_manifest(&bytes, &sig, &kp.release_key()).expect("manifest accepted");
+    match decide(&manifest, &Version::new(0, 1, 0), target).expect("decide") {
+        Decision::Newer { version, artifact } => {
+            assert_eq!(version, Version::new(0, 2, 0));
+            assert_eq!(artifact.file, file);
+            assert!(!artifact.file.ends_with(".exe"));
+            assert_eq!(artifact.sha256, hash);
+        }
+        Decision::UpToDate => panic!("expected newer"),
+    }
+
+    let bad_bytes = sample_manifest_bytes("0.2.0", target, &format!("{file}.exe"), 17, &hash);
+    let bad_sig = kp.sign_base64(&bad_bytes);
+    let err = verify_manifest(&bad_bytes, &bad_sig, &kp.release_key()).unwrap_err();
+    assert!(matches!(err, UpdateError::BadManifest(_)), "got {err:?}");
+}
+
+#[test]
 fn keys_that_are_missing_or_malformed_give_no_key() {
     // In a normal test build without ZEAL_UPDATE_PUBLIC_KEY, embedded() returns NoKey.
     if option_env!("ZEAL_UPDATE_PUBLIC_KEY").is_none() {

@@ -11,13 +11,12 @@
 # - Manual (`workflow_dispatch`): dry-run builds only (never publishes or uses secrets).
 #
 # Wave 2 integration points:
-# - #114 (Linux): add `build-linux-nightly` and `build-linux-stable` (ubuntu-latest)
-#   uploading `linux-nightly-files` / `linux-release-files`.
+# - #114 (Linux): `build-linux-nightly` and `build-linux-stable` (ubuntu-latest)
+#   upload `linux-nightly-files` / `linux-release-files`.
 # - #113 (macOS): add `build-macos-nightly` and `build-macos-stable` (macos-latest)
 #   uploading `macos-nightly-files` / `macos-release-files`.
-# - #112 (Multi-platform manifest): update `publish-nightly`, `sign`, and
-#   `promote-stable` to download those artifacts and pass all platform binaries to
-#   `release_tool.exe manifest`.
+# - #112 (Multi-platform manifest): extend `publish-nightly`, `sign`, and
+#   `promote-stable` with macOS artifacts alongside Windows and Linux.
 #
 # Setup, activation, rollback, and immutable-release fallback: docs/RELEASING.md
 
@@ -426,12 +425,117 @@ jobs:
           path: target/release-files/
           if-no-files-found: error
 
-  # Wave 2 (#114): add `build-linux-nightly` (ubuntu-latest) uploading `linux-nightly-files`.
+  # --- Begin Linux nightly (#114) ---
+  build-linux-nightly:
+    name: Build Linux (nightly)
+    needs: plan
+    if: needs.plan.outputs.build_nightly == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-linux-nightly
+          save-if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push' }}
+
+      - name: Install Linux GUI, sandbox, and Xvfb dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap libdbus-1-dev libasound2-dev libfontconfig1-dev libwayland-dev \
+            libxkbcommon-x11-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev xvfb xauth dpkg-dev
+
+      - name: Build nightly Linux files
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          BUILD_DATE: ${{ needs.plan.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          ./packaging/linux/build.sh \
+            --version "$VERSION" \
+            --channel nightly \
+            --commit-sha "$SHORT_SHA" \
+            --build-date "$BUILD_DATE" \
+            --require-deb
+
+      - name: Verify nightly Linux binaries, headless smoke test, and checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          BUILD_DATE: ${{ needs.plan.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          ./packaging/linux/build.sh \
+            --version "$VERSION" \
+            --channel nightly \
+            --commit-sha "$SHORT_SHA" \
+            --build-date "$BUILD_DATE" \
+            --verify-only
+
+      - name: Graphical startup smoke test under Xvfb
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin="target/release-files/zeal-$VERSION-x86_64-unknown-linux-gnu"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          mkdir -p "$tmp_dir/config" "$tmp_dir/state"
+          set +e
+          timeout 5s xvfb-run -a env \
+            ZEAL_CONFIG_DIR="$tmp_dir/config" \
+            ZEAL_STATE_DIR="$tmp_dir/state" \
+            ZEAL_IPC_ENDPOINT="$tmp_dir/state/daemon.sock" \
+            "$bin" gui --no-daemon --launcher >"$tmp_dir/xvfb.out" 2>"$tmp_dir/xvfb.err"
+          rc=$?
+          set -e
+          echo "xvfb-run exit code: $rc"
+          if [[ -s "$tmp_dir/xvfb.err" ]]; then
+            echo "--- xvfb stderr ---"
+            cat "$tmp_dir/xvfb.err"
+          fi
+          if [[ "$rc" -eq 124 || "$rc" -eq 0 ]]; then
+            echo "Graphical smoke test under Xvfb passed (exit $rc)."
+          elif grep -Eqi 'error while loading shared libraries|panicked at' "$tmp_dir/xvfb.err"; then
+            echo "::error::Graphical startup crashed under Xvfb (exit $rc)."
+            exit 1
+          else
+            echo "::warning::zeal gui exited early under headless Xvfb (exit $rc); verify GPU rendering on a live desktop."
+          fi
+
+      - name: Upload Linux nightly files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-nightly-files
+          path: target/release-files/
+          if-no-files-found: error
+  # --- End Linux nightly (#114) ---
+
   # Wave 2 (#113): add `build-macos-nightly` (macos-latest) uploading `macos-nightly-files`.
 
   publish-nightly:
     name: Publish nightly prerelease
-    needs: [plan, build-windows-nightly]
+    needs: [plan, build-windows-nightly, build-linux-nightly]
     if: needs.plan.outputs.build_nightly == 'true' && needs.plan.outputs.dry_run != 'true' && needs.plan.outputs.paused != 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -450,6 +554,12 @@ jobs:
           name: windows-nightly-files
           path: target/release-files
 
+      - name: Download Linux nightly files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-nightly-files
+          path: target/release-files-linux
+
       - name: Verify checksums and publish rolling nightly prerelease
         shell: bash
         env:
@@ -463,8 +573,19 @@ jobs:
         run: |
           set -euo pipefail
           files=target/release-files
+          linux_files=target/release-files-linux
           exe="zeal-$VERSION-x86_64-pc-windows-msvc.exe"
           setup="zeal-$VERSION-setup.exe"
+          linux_bin="zeal-$VERSION-x86_64-unknown-linux-gnu"
+          linux_tar="zeal-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          linux_cli_tar="zeal-$VERSION-x86_64-unknown-linux-gnu-cli.tar.gz"
+          linux_deb="zeal_${VERSION}_amd64.deb"
+
+          # Merge Linux artifacts and checksums into the unified release directory.
+          for f in "$linux_bin" "$linux_tar" "$linux_cli_tar" "$linux_deb"; do
+            cp "$linux_files/$f" "$files/$f"
+          done
+          cat "$linux_files/SHA256SUMS.linux" >> "$files/SHA256SUMS"
 
           # Re-check recency immediately before mutating the rolling nightly tag.
           current_nightly_sha=""
@@ -514,7 +635,11 @@ jobs:
           python3 packaging/scripts/check-release.py verify-sums \
             --dir "$files" \
             --require "$exe" \
-            --require "$setup"
+            --require "$setup" \
+            --require "$linux_bin" \
+            --require "$linux_tar" \
+            --require "$linux_cli_tar" \
+            --require "$linux_deb"
 
           notes_args=(
             --channel nightly
@@ -545,6 +670,10 @@ jobs:
           asset_names=(
             "$exe"
             "$setup"
+            "$linux_bin"
+            "$linux_tar"
+            "$linux_cli_tar"
+            "$linux_deb"
             "SHA256SUMS"
             "defender-scan-report.json"
             "defender-scan-report.txt"
@@ -677,14 +806,117 @@ jobs:
           path: target/release/examples/release_tool.exe
           if-no-files-found: error
 
-  # Wave 2 (#114): add `build-linux-stable` (ubuntu-latest) uploading `linux-release-files`.
+  # --- Begin Linux stable (#114) ---
+  build-linux-stable:
+    name: Build Linux (stable)
+    needs: plan
+    if: needs.plan.outputs.build_stable == 'true' || (needs.plan.outputs.dry_run == 'true' && needs.plan.outputs.dry_run_channel == 'stable')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-linux-stable
+          save-if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push' }}
+
+      - name: Warn if update public key is missing
+        if: vars.ZEAL_UPDATE_PUBLIC_KEY == ''
+        shell: bash
+        run: echo '::warning::ZEAL_UPDATE_PUBLIC_KEY is not set; this binary will not embed an update verification key.'
+
+      - name: Install Linux GUI, sandbox, and Xvfb dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap libdbus-1-dev libasound2-dev libfontconfig1-dev libwayland-dev \
+            libxkbcommon-x11-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev xvfb xauth dpkg-dev
+
+      - name: Build stable Linux files
+        shell: bash
+        env:
+          ZEAL_UPDATE_PUBLIC_KEY: ${{ vars.ZEAL_UPDATE_PUBLIC_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./packaging/linux/build.sh \
+            --version "$VERSION" \
+            --channel stable \
+            --require-deb
+
+      - name: Verify stable Linux binaries, headless smoke test, and checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./packaging/linux/build.sh \
+            --version "$VERSION" \
+            --channel stable \
+            --verify-only
+
+      - name: Graphical startup smoke test under Xvfb
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin="target/release-files/zeal-$VERSION-x86_64-unknown-linux-gnu"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          mkdir -p "$tmp_dir/config" "$tmp_dir/state"
+          set +e
+          timeout 5s xvfb-run -a env \
+            ZEAL_CONFIG_DIR="$tmp_dir/config" \
+            ZEAL_STATE_DIR="$tmp_dir/state" \
+            ZEAL_IPC_ENDPOINT="$tmp_dir/state/daemon.sock" \
+            "$bin" gui --no-daemon --launcher >"$tmp_dir/xvfb.out" 2>"$tmp_dir/xvfb.err"
+          rc=$?
+          set -e
+          echo "xvfb-run exit code: $rc"
+          if [[ -s "$tmp_dir/xvfb.err" ]]; then
+            echo "--- xvfb stderr ---"
+            cat "$tmp_dir/xvfb.err"
+          fi
+          if [[ "$rc" -eq 124 || "$rc" -eq 0 ]]; then
+            echo "Graphical smoke test under Xvfb passed (exit $rc)."
+          elif grep -Eqi 'error while loading shared libraries|panicked at' "$tmp_dir/xvfb.err"; then
+            echo "::error::Graphical startup crashed under Xvfb (exit $rc)."
+            exit 1
+          else
+            echo "::warning::zeal gui exited early under headless Xvfb (exit $rc); verify GPU rendering on a live desktop."
+          fi
+
+      - name: Upload Linux release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-release-files
+          path: target/release-files/
+          if-no-files-found: error
+  # --- End Linux stable (#114) ---
+
   # Wave 2 (#113): add `build-macos-stable` (macos-latest) uploading `macos-release-files`.
-  # Wave 2 (#112): update `sign` to download `linux-release-files` and `macos-release-files`
-  # and include them in `release.json` and the draft release assets.
+  # Wave 2 (#112): update `sign` to download `macos-release-files`
+  # and include it in `release.json` and the draft release assets.
 
   sign:
     name: Sign and draft
-    needs: [plan, build]
+    needs: [plan, build, build-linux-stable]
     # Only verified non-dry-run stable releases enter the protected `release` environment.
     if: needs.plan.outputs.build_stable == 'true' && needs.plan.outputs.dry_run != 'true' && needs.plan.outputs.paused != 'true'
     runs-on: windows-latest
@@ -713,6 +945,12 @@ jobs:
         with:
           name: release-files
           path: target/release-files
+
+      - name: Download Linux release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-release-files
+          path: target/release-files-linux
 
       - name: Download the signing tool
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -805,14 +1043,26 @@ jobs:
           ./packaging/windows/defender-scan.ps1 -Files @($exe, $setup) -ReportDir 'target/release-files' -CommitSha $env:TARGET_SHA -Version $env:VERSION -Channel stable -AllowSignatureUpdateWarning
           if ($LASTEXITCODE -ne 0) { throw 'Microsoft Defender scan failed for signed executables' }
 
-      - name: Verify final checksums
+      - name: Merge Linux release files and verify final checksums
         shell: bash
         run: |
           set -euo pipefail
+          linux_bin="zeal-$VERSION-x86_64-unknown-linux-gnu"
+          linux_tar="zeal-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          linux_cli_tar="zeal-$VERSION-x86_64-unknown-linux-gnu-cli.tar.gz"
+          linux_deb="zeal_${VERSION}_amd64.deb"
+          for f in "$linux_bin" "$linux_tar" "$linux_cli_tar" "$linux_deb"; do
+            cp "target/release-files-linux/$f" "target/release-files/$f"
+          done
+          cat "target/release-files-linux/SHA256SUMS.linux" >> target/release-files/SHA256SUMS
           python3 packaging/scripts/check-release.py verify-sums \
             --dir target/release-files \
             --require "zeal-$VERSION-x86_64-pc-windows-msvc.exe" \
-            --require "zeal-$VERSION-setup.exe"
+            --require "zeal-$VERSION-setup.exe" \
+            --require "$linux_bin" \
+            --require "$linux_tar" \
+            --require "$linux_cli_tar" \
+            --require "$linux_deb"
 
       - name: Write and sign the manifest
         shell: bash
@@ -823,7 +1073,9 @@ jobs:
         run: |
           set -euo pipefail
           tool=../release-tool/release_tool.exe
-          "$tool" manifest "$VERSION" "$(date -u +%F)" "zeal-$VERSION-x86_64-pc-windows-msvc.exe" > release.json
+          "$tool" manifest "$VERSION" "$(date -u +%F)" \
+            "zeal-$VERSION-x86_64-pc-windows-msvc.exe" \
+            "zeal-$VERSION-x86_64-unknown-linux-gnu" > release.json
           "$tool" sign release.json > release.json.sig
           "$tool" verify release.json release.json.sig "$PUBLIC_KEY"
 
@@ -886,6 +1138,10 @@ jobs:
           assets=(
             "$files/zeal-$VERSION-x86_64-pc-windows-msvc.exe"
             "$files/zeal-$VERSION-setup.exe"
+            "$files/zeal-$VERSION-x86_64-unknown-linux-gnu"
+            "$files/zeal-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+            "$files/zeal-$VERSION-x86_64-unknown-linux-gnu-cli.tar.gz"
+            "$files/zeal_${VERSION}_amd64.deb"
             "$files/SHA256SUMS"
             "$files/release.json"
             "$files/release.json.sig"
@@ -976,19 +1232,27 @@ jobs:
 
           exe="zeal-$VERSION-x86_64-pc-windows-msvc.exe"
           setup="zeal-$VERSION-setup.exe"
-          # Exact asset allowlist (Wave 2 #114/#113/#112: extend with Linux/macOS artifacts here).
+          linux_bin="zeal-$VERSION-x86_64-unknown-linux-gnu"
+          linux_tar="zeal-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          linux_cli_tar="zeal-$VERSION-x86_64-unknown-linux-gnu-cli.tar.gz"
+          linux_deb="zeal_${VERSION}_amd64.deb"
+          # Exact asset allowlist (Wave 2 #113/#112: extend with macOS artifacts here).
           python3 -c '
           import pathlib, sys
           actual = sorted(p.name for p in pathlib.Path("draft-files").iterdir())
           expected = sorted(sys.argv[1:])
           if actual != expected:
               sys.exit(f"draft asset mismatch: actual={actual}, expected={expected}")
-          ' "$exe" "$setup" SHA256SUMS release.json release.json.sig defender-scan-report.json defender-scan-report.txt
+          ' "$exe" "$setup" "$linux_bin" "$linux_tar" "$linux_cli_tar" "$linux_deb" SHA256SUMS release.json release.json.sig defender-scan-report.json defender-scan-report.txt
 
           python3 packaging/scripts/check-release.py verify-sums \
             --dir draft-files \
             --require "$exe" \
-            --require "$setup"
+            --require "$setup" \
+            --require "$linux_bin" \
+            --require "$linux_tar" \
+            --require "$linux_cli_tar" \
+            --require "$linux_deb"
 
           for f in SHA256SUMS release.json release.json.sig defender-scan-report.json; do
             cmp -s "expected-files/$f" "draft-files/$f" || {

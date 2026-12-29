@@ -14,7 +14,7 @@ Zeal is a fast, local-first coding assistant workspace written in pure Rust. It 
 | Platform | Architecture | Installation method |
 | :--- | :--- | :--- |
 | **Windows 10 (1903+) / 11** | `x86_64` | Prebuilt per-user installer (`zeal-<version>-setup.exe`) or standalone binary (`zeal-<version>-x86_64-pc-windows-msvc.exe`) from [Releases](https://github.com/P541M/zeal/releases), or build from source |
-| **Linux** | `x86_64`, `aarch64` | Build from source (no prebuilt packages yet) |
+| **Linux** | `x86_64` | Prebuilt desktop/CLI tarballs, standalone binary, or `.deb` from [Releases](https://github.com/P541M/zeal/releases) (see [Linux Distribution](docs/LINUX_DISTRIBUTION.md)), or build from source (`aarch64`: source only) |
 | **macOS** | Apple Silicon / Intel | Build from source (no prebuilt packages yet) |
 
 #### Supported Windows versions
@@ -54,6 +54,10 @@ Zeal is a fast, local-first coding assistant workspace written in pure Rust. It 
 *(If no stable release is published yet, you can try a rolling [nightly prerelease](https://github.com/P541M/zeal/releases/tag/nightly) built from `main` after CI passes, or use the source build below. Nightlies are prereleases, not signed with the stable update key, and ignored by `zeal update`.)*
 
 *(Windows package-manager manifests for Winget (`P541M.Zeal`) and Scoop are prepared for the first stable release—see [Windows Package Managers](docs/WINDOWS_PACKAGE_MANAGERS.md) for planned commands, silent flags, and data preservation.)*
+
+#### Linux (`x86_64`)
+
+Prebuilt desktop (`zeal-<version>-x86_64-unknown-linux-gnu.tar.gz`), lightweight headless CLI/TUI (`zeal-<version>-x86_64-unknown-linux-gnu-cli.tar.gz`), standalone binary, and `.deb` (`zeal_<version>_amd64.deb`) packages are produced by the release workflow. See the [Linux Distribution Guide](docs/LINUX_DISTRIBUTION.md) for SHA-256 verification, glibc/distro baselines, runtime dependencies, Secret Service setup, Ubuntu AppArmor notes for `bwrap`, install/upgrade, and uninstall steps.
 
 #### Build from Source (Linux, macOS, or Windows)
 
@@ -238,6 +242,7 @@ Uninstalling keeps your settings, session database, and stored keys. To remove e
 - [Architecture & Feature Specification](docs/ARCHITECTURE_SPEC.md) — Full design, security model, protocol, and data schema.
 - [Releasing](docs/RELEASING.md) — How releases are built, signed, tested and published.
 - [Windows Package Managers](docs/WINDOWS_PACKAGE_MANAGERS.md) — Winget/Scoop manifests, updater conflict prevention, and submission steps.
+- [Linux Distribution](docs/LINUX_DISTRIBUTION.md) — Prebuilt Linux packages, runtime dependencies, Secret Service, `bwrap`/AppArmor notes, and verification.
 - [Build Options](docs/BUILD_OPTIONS.md) — Full desktop vs. lightweight CLI/TUI builds (`--no-default-features`), `cargo install`, measurements, and crates.io readiness.
 - [Engineering Guidelines](AGENTS.md) — Crate boundaries, coding conventions, Windows-first rules, and testing standards.
 - [Phase 0 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md) — Completed task-by-task plan for Phase 0.
