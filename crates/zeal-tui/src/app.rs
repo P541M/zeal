@@ -2,13 +2,13 @@
 
 use crate::composer;
 use crate::diff_view::DiffReviewState;
-use crate::keys::{Movement, Preset, movement_for};
+use crate::keys::{Movement, Preset, TuiShortcutAction, TuiShortcuts, movement_for};
 use crate::markdown::render_markdown_lines_with_theme;
 use crate::queue_view::QueueDrawerState;
 use crate::settings_view::{SettingsContext, SettingsModalState, SettingsTab};
 use crate::side_view::SideChatView;
 use crate::slash::ExtensionSection;
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemePreset};
 use crate::trust_view::{TrustReview, escape_untrusted};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -17,7 +17,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
 use std::path::Path;
-use zeal_core::config::{ZealConfig, set_default_backend_toml};
+use zeal_core::config::{
+    TUI_THEMES, ZealConfig, reset_tui_shortcuts_toml, set_default_backend_toml, set_tui_theme_toml,
+};
 use zeal_core::parse_provider_and_model;
 use zeal_protocol::{
     ApiKeySource, AttachedItem, AutonomyMode, BackendAvailability, BackendKind, CheckpointKind,
@@ -287,6 +289,7 @@ pub struct TuiApp {
     diff_review: DiffReviewState,
     queue_drawer: QueueDrawerState,
     preset: Preset,
+    shortcuts: TuiShortcuts,
     settings: SettingsModalState,
     active_modal: ActiveModal,
     /// Commands that follow from received events, sent by the event loop.
@@ -369,6 +372,7 @@ impl TuiApp {
             diff_review: DiffReviewState::default(),
             queue_drawer: QueueDrawerState::default(),
             preset: Preset::default(),
+            shortcuts: TuiShortcuts::default(),
             settings: SettingsModalState::default(),
             active_modal: ActiveModal::None,
             outbox: Vec::new(),
@@ -396,6 +400,26 @@ impl TuiApp {
     #[must_use]
     pub const fn theme(&self) -> Theme {
         self.theme
+    }
+
+    /// Returns the active customizable TUI shortcut map.
+    #[must_use]
+    pub fn shortcuts(&self) -> &TuiShortcuts {
+        &self.shortcuts
+    }
+
+    /// Returns the active movement preset name (`"standard"`, `"vim"`, or `"emacs"`).
+    #[must_use]
+    pub const fn preset_name(&self) -> &'static str {
+        match self.preset {
+            Preset::Standard => "standard",
+            Preset::Vim => "vim",
+            Preset::Emacs => "emacs",
+        }
+    }
+
+    pub(crate) fn settings_takes_text(&self) -> bool {
+        self.settings.takes_text()
     }
 
     /// Replaces the active [`Theme`].
@@ -994,7 +1018,7 @@ impl TuiApp {
         available_backends: &[BackendAvailability],
         problem: Option<&str>,
     ) {
-        self.apply_preset(raw_toml, problem);
+        self.apply_tui_personalization(raw_toml, problem);
         self.settings_raw_toml = Some(raw_toml.clone());
         self.settings_sha256 = Some(sha256.to_string());
         self.provider_keys = provider_keys.to_vec();
@@ -1171,12 +1195,102 @@ impl TuiApp {
         self.outbox.extend(self.settings.open(tab, context));
     }
 
-    /// Takes the preset of settings that are in effect. Text with a problem changes nothing.
-    fn apply_preset(&mut self, raw_toml: &SecretText, problem: Option<&str>) {
+    /// Applies movement preset, TUI theme preset, and TUI shortcuts from settings
+    /// currently in effect. Text with a problem changes nothing.
+    fn apply_tui_personalization(&mut self, raw_toml: &SecretText, problem: Option<&str>) {
         if problem.is_none()
             && let Ok(config) = ZealConfig::parse(Path::new("config.toml"), raw_toml.expose())
         {
             self.preset = Preset::from_name(&config.keybindings.preset);
+            self.theme = self
+                .theme
+                .with_preset(ThemePreset::from_name(&config.tui.theme));
+            self.shortcuts = TuiShortcuts::from_config(&config.tui.shortcuts);
+        }
+    }
+
+    pub(crate) fn show_theme_status(&mut self) {
+        let current = self.theme.preset().as_str();
+        let forced = if self.theme.mode().is_monochrome() {
+            " (monochrome forced by NO_COLOR/TERM)"
+        } else {
+            ""
+        };
+        let available = TUI_THEMES.join(", ");
+        self.show_notice(format!(
+            "TUI theme: {current}{forced}. Available: {available}. Use /theme <preset> or /theme reset."
+        ));
+    }
+
+    pub(crate) fn set_tui_theme(&mut self, name: &str) {
+        let normalized = name.trim().to_ascii_lowercase();
+        if !TUI_THEMES.contains(&normalized.as_str()) {
+            self.show_notice(format!(
+                "Unknown TUI theme '{name}'. Available: {}.",
+                TUI_THEMES.join(", ")
+            ));
+            return;
+        }
+        let Some(raw) = self.settings_raw_toml.as_ref() else {
+            self.show_notice("Settings are not loaded yet; try again in a moment.");
+            return;
+        };
+        match set_tui_theme_toml(raw.expose(), &normalized) {
+            Ok(updated) => {
+                let preset = ThemePreset::from_name(&normalized);
+                self.theme = self.theme.with_preset(preset);
+                self.outbox.push(ClientCommand::UpdateSettings {
+                    raw_toml: SecretText::new(updated),
+                    expected_sha256: self.settings_sha256.clone(),
+                });
+                let note = if self.theme.mode().is_monochrome() {
+                    " (saved; monochrome forced by NO_COLOR/TERM)"
+                } else {
+                    ""
+                };
+                self.show_notice(format!("TUI theme set to {normalized}{note}."));
+            }
+            Err(err) => self.show_notice(format!("Could not update TUI theme: {err}")),
+        }
+    }
+
+    pub(crate) fn show_shortcuts_status(&mut self) {
+        let mut parts = vec![format!("Movement preset: {}", self.preset_name())];
+        let bindings = TuiShortcutAction::ALL
+            .iter()
+            .map(|action| {
+                let mark = if self.shortcuts.is_customized(*action) {
+                    "*"
+                } else {
+                    ""
+                };
+                format!("{}={}{mark}", action.name(), self.shortcuts.label(*action))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("TUI shortcuts: {bindings}"));
+        if !self.shortcuts.problems().is_empty() {
+            parts.push(format!("[WARN] {}", self.shortcuts.problems().join("; ")));
+        }
+        parts.push("Use /keys reset to restore default TUI shortcuts.".to_string());
+        self.show_notice(parts.join("\n"));
+    }
+
+    pub(crate) fn reset_tui_shortcuts(&mut self) {
+        let Some(raw) = self.settings_raw_toml.as_ref() else {
+            self.show_notice("Settings are not loaded yet; try again in a moment.");
+            return;
+        };
+        match reset_tui_shortcuts_toml(raw.expose()) {
+            Ok(updated) => {
+                self.shortcuts = TuiShortcuts::default();
+                self.outbox.push(ClientCommand::UpdateSettings {
+                    raw_toml: SecretText::new(updated),
+                    expected_sha256: self.settings_sha256.clone(),
+                });
+                self.show_notice("Restored default TUI shortcuts.");
+            }
+            Err(err) => self.show_notice(format!("Could not reset TUI shortcuts: {err}")),
         }
     }
 
@@ -2168,9 +2282,12 @@ impl TuiApp {
             format!(" | {cooldown_badges}")
         };
         let trust_suffix = if self.trust.as_ref().is_some_and(|t| t.state.is_restricted()) {
-            " | [WARN] READ-ONLY: untrusted config (Ctrl+T)"
+            format!(
+                " | [WARN] READ-ONLY: untrusted config ({})",
+                self.shortcuts.label(TuiShortcutAction::Trust)
+            )
         } else {
-            ""
+            String::new()
         };
         let status_text = format!(
             "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{limit_suffix}{cooldown_suffix}{trust_suffix}",
@@ -2576,110 +2693,120 @@ impl TuiApp {
 
     fn render_controls_bar(&self, frame: &mut Frame, area: Rect) {
         let width = area.width;
-        let text = match self.active_modal {
+        let help_key = self.shortcuts.label(TuiShortcutAction::Help);
+        let sessions_key = self.shortcuts.label(TuiShortcutAction::Sessions);
+        let settings_key = self.shortcuts.label(TuiShortcutAction::Settings);
+        let text: String = match self.active_modal {
             ActiveModal::None => match self.pending_approval() {
                 Some(pending) if pending.is_memory_save() => {
                     if width >= 54 {
-                        "y: allow once | n: deny | F1 /help | Ctrl+C: detach"
+                        format!("y: allow once | n: deny | {help_key} /help | Ctrl+C: detach")
                     } else {
-                        "y:allow n:deny | /help | ^C:detach"
+                        "y:allow n:deny | /help | ^C:detach".to_string()
                     }
                 }
                 Some(_) => {
                     if width >= 72 {
-                        "y: allow once | a: allow session | n: deny | F1 /help | Ctrl+C: detach"
+                        format!(
+                            "y: allow once | a: allow session | n: deny | {help_key} /help | Ctrl+C: detach"
+                        )
                     } else if width >= 58 {
-                        "y: allow | a: session | n: deny | /help | Ctrl+C: detach"
+                        "y: allow | a: session | n: deny | /help | Ctrl+C: detach".to_string()
                     } else {
-                        "y/a/n: decide | /help | ^C:detach"
+                        "y/a/n: decide | /help | ^C:detach".to_string()
                     }
                 }
                 None => {
                     if width >= 110 {
-                        "Enter: send | Alt+Enter: newline | Esc: cancel | /: commands | F1 /help | Ctrl+B: sessions | Ctrl+C: detach"
+                        format!(
+                            "Enter: send | Alt+Enter: newline | Esc: cancel | /: commands | {help_key} /help | {sessions_key}: sessions | Ctrl+C: detach"
+                        )
                     } else if width >= 74 {
-                        "Enter: send | Esc: cancel | F1 /help | Ctrl+B: sessions | Ctrl+C: detach"
+                        format!(
+                            "Enter: send | Esc: cancel | {help_key} /help | {sessions_key}: sessions | Ctrl+C: detach"
+                        )
                     } else if width >= 54 {
-                        "Enter: send | Esc: cancel | F1 /help | Ctrl+C: detach"
+                        format!("Enter: send | Esc: cancel | {help_key} /help | Ctrl+C: detach")
                     } else {
-                        "Enter:send Esc:cancel /help ^C:detach"
+                        "Enter:send Esc:cancel /help ^C:detach".to_string()
                     }
                 }
             },
             ActiveModal::Help { .. } => {
                 if width >= 60 {
-                    "Up/Down/PgUp/PgDn: scroll | Esc/F1/q: close | Ctrl+C: detach"
+                    format!("Up/Down/PgUp/PgDn: scroll | Esc/{help_key}/q: close | Ctrl+C: detach")
                 } else {
-                    "Up/Dn:scroll | Esc:close | ^C:detach"
+                    "Up/Dn:scroll | Esc:close | ^C:detach".to_string()
                 }
             }
             ActiveModal::Sessions { .. } => {
                 if width >= 62 {
-                    "Up/Down: select | Enter: switch | Esc: close | Ctrl+C: detach"
+                    "Up/Down: select | Enter: switch | Esc: close | Ctrl+C: detach".to_string()
                 } else {
-                    "Enter:switch | Esc:close | ^C:detach"
+                    "Enter:switch | Esc:close | ^C:detach".to_string()
                 }
             }
             ActiveModal::ModelMode { .. } => {
                 if width >= 60 {
-                    "Up/Down: select | Enter: apply | Esc: close | Ctrl+C: detach"
+                    "Up/Down: select | Enter: apply | Esc: close | Ctrl+C: detach".to_string()
                 } else {
-                    "Enter:apply | Esc:close | ^C:detach"
+                    "Enter:apply | Esc:close | ^C:detach".to_string()
                 }
             }
             ActiveModal::Handoff { .. } => {
                 if width >= 62 {
-                    "Up/Down: select | Enter: switch | Esc: close | Ctrl+C: detach"
+                    "Up/Down: select | Enter: switch | Esc: close | Ctrl+C: detach".to_string()
                 } else {
-                    "Enter:switch | Esc:close | ^C:detach"
+                    "Enter:switch | Esc:close | ^C:detach".to_string()
                 }
             }
             ActiveModal::Rewind { confirm: true, .. } => {
                 if width >= 54 {
-                    "Enter: confirm rewind | Esc: back | Ctrl+C: detach"
+                    "Enter: confirm rewind | Esc: back | Ctrl+C: detach".to_string()
                 } else {
-                    "Enter:rewind | Esc:back | ^C:detach"
+                    "Enter:rewind | Esc:back | ^C:detach".to_string()
                 }
             }
             ActiveModal::Rewind { confirm: false, .. } => {
                 if width >= 62 {
-                    "Up/Down: select | Enter: choose | Esc: close | Ctrl+C: detach"
+                    "Up/Down: select | Enter: choose | Esc: close | Ctrl+C: detach".to_string()
                 } else {
-                    "Enter:choose | Esc:close | ^C:detach"
+                    "Enter:choose | Esc:close | ^C:detach".to_string()
                 }
             }
             ActiveModal::Trust { .. } => {
                 if width >= 62 {
-                    "Up/Down: scroll | Ctrl+Y: trust | Esc: close | Ctrl+C: detach"
+                    "Up/Down: scroll | Ctrl+Y: trust | Esc: close | Ctrl+C: detach".to_string()
                 } else {
-                    "Ctrl+Y:trust | Esc:close | ^C:detach"
+                    "Ctrl+Y:trust | Esc:close | ^C:detach".to_string()
                 }
             }
             ActiveModal::DiffReview => {
                 if width >= 78 {
                     "Space: toggle | m: apply | x: remove | r: review | Esc: close | Ctrl+C: detach"
+                        .to_string()
                 } else if width >= 54 {
-                    "Space/m/x/r | Esc: close | Ctrl+C: detach"
+                    "Space/m/x/r | Esc: close | Ctrl+C: detach".to_string()
                 } else {
-                    "Space/m/x | Esc:close | ^C:detach"
+                    "Space/m/x | Esc:close | ^C:detach".to_string()
                 }
             }
             ActiveModal::Queue => {
                 if width >= 60 {
-                    "Enter: open | c: cancel task | Esc: close | Ctrl+C: detach"
+                    "Enter: open | c: cancel task | Esc: close | Ctrl+C: detach".to_string()
                 } else {
-                    "Enter/c | Esc:close | ^C:detach"
+                    "Enter/c | Esc:close | ^C:detach".to_string()
                 }
             }
             ActiveModal::Settings => {
                 if width >= 60 {
-                    "Tab: switch | Esc: close | Ctrl+,: toggle | Ctrl+C: detach"
+                    format!("Tab: switch | Esc: close | {settings_key}: toggle | Ctrl+C: detach")
                 } else {
-                    "Tab | Esc:close | ^C:detach"
+                    "Tab | Esc:close | ^C:detach".to_string()
                 }
             }
         };
-        let bar = Paragraph::new(truncate_single_line(text, width)).style(self.theme.detail());
+        let bar = Paragraph::new(truncate_single_line(&text, width)).style(self.theme.detail());
         frame.render_widget(bar, area);
     }
 
@@ -2759,16 +2886,17 @@ impl TuiApp {
                         let count = group.len();
                         let noun = if count == 1 { "tool" } else { "tools" };
                         let has_err = group.iter().any(|t| t.is_error);
+                        let tool_key = self.shortcuts.label(TuiShortcutAction::ToolTree);
                         let (label, style) = if has_err {
                             (
                                 format!(
-                                    "> Ran {count} {noun} [ERR] (with errors) [Ctrl+O to expand]"
+                                    "> Ran {count} {noun} [ERR] (with errors) [{tool_key} to expand]"
                                 ),
                                 self.theme.error(),
                             )
                         } else {
                             (
-                                format!("> Ran {count} {noun} [Ctrl+O to expand]"),
+                                format!("> Ran {count} {noun} [{tool_key} to expand]"),
                                 self.theme.muted(),
                             )
                         };
@@ -2992,21 +3120,21 @@ impl TuiApp {
         let area = modal_rect(80, 80, bounds);
         frame.render_widget(Clear, area);
 
-        let inner_width = usize::from(area.width.saturating_sub(2));
-        let lines = self.help_lines(inner_width);
+        let inner_width = area.width.saturating_sub(2);
+        let lines = self.help_lines(usize::from(inner_width));
         let inner_height = usize::from(area.height.saturating_sub(2));
-        let max_scroll = lines.len().saturating_sub(inner_height);
+        let wrapped_total = usize::from(wrapped_line_count(&lines, inner_width));
+        let max_scroll = wrapped_total.saturating_sub(inner_height);
         self.help_max_scroll.set(max_scroll);
-        let scroll = scroll.min(max_scroll);
-        let visible: Vec<Line<'static>> =
-            lines.into_iter().skip(scroll).take(inner_height).collect();
+        let scroll = u16::try_from(scroll.min(max_scroll)).unwrap_or(u16::MAX);
 
         let title = if area.width >= 48 {
             "Help — Shortcuts & Commands (Esc: close)"
         } else {
             "Help (Esc: close)"
         };
-        let modal = Paragraph::new(visible)
+        let modal = Paragraph::new(lines)
+            .scroll((scroll, 0))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -3021,7 +3149,7 @@ impl TuiApp {
         let compact = inner_width < 46;
         let heading =
             |title: &'static str| Line::from(Span::styled(title, self.theme.accent_bold()));
-        let entry = |key: &'static str, desc: &'static str| {
+        let entry = |key: String, desc: String| {
             if compact {
                 Line::from(vec![
                     Span::styled(format!(" {key}: "), self.theme.bold()),
@@ -3035,40 +3163,113 @@ impl TuiApp {
             }
         };
 
-        vec![
+        let help_key = self.shortcuts.label(TuiShortcutAction::Help);
+        let theme_value = if self.theme.mode().is_monochrome() {
+            format!(
+                "{} (monochrome forced by NO_COLOR/TERM)",
+                self.theme.preset().as_str()
+            )
+        } else {
+            self.theme.preset().as_str().to_string()
+        };
+        let movement_value = match self.preset {
+            Preset::Standard => "standard (arrows / PgUp / PgDn)".to_string(),
+            Preset::Vim => "vim (j/k, Ctrl+D/U, g/G)".to_string(),
+            Preset::Emacs => "emacs (Ctrl+N/P, Ctrl+V/Alt+V, Alt+</>)".to_string(),
+        };
+
+        let mut lines = vec![
             heading("Core Controls"),
-            entry("Enter", "Send prompt / command"),
-            entry("Alt+Enter", "Insert newline"),
-            entry("Esc", "Cancel turn / close"),
-            entry("Ctrl+C", "Detach TUI"),
-            entry("F1 or /help", "Toggle help overlay"),
+            entry("Enter".to_string(), "Send prompt / command".to_string()),
+            entry("Alt+Enter".to_string(), "Insert newline".to_string()),
+            entry("Esc".to_string(), "Cancel turn / close".to_string()),
+            entry("Ctrl+C".to_string(), "Detach TUI".to_string()),
+            entry(
+                format!("{help_key} or /help"),
+                "Toggle help overlay".to_string(),
+            ),
             Line::from(""),
             heading("Navigation & Overlays"),
-            entry("Up/Down/PgUp/Dn", "Scroll or move in lists"),
-            entry("Ctrl+B", "Sessions picker"),
-            entry("Ctrl+P", "Mode & backend picker"),
-            entry("Ctrl+H", "Handoff to another backend"),
-            entry("Ctrl+O", "Expand/collapse tool tree"),
-            entry("Ctrl+R", "Rewind to checkpoint"),
-            entry("Ctrl+D", "Diff review for worktrees"),
-            entry("Ctrl+Q", "Task queue & subagents"),
-            entry("Ctrl+T", "Workspace trust review"),
-            entry("Ctrl+,", "Settings & profile"),
+            entry(
+                "Up/Down/PgUp/Dn".to_string(),
+                "Scroll or move in lists".to_string(),
+            ),
+        ];
+
+        for action in [
+            TuiShortcutAction::Sessions,
+            TuiShortcutAction::ModelMode,
+            TuiShortcutAction::Handoff,
+            TuiShortcutAction::ToolTree,
+            TuiShortcutAction::Rewind,
+            TuiShortcutAction::DiffReview,
+            TuiShortcutAction::Queue,
+            TuiShortcutAction::Trust,
+            TuiShortcutAction::Settings,
+        ] {
+            lines.push(entry(
+                self.shortcuts.label(action),
+                action.label().to_string(),
+            ));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(heading("Theme & Shortcuts"));
+        lines.push(entry("Theme".to_string(), theme_value));
+        lines.push(entry("Movement".to_string(), movement_value));
+        for problem in self.shortcuts.problems() {
+            lines.push(Line::from(Span::styled(
+                format!("  [WARN] {problem}"),
+                self.theme.warning(),
+            )));
+        }
+
+        lines.extend([
             Line::from(""),
             heading("Permission Prompts"),
-            entry("y / a / n", "Allow once / session / deny"),
+            entry(
+                "y / a / n".to_string(),
+                "Allow once / session / deny".to_string(),
+            ),
             Line::from(""),
             heading("Slash Commands"),
-            entry("/help", "Open this help overlay"),
-            entry("/settings", "Open settings (or /profile)"),
-            entry("/side [msg]", "Toggle or ask in side chat"),
-            entry("/compact", "Compact native context"),
-            entry("/pin <path>", "Pin file (/pins, /unpin)"),
-            entry("/remember <txt>", "Save memory (/memory)"),
-            entry("/mcp", "List MCP servers (/plugins)"),
-            entry("/skills", "List skills"),
-            entry("/usage [days]", "Show token & cost usage"),
-        ]
+            entry("/help".to_string(), "Open this help overlay".to_string()),
+            entry(
+                "/settings".to_string(),
+                "Open settings (or /profile)".to_string(),
+            ),
+            entry(
+                "/theme [name]".to_string(),
+                "Show, set, or reset TUI theme".to_string(),
+            ),
+            entry(
+                "/keys [reset]".to_string(),
+                "Show or reset TUI shortcuts".to_string(),
+            ),
+            entry(
+                "/side [msg]".to_string(),
+                "Toggle or ask in side chat".to_string(),
+            ),
+            entry("/compact".to_string(), "Compact native context".to_string()),
+            entry(
+                "/pin <path>".to_string(),
+                "Pin file (/pins, /unpin)".to_string(),
+            ),
+            entry(
+                "/remember <txt>".to_string(),
+                "Save memory (/memory)".to_string(),
+            ),
+            entry(
+                "/mcp".to_string(),
+                "List MCP servers (/plugins)".to_string(),
+            ),
+            entry("/skills".to_string(), "List skills".to_string()),
+            entry(
+                "/usage [days]".to_string(),
+                "Show token & cost usage".to_string(),
+            ),
+        ]);
+        lines
     }
 }
 
@@ -6220,12 +6421,13 @@ mod tests {
 
         // Scrolling down at 40x10 reveals lower sections (Slash Commands).
         let _ = render_buffer(&app, 40, 10);
-        for _ in 0..30 {
+        let mut seen = String::new();
+        for _ in 0..app.help_max_scroll.get().saturating_add(1) {
+            seen.push_str(&render_to_string(&app, 40, 10));
             app.modal_move_down();
         }
-        let scrolled = render_to_string(&app, 40, 10);
-        assert!(scrolled.contains("/compact"), "{scrolled}");
-        assert!(scrolled.contains("/mcp"), "{scrolled}");
+        assert!(seen.contains("/compact"), "{seen}");
+        assert!(seen.contains("/mcp"), "{seen}");
     }
 
     #[test]

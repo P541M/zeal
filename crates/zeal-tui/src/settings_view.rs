@@ -3,7 +3,8 @@
 //!
 //! The daemon does all of the work. This module only shows its answers and builds commands.
 
-use crate::theme::Theme;
+use crate::keys::{Preset, TuiShortcutAction, TuiShortcuts};
+use crate::theme::{Theme, ThemePreset};
 use crate::trust_view::escape_untrusted;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -13,7 +14,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
-use zeal_core::config::{BrowserViewport, ZealConfig};
+use zeal_core::config::{BrowserViewport, ZealConfig, reset_tui_defaults_toml, set_tui_theme_toml};
 use zeal_protocol::{
     ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
     NamedCount, ProfileStats, ProviderKeyStatus, SandboxMode, SandboxSupport, SecretText,
@@ -311,6 +312,7 @@ struct KeyEntry {
 enum Confirm {
     CleanUp,
     DeleteKey(LlmProviderKind),
+    ResetTuiDefaults,
 }
 
 /// What the modal needs to know about the attached session.
@@ -457,6 +459,7 @@ impl SettingsModalState {
                     },
                 ],
                 (Confirm::CleanUp, None) => Vec::new(),
+                (Confirm::ResetTuiDefaults, _) => self.reset_tui_defaults().into_iter().collect(),
             });
         }
 
@@ -485,7 +488,9 @@ impl SettingsModalState {
                     SettingsTab::Skills if c == ' ' => {
                         commands = self.toggle_skill(context);
                     }
-                    SettingsTab::Config => self.config_key(c),
+                    SettingsTab::Config => {
+                        commands = self.config_key(c).into_iter().collect();
+                    }
                     SettingsTab::Storage if c == 'c' && context.workspace_root.is_some() => {
                         self.confirm = Some(Confirm::CleanUp);
                     }
@@ -542,24 +547,80 @@ impl SettingsModalState {
         commands
     }
 
-    fn config_key(&mut self, c: char) {
-        let provider = match c.to_ascii_lowercase() {
+    fn config_key(&mut self, c: char) -> Option<ClientCommand> {
+        let provider = match c {
             'a' => LlmProviderKind::Anthropic,
             'o' => LlmProviderKind::OpenAi,
             'g' => LlmProviderKind::Gemini,
+            'A' => {
+                self.confirm = Some(Confirm::DeleteKey(LlmProviderKind::Anthropic));
+                return None;
+            }
+            'O' => {
+                self.confirm = Some(Confirm::DeleteKey(LlmProviderKind::OpenAi));
+                return None;
+            }
+            'G' => {
+                self.confirm = Some(Confirm::DeleteKey(LlmProviderKind::Gemini));
+                return None;
+            }
             'e' => {
                 self.editor = self.config.as_ref().map(Editor::new);
-                return;
+                return None;
             }
-            _ => return,
+            't' => return self.cycle_tui_theme(),
+            'R' => {
+                self.confirm = Some(Confirm::ResetTuiDefaults);
+                return None;
+            }
+            _ => return None,
         };
-        if c.is_ascii_uppercase() {
-            self.confirm = Some(Confirm::DeleteKey(provider));
-        } else {
-            self.key_entry = Some(KeyEntry {
-                provider,
-                value: Hidden::default(),
+        self.key_entry = Some(KeyEntry {
+            provider,
+            value: Hidden::default(),
+        });
+        None
+    }
+
+    fn cycle_tui_theme(&mut self) -> Option<ClientCommand> {
+        let config = self.config.as_ref()?;
+        if config.problem.is_some() {
+            self.message = Some("Fix config.toml errors before changing TUI theme.".to_string());
+            return None;
+        }
+        let current = ZealConfig::parse(Path::new("config.toml"), config.text.expose())
+            .map_or(ThemePreset::Default, |cfg| {
+                ThemePreset::from_name(&cfg.tui.theme)
             });
+        let next = current.next();
+        match set_tui_theme_toml(config.text.expose(), next.as_str()) {
+            Ok(updated) => Some(ClientCommand::UpdateSettings {
+                raw_toml: SecretText::new(updated),
+                expected_sha256: Some(config.sha256.clone()),
+            }),
+            Err(err) => {
+                self.message = Some(err);
+                None
+            }
+        }
+    }
+
+    fn reset_tui_defaults(&mut self) -> Option<ClientCommand> {
+        let config = self.config.as_ref()?;
+        if config.problem.is_some() {
+            self.message =
+                Some("Fix config.toml errors before resetting TUI defaults.".to_string());
+            return None;
+        }
+        match reset_tui_defaults_toml(config.text.expose()) {
+            Ok(updated) => Some(ClientCommand::UpdateSettings {
+                raw_toml: SecretText::new(updated),
+                expected_sha256: Some(config.sha256.clone()),
+            }),
+            Err(err) => {
+                self.message = Some(err);
+                None
+            }
         }
     }
 
@@ -776,6 +837,9 @@ impl SettingsModalState {
                     ask,
                 );
             }
+            Some(Confirm::ResetTuiDefaults) => {
+                return Line::styled("Restore default TUI theme and shortcuts? y / n", ask);
+            }
             None => {}
         }
         if let Some(editor) = &self.editor {
@@ -797,7 +861,7 @@ impl SettingsModalState {
             SettingsTab::Skills => "Space: enable/disable | r: refresh | Up/Down: select",
             SettingsTab::Config if self.editor.is_some() => "Ctrl+S: save | Esc: cancel",
             SettingsTab::Config => {
-                "e: edit | a/o/g: set Anthropic/OpenAI/Gemini key | A/O/G: delete"
+                "e: edit | t: theme | R: reset TUI | a/o/g: set key | A/O/G: delete"
             }
             SettingsTab::Storage => "c: clean up worktrees | r: refresh",
         };
@@ -946,6 +1010,7 @@ impl SettingsModalState {
             None => Line::from("Updates: no result yet (see [updates] channel in config.toml)"),
         });
         if config.problem.is_none() {
+            lines.extend(tui_personalization_lines(config.text.expose(), theme));
             lines.extend(sandbox_lines(
                 config.text.expose(),
                 config.sandbox_support,
@@ -1021,6 +1086,49 @@ const fn provider_label(provider: LlmProviderKind) -> &'static str {
         LlmProviderKind::OpenAi => "OpenAI",
         LlmProviderKind::Gemini => "Gemini",
     }
+}
+
+/// The `[tui]` theme, movement preset, and custom shortcut summary.
+fn tui_personalization_lines(raw: &str, theme: Theme) -> Vec<Line<'static>> {
+    let Ok(config) = ZealConfig::parse(Path::new("config.toml"), raw) else {
+        return Vec::new();
+    };
+    let preset = ThemePreset::from_name(&config.tui.theme);
+    let movement = match Preset::from_name(&config.keybindings.preset) {
+        Preset::Standard => "standard",
+        Preset::Vim => "vim",
+        Preset::Emacs => "emacs",
+    };
+    let shortcuts = TuiShortcuts::from_config(&config.tui.shortcuts);
+    let custom: Vec<String> = TuiShortcutAction::ALL
+        .iter()
+        .filter(|action| shortcuts.is_customized(**action))
+        .map(|action| format!("{}={}", action.name(), shortcuts.label(*action)))
+        .collect();
+    let shortcut_summary = if custom.is_empty() {
+        "defaults".to_string()
+    } else {
+        custom.join(", ")
+    };
+    let forced = if theme.mode().is_monochrome() {
+        " (monochrome forced by NO_COLOR/TERM)"
+    } else {
+        ""
+    };
+    let mut lines = vec![
+        heading("TUI Appearance & Shortcuts", theme),
+        Line::from(format!(
+            "  theme: {}{forced}  movement: {movement}  shortcuts: {shortcut_summary}",
+            preset.as_str()
+        )),
+    ];
+    for problem in shortcuts.problems() {
+        lines.push(Line::styled(
+            format!("  [WARN] {}", escape_untrusted(problem)),
+            theme.warning(),
+        ));
+    }
+    lines
 }
 
 /// The `[sandbox]` settings and enforced capabilities on the daemon's system.
