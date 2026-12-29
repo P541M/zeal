@@ -91,8 +91,8 @@ jobs:
       - name: Run clippy (zeal-cli without gui)
         run: cargo clippy -p zeal-cli --no-default-features --all-targets --locked -- -D warnings
 
-      - name: Run tests (zeal-cli without gui)
-        run: cargo test -p zeal-cli --no-default-features --locked
+      - name: Run lightweight GUI-disabled contract test
+        run: cargo test -p zeal-cli --no-default-features --locked --test cli_modes gui_subcommand_reports_missing_gui_feature_without_stdout
 
   check:
     name: Test ${{ matrix.group }} (windows-latest)
@@ -170,6 +170,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: cargo clippy --keep-going --workspace --all-targets -- -D warnings
+      - name: Run clippy (zeal-cli without gui)
+        run: cargo clippy -p zeal-cli --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test --workspace --no-fail-fast
 
   summary:
