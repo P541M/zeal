@@ -5781,7 +5781,10 @@ enum PermissionTarget<'a> {
         shell_command: Option<String>,
         cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     },
-    Task(&'a TaskQueueScheduler),
+    Task {
+        queue: &'a TaskQueueScheduler,
+        workspace_root: &'a Path,
+    },
     Unattended,
 }
 
@@ -5864,7 +5867,7 @@ async fn resolve_permission(
                     &shared.live_questions,
                     cleanup_tasks.clone(),
                 ),
-                PermissionTarget::Task(queue) => (
+                PermissionTarget::Task { queue, .. } => (
                     &queue.deps.pending_permissions,
                     &queue.deps.write_lock,
                     &queue.deps.tx,
@@ -5925,7 +5928,8 @@ async fn resolve_permission(
             };
             let workspace_root = match &target {
                 PermissionTarget::Turn { scope, .. } => Some(scope.workspace_root.as_path()),
-                PermissionTarget::Task(_) | PermissionTarget::Unattended => None,
+                PermissionTarget::Task { workspace_root, .. } => Some(*workspace_root),
+                PermissionTarget::Unattended => None,
             };
             let details = build_request_details(&req, &rule_matched, workspace_root);
             let open = questions::ask(
@@ -5946,7 +5950,7 @@ async fn resolve_permission(
             .await;
 
             match &target {
-                PermissionTarget::Task(queue) => {
+                PermissionTarget::Task { queue, .. } => {
                     queue.on_permission_requested(session_id, &summary).await;
                 }
                 PermissionTarget::Turn { shared, .. } => shared.queue.notify_approval(&summary),
@@ -5993,7 +5997,7 @@ async fn resolve_permission(
             )
             .await;
 
-            if let PermissionTarget::Task(queue) = target
+            if let PermissionTarget::Task { queue, .. } = target
                 && !cancel.is_cancelled()
             {
                 queue.on_permission_resolved(session_id).await;

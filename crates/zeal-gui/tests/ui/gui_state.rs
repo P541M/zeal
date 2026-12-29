@@ -1758,9 +1758,16 @@ fn permission_reviewability_gating_modal_scroll_resize_and_composer_isolation() 
     assert!(!state.can_approve_pending("req-long", PermissionScope::Session));
     assert!(state.deny_pending_command("req-long").is_some());
 
-    // Open review modal: KeyTarget becomes PermissionReview; unlaid-out first frame (height 0) stays blocked.
+    // Open review modal: KeyTarget becomes PermissionReview; dirty frame (stale metrics) stays blocked.
     state.open_permission_review();
     assert_eq!(state.key_target(), KeyTarget::PermissionReview);
+    assert!(state.permission_modal_layout_dirty);
+    // Even if a stale ScrollHandle reports max_scroll_y == 0.0 on the dirty frame, it must stay blocked.
+    state.mark_permission_modal_viewport(60, 300.0, 0.0, 0.0);
+    assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
+
+    // After render consumes dirty + resets ScrollHandle, unlaid-out first frame (height 0) stays blocked.
+    assert!(state.consume_permission_modal_layout_dirty());
     state.mark_permission_modal_viewport(60, 0.0, 0.0, 200.0);
     assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
 
@@ -1780,13 +1787,19 @@ fn permission_reviewability_gating_modal_scroll_resize_and_composer_isolation() 
         })
     ));
 
-    // Window resize invalidates review state immediately.
-    state.sync_permission_inline_viewport(40, 4, (640, 480));
+    // Window resize while modal is open invalidates review state and marks layout dirty so
+    // stale pre-resize scroll metrics cannot immediately re-unlock.
+    state.sync_permission_inline_viewport(40, 8, (640, 480));
     assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
     assert!(!state.can_approve_pending("req-long", PermissionScope::Session));
+    assert!(state.permission_modal_layout_dirty);
+    state.mark_permission_modal_viewport(40, 240.0, -200.0, 200.0);
+    assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
     assert!(state.deny_pending_command("req-long").is_some());
 
-    // Re-unlock in modal, then updated PermissionRequested with same ID re-locks.
+    // After consuming dirty on the resized frame and scrolling to the new bottom, it unlocks;
+    // then an updated PermissionRequested with the same ID re-locks and marks dirty.
+    assert!(state.consume_permission_modal_layout_dirty());
     state.mark_permission_modal_viewport(40, 240.0, -300.0, 300.0);
     assert!(state.can_approve_pending("req-long", PermissionScope::Once));
     state.apply_event(env(
@@ -1803,6 +1816,7 @@ fn permission_reviewability_gating_modal_scroll_resize_and_composer_isolation() 
         },
     ));
     assert!(!state.can_approve_pending("req-long", PermissionScope::Once));
+    assert!(state.permission_modal_layout_dirty);
 
     // 2. Short save_memory request fits inline, unlocks Once, but NEVER unlocks Session.
     state.apply_event(env(
@@ -1834,7 +1848,7 @@ fn permission_reviewability_gating_modal_scroll_resize_and_composer_isolation() 
             }),
         },
     ));
-    state.sync_permission_inline_viewport(60, 8, (900, 700));
+    state.sync_permission_inline_viewport(60, 12, (900, 700));
     assert!(state.can_approve_pending("req-mem", PermissionScope::Once));
     assert!(!state.can_approve_pending("req-mem", PermissionScope::Session));
     assert!(
@@ -1842,4 +1856,34 @@ fn permission_reviewability_gating_modal_scroll_resize_and_composer_isolation() 
             .approve_pending_command("req-mem", PermissionScope::Session)
             .is_none()
     );
+
+    // 3. Switching from a short reviewed request in the modal to a long request must not
+    //    inherit the short request's max_scroll == 0 metric.
+    state.apply_event(env(
+        "s1",
+        6,
+        ServerEvent::PermissionRequested {
+            request_id: "req-long-2".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "mcp__project-docs__very_long_tool_name_that_wraps".to_string(),
+            summary: "Very long summary ".repeat(30),
+            detail: "{}".to_string(),
+            details: None,
+        },
+    ));
+    state.open_permission_review();
+    assert!(state.consume_permission_modal_layout_dirty());
+    state.mark_permission_modal_viewport(60, 300.0, 0.0, 0.0);
+    assert!(state.can_approve_pending("req-mem", PermissionScope::Once));
+
+    state.select_next_approval();
+    assert!(state.permission_modal_layout_dirty);
+    // Stale 0-scroll metric from req-mem must NOT unlock req-long-2.
+    state.mark_permission_modal_viewport(60, 300.0, 0.0, 0.0);
+    assert!(!state.can_approve_pending("req-long-2", PermissionScope::Once));
+    // And inline visibility includes header/summary/scope so a huge summary with empty detail
+    // cannot falsely unlock inline.
+    state.close_permission_review();
+    state.sync_permission_inline_viewport(60, 12, (900, 700));
+    assert!(!state.can_approve_pending("req-long-2", PermissionScope::Once));
 }

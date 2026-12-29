@@ -2927,12 +2927,13 @@ impl TuiApp {
                     self.theme.success_bold(),
                 )));
             } else if inner_height == 1 {
+                let text = if inner_width >= 32 {
+                    "! ^E: inspect  [Ctrl+X] Deny"
+                } else {
+                    "^X:Deny ^E:View"
+                };
                 card_lines.push(Line::from(Span::styled(
-                    approval_action_line(
-                        "! Ctrl+E: inspect  [Ctrl+X] Deny",
-                        approval_count,
-                        inner_width,
-                    ),
+                    approval_action_line(text, approval_count, inner_width),
                     self.theme.warning_bold(),
                 )));
             } else {
@@ -2954,12 +2955,15 @@ impl TuiApp {
                     ),
                     self.theme.warning(),
                 )));
+                let blocked_text = if inner_width >= 58 {
+                    "! Ctrl+E: inspect full request to approve  [Ctrl+X] Deny"
+                } else if inner_width >= 36 {
+                    "! ^E: inspect to approve  ^X: Deny"
+                } else {
+                    "^X:Deny ^E:Inspect"
+                };
                 card_lines.push(Line::from(Span::styled(
-                    approval_action_line(
-                        "! Ctrl+E: inspect full request to approve  [Ctrl+X] Deny",
-                        approval_count,
-                        inner_width,
-                    ),
+                    approval_action_line(blocked_text, approval_count, inner_width),
                     self.theme.warning_bold(),
                 )));
             }
@@ -3108,7 +3112,20 @@ impl TuiApp {
             return;
         }
 
-        let mut lines = if !self.pending_approvals.is_empty() && area.height <= 7 {
+        let mut lines = if !self.pending_approvals.is_empty() && area.height <= 3 {
+            let deny_hint = if area.width < 26 {
+                "^X:Deny ^C:Quit"
+            } else {
+                "[Ctrl+X] Deny | ^C:Quit"
+            };
+            vec![
+                Line::from(Span::styled(deny_hint, self.theme.success_bold())),
+                Line::from(Span::styled(
+                    "enlarge to approve",
+                    self.theme.warning_bold(),
+                )),
+            ]
+        } else if !self.pending_approvals.is_empty() && area.height <= 7 {
             let deny_hint = if area.width < 24 {
                 "^X:Deny ^C:Quit"
             } else {
@@ -3662,21 +3679,32 @@ impl TuiApp {
         if inner_height > 0 {
             let (footer_text, footer_style) = if self.approval_fully_shown.get() {
                 let base = if pending.allows_session() {
-                    "[Ctrl+Y] Allow once  [Ctrl+A] Allow session  [Ctrl+X] Deny  [Esc] Close"
-                } else {
+                    if inner_width >= 74 {
+                        "[Ctrl+Y] Allow once  [Ctrl+A] Allow session  [Ctrl+X] Deny  [Esc] Close"
+                    } else if inner_width >= 48 {
+                        "^Y:Once ^A:Session ^X:Deny Esc:Close"
+                    } else {
+                        "^X:Deny ^Y:Once ^A:Sess Esc"
+                    }
+                } else if inner_width >= 52 {
                     "[Ctrl+Y] Allow once  [Ctrl+X] Deny  [Esc] Close"
+                } else {
+                    "^X:Deny ^Y:Once Esc:Close"
                 };
                 (
                     approval_action_line(base, approval_count, inner_width),
                     self.theme.success_bold(),
                 )
             } else {
+                let base = if inner_width >= 70 {
+                    "Scroll to end (Down/PgDn/End) to approve  [Ctrl+X] Deny  [Esc] Close"
+                } else if inner_width >= 46 {
+                    "Scroll to end to approve  ^X:Deny  Esc:Close"
+                } else {
+                    "^X:Deny | Scroll to end | Esc"
+                };
                 (
-                    approval_action_line(
-                        "Scroll to end (Down/PgDn/End) to approve  [Ctrl+X] Deny  [Esc] Close",
-                        approval_count,
-                        inner_width,
-                    ),
+                    approval_action_line(base, approval_count, inner_width),
                     self.theme.warning_bold(),
                 )
             };

@@ -33,7 +33,7 @@ pub(crate) fn render_permission_modal(
         &approval.detail,
         approval.details.as_ref(),
     );
-    let cols = app.state.last_permission_inline_cols.max(32);
+    let cols = app.state.last_permission_modal_cols.max(1);
     let wrapped_lines = wrapped_permission_lines(approval, cols);
 
     let can_once = app
@@ -57,6 +57,7 @@ pub(crate) fn render_permission_modal(
     Some(
         div()
             .id("perm-review-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(ThemeTokens::color(tokens.modal_backdrop))
@@ -75,7 +76,9 @@ pub(crate) fn render_permission_modal(
                     .id("perm-review-dialog")
                     .w_full()
                     .max_w(px(720.0))
+                    .h_full()
                     .max_h(px(640.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .rounded(px(radius::MODAL))
@@ -215,6 +218,18 @@ pub(crate) fn render_permission_modal(
                             .flex()
                             .flex_col()
                             .gap_2()
+                            // Full untruncated tool & MCP server identity inside the scrollable body
+                            .child(
+                                div()
+                                    .font_family(mono_family)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
+                                    .child(match &view.mcp_badge {
+                                        Some(badge) => format!("{badge} {}", view.tool_label),
+                                        None => view.tool_label.clone(),
+                                    }),
+                            )
                             // Summary
                             .children(view.summary_lines.iter().filter(|l| !l.is_empty()).map(
                                 |line| {

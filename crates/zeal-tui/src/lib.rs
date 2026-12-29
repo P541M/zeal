@@ -362,6 +362,18 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 return UiAction::None;
             }
 
+            // Ctrl+X always denies a pending permission request outside Settings text entry,
+            // including when another non-text modal or the small-terminal fallback is active.
+            if matches!(key.code, KeyCode::Char('x' | 'X'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && let Some(pending) = app.pending_approval()
+            {
+                return UiAction::SendCommand(ClientCommand::DenyPermission {
+                    request_id: pending.request_id.clone(),
+                    reason: Some("denied in TUI".to_string()),
+                });
+            }
+
             if matches!(key.code, KeyCode::Char('o')) && key.modifiers.contains(KeyModifiers::ALT) {
                 if matches!(app.active_modal(), ActiveModal::ToolInspector { .. }) {
                     app.close_modal();
@@ -570,7 +582,9 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                         let request_id = pending.request_id.clone();
                         match key.code {
                             KeyCode::Esc => app.close_permission_review_modal(),
-                            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            KeyCode::Char('e' | 'E')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
                                 app.close_permission_review_modal();
                             }
                             KeyCode::Up => app.modal_move_up(),
@@ -589,7 +603,9 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                             KeyCode::BackTab if app.pending_approval_count() > 1 => {
                                 app.select_prev_approval();
                             }
-                            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            KeyCode::Char('y' | 'Y')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
                                 if app.can_approve_pending() {
                                     return UiAction::SendCommand(
                                         ClientCommand::ApprovePermission {
@@ -599,7 +615,9 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                     );
                                 }
                             }
-                            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            KeyCode::Char('a' | 'A')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
                                 if app.can_approve_session() {
                                     return UiAction::SendCommand(
                                         ClientCommand::ApprovePermission {
@@ -609,7 +627,9 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                     );
                                 }
                             }
-                            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            KeyCode::Char('x' | 'X')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
                                 return UiAction::SendCommand(ClientCommand::DenyPermission {
                                     request_id,
                                     reason: Some("denied in TUI".to_string()),
@@ -771,11 +791,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 let request_id = pending.request_id.clone();
                 if key.modifiers.contains(KeyModifiers::CONTROL) {
                     match key.code {
-                        KeyCode::Char('e') => {
+                        KeyCode::Char('e' | 'E') => {
                             app.open_permission_review_modal();
                             return UiAction::None;
                         }
-                        KeyCode::Char('y') => {
+                        KeyCode::Char('y' | 'Y') => {
                             if app.can_approve_pending() {
                                 return UiAction::SendCommand(ClientCommand::ApprovePermission {
                                     request_id,
@@ -784,7 +804,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                             }
                             return UiAction::None;
                         }
-                        KeyCode::Char('a') => {
+                        KeyCode::Char('a' | 'A') => {
                             if app.can_approve_session() {
                                 return UiAction::SendCommand(ClientCommand::ApprovePermission {
                                     request_id,
@@ -793,7 +813,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                             }
                             return UiAction::None;
                         }
-                        KeyCode::Char('x') => {
+                        KeyCode::Char('x' | 'X') => {
                             return UiAction::SendCommand(ClientCommand::DenyPermission {
                                 request_id,
                                 reason: Some("denied in TUI".to_string()),
@@ -2010,8 +2030,9 @@ mod tests {
                 );
             } else {
                 assert!(
-                    rendered.contains("Ctrl+E"),
-                    "expected inspect hint at {width}x{height}:\n{rendered}"
+                    (rendered.contains("Ctrl+E") || rendered.contains("^E"))
+                        && rendered.contains("Deny"),
+                    "expected inspect + Deny hints at {width}x{height}:\n{rendered}"
                 );
             }
             assert_eq!(
@@ -2201,6 +2222,34 @@ mod tests {
                 press(KeyCode::Char('a'), KeyModifiers::CONTROL)
             ),
             UiAction::None
+        );
+
+        // 4. Narrow 40x12 terminal keeps Deny visible in both inline card and PermissionReview
+        //    modal, and Ctrl+X denies even while another non-text modal (e.g. Help) is open.
+        let narrow_inline = draw_app(&app, 40, 12);
+        assert!(
+            narrow_inline.contains("Deny"),
+            "Deny must stay visible in clipped inline card at 40x12:\n{narrow_inline}"
+        );
+        handle_terminal_event(&mut app, press(KeyCode::Char('E'), KeyModifiers::CONTROL));
+        let narrow_modal_top = draw_app(&app, 40, 12);
+        assert!(
+            narrow_modal_top.contains("Deny"),
+            "Deny must stay visible in PermissionReview modal at 40x12:\n{narrow_modal_top}"
+        );
+        handle_terminal_event(&mut app, press(KeyCode::End, KeyModifiers::NONE));
+        let narrow_modal_bottom = draw_app(&app, 40, 12);
+        assert!(
+            narrow_modal_bottom.contains("Deny"),
+            "Deny must stay visible in PermissionReview modal footer after scrolling at 40x12:\n{narrow_modal_bottom}"
+        );
+        app.open_help_modal();
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('X'), KeyModifiers::CONTROL)),
+            UiAction::SendCommand(ClientCommand::DenyPermission {
+                request_id: "req-edit".to_string(),
+                reason: Some("denied in TUI".to_string()),
+            })
         );
     }
 

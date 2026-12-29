@@ -134,7 +134,10 @@ impl Permissions {
             .evaluate(&req, safe_input.as_ref().unwrap_or(&query.input), hooks)
             .await;
         let target = match &self.role {
-            Role::Queue(queue) => PermissionTarget::Task(queue),
+            Role::Queue(queue) => PermissionTarget::Task {
+                queue,
+                workspace_root: &self.root,
+            },
             _ => PermissionTarget::Unattended,
         };
         resolve_permission(&self.store, req, query, verdict, &self.cancel, target).await

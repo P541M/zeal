@@ -1251,11 +1251,18 @@ fn render_permission_card(
         &approval.detail,
         approval.details.as_ref(),
     );
-    let cols = app.state.last_permission_inline_cols.max(24);
+    let cols = app.state.last_permission_inline_cols.max(1);
     let max_inline = app.state.last_permission_max_inline_lines;
     let wrapped = wrapped_permission_lines(approval, cols);
-    let hidden_count = wrapped.len().saturating_sub(max_inline);
-    let visible_lines: Vec<String> = wrapped.into_iter().take(max_inline).collect();
+    let detail_budget = if max_inline == 0 {
+        0
+    } else {
+        max_inline.saturating_sub(4).min(8)
+    };
+    let hidden_count = wrapped.len().saturating_sub(detail_budget);
+    let visible_lines: Vec<String> = wrapped.into_iter().take(detail_budget).collect();
+    let inline_summary_limit = if max_inline == 0 { 1 } else { 3 };
+    let inline_scope_limit = if max_inline == 0 { 1 } else { 3 };
 
     let can_once = app
         .state
@@ -1364,10 +1371,12 @@ fn render_permission_card(
             view.summary_lines
                 .iter()
                 .filter(|l| !l.is_empty())
+                .take(inline_summary_limit)
                 .map(|line| {
                     div()
                         .text_sm()
                         .text_color(ThemeTokens::color(tokens.text_primary))
+                        .truncate()
                         .child(line.clone())
                 }),
         )
@@ -1377,20 +1386,23 @@ fn render_permission_card(
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ThemeTokens::color(tokens.danger))
+                    .truncate()
                     .child(warning),
             )
         })
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .children(view.scope_lines.iter().map(|line| {
-                    div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(line.clone())
-                })),
+            div().flex().flex_col().gap_0p5().children(
+                view.scope_lines
+                    .iter()
+                    .take(inline_scope_limit)
+                    .map(|line| {
+                        div()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .truncate()
+                            .child(line.clone())
+                    }),
+            ),
         )
         .when(!visible_lines.is_empty(), |el| {
             el.child(

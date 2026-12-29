@@ -580,8 +580,8 @@ impl PendingApproval {
     }
 }
 
-/// Builds the full escaped, column-wrapped detail lines for a pending approval.
-/// Used by both inline visibility checks and the desktop permission card/modal renderer.
+/// Builds the full escaped, column-wrapped detail lines (`Paths`, `Command`, `Arguments`)
+/// for a pending approval.
 #[must_use]
 pub fn wrapped_permission_lines(approval: &PendingApproval, cols: usize) -> Vec<String> {
     let view = zeal_protocol::permission::build_permission_view(
@@ -614,6 +614,40 @@ pub fn wrapped_permission_lines(approval: &PendingApproval, cols: usize) -> Vec<
             raw.push(format!("  {l}"));
         }
     }
+    wrap_text_lines(raw, cols)
+}
+
+/// Builds every visible line of a pending approval (header, summary, warning, scope, and
+/// details) wrapped to `cols`, used to determine whether the entire request fits inline.
+#[must_use]
+pub fn wrapped_permission_full_lines(approval: &PendingApproval, cols: usize) -> Vec<String> {
+    let view = zeal_protocol::permission::build_permission_view(
+        &approval.tool_name,
+        &approval.summary,
+        &approval.detail,
+        approval.details.as_ref(),
+    );
+    let mut raw = Vec::new();
+    if let Some(badge) = &view.mcp_badge {
+        raw.push(format!("{badge} {}", view.tool_label));
+    } else {
+        raw.push(view.tool_label);
+    }
+    for l in view.summary_lines {
+        if !l.is_empty() {
+            raw.push(l);
+        }
+    }
+    if let Some(w) = view.warning {
+        raw.push(w);
+    }
+    raw.extend(view.scope_lines);
+    let mut out = wrap_text_lines(raw, cols);
+    out.extend(wrapped_permission_lines(approval, cols));
+    out
+}
+
+fn wrap_text_lines(raw: Vec<String>, cols: usize) -> Vec<String> {
     let width = cols.max(1);
     let mut wrapped = Vec::new();
     for line in raw {
@@ -1447,8 +1481,10 @@ pub struct GuiState {
     pub activity: ActivityState,
     pub selected_approval: usize,
     pub permission_review_open: bool,
+    pub permission_modal_layout_dirty: bool,
     last_permission_viewport: Option<(u32, u32)>,
     pub last_permission_inline_cols: usize,
+    pub last_permission_modal_cols: usize,
     pub last_permission_max_inline_lines: usize,
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
@@ -1563,9 +1599,11 @@ impl GuiState {
             activity: ActivityState::default(),
             selected_approval: 0,
             permission_review_open: false,
+            permission_modal_layout_dirty: false,
             last_permission_viewport: None,
             last_permission_inline_cols: 72,
-            last_permission_max_inline_lines: 8,
+            last_permission_modal_cols: 72,
+            last_permission_max_inline_lines: 12,
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
@@ -1725,6 +1763,7 @@ impl GuiState {
                 active.inline_fully_visible = false;
                 active.reviewed_in_modal = false;
             }
+            self.permission_modal_layout_dirty = true;
         }
     }
 
@@ -1737,6 +1776,7 @@ impl GuiState {
                 active.inline_fully_visible = false;
                 active.reviewed_in_modal = false;
             }
+            self.permission_modal_layout_dirty = true;
         }
     }
 
@@ -1745,19 +1785,27 @@ impl GuiState {
         if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
             active.reviewed_in_modal = false;
             self.permission_review_open = true;
+            self.permission_modal_layout_dirty = true;
         }
     }
 
     /// Closes the permission review modal without deciding, returning to inline visibility gating.
     pub fn close_permission_review(&mut self) {
         self.permission_review_open = false;
+        self.permission_modal_layout_dirty = false;
         if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
             active.reviewed_in_modal = false;
         }
     }
 
+    /// Consumes the modal layout-dirty flag. When `true`, the view must reset its
+    /// `ScrollHandle`, skip completion checks for this frame, and schedule a post-layout frame.
+    pub fn consume_permission_modal_layout_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.permission_modal_layout_dirty, false)
+    }
+
     /// Updates inline visibility for the active pending approval based on current viewport geometry.
-    /// Any viewport resize resets `reviewed_in_modal` (fail-closed).
+    /// Any viewport resize resets `reviewed_in_modal` and marks modal layout dirty (fail-closed).
     pub fn sync_permission_inline_viewport(
         &mut self,
         cols: usize,
@@ -1771,18 +1819,21 @@ impl GuiState {
         if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
             if resized {
                 active.reviewed_in_modal = false;
+                if self.permission_review_open {
+                    self.permission_modal_layout_dirty = true;
+                }
             }
             if cols == 0 || max_inline_lines == 0 {
                 active.inline_fully_visible = false;
             } else {
-                let lines = wrapped_permission_lines(active, cols);
+                let lines = wrapped_permission_full_lines(active, cols);
                 active.inline_fully_visible = lines.len() <= max_inline_lines;
             }
         }
     }
 
-    /// Updates modal review completion from the permission modal's scroll state.
-    /// Guards against GPUI's unlaid-out first frame (`viewport_height_px <= 0.0`).
+    /// Updates modal review completion from the permission modal's post-layout scroll state.
+    /// Guards against dirty/stale frames and GPUI's unlaid-out first frame (`viewport_height_px <= 0.0`).
     pub fn mark_permission_modal_viewport(
         &mut self,
         cols: usize,
@@ -1790,7 +1841,12 @@ impl GuiState {
         scroll_offset_y: f32,
         max_scroll_y: f32,
     ) {
-        if !self.permission_review_open || cols == 0 || viewport_height_px <= 0.0 {
+        self.last_permission_modal_cols = cols;
+        if !self.permission_review_open
+            || self.permission_modal_layout_dirty
+            || cols == 0
+            || viewport_height_px <= 0.0
+        {
             return;
         }
         if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
@@ -4252,6 +4308,9 @@ impl GuiState {
                         if changed {
                             existing.inline_fully_visible = false;
                             existing.reviewed_in_modal = false;
+                            if pos == self.selected_approval {
+                                self.permission_modal_layout_dirty = true;
+                            }
                         }
                     }
                 } else {
@@ -4293,9 +4352,11 @@ impl GuiState {
                             active.inline_fully_visible = false;
                             active.reviewed_in_modal = false;
                         }
+                        self.permission_modal_layout_dirty = true;
                     }
                     if self.pending_approvals.is_empty() {
                         self.permission_review_open = false;
+                        self.permission_modal_layout_dirty = false;
                     }
                 }
                 let label = match decision {

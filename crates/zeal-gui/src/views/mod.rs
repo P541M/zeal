@@ -706,8 +706,7 @@ impl ZealGuiApp {
 
     pub(crate) fn open_permission_review(&mut self, cx: &mut Context<Self>) {
         self.state.open_permission_review();
-        self.permission_scroll
-            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.permission_scroll = ScrollHandle::new();
         cx.notify();
     }
 
@@ -3575,9 +3574,9 @@ impl Render for ZealGuiApp {
         let max_inline_lines = if vp_h < 360.0 {
             0
         } else if vp_h < 520.0 {
-            4
-        } else {
             8
+        } else {
+            12
         };
         self.state.sync_permission_inline_viewport(
             inline_cols,
@@ -3591,12 +3590,22 @@ impl Render for ZealGuiApp {
             } else {
                 0
             };
-            self.state.mark_permission_modal_viewport(
-                modal_cols,
-                f32::from(self.permission_scroll.bounds().size.height),
-                f32::from(self.permission_scroll.offset().y),
-                f32::from(self.permission_scroll.max_offset().height),
-            );
+            self.state.last_permission_modal_cols = modal_cols;
+            if self.state.consume_permission_modal_layout_dirty() {
+                // Reset scroll handle so stale bounds/offsets from a prior request or
+                // viewport size cannot bypass scroll gating; request a post-layout frame
+                // so non-scrollable requests unlock once GPUI computes fresh bounds.
+                self.permission_scroll = ScrollHandle::new();
+                window.request_animation_frame();
+                cx.notify();
+            } else {
+                self.state.mark_permission_modal_viewport(
+                    modal_cols,
+                    f32::from(self.permission_scroll.bounds().size.height),
+                    f32::from(self.permission_scroll.offset().y),
+                    f32::from(self.permission_scroll.max_offset().height),
+                );
+            }
         }
 
         let ui_font_family = self.state.appearance.ui_font_family();
