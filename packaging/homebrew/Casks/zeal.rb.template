@@ -1,0 +1,46 @@
+cask "zeal" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/P541M/zeal/releases/download/v#{version}/Zeal-#{version}-aarch64-apple-darwin.dmg",
+      verified: "github.com/P541M/zeal/"
+  name "Zeal"
+  desc "Local-first coding assistant workspace for native and external CLI agents"
+  homepage "https://github.com/P541M/zeal"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on arch: :arm64
+  depends_on macos: ">= :ventura"
+
+  app "Zeal.app"
+  binary "#{appdir}/Zeal.app/Contents/MacOS/zeal", target: "zeal"
+
+  postflight do
+    require "fileutils"
+    state_dir = File.join(Dir.home, ".local", "state", "zeal")
+    FileUtils.mkdir_p(state_dir, mode: 0o700) unless Dir.exist?(state_dir)
+    File.write(File.join(state_dir, ".install-source"), "homebrew\n")
+  end
+
+  uninstall quit:   "io.github.p541m.zeal",
+            delete: "~/.local/state/zeal/.install-source"
+
+  zap trash: [
+    "~/.config/zeal",
+    "~/.local/state/zeal",
+  ]
+
+  caveats <<~EOS
+    Upgrade Zeal via Homebrew so the signed Zeal.app bundle stays intact:
+      brew upgrade --cask zeal
+
+    Your config (~/.config/zeal), sessions (~/.local/state/zeal), and macOS
+    Keychain entries are preserved on uninstall and upgrade. Pass --zap to
+    remove config and state directories; remove API keys via `zeal auth clear-key`
+    or Keychain Access.
+  EOS
+end

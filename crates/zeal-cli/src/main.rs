@@ -2042,10 +2042,35 @@ where
     result
 }
 
+/// Strips macOS LaunchServices `-psn_*` flags and opens the GUI when launched
+/// from Finder/Spotlight/Dock with no CLI arguments.
+#[cfg(any(test, target_os = "macos"))]
+fn normalize_macos_launch_args(args: Vec<String>, is_launchservices: bool) -> Vec<String> {
+    let mut iter = args.into_iter();
+    let program = iter.next().unwrap_or_else(|| "zeal".to_string());
+    let rest: Vec<String> = iter.filter(|arg| !arg.starts_with("-psn_")).collect();
+    if cfg!(feature = "gui") && is_launchservices && rest.is_empty() {
+        vec![program, "gui".to_string(), "--launcher".to_string()]
+    } else {
+        let mut out = Vec::with_capacity(1 + rest.len());
+        out.push(program);
+        out.extend(rest);
+        out
+    }
+}
+
 fn main() -> Result<()> {
     if let Some(code) = hidden::dispatch(&std::env::args_os().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    #[cfg(target_os = "macos")]
+    let cli = {
+        let is_launchservices =
+            std::env::var("XPC_SERVICE_NAME").is_ok_and(|v| v.starts_with("application."));
+        let args = normalize_macos_launch_args(std::env::args().collect(), is_launchservices);
+        Cli::parse_from(args)
+    };
+    #[cfg(not(target_os = "macos"))]
     let cli = Cli::parse();
 
     // Recovery-independent commands run without loading `config.toml` so users can
@@ -2729,5 +2754,43 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn normalize_macos_launch_args_handles_psn_and_launchservices() {
+        // Explicit CLI arguments pass through with -psn_* stripped.
+        assert_eq!(
+            normalize_macos_launch_args(
+                vec![
+                    "zeal".to_string(),
+                    "-psn_0_12345".to_string(),
+                    "--version".to_string()
+                ],
+                true
+            ),
+            vec!["zeal", "--version"]
+        );
+        // Non-LaunchServices invocation keeps bare args for TUI launch.
+        assert_eq!(
+            normalize_macos_launch_args(
+                vec!["zeal".to_string(), "-psn_0_12345".to_string()],
+                false
+            ),
+            vec!["zeal"]
+        );
+        // LaunchServices launch with no remaining args opens the GUI when enabled.
+        let expected_empty = if cfg!(feature = "gui") {
+            vec!["zeal", "gui", "--launcher"]
+        } else {
+            vec!["zeal"]
+        };
+        assert_eq!(
+            normalize_macos_launch_args(vec!["zeal".to_string(), "-psn_0_12345".to_string()], true),
+            expected_empty
+        );
+        assert_eq!(
+            normalize_macos_launch_args(vec!["zeal".to_string()], true),
+            expected_empty
+        );
     }
 }
