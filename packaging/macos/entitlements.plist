@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Minimal Hardened Runtime entitlements for Zeal on macOS.
+
+  No broad bypass entitlements (allow-jit, allow-unsigned-executable-memory,
+  disable-library-validation, get-task-allow) are granted: Zeal is pure Rust and
+  does not load unsigned plugins or generate JIT code.
+
+  App Sandbox (com.apple.security.app-sandbox) is intentionally not enabled
+  because Zeal launches user-approved shells, Git, MCP servers, and external
+  coding-agent CLIs across user-chosen workspace directories.
+-->
+<dict/>
+</plist>
