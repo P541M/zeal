@@ -312,7 +312,7 @@ pub fn github_origin(
 ///
 /// The repository can name any other folder with `core.worktree`, also one on a server that
 /// Windows would sign in to. Git must not look that up.
-fn work_tree_of(root: &Path) -> Result<PathBuf, WorkspaceError> {
+pub(crate) fn work_tree_of(root: &Path) -> Result<PathBuf, WorkspaceError> {
     root.ancestors()
         .find(|dir| {
             let marker = dir.join(".git");
@@ -418,7 +418,7 @@ fn is_valid_commit_sha(sha: &str) -> bool {
     (4..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn try_rev_parse_commit(
+pub(crate) fn try_rev_parse_commit(
     git: &GitBinary,
     root: &Path,
     rev: &str,
