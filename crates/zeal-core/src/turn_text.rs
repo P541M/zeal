@@ -42,6 +42,7 @@ impl RedactedEvents {
                 Some(
                     event @ (BackendEvent::ExternalSessionId(_)
                     | BackendEvent::UsageUpdated { .. }
+                    | BackendEvent::ModelReported(_)
                     | BackendEvent::RateLimitHit { .. }
                     | BackendEvent::ToolCallOutput { .. }
                     | BackendEvent::ToolCallCompleted { .. }),

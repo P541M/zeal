@@ -379,14 +379,56 @@ async fn session_persists_external_session_id_and_resumes_on_second_turn() {
     let state = TempDir::new().expect("state tempdir");
     let store = EventStore::open(&state.path().join("zeal.db")).expect("open store");
     let seen_ids = Arc::new(Mutex::new(Vec::new()));
+    let seen_models = Arc::new(Mutex::new(Vec::new()));
+
+    struct ModelRecordingBackend {
+        kind: BackendKind,
+        seen_external_ids: Arc<Mutex<Vec<Option<String>>>>,
+        seen_models: Arc<Mutex<Vec<Option<String>>>>,
+        emit_external_id: Option<String>,
+    }
+    impl AgentBackend for ModelRecordingBackend {
+        fn kind(&self) -> BackendKind {
+            self.kind
+        }
+        fn run_turn<'a>(
+            &'a self,
+            req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            let seen_ids = Arc::clone(&self.seen_external_ids);
+            let seen_models = Arc::clone(&self.seen_models);
+            let emit_id = self.emit_external_id.clone();
+            Box::pin(async move {
+                seen_ids.lock().expect("lock").push(req.external_session_id);
+                seen_models.lock().expect("lock").push(req.model);
+                if let Some(id) = emit_id {
+                    let _ = event_tx.send(BackendEvent::ExternalSessionId(id)).await;
+                }
+                let _ = event_tx
+                    .send(BackendEvent::TokenDelta(format!("ok: {}", req.prompt)))
+                    .await;
+                let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                Ok(())
+            })
+        }
+    }
 
     let mut registry = BackendRegistry::new();
-    registry.register(Arc::new(ScriptedBackend {
+    registry.register(Arc::new(ModelRecordingBackend {
         kind: BackendKind::Claude,
         seen_external_ids: Arc::clone(&seen_ids),
-        last_perm_reply: Arc::new(Mutex::new(None)),
-        ask_permission: false,
+        seen_models: Arc::clone(&seen_models),
         emit_external_id: Some("claude-sess-42".to_string()),
+    }));
+    registry.register(Arc::new(ModelRecordingBackend {
+        kind: BackendKind::Codex,
+        seen_external_ids: Arc::new(Mutex::new(Vec::new())),
+        seen_models: Arc::new(Mutex::new(Vec::new())),
+        emit_external_id: None,
     }));
     registry.register(Arc::new(zeal_agents::EchoBackend::new()));
 
@@ -405,7 +447,7 @@ async fn session_persists_external_session_id_and_resumes_on_second_turn() {
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: Some("Resume".to_string()),
                 backend: Some(BackendKind::Claude),
-                model: None,
+                model: Some("my-org/custom-model".to_string()),
                 autonomy_mode: None,
                 acp_agent: None,
                 reasoning_effort: None,
@@ -451,14 +493,64 @@ async fn session_persists_external_session_id_and_resumes_on_second_turn() {
         *seen_ids.lock().expect("lock"),
         vec![None, Some("claude-sess-42".to_string())]
     );
+    assert_eq!(
+        *seen_models.lock().expect("lock"),
+        vec![
+            Some("my-org/custom-model".to_string()),
+            Some("my-org/custom-model".to_string()),
+        ]
+    );
 
-    // Switching backend resets external_session_id.
+    // Custom model ID survives reopening the store and switching to Codex and back.
+    let reopened = EventStore::open(&state.path().join("zeal.db")).expect("reopen");
+    assert_eq!(
+        reopened
+            .get_session(&session_id)
+            .expect("get")
+            .model
+            .as_deref(),
+        Some("my-org/custom-model")
+    );
+    engine
+        .handle_command(
+            ClientCommand::SetSessionBackend {
+                session_id: session_id.clone(),
+                backend: BackendKind::Codex,
+                model: Some("my-org/custom-model".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("switch to codex");
+    engine
+        .handle_command(
+            ClientCommand::SetSessionBackend {
+                session_id: session_id.clone(),
+                backend: BackendKind::Claude,
+                model: Some("my-org/custom-model".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("switch back to claude");
+    assert_eq!(
+        engine.list_sessions().await.expect("list")[0]
+            .model
+            .as_deref(),
+        Some("my-org/custom-model")
+    );
+
+    // Blank model is stored as None, and switching backend resets external_session_id.
     engine
         .handle_command(
             ClientCommand::SetSessionBackend {
                 session_id: session_id.clone(),
                 backend: BackendKind::Echo,
-                model: None,
+                model: Some("   ".to_string()),
                 acp_agent: None,
                 reasoning_effort: None,
             },
@@ -470,6 +562,7 @@ async fn session_persists_external_session_id_and_resumes_on_second_turn() {
     let sessions = engine.list_sessions().await.expect("list sessions");
     assert_eq!(sessions[0].active_backend, BackendKind::Echo);
     assert_eq!(sessions[0].external_session_id, None);
+    assert_eq!(sessions[0].model, None);
 }
 
 #[tokio::test]
@@ -1292,7 +1385,7 @@ async fn turn_summary_records_execution_evidence_outcomes_and_crash_recovery() {
 
     // 5. Starting a daemon closes the turn that a crashed one left running.
     let store = EventStore::open(&db).expect("reopen store");
-    store
+    let crashed_user_seq = store
         .append_event(
             &session_id,
             None,
@@ -1300,13 +1393,28 @@ async fn turn_summary_records_execution_evidence_outcomes_and_crash_recovery() {
                 content: "crash mid-turn".to_string(),
             },
         )
-        .unwrap();
+        .unwrap()
+        .seq;
     store
         .append_event(
             &session_id,
             None,
             &ServerEvent::AgentStateChanged {
                 state: "streaming".to_string(),
+            },
+        )
+        .unwrap();
+    store
+        .append_event(
+            &session_id,
+            None,
+            &ServerEvent::ModelReported {
+                report: zeal_protocol::ModelReport {
+                    turn_seq: crashed_user_seq,
+                    backend: BackendKind::Claude,
+                    requested: None,
+                    model: "claude-opus-4-6".to_string(),
+                },
             },
         )
         .unwrap();
@@ -1387,6 +1495,7 @@ async fn turn_summary_records_execution_evidence_outcomes_and_crash_recovery() {
     ));
     assert_eq!(interrupted.checks.len(), 1);
     assert_eq!(interrupted.checks[0].outcome, TurnCheckOutcome::Aborted);
+    assert_eq!(interrupted.models, vec!["claude-opus-4-6".to_string()]);
 
     // Nothing waits for the permission any more, and both prompts say what became of them.
     assert!(replay_events.iter().any(|e| matches!(
@@ -1646,4 +1755,275 @@ async fn stopped_and_failed_turns_can_be_retried_without_a_second_prompt() {
         .filter(|e| matches!(e.event, ServerEvent::UserMessage { .. }))
         .count();
     assert_eq!(user_messages, 2, "a retry must not add a user message");
+}
+
+#[tokio::test]
+async fn reported_model_is_stored_apart_from_the_selection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MultiModelBackend {
+        turn_num: Arc<AtomicUsize>,
+    }
+    impl AgentBackend for MultiModelBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Claude
+        }
+        fn run_turn<'a>(
+            &'a self,
+            _req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            let n = self.turn_num.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match n {
+                    0 => {
+                        let _ = event_tx
+                            .send(BackendEvent::ModelReported("model-a".to_string()))
+                            .await;
+                        let _ = event_tx
+                            .send(BackendEvent::TokenDelta("hel".to_string()))
+                            .await;
+                        let _ = event_tx
+                            .send(BackendEvent::ModelReported("model-a".to_string()))
+                            .await;
+                        let _ = event_tx
+                            .send(BackendEvent::ModelReported("model-b".to_string()))
+                            .await;
+                        let _ = event_tx
+                            .send(BackendEvent::TokenDelta("lo".to_string()))
+                            .await;
+                        let _ = event_tx
+                            .send(BackendEvent::UsageUpdated {
+                                input_tokens: Some(10),
+                                cached_tokens: None,
+                                output_tokens: Some(5),
+                                cost_micros: Some(100),
+                            })
+                            .await;
+                        let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                        Ok(())
+                    }
+                    1 => {
+                        let _ = event_tx
+                            .send(BackendEvent::ModelReported("model-c".to_string()))
+                            .await;
+                        let _ = event_tx
+                            .send(BackendEvent::TokenDelta("second".to_string()))
+                            .await;
+                        let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                        Ok(())
+                    }
+                    _ => Err(AgentError::Protocol(
+                        "There's an issue with the selected model (bad-model).".to_string(),
+                    )),
+                }
+            })
+        }
+    }
+
+    struct UnusedCodex {
+        calls: Arc<AtomicUsize>,
+    }
+    impl AgentBackend for UnusedCodex {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Codex
+        }
+        fn run_turn<'a>(
+            &'a self,
+            _req: BackendTurnRequest,
+            _event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let db = state.path().join("zeal.db");
+    let store = Arc::new(EventStore::open(&db).expect("store"));
+    let codex_calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(MultiModelBackend {
+        turn_num: Arc::new(AtomicUsize::new(0)),
+    }));
+    registry.register(Arc::new(UnusedCodex {
+        calls: Arc::clone(&codex_calls),
+    }));
+
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        state.path().to_path_buf(),
+        registry,
+        BackendKind::Claude,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    let session_id = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.path().to_string_lossy().into_owned(),
+                title: Some("ModelReport".to_string()),
+                backend: Some(BackendKind::Claude),
+                model: Some("req-1".to_string()),
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    async fn wait_idle(rx: &mut tokio::sync::broadcast::Receiver<zeal_protocol::EventEnvelope>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    rx.recv().await.expect("recv").event,
+                    ServerEvent::AgentStateChanged { state } if state == "idle"
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("wait idle");
+    }
+
+    // Turn 1: A, A, B between text deltas.
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "first".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send 1");
+    wait_idle(&mut rx).await;
+
+    let events1 = engine.events_since(&session_id, 0).await.expect("events1");
+    let user1_seq = events1
+        .iter()
+        .find(|e| matches!(e.event, ServerEvent::UserMessage { .. }))
+        .unwrap()
+        .seq;
+    let reports1: Vec<_> = events1
+        .iter()
+        .filter_map(|e| match &e.event {
+            ServerEvent::ModelReported { report } => Some(report.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports1.len(), 2, "duplicate A must be suppressed");
+    assert_eq!(reports1[0].turn_seq, user1_seq);
+    assert_eq!(reports1[0].requested.as_deref(), Some("req-1"));
+    assert_eq!(reports1[0].model, "model-a");
+    assert_eq!(reports1[1].model, "model-b");
+
+    let text1: String = events1
+        .iter()
+        .filter_map(|e| match &e.event {
+            ServerEvent::TokenDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text1, "hello");
+
+    let summary1 = events1
+        .iter()
+        .find_map(|e| match &e.event {
+            ServerEvent::TurnSummary { summary } => Some(summary.clone()),
+            _ => None,
+        })
+        .expect("summary1");
+    assert_eq!(summary1.models, vec!["model-a", "model-b"]);
+    assert_eq!(
+        store.get_session(&session_id).unwrap().model.as_deref(),
+        Some("req-1"),
+        "provider report must never overwrite sessions.model"
+    );
+    let usage_rows = store.usage_totals(Some(&session_id), 0).unwrap();
+    assert_eq!(usage_rows.len(), 1);
+    assert_eq!(usage_rows[0].model.as_deref(), Some("model-b"));
+
+    // Turn 2: change selection -> first summary unchanged, new report carries new requested.
+    engine
+        .handle_command(
+            ClientCommand::SetSessionBackend {
+                session_id: session_id.clone(),
+                backend: BackendKind::Claude,
+                model: Some("req-2".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("set backend");
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "second".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send 2");
+    wait_idle(&mut rx).await;
+
+    let events2 = engine.events_since(&session_id, 0).await.expect("events2");
+    let summaries: Vec<_> = events2
+        .iter()
+        .filter_map(|e| match &e.event {
+            ServerEvent::TurnSummary { summary } => Some(summary.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].models, vec!["model-a", "model-b"]);
+    assert_eq!(summaries[1].models, vec!["model-c"]);
+    let last_report = events2
+        .iter()
+        .rev()
+        .find_map(|e| match &e.event {
+            ServerEvent::ModelReported { report } => Some(report.clone()),
+            _ => None,
+        })
+        .expect("last report");
+    assert_eq!(last_report.requested.as_deref(), Some("req-2"));
+    assert_eq!(last_report.model, "model-c");
+
+    // Turn 3: rejected model fails cleanly without switching model or backend.
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "third".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send 3");
+    wait_idle(&mut rx).await;
+
+    let sess_after = store.get_session(&session_id).unwrap();
+    assert_eq!(sess_after.active_backend, BackendKind::Claude);
+    assert_eq!(sess_after.model.as_deref(), Some("req-2"));
+    assert_eq!(codex_calls.load(Ordering::SeqCst), 0);
 }

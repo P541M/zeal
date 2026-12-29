@@ -99,6 +99,7 @@ async fn native_agent_reads_edits_file_and_completes_through_permission_broker()
 
     let (provider, captured) = ScriptedProvider::new(vec![
         vec![
+            LlmStreamEvent::ModelReported("claude-sonnet-4-6-20260101".into()),
             LlmStreamEvent::ThinkingSignature("opaque-signature".into()),
             LlmStreamEvent::ToolUseComplete {
                 gemini: None,
@@ -156,7 +157,7 @@ async fn native_agent_reads_edits_file_and_completes_through_permission_broker()
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: Some("native-test".into()),
                 backend: Some(BackendKind::Native),
-                model: Some("claude-sonnet-4-20250514".into()),
+                model: None,
                 autonomy_mode: Some(AutonomyMode::Supervised),
                 acp_agent: None,
                 reasoning_effort: None,
@@ -232,6 +233,18 @@ async fn native_agent_reads_edits_file_and_completes_through_permission_broker()
     let saw_usage = persisted
         .iter()
         .any(|env| matches!(env.event, ServerEvent::UsageUpdated { .. }));
+    let report = persisted
+        .iter()
+        .find_map(|env| match &env.event {
+            ServerEvent::ModelReported { report } => Some(report.clone()),
+            _ => None,
+        })
+        .expect("expected persisted ModelReported event");
+    assert_eq!(
+        report.requested.as_deref(),
+        Some(ZealConfig::default().llm.default_model.as_str())
+    );
+    assert_eq!(report.model, "claude-sonnet-4-6-20260101");
     assert_eq!(reply, "Updated hello.txt!");
     assert!(saw_usage, "expected persisted UsageUpdated event");
     assert_eq!(

@@ -2534,6 +2534,7 @@ fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
                 pre_shell_checkpoint_ids: Vec::new(),
                 checkpoint_failed: None,
                 pull_requests: Vec::new(),
+                models: Vec::new(),
             }),
         },
     ));
@@ -2584,6 +2585,7 @@ fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
                 pre_shell_checkpoint_ids: Vec::new(),
                 checkpoint_failed: None,
                 pull_requests: Vec::new(),
+                models: Vec::new(),
             }),
         },
     ));
@@ -2621,6 +2623,7 @@ fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
                 pre_shell_checkpoint_ids: Vec::new(),
                 checkpoint_failed: None,
                 pull_requests: Vec::new(),
+                models: Vec::new(),
             }),
         },
     ));
