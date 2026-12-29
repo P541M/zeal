@@ -35,51 +35,88 @@ fn block(text: &str, header: &str) -> String {
 }
 
 #[test]
-fn the_workflow_runs_only_on_tags_and_by_hand() {
+fn the_workflow_triggers_are_restricted() {
     let text = workflow();
-    assert_eq!(
-        block(&text, "on:"),
-        "on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:"
+    let on_block = block(&text, "on:");
+    assert!(on_block.contains("workflow_run:"), "{on_block}");
+    assert!(on_block.contains("workflows: ['CI']"), "{on_block}");
+    assert!(on_block.contains("tags: ['v*']"), "{on_block}");
+    assert!(on_block.contains("workflow_dispatch:"), "{on_block}");
+    assert!(
+        !text.contains("pull_request"),
+        "pull_request must not trigger releases"
     );
-    for trigger in ["pull_request", "schedule:", "branches:"] {
-        assert!(!text.contains(trigger), "{trigger}");
-    }
+    assert!(
+        !text.contains("schedule:"),
+        "schedule must not trigger releases"
+    );
+    let concurrency = block(&text, "concurrency:");
+    assert!(
+        concurrency.contains("cancel-in-progress: false"),
+        "{concurrency}"
+    );
 }
 
 #[test]
-fn the_build_job_has_no_secrets() {
+fn build_and_nightly_jobs_have_no_secrets() {
     let text = workflow();
     assert_eq!(
         block(&text, "permissions:"),
         "permissions:\n  contents: read"
     );
+    for job in [
+        "  plan:",
+        "  build-windows-nightly:",
+        "  publish-nightly:",
+        "  build:",
+    ] {
+        let body = block(&text, job);
+        assert!(!body.contains("secrets."), "{job} must not access secrets");
+        assert!(
+            !body.contains("environment: release"),
+            "{job} must not enter the release environment"
+        );
+    }
     let build = block(&text, "  build:");
-    assert!(!build.contains("secrets."));
     assert!(!build.contains("contents: write"));
+    let nightly_build = block(&text, "  build-windows-nightly:");
+    assert!(!nightly_build.contains("contents: write"));
+    let nightly_pub = block(&text, "  publish-nightly:");
+    assert!(nightly_pub.contains("--prerelease"), "{nightly_pub}");
+    assert!(nightly_pub.contains("--latest=false"), "{nightly_pub}");
+    assert!(!nightly_pub.contains("release.json"), "{nightly_pub}");
     assert!(text.find("  build:") < text.find("  sign:"));
 }
 
 #[test]
-fn a_release_is_only_a_draft() {
+fn stable_release_is_draft_until_auto_publish_is_enabled() {
     let text = workflow();
-    let creates: Vec<&str> = code_lines(&text)
-        .filter(|line| line.contains("gh release create"))
-        .collect();
-    assert!(!creates.is_empty());
-    for create in creates {
-        assert!(create.contains(" --draft "), "{create}");
-        assert!(create.contains("Microsoft Defender"), "{create}");
-        assert!(create.contains(" --verify-tag "), "{create}");
-    }
-    assert!(!text.contains("gh release edit"));
-    assert!(!text.contains("--draft=false"));
     let sign = block(&text, "  sign:");
-    assert!(sign.contains("environment: release"));
+    assert!(sign.contains("environment: release"), "{sign}");
+    assert!(sign.contains("--draft"), "{sign}");
+    assert!(sign.contains("--verify-tag"), "{sign}");
+    assert!(sign.contains("defender-scan.ps1"), "{sign}");
     assert!(
-        sign.contains(
-            "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-        )
+        sign.contains("ZEAL_UPDATE_SIGNING_KEY") && sign.contains("ZEAL_UPDATE_PUBLIC_KEY"),
+        "{sign}"
     );
+    assert!(
+        sign.contains("WINDOWS_CERTIFICATE") && sign.contains("WINDOWS_CERTIFICATE_PASSWORD"),
+        "{sign}"
+    );
+
+    let promote = block(&text, "  promote-stable:");
+    assert!(promote.contains("environment: release"), "{promote}");
+    assert!(
+        promote.contains("vars.ZEAL_AUTO_PUBLISH_STABLE == 'true'"),
+        "{promote}"
+    );
+    assert!(
+        promote.contains("needs.plan.outputs.paused != 'true'"),
+        "{promote}"
+    );
+    assert!(promote.contains("--draft=false --latest"), "{promote}");
+    assert!(text.find("  sign:") < text.find("  promote-stable:"));
 }
 
 #[test]
@@ -155,9 +192,16 @@ fn a_failed_packaging_step_stops_the_workflow() {
     let text = workflow();
     let lines: Vec<&str> = code_lines(&text).map(str::trim).collect();
     let calls: Vec<usize> = (0..lines.len())
-        .filter(|at| lines[*at].starts_with("./packaging/windows/build.ps1"))
+        .filter(|at| {
+            lines[*at].starts_with("./packaging/windows/build.ps1")
+                || lines[*at].starts_with("./packaging/windows/defender-scan.ps1")
+        })
         .collect();
-    assert_eq!(calls.len(), 2);
+    assert!(
+        calls.len() >= 6,
+        "expected build and scan calls, got {}",
+        calls.len()
+    );
     for at in calls {
         assert!(
             lines[at + 1].starts_with("if ($LASTEXITCODE -ne 0) { throw"),
