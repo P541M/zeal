@@ -38,10 +38,11 @@ Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "zeal.exe"; Flags: ignorever
 Name: "{autoprograms}\Zeal"; Filename: "{app}\zeal.exe"; Parameters: "gui --launcher"
 
 [UninstallDelete]
-; Left behind by `zeal update`.
+; Left behind by `zeal update` and package-manager tracking.
 Type: files; Name: "{app}\zeal.exe.old-*"
 Type: files; Name: "{app}\.zeal-update-*.tmp"
 Type: files; Name: "{app}\zeal-update.lock"
+Type: files; Name: "{app}\.install-source"
 
 [Messages]
 FinishedLabel=Zeal is installed. Your settings, sessions and keys are kept when you uninstall it: settings in .config\zeal and sessions in .local\state\zeal in your user folder, keys in the Windows Credential Manager.
@@ -53,6 +54,7 @@ const
   EnvironmentKey = 'Environment';
   MarkerKey = 'Software\Zeal';
   MarkerValue = 'AddedToPath';
+  InstallSourceFile = '.install-source';
   BusyExitCode = 3;
 
 { Stops the daemon of the installed program. False if it keeps running. }
@@ -134,10 +136,52 @@ begin
   RegDeleteKeyIfEmpty(HKCU, MarkerKey);
 end;
 
+{ Checks that an /INSTALLSOURCE= value is a simple lowercase identifier. }
+function IsValidInstallSource(Source: String): Boolean;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := (Length(Source) > 0) and (Length(Source) <= 32);
+  if not Result then
+    exit;
+  for I := 1 to Length(Source) do
+  begin
+    Ch := Source[I];
+    if not (((Ch >= 'a') and (Ch <= 'z')) or ((Ch >= '0') and (Ch <= '9')) or (Ch = '-') or (Ch = '_')) then
+    begin
+      Result := False;
+      exit;
+    end;
+  end;
+end;
+
+{ Persists the install source next to zeal.exe so `zeal update` avoids fighting package managers.
+  Explicit /INSTALLSOURCE=<source> overrides any existing value; otherwise fresh installs default
+  to `manual` and upgrades preserve the existing marker. }
+procedure WriteInstallSource();
+var
+  MarkerPath, Requested: String;
+begin
+  MarkerPath := ExpandConstant('{app}\' + InstallSourceFile);
+  Requested := Trim(Lowercase(ExpandConstant('{param:INSTALLSOURCE|}')));
+  if (Requested <> '') and IsValidInstallSource(Requested) then
+  begin
+    SaveStringToFile(MarkerPath, AnsiString(Requested + #10), False);
+    exit;
+  end;
+  if not FileExists(MarkerPath) then
+    SaveStringToFile(MarkerPath, AnsiString('manual' + #10), False);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-    AddToPath(ExpandConstant('{app}'));
+  if CurStep = ssPostInstall then
+  begin
+    WriteInstallSource();
+    if WizardIsTaskSelected('addtopath') then
+      AddToPath(ExpandConstant('{app}'));
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

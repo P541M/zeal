@@ -1,0 +1,266 @@
+# Renders and validates Windows package-manager manifests (Winget and Scoop) as
+# workflow artifacts. Never opens pull requests or writes to external repositories.
+
+name: Windows package manifests
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Published release tag (v<x.y.z>)'
+        required: true
+        type: string
+      version:
+        description: 'Stable version (x.y.z)'
+        required: true
+        type: string
+      release_date:
+        description: 'Release date YYYY-MM-DD'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable version (x.y.z) to render manifests for'
+        required: true
+        type: string
+      release_date:
+        description: 'Release date YYYY-MM-DD (defaults to UTC today)'
+        required: false
+        default: ''
+        type: string
+      installer_sha256:
+        description: 'Optional setup.exe SHA-256 (dry-run without downloading release assets)'
+        required: false
+        default: ''
+        type: string
+      binary_sha256:
+        description: 'Optional standalone exe SHA-256 (dry-run without downloading release assets)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  render-and-validate:
+    name: Render & validate Winget + Scoop manifests
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (!github.event.release.prerelease && !github.event.release.draft)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run manifest generator unit tests
+        shell: pwsh
+        run: |
+          python packaging/winget/test_manifests.py
+          if ($LASTEXITCODE -ne 0) { throw 'manifest unit tests failed' }
+
+      - name: Validate inputs and download release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          CALL_TAG: ${{ inputs.tag || '' }}
+          CALL_VERSION: ${{ inputs.version || '' }}
+          CALL_RELEASE_DATE: ${{ inputs.release_date || '' }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
+          RELEASE_PUBLISHED_AT: ${{ github.event.release.published_at || '' }}
+          INPUT_INSTALLER_SHA256: ${{ inputs.installer_sha256 || '' }}
+          INPUT_BINARY_SHA256: ${{ inputs.binary_sha256 || '' }}
+          UPDATE_PUBLIC_KEY: ${{ vars.ZEAL_UPDATE_PUBLIC_KEY || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $offlineDryRun = $false
+
+          if ($env:EVENT_NAME -eq 'release') {
+            $tag = $env:RELEASE_TAG
+            $version = $tag -replace '^v', ''
+            if ($env:RELEASE_PUBLISHED_AT.Length -lt 10) {
+              throw "Invalid release published_at timestamp: '$($env:RELEASE_PUBLISHED_AT)'"
+            }
+            $releaseDate = $env:RELEASE_PUBLISHED_AT.Substring(0, 10)
+          } elseif ($env:EVENT_NAME -eq 'workflow_call') {
+            $tag = $env:CALL_TAG
+            $version = $env:CALL_VERSION -replace '^v', ''
+            $releaseDate = $env:CALL_RELEASE_DATE
+          } else {
+            $version = $env:CALL_VERSION -replace '^v', ''
+            $releaseDate = if ($env:CALL_RELEASE_DATE) { $env:CALL_RELEASE_DATE } else { (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd') }
+            $tag = "v$version"
+            if ($env:INPUT_INSTALLER_SHA256 -and $env:INPUT_BINARY_SHA256) {
+              $offlineDryRun = $true
+            } elseif ($env:INPUT_INSTALLER_SHA256 -or $env:INPUT_BINARY_SHA256) {
+              throw 'Provide both installer_sha256 and binary_sha256 for an offline dry-run, or omit both to fetch SHA256SUMS from the release.'
+            }
+          }
+
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid stable semver version: '$version'"
+          }
+          if ($tag -cne "v$version") {
+            throw "Release tag '$tag' does not match expected 'v$version'"
+          }
+          if ($releaseDate -notmatch '^\d{4}-\d{2}-\d{2}$') {
+            throw "Invalid release date format: '$releaseDate'"
+          }
+          try {
+            $null = [DateTime]::ParseExact($releaseDate, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+          } catch {
+            throw "Invalid calendar release date: '$releaseDate'"
+          }
+
+          $sumsDir = Join-Path $env:RUNNER_TEMP 'release-sums'
+          $verifySig = $false
+          if (-not $offlineDryRun) {
+            New-Item -ItemType Directory -Force -Path $sumsDir | Out-Null
+            gh release download $tag --repo $env:GH_REPO --pattern SHA256SUMS --dir $sumsDir --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download SHA256SUMS from release $tag" }
+            if ($env:UPDATE_PUBLIC_KEY) {
+              gh release download $tag --repo $env:GH_REPO --pattern release.json --pattern release.json.sig --dir $sumsDir --clobber
+              if ($LASTEXITCODE -ne 0) { throw "Failed to download release.json / release.json.sig from release $tag" }
+              $verifySig = $true
+            }
+          }
+
+          "PKG_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PKG_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PKG_RELEASE_DATE=$releaseDate" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OFFLINE_DRY_RUN=$($offlineDryRun.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_SUMS_DIR=$sumsDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VERIFY_RELEASE_SIG=$($verifySig.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install Rust toolchain for manifest signature check
+        if: env.VERIFY_RELEASE_SIG == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts for manifest signature check
+        if: env.VERIFY_RELEASE_SIG == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: windows-packages-release-tool
+
+      - name: Verify release.json signature and cross-check SHA256SUMS
+        if: env.VERIFY_RELEASE_SIG == 'true'
+        shell: pwsh
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.ZEAL_UPDATE_PUBLIC_KEY || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifestPath = Join-Path $env:RELEASE_SUMS_DIR 'release.json'
+          $sigPath = Join-Path $env:RELEASE_SUMS_DIR 'release.json.sig'
+          $sumsPath = Join-Path $env:RELEASE_SUMS_DIR 'SHA256SUMS'
+
+          cargo run --locked -p zeal-update --example release_tool -- verify $manifestPath $sigPath $env:UPDATE_PUBLIC_KEY
+          if ($LASTEXITCODE -ne 0) { throw 'release.json Ed25519 signature verification failed' }
+
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($manifest.version -cne $env:PKG_VERSION) {
+            throw "release.json version '$($manifest.version)' does not match '$($env:PKG_VERSION)'"
+          }
+
+          $exeName = "zeal-$($env:PKG_VERSION)-x86_64-pc-windows-msvc.exe"
+          $artifact = $manifest.artifacts | Where-Object { $_.target -eq 'x86_64-pc-windows-msvc' -and $_.file -eq $exeName }
+          if (-not $artifact -or @($artifact).Count -ne 1) {
+            throw "Expected exactly one Windows x64 artifact entry for '$exeName' in release.json"
+          }
+
+          $sumMatch = $null
+          foreach ($line in Get-Content -LiteralPath $sumsPath) {
+            $trimmed = $line.Trim()
+            if (-not $trimmed) { continue }
+            if ($trimmed -notmatch '^([0-9a-fA-F]{64})  (.+)$') {
+              throw "Malformed line in SHA256SUMS: '$line'"
+            }
+            if ($matches[2] -eq $exeName) {
+              if ($null -ne $sumMatch) { throw "Duplicate SHA256SUMS entry for '$exeName'" }
+              $sumMatch = $matches[1].ToLowerInvariant()
+            }
+          }
+          if ($null -eq $sumMatch) {
+            throw "Missing SHA256SUMS entry for '$exeName'"
+          }
+          if ($sumMatch -ne $artifact.sha256.ToLowerInvariant()) {
+            throw "SHA-256 mismatch for '$exeName': SHA256SUMS=$sumMatch release.json=$($artifact.sha256)"
+          }
+          Write-Output "Verified release.json signature and SHA-256 match for $exeName"
+
+      - name: Render Winget and Scoop manifests
+        shell: pwsh
+        env:
+          INPUT_INSTALLER_SHA256: ${{ inputs.installer_sha256 || '' }}
+          INPUT_BINARY_SHA256: ${{ inputs.binary_sha256 || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outWinget = Join-Path $env:RUNNER_TEMP "windows-packages\winget\$($env:PKG_VERSION)"
+          $outScoop = Join-Path $env:RUNNER_TEMP 'windows-packages\scoop\zeal.json'
+
+          if ($env:OFFLINE_DRY_RUN -eq 'true') {
+            python packaging/winget/render-manifests.py `
+              --version $env:PKG_VERSION `
+              --sha256 $env:INPUT_INSTALLER_SHA256 `
+              --release-date $env:PKG_RELEASE_DATE `
+              --output-dir $outWinget
+            if ($LASTEXITCODE -ne 0) { throw 'Winget manifest rendering failed' }
+
+            python packaging/scoop/render-manifest.py `
+              --version $env:PKG_VERSION `
+              --sha256 $env:INPUT_BINARY_SHA256 `
+              --output $outScoop
+            if ($LASTEXITCODE -ne 0) { throw 'Scoop manifest rendering failed' }
+          } else {
+            $sumsPath = Join-Path $env:RELEASE_SUMS_DIR 'SHA256SUMS'
+            python packaging/winget/render-manifests.py `
+              --version $env:PKG_VERSION `
+              --sha256sums $sumsPath `
+              --release-date $env:PKG_RELEASE_DATE `
+              --output-dir $outWinget
+            if ($LASTEXITCODE -ne 0) { throw 'Winget manifest rendering failed' }
+
+            python packaging/scoop/render-manifest.py `
+              --version $env:PKG_VERSION `
+              --sha256sums $sumsPath `
+              --output $outScoop
+            if ($LASTEXITCODE -ne 0) { throw 'Scoop manifest rendering failed' }
+          }
+
+          "WINGET_DIR=$outWinget" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCOOP_MANIFEST=$outScoop" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Validate Winget manifests
+        shell: pwsh
+        run: |
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            throw 'winget CLI is not available on this runner'
+          }
+          winget validate --manifest $env:WINGET_DIR
+          if ($LASTEXITCODE -ne 0) { throw 'winget validate failed' }
+
+      - name: Validate Scoop manifest JSON
+        shell: pwsh
+        run: |
+          $null = Get-Content -LiteralPath $env:SCOOP_MANIFEST -Raw | ConvertFrom-Json
+          Write-Output "Validated Scoop manifest: $env:SCOOP_MANIFEST"
+
+      - name: Upload Winget manifest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-manifests
+          path: ${{ env.WINGET_DIR }}
+          if-no-files-found: error
+
+      - name: Upload Scoop manifest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scoop-manifest
+          path: ${{ env.SCOOP_MANIFEST }}
+          if-no-files-found: error

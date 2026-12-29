@@ -1,0 +1,34 @@
+{
+    "version": "{{VERSION}}",
+    "description": "Local-first Rust coding assistant workspace with GUI, TUI, and CLI clients.",
+    "homepage": "https://github.com/P541M/zeal",
+    "license": "Apache-2.0 OR MIT",
+    "architecture": {
+        "64bit": {
+            "url": "{{BINARY_URL}}",
+            "hash": "{{BINARY_SHA256}}"
+        }
+    },
+    "bin": "zeal.exe",
+    "post_install": [
+        "Set-Content -LiteralPath \"$dir\\.install-source\" -Value 'scoop' -Encoding Ascii"
+    ],
+    "checkver": {
+        "github": "https://github.com/P541M/zeal"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/P541M/zeal/releases/download/v$version/zeal-$version-x86_64-pc-windows-msvc.exe#/zeal.exe"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS",
+            "regex": "$sha256  zeal-$version-x86_64-pc-windows-msvc\\.exe"
+        }
+    },
+    "notes": [
+        "Settings (~/.config/zeal), sessions (~/.local/state/zeal), and Windows Credential Manager keys are preserved across upgrades and uninstalls.",
+        "Upgrade with `scoop update zeal`; built-in `zeal update` is disabled for Scoop-managed installs."
+    ]
+}

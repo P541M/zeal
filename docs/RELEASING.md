@@ -132,4 +132,5 @@ Download the draft files onto a clean Windows account or VM without Zeal:
 
 - An update that is withheld cannot be noticed: the manifest has no expiry date.
 - Packages currently target Windows `x86_64` only. Integration points for Linux (`#114`), macOS (`#113`), and multi-platform manifests (`#112`) are marked directly inside `.github/workflows/release.yml`.
+- Windows package-manager manifests (Winget `P541M.Zeal` and Scoop template) are rendered and validated as workflow artifacts by [`.github/workflows/windows-packages.yml`](../.github/workflows/windows-packages.yml); see [Windows Package Managers](WINDOWS_PACKAGE_MANAGERS.md).
 - The uninstaller is not code signed.

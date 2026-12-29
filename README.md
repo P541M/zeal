@@ -53,6 +53,8 @@ Zeal is a fast, local-first coding assistant workspace written in pure Rust. It 
 
 *(If no stable release is published yet, you can try a rolling [nightly prerelease](https://github.com/P541M/zeal/releases/tag/nightly) built from `main` after CI passes, or use the source build below. Nightlies are prereleases, not signed with the stable update key, and ignored by `zeal update`.)*
 
+*(Windows package-manager manifests for Winget (`P541M.Zeal`) and Scoop are prepared for the first stable release—see [Windows Package Managers](docs/WINDOWS_PACKAGE_MANAGERS.md) for planned commands, silent flags, and data preservation.)*
+
 #### Build from Source (Linux, macOS, or Windows)
 
 Install the stable **Rust** toolchain via [rustup](https://rustup.rs/) (edition 2024) and **Git 2.32+**, then install platform build dependencies:
@@ -235,6 +237,7 @@ Uninstalling keeps your settings, session database, and stored keys. To remove e
 - [Contributing Guide](CONTRIBUTING.md) — Contributor setup, verification commands, and pull request expectations.
 - [Architecture & Feature Specification](docs/ARCHITECTURE_SPEC.md) — Full design, security model, protocol, and data schema.
 - [Releasing](docs/RELEASING.md) — How releases are built, signed, tested and published.
+- [Windows Package Managers](docs/WINDOWS_PACKAGE_MANAGERS.md) — Winget/Scoop manifests, updater conflict prevention, and submission steps.
 - [Build Options](docs/BUILD_OPTIONS.md) — Full desktop vs. lightweight CLI/TUI builds (`--no-default-features`), `cargo install`, measurements, and crates.io readiness.
 - [Engineering Guidelines](AGENTS.md) — Crate boundaries, coding conventions, Windows-first rules, and testing standards.
 - [Phase 0 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md) — Completed task-by-task plan for Phase 0.

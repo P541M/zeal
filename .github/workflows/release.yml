@@ -1017,3 +1017,15 @@ jobs:
           ' "$exe" "$setup"
 
           gh release edit "$TAG" --draft=false --latest
+
+  windows-packages:
+    name: Render Windows package manifests
+    needs: [plan, promote-stable]
+    if: needs.promote-stable.result == 'success'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-packages.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      version: ${{ needs.plan.outputs.version }}
+      release_date: ${{ needs.plan.outputs.build_date }}
