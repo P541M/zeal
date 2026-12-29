@@ -806,11 +806,7 @@ fn render_pull_controls(
     let discovery_enabled = app.state.pull_discovery_enabled;
     let can_confirm = app.state.link_pr_preview.is_some();
 
-    let mut container = div()
-        .id("chat-pull-controls")
-        .flex()
-        .flex_col()
-        .gap_2();
+    let mut container = div().id("chat-pull-controls").flex().flex_col().gap_2();
 
     let mut bar = div()
         .flex()

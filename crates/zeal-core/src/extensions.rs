@@ -49,10 +49,12 @@ pub type CreatedPullCallback = Arc<dyn Fn(PullKey) + Send + Sync>;
 /// Injectable Unix-seconds clock used for PR cache TTL and rate-limit throttling.
 pub type PullLookupClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+type SuggestionCacheKey = (String, String, String, String);
+
 #[derive(Default)]
 struct PullCache {
     meta: HashMap<(String, String, String, u64), PullMetadata>,
-    suggestions: HashMap<(String, String, String, String), (i64, Vec<PullSuggestion>)>,
+    suggestions: HashMap<SuggestionCacheKey, (i64, Vec<PullSuggestion>)>,
     retry_until_unix: Option<i64>,
 }
 
@@ -819,7 +821,12 @@ impl Extensions {
                 .unwrap_or_else(PoisonError::into_inner);
             for link in links {
                 let id_key = link.key.identity_key();
-                let ck = (auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2);
+                let ck = (
+                    auth_scope.clone(),
+                    id_key.0.clone(),
+                    id_key.1.clone(),
+                    id_key.2,
+                );
                 if let Some(meta) = cache.meta.get(&ck) {
                     if !refresh && now.saturating_sub(meta.checked_at_unix) < PULL_CACHE_TTL_SECS {
                         cached_pulls.insert(id_key, meta.clone());
@@ -899,10 +906,9 @@ impl Extensions {
             }
         };
 
-        let read_tool = status
-            .tools
-            .iter()
-            .find(|t| !t.declared_write && (t.name == "pull_request_read" || t.name == "get_pull_request"));
+        let read_tool = status.tools.iter().find(|t| {
+            !t.declared_write && (t.name == "pull_request_read" || t.name == "get_pull_request")
+        });
         let list_tool = status
             .tools
             .iter()
@@ -912,8 +918,10 @@ impl Extensions {
             .iter()
             .find(|t| !t.declared_write && t.name == "get_pull_request_status");
 
-        let mut results_by_key: HashMap<(String, String, u64), (Option<PullMetadata>, PullLookupOutcome)> =
-            HashMap::new();
+        let mut results_by_key: HashMap<
+            (String, String, u64),
+            (Option<PullMetadata>, PullLookupOutcome),
+        > = HashMap::new();
         for (k, m) in cached_pulls {
             results_by_key.insert(k, (Some(m), PullLookupOutcome::Ok));
         }
@@ -926,7 +934,12 @@ impl Extensions {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .meta
-                    .get(&(auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2))
+                    .get(&(
+                        auth_scope.clone(),
+                        id_key.0.clone(),
+                        id_key.1.clone(),
+                        id_key.2,
+                    ))
                     .cloned()
                     .map(|mut m| {
                         m.stale = true;
@@ -969,7 +982,12 @@ impl Extensions {
                     if let Some(meta) = parse_pull_metadata(&val, checks, now) {
                         if let Ok(mut cache) = self.pull_cache.lock() {
                             cache.meta.insert(
-                                (auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2),
+                                (
+                                    auth_scope.clone(),
+                                    id_key.0.clone(),
+                                    id_key.1.clone(),
+                                    id_key.2,
+                                ),
                                 meta.clone(),
                             );
                         }
@@ -986,7 +1004,12 @@ impl Extensions {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .meta
-                        .get(&(auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2))
+                        .get(&(
+                            auth_scope.clone(),
+                            id_key.0.clone(),
+                            id_key.1.clone(),
+                            id_key.2,
+                        ))
                         .cloned()
                         .map(|mut m| {
                             m.stale = true;
@@ -1002,7 +1025,12 @@ impl Extensions {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .meta
-                        .get(&(auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2))
+                        .get(&(
+                            auth_scope.clone(),
+                            id_key.0.clone(),
+                            id_key.1.clone(),
+                            id_key.2,
+                        ))
                         .cloned()
                         .map(|mut m| {
                             m.stale = true;
@@ -1072,7 +1100,9 @@ impl Extensions {
                 Ok(res) if !res.is_error => {
                     let parsed = serde_json::from_str::<Value>(&res.text)
                         .ok()
-                        .map(|val| parse_pull_suggestions(&val, (orig_owner, orig_repo), active_branch))
+                        .map(|val| {
+                            parse_pull_suggestions(&val, (orig_owner, orig_repo), active_branch)
+                        })
                         .unwrap_or_default();
                     if let Ok(mut cache) = self.pull_cache.lock() {
                         cache.suggestions.insert(
@@ -1537,7 +1567,7 @@ fn sanitize_pull_text(raw: &str) -> String {
     collapsed
 }
 
-fn repo_full_name<'a>(obj: &'a Value, side: &str) -> Option<(String, String)> {
+fn repo_full_name(obj: &Value, side: &str) -> Option<(String, String)> {
     let repo = obj.pointer(&format!("/{side}/repo"))?;
     if let Some(full) = repo.get("full_name").and_then(Value::as_str)
         && let Some((owner, name)) = full.split_once('/')
@@ -1621,7 +1651,11 @@ fn parse_checks_state(val: &Value) -> PullChecksState {
     PullChecksState::Unavailable
 }
 
-fn parse_pull_metadata(val: &Value, checks: PullChecksState, checked_at_unix: i64) -> Option<PullMetadata> {
+fn parse_pull_metadata(
+    val: &Value,
+    checks: PullChecksState,
+    checked_at_unix: i64,
+) -> Option<PullMetadata> {
     let title = sanitize_pull_text(val.get("title").and_then(Value::as_str)?);
     let head_branch = val
         .pointer("/head/ref")
@@ -1655,7 +1689,11 @@ fn parse_pull_suggestions(
     let (orig_owner, orig_repo) = origin;
     let mut out = Vec::new();
     for item in items {
-        let Some(number) = item.get("number").and_then(Value::as_u64).filter(|n| *n >= 1) else {
+        let Some(number) = item
+            .get("number")
+            .and_then(Value::as_u64)
+            .filter(|n| *n >= 1)
+        else {
             continue;
         };
         let Some(head_ref) = item.pointer("/head/ref").and_then(Value::as_str) else {
@@ -1711,16 +1749,14 @@ fn parse_pull_suggestions(
 
 fn classify_lookup_error(raw: &str) -> PullLookupOutcome {
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") {
-        let retry_after_secs = lower
-            .split("retry-after:")
-            .nth(1)
-            .and_then(|rest| {
-                rest.trim()
-                    .split(|c: char| !c.is_ascii_digit())
-                    .next()
-                    .and_then(|d| d.parse::<u64>().ok())
-            });
+    if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
+    {
+        let retry_after_secs = lower.split("retry-after:").nth(1).and_then(|rest| {
+            rest.trim()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|d| d.parse::<u64>().ok())
+        });
         return PullLookupOutcome::RateLimited { retry_after_secs };
     }
     if lower.contains("401")
@@ -1731,7 +1767,11 @@ fn classify_lookup_error(raw: &str) -> PullLookupOutcome {
     {
         return PullLookupOutcome::Unauthenticated;
     }
-    if lower.contains("403") || lower.contains("404") || lower.contains("not found") || lower.contains("forbidden") {
+    if lower.contains("403")
+        || lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("forbidden")
+    {
         return PullLookupOutcome::Inaccessible;
     }
     PullLookupOutcome::Offline

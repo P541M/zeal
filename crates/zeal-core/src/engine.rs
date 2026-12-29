@@ -2431,7 +2431,9 @@ impl CoreEngine {
                 session_id,
                 generation,
                 refresh,
-            } => pull_requests::handle_get_session_pulls(self, session_id, generation, refresh).await,
+            } => {
+                pull_requests::handle_get_session_pulls(self, session_id, generation, refresh).await
+            }
 
             ClientCommand::SetPullDiscovery {
                 session_id,

@@ -504,8 +504,7 @@ async fn skills_follow_plugins_and_trust() {
     assert!(system(1).contains("`review`") && !system(1).contains("`local`"));
 }
 
-#[path = "../../../zeal-workspace/tests/support/git.rs"]
-mod git_support;
+use crate::git as git_support;
 
 #[derive(Clone)]
 struct MockGithubMode {
@@ -607,19 +606,21 @@ async fn start_mock_github_mcp(
                             .pointer("/params/arguments")
                             .cloned()
                             .unwrap_or(json!({}));
-                        calls.lock().expect("calls").push((name.clone(), args.clone()));
+                        calls
+                            .lock()
+                            .expect("calls")
+                            .push((name.clone(), args.clone()));
                         let method = args.get("method").and_then(Value::as_str).unwrap_or("get");
                         let text = if name == "list_pull_requests" {
                             snap.prs.to_string()
                         } else if name == "pull_request_read" && method == "get" {
-                            let num = args
-                                .get("pullNumber")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
+                            let num = args.get("pullNumber").and_then(Value::as_u64).unwrap_or(0);
                             snap.prs
                                 .as_array()
                                 .and_then(|arr| {
-                                    arr.iter().find(|p| p.get("number").and_then(Value::as_u64) == Some(num))
+                                    arr.iter().find(|p| {
+                                        p.get("number").and_then(Value::as_u64) == Some(num)
+                                    })
                                 })
                                 .cloned()
                                 .unwrap_or_else(|| json!({ "error": "not found" }))
@@ -630,10 +631,7 @@ async fn start_mock_github_mcp(
                             if snap.omit_checks {
                                 return;
                             }
-                            let num = args
-                                .get("pullNumber")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
+                            let num = args.get("pullNumber").and_then(Value::as_u64).unwrap_or(0);
                             snap.checks
                                 .get(num.to_string())
                                 .cloned()
@@ -773,7 +771,12 @@ async fn discovery_is_read_only() {
     git_support::run_git(repo_dir.path(), &["commit", "-m", "init"]);
     git_support::run_git(
         repo_dir.path(),
-        &["remote", "add", "origin", "https://github.com/Acme/Zeal.git"],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/Acme/Zeal.git",
+        ],
     );
     git_support::run_git(repo_dir.path(), &["checkout", "-b", "feat/prs"]);
 
@@ -1151,7 +1154,11 @@ async fn discovery_is_read_only() {
         panic!("expected SessionPulls");
     };
     assert_eq!(discovery_outcome, Some(PullLookupOutcome::Disabled));
-    assert!(disabled_pulls.iter().all(|p| p.outcome == Some(PullLookupOutcome::Disabled)));
+    assert!(
+        disabled_pulls
+            .iter()
+            .all(|p| p.outcome == Some(PullLookupOutcome::Disabled))
+    );
 
     // 11. Write-only server reports UnsupportedTool and never calls write tool.
     let mode_write = Arc::new(Mutex::new(MockGithubMode {
@@ -1203,7 +1210,11 @@ async fn discovery_is_read_only() {
         panic!("expected SessionPulls");
     };
     assert_eq!(discovery_outcome, Some(PullLookupOutcome::UnsupportedTool));
-    assert!(pulls_w.iter().all(|p| p.outcome == Some(PullLookupOutcome::UnsupportedTool)));
+    assert!(
+        pulls_w
+            .iter()
+            .all(|p| p.outcome == Some(PullLookupOutcome::UnsupportedTool))
+    );
     assert_eq!(calls_w.lock().expect("calls_w").len(), 0);
     task_w.abort();
 }

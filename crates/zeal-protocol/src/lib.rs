@@ -641,7 +641,9 @@ pub fn parse_pull_reference(
         });
     }
     if input.contains("://") || input.contains('@') || input.contains('/') {
-        return Err("Only canonical https://github.com/<owner>/<repo>/pull/<number> URLs are accepted.");
+        return Err(
+            "Only canonical https://github.com/<owner>/<repo>/pull/<number> URLs are accepted.",
+        );
     }
     let digits = input.strip_prefix('#').unwrap_or(input);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {

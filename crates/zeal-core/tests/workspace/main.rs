@@ -1,3 +1,6 @@
+#[path = "../../../zeal-workspace/tests/support/git.rs"]
+mod git;
+
 mod browser_engine;
 mod code_intel;
 mod gui_backend_queries;

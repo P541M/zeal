@@ -1186,11 +1186,14 @@ impl GuiState {
     }
 
     fn merge_pull_links(&mut self, links: Vec<zeal_protocol::PullLink>) {
-        let mut by_key: std::collections::HashMap<(String, String, u64), zeal_protocol::PullRecord> =
-            self.pulls
-                .drain(..)
-                .map(|r| (r.link.key.identity_key(), r))
-                .collect();
+        let mut by_key: std::collections::HashMap<
+            (String, String, u64),
+            zeal_protocol::PullRecord,
+        > = self
+            .pulls
+            .drain(..)
+            .map(|r| (r.link.key.identity_key(), r))
+            .collect();
         let mut merged: Vec<zeal_protocol::PullRecord> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for link in links {

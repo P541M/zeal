@@ -1,6 +1,4 @@
-#[path = "../../../zeal-workspace/tests/support/git.rs"]
-mod git;
-
+use crate::git;
 use rusqlite::Connection;
 use std::sync::Arc;
 use tempfile::TempDir;
