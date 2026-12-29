@@ -1197,11 +1197,13 @@ impl ZealGuiApp {
         if self.state.streaming {
             return;
         }
-        let stored_model = zeal_protocol::explicit_model(self.state.model.as_deref()).unwrap_or("");
-        if self.state.active_backend == spec.backend
-            && stored_model == spec.id
-            && self.state.acp_agent == spec.acp_agent
-        {
+        if crate::models::is_current_selection(
+            spec,
+            self.state.active_backend,
+            self.state.model.as_deref(),
+            self.state.acp_agent.as_deref(),
+            self.state.reasoning_effort.as_deref(),
+        ) {
             self.state.model_menu_open = false;
             self.side_model_menu_open = false;
             self.reasoning_dragging = false;

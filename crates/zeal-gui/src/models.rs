@@ -775,6 +775,24 @@ pub fn resolve_active_model(
     synthesize_fallback_spec(active_backend, active_model, active_acp_agent)
 }
 
+/// Returns `true` when picking `spec` would change nothing about the session.
+///
+/// A provider default row also stands for the default effort, so it still applies
+/// while an explicit effort is set.
+#[must_use]
+pub fn is_current_selection(
+    spec: &ModelSpec,
+    backend: BackendKind,
+    model: Option<&str>,
+    acp_agent: Option<&str>,
+    effort: Option<&str>,
+) -> bool {
+    spec.backend == backend
+        && spec.id == zeal_protocol::explicit_model(model).unwrap_or("")
+        && spec.acp_agent.as_deref() == acp_agent
+        && !(spec.is_provider_default() && effort.is_some())
+}
+
 /// Returns the reasoning effort to send when selecting `target` from `current`.
 ///
 /// Selecting a provider default row always sends `None` so Zeal never fabricates an
@@ -1060,6 +1078,15 @@ mod tests {
                     reasoning_for_selection(&active, Some(ReasoningLevel::High)),
                     None
                 );
+                // Clicking the selected default row again clears a picked effort.
+                assert!(is_current_selection(&active, backend, None, None, None));
+                assert!(!is_current_selection(
+                    &active,
+                    backend,
+                    None,
+                    None,
+                    Some("high")
+                ));
 
                 // Reversing group and model order must yield the exact same default row.
                 let mut reversed: Vec<ProviderGroup> = groups

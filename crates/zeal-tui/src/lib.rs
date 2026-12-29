@@ -971,9 +971,10 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 set_default,
                             } => {
                                 app.take_input();
+                                let model = app.model_kept_by(backend, acp_agent.as_deref());
                                 if let Some(cmd) = app.switch_backend_command(
                                     backend,
-                                    None,
+                                    model,
                                     acp_agent,
                                     set_default,
                                 ) {
@@ -3319,6 +3320,34 @@ mod tests {
         assert_eq!(type_and_enter(&mut app, "/backend"), UiAction::None);
         assert!(matches!(app.active_modal(), ActiveModal::ModelMode { .. }));
         app.dismiss_model_mode_modal();
+
+        // Naming the active backend keeps its custom model, with or without `--default`.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::SessionUpdated {
+                session_id: "s1".to_string(),
+                autonomy_mode: AutonomyMode::Supervised,
+                active_backend: BackendKind::Codex,
+                model: Some("my-custom-codex".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+        });
+        for line in ["/backend codex", "/backend codex --default"] {
+            assert_eq!(
+                type_and_enter(&mut app, line),
+                UiAction::SendCommand(ClientCommand::SetSessionBackend {
+                    session_id: "s1".to_string(),
+                    backend: BackendKind::Codex,
+                    model: Some("my-custom-codex".to_string()),
+                    acp_agent: None,
+                    reasoning_effort: None,
+                }),
+                "{line}"
+            );
+        }
+        app.take_commands();
 
         // Unknown backend shows usage and keeps input.
         assert_eq!(type_and_enter(&mut app, "/backend nope"), UiAction::None);

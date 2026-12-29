@@ -365,8 +365,6 @@ impl AgentBackend for ClaudeCodeBackend {
     }
 }
 
-/// Parses one NDJSON line emitted by Claude Code `stream-json`.
-///
 fn extract_claude_model(value: &Value, pointer: &str) -> Option<String> {
     if value
         .get("parent_tool_use_id")
@@ -382,6 +380,8 @@ fn extract_claude_model(value: &Value, pointer: &str) -> Option<String> {
     Some(raw.to_string())
 }
 
+/// Parses one NDJSON line emitted by Claude Code `stream-json`.
+///
 /// Unknown message types return [`ParsedClaudeLine::Ignored`] so future CLI
 /// additions never abort an active turn.
 pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentError> {

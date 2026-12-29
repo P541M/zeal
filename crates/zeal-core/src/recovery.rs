@@ -92,6 +92,21 @@ pub(crate) struct ClassifiedFailure {
     pub reset_at_unix: Option<i64>,
 }
 
+/// Matches Gemini's `models/<id> is not found`, but not a path such as `src/models/x`.
+fn reports_missing_model(lower: &str) -> bool {
+    lower.match_indices("models/").any(|(start, prefix)| {
+        let in_path = lower[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || "/\\_-.".contains(c));
+        let rest = &lower[start + prefix.len()..];
+        !in_path
+            && rest.find(char::is_whitespace).is_some_and(|end| {
+                end > 0 && !rest[..end].contains('/') && rest[end..].starts_with(" is not found")
+            })
+    })
+}
+
 /// Classifies a raw backend/engine error string into a redacted, actionable
 /// [`ClassifiedFailure`] without leaking secrets. `rate_limit` is set, with the reset time if
 /// the provider gave one, when it reported a limit and sent nothing since.
@@ -118,7 +133,7 @@ pub(crate) fn classify_turn_failure(
         .iter()
         .any(|needle| lower.contains(needle))
             || (lower.contains("not_found_error") && lower.contains("model:"))
-            || (lower.contains("models/") && lower.contains("is not found")));
+            || reports_missing_model(&lower));
 
     if is_rejected_model {
         return ClassifiedFailure {
@@ -431,6 +446,15 @@ mod tests {
                 "missing actionable hint for: {msg}"
             );
         }
+
+        // A missing file under a `models` folder is not a rejected model.
+        let unrelated = classify_turn_failure(
+            BackendKind::Native,
+            "HTTP 401 Unauthorized: src/models/user.rs is not found",
+            None,
+            false,
+        );
+        assert_eq!(unrelated.kind, TurnFailureKind::Auth);
 
         // Plain auth and rate-limit errors must still classify as before.
         let auth = classify_turn_failure(

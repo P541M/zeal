@@ -1266,11 +1266,11 @@ impl TuiApp {
         let default_model = self
             .parsed_settings_config()
             .map(|cfg| cfg.llm.default_model);
-        let active_native_provider = self
-            .model
-            .as_deref()
-            .or(default_model.as_deref())
-            .map(|m| parse_provider_and_model(m).0);
+        let explicit_model = zeal_protocol::explicit_model(self.model.as_deref());
+        // What a native turn runs: the session's model, else the config default.
+        let effective_model =
+            explicit_model.or_else(|| zeal_protocol::explicit_model(default_model.as_deref()));
+        let active_native_provider = effective_model.map(|m| parse_provider_and_model(m).0);
         let configured_providers = self.configured_native_providers();
         let mut seen_acp: Vec<&str> = Vec::new();
 
@@ -1287,21 +1287,36 @@ impl TuiApp {
                     });
                 }
                 ModelModeOption::SetBackend(BackendKind::Native) => {
-                    let explicit_model = zeal_protocol::explicit_model(self.model.as_deref());
                     if self.settings_loaded && !configured_providers.is_empty() {
-                        let is_custom_native = self.active_backend == BackendKind::Native
-                            && explicit_model.is_some_and(|m| {
-                                !configured_providers
-                                    .iter()
-                                    .any(|p| canonical_native_model(*p).eq_ignore_ascii_case(m))
-                            });
-                        if is_custom_native && let Some(custom) = explicit_model {
+                        let custom = effective_model.filter(|m| {
+                            let (provider, name) = parse_provider_and_model(m);
+                            self.active_backend == BackendKind::Native
+                                && !(configured_providers.contains(&provider)
+                                    && parse_provider_and_model(canonical_native_model(provider))
+                                        .1
+                                        .eq_ignore_ascii_case(&name))
+                        });
+                        let is_custom_native = custom.is_some();
+                        if let Some(custom) = custom {
+                            let source = if explicit_model.is_some() {
+                                ""
+                            } else {
+                                ", config default"
+                            };
                             choices.push(ModelModeChoice {
                                 option: ModelModeOption::SetBackend(BackendKind::Native),
-                                label: format!("Backend: Native ({})", escape_untrusted(custom)),
-                                model: Some(custom.to_string()),
+                                label: format!(
+                                    "Backend: Native ({}{source})",
+                                    escape_untrusted(custom)
+                                ),
+                                // The config default stays unpinned.
+                                model: explicit_model.map(str::to_string),
                                 acp_agent: None,
-                                available: Some(true),
+                                available: self.is_backend_available(
+                                    BackendKind::Native,
+                                    None,
+                                    Some(custom),
+                                ),
                                 is_active: true,
                             });
                         }
@@ -1454,6 +1469,17 @@ impl TuiApp {
                 )
             }
         }
+    }
+
+    /// The model that survives `/backend`: naming the active backend again keeps it.
+    pub(crate) fn model_kept_by(
+        &self,
+        backend: BackendKind,
+        acp_agent: Option<&str>,
+    ) -> Option<String> {
+        let same_target = backend == self.active_backend
+            && (backend != BackendKind::Acp || acp_agent == self.acp_agent.as_deref());
+        same_target.then(|| self.model.clone()).flatten()
     }
 
     /// Builds the command that changes the backend of the current session. A conversation
@@ -9003,5 +9029,77 @@ mod tests {
             Some("anthropic/my-custom-native")
         );
         assert!(!native_choices[1].is_active);
+
+        // A custom config default is the active row and selecting it sends no model.
+        app.model = None;
+        app.settings_raw_toml = Some(SecretText::new(
+            "[llm]\ndefault_model = \"anthropic/my-custom-default\"\n".to_string(),
+        ));
+        let choices = app.model_mode_choices();
+        let row = choices.iter().position(|c| {
+            c.option == ModelModeOption::SetBackend(BackendKind::Native) && c.is_active
+        });
+        let row = row.expect("an active native row");
+        assert!(choices[row].label.contains("anthropic/my-custom-default"));
+        assert_eq!(choices[row].model, None);
+        assert_eq!(
+            app.apply_model_mode_choice(row, true),
+            Some(ClientCommand::SetSessionBackend {
+                session_id: "s1".to_string(),
+                backend: BackendKind::Native,
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            })
+        );
+        let saved = app.take_commands();
+        assert!(matches!(
+            &saved[..],
+            [ClientCommand::UpdateSettings { raw_toml, .. }]
+                if raw_toml.expose().contains("anthropic/my-custom-default")
+        ));
+
+        // A canonical default without the provider prefix adds no extra row.
+        app.settings_raw_toml = Some(SecretText::new(
+            "[llm]\ndefault_model = \"claude-sonnet-4-6\"\n".to_string(),
+        ));
+        let native_choices: Vec<_> = app
+            .model_mode_choices()
+            .into_iter()
+            .filter(|c| c.option == ModelModeOption::SetBackend(BackendKind::Native))
+            .collect();
+        assert_eq!(native_choices.len(), 1);
+        assert!(native_choices[0].is_active);
+    }
+
+    #[test]
+    fn a_model_report_does_not_split_the_streaming_reply() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        for (seq, event) in [
+            ServerEvent::TokenDelta {
+                text: "Hel".to_string(),
+            },
+            ServerEvent::ModelReported {
+                report: zeal_protocol::ModelReport {
+                    turn_seq: 1,
+                    backend: BackendKind::Claude,
+                    requested: None,
+                    model: "claude-opus-4-8".to_string(),
+                },
+            },
+            ServerEvent::TokenDelta {
+                text: "lo".to_string(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq: seq as u64 + 1,
+                event,
+            });
+        }
+        assert_eq!(app.items, [TranscriptItem::Assistant("Hello".to_string())]);
     }
 }
