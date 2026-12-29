@@ -1,6 +1,7 @@
 pub(crate) mod background;
 mod bridge_dispatch;
 mod browser;
+mod changes;
 mod review_dispatch;
 mod settings;
 mod side;
@@ -9,6 +10,8 @@ mod turn_context;
 use self::bridge_dispatch::{SpawnAgentToolSet, root_capability_for_turn};
 pub use self::browser::BrowserWatcher;
 use self::browser::{BrowserService, BrowserToolSet};
+pub use self::changes::CreateWorktreeHook;
+use self::changes::WorktreeCreationState;
 use self::settings::SettingsSource;
 use self::side::{SideChats, SideTasks};
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
@@ -1183,6 +1186,8 @@ pub struct CoreEngine {
     config_dir: Option<PathBuf>,
     settings: Option<SettingsSource>,
     worktree_uses: Arc<WorktreeUses>,
+    checkout_states: Arc<Mutex<HashMap<String, WorktreeCreationState>>>,
+    create_worktree_hook: Arc<std::sync::Mutex<Option<CreateWorktreeHook>>>,
     side_chats: SideChats,
     side_tasks: SideTasks,
     broker: Arc<PermissionBroker>,
@@ -1333,6 +1338,8 @@ impl CoreEngine {
             config_dir: None,
             settings: None,
             worktree_uses,
+            checkout_states: Arc::new(Mutex::new(HashMap::new())),
+            create_worktree_hook: Arc::new(std::sync::Mutex::new(None)),
             side_chats: SideChats::default(),
             side_tasks: SideTasks::default(),
             broker,
@@ -1669,6 +1676,14 @@ impl CoreEngine {
     #[must_use]
     pub fn catch_up_terminals(&self, follower: &TerminalFollower) -> Vec<EventEnvelope> {
         follower.catch_up(|session_id| self.terminals.snapshot(session_id))
+    }
+
+    /// Registers an optional hook invoked when `CreateWorktree` starts (used in tests).
+    #[doc(hidden)]
+    pub fn set_create_worktree_hook(&self, hook: CreateWorktreeHook) {
+        if let Ok(mut slot) = self.create_worktree_hook.lock() {
+            *slot = Some(hook);
+        }
     }
 
     /// Queries persisted events for `session_id` with `seq > last_seen_seq`.
@@ -2034,6 +2049,7 @@ impl CoreEngine {
                 session_id,
                 workspace_root,
             } => {
+                self.checkout_states.lock().await.remove(&session_id);
                 let store = Arc::clone(&self.store);
                 let summaries = tokio::task::spawn_blocking(move || {
                     store.move_session_workspace(&session_id, &workspace_root)?;
@@ -2268,9 +2284,29 @@ impl CoreEngine {
             }
 
             ClientCommand::CreateWorktree { session_id, label } => {
+                self.checkout_states
+                    .lock()
+                    .await
+                    .insert(session_id.clone(), WorktreeCreationState::Pending);
+                let hook = self
+                    .create_worktree_hook
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.clone());
+                if let Some(hook) = hook
+                    && let Err(reason) = hook(&session_id).await
+                {
+                    self.checkout_states
+                        .lock()
+                        .await
+                        .insert(session_id, WorktreeCreationState::Failed(reason.clone()));
+                    return Ok(CommandOutcome::Rejected { reason });
+                }
+
                 let store = Arc::clone(&self.store);
                 let git_bin = self.config().checkpoints.git_binary.clone();
-                blocking(move || {
+                let sid_done = session_id.clone();
+                let res = blocking(move || {
                     let session = store.get_session(&session_id)?;
                     let root = PathBuf::from(&session.workspace_root);
                     let git = match find_git(git_bin.as_deref(), &root) {
@@ -2320,8 +2356,35 @@ impl CoreEngine {
                         worktree: record.to_summary(0),
                     }))
                 })
-                .await
+                .await;
+                match &res {
+                    Ok(CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { .. })) => {
+                        self.checkout_states.lock().await.remove(&sid_done);
+                    }
+                    Ok(CommandOutcome::Rejected { reason }) => {
+                        self.checkout_states
+                            .lock()
+                            .await
+                            .insert(sid_done, WorktreeCreationState::Failed(reason.clone()));
+                    }
+                    Err(err) => {
+                        self.checkout_states
+                            .lock()
+                            .await
+                            .insert(sid_done, WorktreeCreationState::Failed(err.to_string()));
+                    }
+                    _ => {
+                        self.checkout_states.lock().await.remove(&sid_done);
+                    }
+                }
+                res
             }
+
+            ClientCommand::GetSessionChanges {
+                session_id,
+                generation,
+                path,
+            } => changes::handle_get_session_changes(self, session_id, generation, path).await,
 
             ClientCommand::ListWorktrees { session_id } => {
                 let store = Arc::clone(&self.store);
@@ -3687,6 +3750,7 @@ impl CoreEngine {
             tokio::time::sleep(DELETE_POLL).await;
         };
         self.session_turns.lock().await.remove(&session_id);
+        self.checkout_states.lock().await.remove(&session_id);
 
         let store = Arc::clone(&self.store);
         let uses = Arc::clone(&self.worktree_uses);
@@ -4284,6 +4348,8 @@ async fn run_single_turn(
         prompted_commands: Mutex::new(HashSet::new()),
         usage: std::sync::Mutex::new(TurnUsage::default()),
     });
+
+    changes::capture_checkout_baseline_if_absent(shared, &scope, has_work_dir_override).await;
 
     if let Some(service) = shared.checkpoints() {
         let request = scope.checkpoint(CheckpointKind::Turn, one_line(&queued.content));
@@ -5397,7 +5463,7 @@ pub(crate) fn short_ident(raw: &str, fallback: &str) -> String {
     .to_string()
 }
 
-fn to_protocol_file_diff(file: WorkspaceFileDiff) -> FileDiff {
+pub(super) fn to_protocol_file_diff(file: WorkspaceFileDiff) -> FileDiff {
     FileDiff {
         path: file.path,
         status: match file.status {

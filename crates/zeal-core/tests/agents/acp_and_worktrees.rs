@@ -698,7 +698,7 @@ fn sqlite_migrates_v1_database_to_v3_adding_worktrees_and_acp_agent() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 11);
+    assert_eq!(ver, 12);
 
     let wt_table: i64 = conn
         .query_row(

@@ -21,7 +21,7 @@ use zeal_protocol::{
 /// Phase 3B reports version 4; Phase 3C reports version 5;
 /// Phase 4A reports version 6; Phase 4C reports version 7.
 /// Version 11 keeps deleted sessions as empty rows and the model of subagents.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +207,32 @@ pub struct PermissionAuditRecord {
     pub rule_matched: String,
     pub decided_by: String,
     pub created_at: i64,
+}
+
+/// Values needed to record a session checkout baseline once.
+#[derive(Debug, Clone)]
+pub struct NewCheckoutBaseline<'a> {
+    pub session_id: &'a str,
+    pub checkout_key: &'a str,
+    pub checkout_path: &'a str,
+    pub branch: Option<&'a str>,
+    pub base_oid: Option<&'a str>,
+    pub unborn: bool,
+    pub dirty_paths: &'a [String],
+    pub captured_at: i64,
+}
+
+/// Persisted pre-execution dirty path baseline for one `(session_id, checkout_key)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutBaselineRecord {
+    pub session_id: String,
+    pub checkout_key: String,
+    pub checkout_path: String,
+    pub branch: Option<String>,
+    pub base_oid: Option<String>,
+    pub unborn: bool,
+    pub dirty_paths: Vec<String>,
+    pub captured_at: i64,
 }
 
 /// Values needed to record a checkpoint (§11.2).
@@ -533,6 +559,18 @@ impl EventStore {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 last_triggered_at INTEGER,
                 PRIMARY KEY (skill_id, workspace_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS session_checkout_baselines (
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                checkout_key TEXT NOT NULL,
+                checkout_path TEXT NOT NULL,
+                branch TEXT,
+                base_oid TEXT,
+                unborn INTEGER NOT NULL DEFAULT 0,
+                dirty_paths_json TEXT NOT NULL DEFAULT '[]',
+                captured_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, checkout_key)
             );",
         )?;
 
@@ -899,6 +937,10 @@ impl EventStore {
         )?;
         tx.execute(
             "DELETE FROM checkpoints WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM session_checkout_baselines WHERE session_id = ?1",
             params![session_id],
         )?;
         tx.execute(
@@ -1613,6 +1655,87 @@ impl EventStore {
             records.push(record);
         }
         Ok(records)
+    }
+
+    /// Inserts a checkout baseline only if no row exists for `(session_id, checkout_key)`.
+    /// Returns `true` if a new row was inserted.
+    pub fn record_checkout_baseline_if_absent(
+        &self,
+        new: &NewCheckoutBaseline<'_>,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let dirty_paths_json = serde_json::to_string(new.dirty_paths)?;
+        let rows = conn.execute(
+            "INSERT OR IGNORE INTO session_checkout_baselines
+                 (session_id, checkout_key, checkout_path, branch, base_oid, unborn,
+                  dirty_paths_json, captured_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                new.session_id,
+                new.checkout_key,
+                new.checkout_path,
+                new.branch,
+                new.base_oid,
+                i64::from(new.unborn),
+                dirty_paths_json,
+                new.captured_at,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Reads the persisted checkout baseline for `(session_id, checkout_key)`, if any.
+    pub fn get_checkout_baseline(
+        &self,
+        session_id: &str,
+        checkout_key: &str,
+    ) -> Result<Option<CheckoutBaselineRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT session_id, checkout_key, checkout_path, branch, base_oid, unborn,
+                        dirty_paths_json, captured_at
+                 FROM session_checkout_baselines
+                 WHERE session_id = ?1 AND checkout_key = ?2",
+                params![session_id, checkout_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)? != 0,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            session_id,
+            checkout_key,
+            checkout_path,
+            branch,
+            base_oid,
+            unborn,
+            dirty_paths_json,
+            captured_at,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let dirty_paths: Vec<String> = serde_json::from_str(&dirty_paths_json)?;
+        Ok(Some(CheckoutBaselineRecord {
+            session_id,
+            checkout_key,
+            checkout_path,
+            branch,
+            base_oid,
+            unborn,
+            dirty_paths,
+            captured_at,
+        }))
     }
 
     /// Returns the `protected_globs` from the latest checkpoint of `workspace_root`
@@ -2572,6 +2695,7 @@ fn insert_event(
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
             | ServerEvent::UpdateStatus { .. }
+            | ServerEvent::SessionChanges { .. }
             | ServerEvent::DaemonStopping { .. }
     ) {
         return Err(CoreError::InvalidData(format!(
@@ -3409,6 +3533,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::WorktreeStatusChanged { .. } => "worktree_status_changed",
         ServerEvent::WorktreeList { .. } => "worktree_list",
         ServerEvent::DiffUpdated { .. } => "diff_updated",
+        ServerEvent::SessionChanges { .. } => "session_changes",
         ServerEvent::WorktreeMerged { .. } => "worktree_merged",
         ServerEvent::HandoffCreated { .. } => "handoff_created",
         ServerEvent::ProviderHealthUpdated { .. } => "provider_health_updated",

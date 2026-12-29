@@ -2418,6 +2418,7 @@ impl GuiState {
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::SessionChanges { .. }
             | ServerEvent::DaemonStopping { .. } => {}
         }
     }
