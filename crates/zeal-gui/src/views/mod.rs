@@ -499,7 +499,7 @@ impl ZealGuiApp {
             changed = true;
             match event {
                 BridgeEvent::Disconnected(reason) => self.state.disconnect(reason),
-                BridgeEvent::Envelope(envelope) => self.apply_envelope(envelope),
+                BridgeEvent::Envelope(envelope) => self.apply_envelope(*envelope),
             }
         };
         if changed || self.state.thinking_started_at.is_some() {

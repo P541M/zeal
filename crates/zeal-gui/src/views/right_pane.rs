@@ -1034,7 +1034,10 @@ fn render_diffs_tab(
             .base_oid
             .as_deref()
             .map(|oid| oid.chars().take(7).collect::<String>());
-        let raw_path = co.path.as_deref().unwrap_or(app.state.workspace_root.as_str());
+        let raw_path = co
+            .path
+            .as_deref()
+            .unwrap_or(app.state.workspace_root.as_str());
         let elided_path = middle_elide(&sanitize_single_line(raw_path), 44);
         let full_path_tip = sanitize_single_line(raw_path);
 
@@ -1219,12 +1222,20 @@ fn render_diffs_tab(
                         .items_center()
                         .gap_1p5()
                         .child(
-                            action_pill("review-retry-btn", "Retry", true, tokens.text_primary, tokens)
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                            action_pill(
+                                "review-retry-btn",
+                                "Retry",
+                                true,
+                                tokens.text_primary,
+                                tokens,
+                            )
+                            .on_click(cx.listener(
+                                |app, _ev, _w, cx| {
                                     let cmd = app.state.request_changes(None);
                                     app.send(cmd);
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                         .child(
                             action_pill(
@@ -1234,9 +1245,11 @@ fn render_diffs_tab(
                                 tokens.text_secondary,
                                 tokens,
                             )
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                app.open_new_project_modal(cx);
-                            })),
+                            .on_click(cx.listener(
+                                |app, _ev, _w, cx| {
+                                    app.open_new_project_modal(cx);
+                                },
+                            )),
                         ),
                 )
                 .into_any_element(),
@@ -1294,8 +1307,8 @@ fn render_diffs_tab(
                             None => sanitize_single_line(&file.path),
                         };
                         let path_for_click = file.path.clone();
-                        let can_expand = file.unavailable.is_none()
-                            && file.kind != ChangeFileKind::Conflicted;
+                        let can_expand =
+                            file.unavailable.is_none() && file.kind != ChangeFileKind::Conflicted;
 
                         let counts_or_status = if let Some(reason) = file.unavailable {
                             small_review_pill(unavailable_label(reason), tokens.warning, tokens)
@@ -1374,7 +1387,9 @@ fn render_diffs_tab(
                                                         .font_family(mono_family)
                                                         .text_size(px(font_size::CAPTION))
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(ThemeTokens::color(status_color))
+                                                        .text_color(ThemeTokens::color(
+                                                            status_color,
+                                                        ))
                                                         .child(status_ch),
                                                 )
                                                 .child(
@@ -1580,18 +1595,20 @@ fn render_diffs_tab(
                                 tokens.accent_text,
                                 tokens,
                             )
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                if let Some(sid) = app.state.active_session_id.as_deref()
-                                    && let Some(cmd) = app
-                                        .state
-                                        .right_pane
-                                        .diffs
-                                        .build_address_findings_command(sid)
-                                {
-                                    app.send(cmd);
-                                    cx.notify();
-                                }
-                            })),
+                            .on_click(cx.listener(
+                                |app, _ev, _w, cx| {
+                                    if let Some(sid) = app.state.active_session_id.as_deref()
+                                        && let Some(cmd) = app
+                                            .state
+                                            .right_pane
+                                            .diffs
+                                            .build_address_findings_command(sid)
+                                    {
+                                        app.send(cmd);
+                                        cx.notify();
+                                    }
+                                },
+                            )),
                         )
                     })
                     .child(
@@ -1645,10 +1662,9 @@ fn render_diffs_tab(
                             if let Some(worktree_id) =
                                 app.state.right_pane.diffs.worktree_id.clone()
                             {
-                                app.state
-                                    .request_confirmation(PendingConfirmation::DiscardWorktree {
-                                        worktree_id,
-                                    });
+                                app.state.request_confirmation(
+                                    PendingConfirmation::DiscardWorktree { worktree_id },
+                                );
                                 cx.notify();
                             }
                         })),

@@ -289,7 +289,10 @@ fn late_checkout_reply() {
         .expect("visible branch");
     let apply_command = state.right_pane.diffs.build_apply_command();
     assert_eq!(visible_branch, "fresh");
-    assert!(apply_command.is_none(), "Local mode must never build apply command");
+    assert!(
+        apply_command.is_none(),
+        "Local mode must never build apply command"
+    );
 }
 
 #[test]

@@ -2509,12 +2509,9 @@ impl GuiState {
                                 sid == &session_id && *expected_gen == generation
                             },
                         );
-                        let matches_summary = self
-                            .changes_expected_summary
-                            .as_ref()
-                            .is_some_and(|(sid, expected_gen)| {
-                                sid == &session_id && *expected_gen == generation
-                            });
+                        let matches_summary = self.changes_expected_summary.as_ref().is_some_and(
+                            |(sid, expected_gen)| sid == &session_id && *expected_gen == generation,
+                        );
                         if matches_detail {
                             self.changes_expected_detail = None;
                             self.right_pane.diffs.detail_error = Some(reason.clone());
@@ -2527,12 +2524,9 @@ impl GuiState {
                     }
                     zeal_protocol::SessionChangesStatus::Pending { .. }
                     | zeal_protocol::SessionChangesStatus::Summary { .. } => {
-                        let matches = self
-                            .changes_expected_summary
-                            .as_ref()
-                            .is_some_and(|(sid, expected_gen)| {
-                                sid == &session_id && *expected_gen == generation
-                            });
+                        let matches = self.changes_expected_summary.as_ref().is_some_and(
+                            |(sid, expected_gen)| sid == &session_id && *expected_gen == generation,
+                        );
                         if !matches {
                             return;
                         }

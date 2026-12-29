@@ -364,7 +364,10 @@ fn local_review_boundaries() {
     )
     .expect("utf8");
 
-    assert_eq!(index_after, index_before, "review_changes must not mutate the index");
+    assert_eq!(
+        index_after, index_before,
+        "review_changes must not mutate the index"
+    );
 
     let index_only: Vec<&str> = files
         .iter()
@@ -380,21 +383,25 @@ fn local_review_boundaries() {
     assert_eq!(index_only, ["a.rs"]);
     assert_eq!(untracked, ["new.rs"]);
     assert!(
-        !files
-            .iter()
-            .any(|f| f.path == "secret_src.rs"
-                || f.old_path.as_deref() == Some("secret_src.rs")
-                || f.path == ".env.renamed"
-                || f.old_path.as_deref() == Some(".env.renamed")),
+        !files.iter().any(|f| f.path == "secret_src.rs"
+            || f.old_path.as_deref() == Some("secret_src.rs")
+            || f.path == ".env.renamed"
+            || f.old_path.as_deref() == Some(".env.renamed")),
         "both endpoints of protected rename must be absent: {files:?}"
     );
 
-    let renamed = files.iter().find(|f| f.path == "moved.rs").expect("moved.rs");
+    let renamed = files
+        .iter()
+        .find(|f| f.path == "moved.rs")
+        .expect("moved.rs");
     assert_eq!(renamed.kind, ReviewFileKind::Renamed);
     assert_eq!(renamed.old_path.as_deref(), Some("old.rs"));
     assert!(!files.iter().any(|f| f.path == "old.rs"));
 
-    let bin = files.iter().find(|f| f.path == "blob.bin").expect("blob.bin");
+    let bin = files
+        .iter()
+        .find(|f| f.path == "blob.bin")
+        .expect("blob.bin");
     assert_eq!(bin.unavailable, Some(ReviewUnavailableReason::Binary));
     assert_eq!(bin.added_lines, None);
     assert_eq!(bin.removed_lines, None);
@@ -405,7 +412,12 @@ fn local_review_boundaries() {
     // Index-only detail returns the staged diff.
     let a_detail = review_detail(&git, dir.path(), None, &[], "a.rs").expect("a detail");
     assert_eq!(a_detail.path, "a.rs");
-    assert!(a_detail.hunks[0].lines.iter().any(|l| l.content.contains("{ 2 }")));
+    assert!(
+        a_detail.hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.content.contains("{ 2 }"))
+    );
     // Excluded/protected rename endpoint cannot be fetched via review_detail.
     assert!(review_detail(&git, dir.path(), None, &[], ".env.renamed").is_err());
     assert!(review_detail(&git, dir.path(), None, &[], "secret_src.rs").is_err());
@@ -423,8 +435,18 @@ fn local_review_edge_cases() {
     let summary = review_changes_summary(&git, unborn_dir.path(), None, &[]).expect("unborn");
     assert!(summary.unborn);
     assert_eq!(summary.base_oid, None);
-    assert!(summary.files.iter().any(|f| f.path == "first.rs" && f.kind == ReviewFileKind::Added));
-    assert!(summary.files.iter().any(|f| f.path == "second.rs" && f.untracked));
+    assert!(
+        summary
+            .files
+            .iter()
+            .any(|f| f.path == "first.rs" && f.kind == ReviewFileKind::Added)
+    );
+    assert!(
+        summary
+            .files
+            .iter()
+            .any(|f| f.path == "second.rs" && f.untracked)
+    );
 
     // 2. Staged + unstaged edits, deleted files, invalid UTF-8, protected globs, subdirectory root
     let dir = TempDir::new().expect("repo dir");
@@ -451,8 +473,14 @@ fn local_review_edge_cases() {
     let sub_git = find_git(None, &sub_root).expect("find git");
     let files = review_changes(&sub_git, &sub_root, None, &protected).expect("sub review");
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    assert!(!paths.contains(&"outside.rs"), "must stay inside subdir: {paths:?}");
-    assert!(!paths.contains(&"secret.custom"), "must honor protected glob: {paths:?}");
+    assert!(
+        !paths.contains(&"outside.rs"),
+        "must stay inside subdir: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"secret.custom"),
+        "must honor protected glob: {paths:?}"
+    );
 
     let edit = files.iter().find(|f| f.path == "edit.rs").expect("edit.rs");
     assert_eq!(edit.kind, ReviewFileKind::Modified);
@@ -464,7 +492,10 @@ fn local_review_edge_cases() {
     assert_eq!((del.added_lines, del.removed_lines), (Some(0), Some(1)));
 
     let bad = files.iter().find(|f| f.path == "bad.txt").expect("bad.txt");
-    assert_eq!(bad.unavailable, Some(ReviewUnavailableReason::UnsupportedText));
+    assert_eq!(
+        bad.unavailable,
+        Some(ReviewUnavailableReason::UnsupportedText)
+    );
     assert_eq!((bad.added_lines, bad.removed_lines), (None, None));
 
     // 3. Merge conflict
@@ -497,6 +528,12 @@ fn local_review_edge_cases() {
     let c_files = review_changes(&c_git, conflict_dir.path(), None, &[]).expect("conflict review");
     let conflicted = c_files.iter().find(|f| f.path == "c.txt").expect("c.txt");
     assert_eq!(conflicted.kind, ReviewFileKind::Conflicted);
-    assert_eq!(conflicted.unavailable, Some(ReviewUnavailableReason::Conflicted));
-    assert_eq!((conflicted.added_lines, conflicted.removed_lines), (None, None));
+    assert_eq!(
+        conflicted.unavailable,
+        Some(ReviewUnavailableReason::Conflicted)
+    );
+    assert_eq!(
+        (conflicted.added_lines, conflicted.removed_lines),
+        (None, None)
+    );
 }

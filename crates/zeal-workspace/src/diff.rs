@@ -337,16 +337,11 @@ pub fn review_changes_summary(
         }
         total_bytes_read = total_bytes_read.saturating_add(file_bytes);
 
-        let (added_lines, removed_lines, unavailable) = match classify_pair(
-            &cand.path,
-            cand.kind,
-            base_read,
-            target_read,
-            false,
-        ) {
-            ClassifiedPair::Text { added, removed, .. } => (Some(added), Some(removed), None),
-            ClassifiedPair::Unavailable(reason) => (None, None, Some(reason)),
-        };
+        let (added_lines, removed_lines, unavailable) =
+            match classify_pair(&cand.path, cand.kind, base_read, target_read, false) {
+                ClassifiedPair::Text { added, removed, .. } => (Some(added), Some(removed), None),
+                ClassifiedPair::Unavailable(reason) => (None, None, Some(reason)),
+            };
 
         files.push(ReviewFile {
             path: cand.path,
@@ -490,7 +485,9 @@ fn classify_pair(
     }
 
     let (status, base_bytes, target_bytes) = match (base_read, target_read) {
-        (BlobRead::Missing, BlobRead::Bytes(wt)) => (WorkspaceFileDiffStatus::Added, None, Some(wt)),
+        (BlobRead::Missing, BlobRead::Bytes(wt)) => {
+            (WorkspaceFileDiffStatus::Added, None, Some(wt))
+        }
         (BlobRead::Bytes(base), BlobRead::Missing) => {
             (WorkspaceFileDiffStatus::Deleted, Some(base), None)
         }
@@ -655,8 +652,10 @@ fn collect_review_candidates(
     )?;
     let staged_entries = parse_name_status_z(&staged_out);
 
-    let untracked_out =
-        git.run_in_repo(work_tree, ["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let untracked_out = git.run_in_repo(
+        work_tree,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
     let untracked_paths: Vec<String> = untracked_out
         .split(|b| *b == 0)
         .filter(|b| !b.is_empty())

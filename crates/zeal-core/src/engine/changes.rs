@@ -1,6 +1,8 @@
 //! Checkout resolution, baseline attribution, and read-only Git change queries.
 
-use super::{CoreEngine, EngineShared, TurnScope, blocking, to_protocol_file_diff, workspace_globs};
+use super::{
+    CoreEngine, EngineShared, TurnScope, blocking, to_protocol_file_diff, workspace_globs,
+};
 use crate::CoreError;
 use crate::store::{NewCheckoutBaseline, now_unix_secs};
 use crate::trust::{WorkspaceTrust, workspace_key};
@@ -29,9 +31,8 @@ pub(super) enum WorktreeCreationState {
 }
 
 /// Optional test hook invoked when `CreateWorktree` begins.
-pub type CreateWorktreeHook = Arc<
-    dyn Fn(&str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync,
->;
+pub type CreateWorktreeHook =
+    Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
 fn pending_identity() -> SessionCheckoutIdentity {
     SessionCheckoutIdentity {
@@ -98,7 +99,12 @@ pub(super) async fn handle_get_session_changes(
     let session = blocking(move || store.get_session(&sid_lookup)).await?;
 
     // 1. Honor transient Pending / Failed worktree creation before inspecting disk.
-    let creation_state = engine.checkout_states.lock().await.get(&session.id).cloned();
+    let creation_state = engine
+        .checkout_states
+        .lock()
+        .await
+        .get(&session.id)
+        .cloned();
     match creation_state {
         Some(WorktreeCreationState::Pending) => {
             return Ok(CommandOutcome::Direct(ServerEvent::SessionChanges {
@@ -338,8 +344,13 @@ pub(super) async fn handle_get_session_changes(
                     });
                 }
                 let attribution = compute_attribution(baseline_known, &dirty_set, entry);
-                match review_detail(&git, &target_root, base_arg.as_deref(), &protected, &req_path)
-                {
+                match review_detail(
+                    &git,
+                    &target_root,
+                    base_arg.as_deref(),
+                    &protected,
+                    &req_path,
+                ) {
                     Ok(detail) => SessionChangesStatus::Detail {
                         file: to_protocol_file_diff(detail),
                         old_path: entry.old_path.clone(),
@@ -416,8 +427,7 @@ pub(super) async fn capture_checkout_baseline_if_absent(
         if !is_git_repo {
             return Ok(());
         }
-        let Ok(summary) =
-            review_changes_summary(&git, &exec_root, base_oid.as_deref(), &protected)
+        let Ok(summary) = review_changes_summary(&git, &exec_root, base_oid.as_deref(), &protected)
         else {
             return Ok(());
         };

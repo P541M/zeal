@@ -6,7 +6,7 @@ use crate::terminal_model::TerminalScreen;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zeal_protocol::{
-    ChangeAttribution, CheckpointSummary, CheckoutMode, ClientCommand, CrossReviewSummary,
+    ChangeAttribution, CheckoutMode, CheckpointSummary, ClientCommand, CrossReviewSummary,
     DiffHunk, DiffLineKind, FileDiff, FileDiffStatus, ProviderHealthEntry, ReviewFinding,
     ReviewSeverity, SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity,
     SessionSummary, SubagentSummary, TaskStatus, TaskSummary, WorkspaceFileEntry,
@@ -313,7 +313,9 @@ impl DiffPanelState {
                 self.detail_error = None;
             }
             SessionChangesStatus::Unavailable { reason } => {
-                if self.expanded_change_path.is_some() && matches!(self.changes_state, Some(ChangesViewState::Summary { .. })) {
+                if self.expanded_change_path.is_some()
+                    && matches!(self.changes_state, Some(ChangesViewState::Summary { .. }))
+                {
                     self.detail_error = Some(reason);
                 } else {
                     self.changes_state = Some(ChangesViewState::Unavailable { reason });

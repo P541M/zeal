@@ -781,9 +781,7 @@ async fn set_session_backend_rejected_while_turn_running() {
 #[tokio::test]
 async fn pending_checkout_never_falls_back() {
     use tokio::sync::oneshot;
-    use zeal_protocol::{
-        ChangeAttribution, CheckoutMode, SessionChangesStatus,
-    };
+    use zeal_protocol::{ChangeAttribution, CheckoutMode, SessionChangesStatus};
 
     let state_dir = TempDir::new().expect("state dir");
     let repo_dir = TempDir::new().expect("repo dir");
@@ -943,7 +941,10 @@ async fn pending_checkout_never_falls_back() {
         panic!("expected Summary, got {status:?}");
     };
     assert!(!files.iter().any(|f| f.path.contains(".env")));
-    let marker = files.iter().find(|f| f.path == local_only).expect("local marker");
+    let marker = files
+        .iter()
+        .find(|f| f.path == local_only)
+        .expect("local marker");
     assert_eq!(marker.attribution, ChangeAttribution::OriginUnknown);
 
     // Run a turn so the baseline is captured before execution.
@@ -1001,7 +1002,10 @@ async fn pending_checkout_never_falls_back() {
     let SessionChangesStatus::Summary { files, .. } = status else {
         panic!("expected Summary, got {status:?}");
     };
-    let marker = files.iter().find(|f| f.path == local_only).expect("local marker");
+    let marker = files
+        .iter()
+        .find(|f| f.path == local_only)
+        .expect("local marker");
     assert_eq!(marker.attribution, ChangeAttribution::AlreadyChanged);
 
     // Add a new file after baseline -> ChangedDuringSession.
@@ -1023,8 +1027,14 @@ async fn pending_checkout_never_falls_back() {
     let SessionChangesStatus::Summary { files, .. } = status else {
         panic!("expected Summary, got {status:?}");
     };
-    let new_file = files.iter().find(|f| f.path == "after_turn.rs").expect("after_turn.rs");
-    assert_eq!(new_file.attribution, ChangeAttribution::ChangedDuringSession);
+    let new_file = files
+        .iter()
+        .find(|f| f.path == "after_turn.rs")
+        .expect("after_turn.rs");
+    assert_eq!(
+        new_file.attribution,
+        ChangeAttribution::ChangedDuringSession
+    );
 
     // Check raw SQLite baseline never stored .env.local.
     let conn = Connection::open(state_dir.path().join("zeal.db")).expect("raw sqlite");
@@ -1036,7 +1046,10 @@ async fn pending_checkout_never_falls_back() {
         )
         .expect("baseline row");
     assert!(json.contains(local_only), "baseline missing marker: {json}");
-    assert!(!json.contains(".env"), "baseline leaked secret path: {json}");
+    assert!(
+        !json.contains(".env"),
+        "baseline leaked secret path: {json}"
+    );
 
     // Changing branch/HEAD invalidates attribution -> OriginUnknown.
     git::run_git(repo_dir.path(), &["checkout", "-b", "other-branch"]);
@@ -1061,7 +1074,10 @@ async fn pending_checkout_never_falls_back() {
     let SessionChangesStatus::Summary { files, .. } = status else {
         panic!("expected Summary, got {status:?}");
     };
-    let marker = files.iter().find(|f| f.path == local_only).expect("local marker");
+    let marker = files
+        .iter()
+        .find(|f| f.path == local_only)
+        .expect("local marker");
     assert_eq!(marker.attribution, ChangeAttribution::OriginUnknown);
 
     // Deleting the session clears its checkout baseline rows.
