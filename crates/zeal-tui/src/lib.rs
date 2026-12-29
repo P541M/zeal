@@ -331,6 +331,14 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                         app.modal_move_down();
                         return UiAction::None;
                     }
+                    KeyCode::PageUp => {
+                        (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                        return UiAction::None;
+                    }
+                    KeyCode::PageDown => {
+                        (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
+                        return UiAction::None;
+                    }
                     KeyCode::Enter => {
                         app.close_modal();
                         if let Some(sess) = app.sessions().get(selected) {
@@ -351,6 +359,14 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     KeyCode::Down => {
                         app.modal_move_down();
+                        return UiAction::None;
+                    }
+                    KeyCode::PageUp => {
+                        (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                        return UiAction::None;
+                    }
+                    KeyCode::PageDown => {
+                        (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
                         return UiAction::None;
                     }
                     KeyCode::Enter => {
@@ -395,6 +411,12 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                         KeyCode::Esc => app.back_from_rewind(),
                         KeyCode::Up => app.modal_move_up(),
                         KeyCode::Down => app.modal_move_down(),
+                        KeyCode::PageUp => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                        }
+                        KeyCode::PageDown => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
+                        }
                         KeyCode::Enter => {
                             if let Some(command) = app.accept_rewind() {
                                 return UiAction::SendCommand(command);
@@ -489,6 +511,14 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     KeyCode::Down => {
                         app.modal_move_down();
+                        return UiAction::None;
+                    }
+                    KeyCode::PageUp => {
+                        (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                        return UiAction::None;
+                    }
+                    KeyCode::PageDown => {
+                        (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
                         return UiAction::None;
                     }
                     KeyCode::Enter => {
@@ -1710,5 +1740,76 @@ mod tests {
         app.apply_event(event(delta("two")));
         app.close_modal();
         assert!(draw_app(&app, 80, 24).contains("one two"));
+    }
+
+    #[test]
+    fn esc_dismisses_active_selector_menus_and_page_keys_navigate_long_session_list() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s-000".to_string()));
+        let sessions: Vec<_> = (0..105)
+            .map(|i| zeal_protocol::SessionSummary {
+                session_id: format!("s-{i:03}"),
+                title: format!("session-{i:03}"),
+                workspace_root: ".".to_string(),
+                autonomy_mode: zeal_protocol::AutonomyMode::Supervised,
+                active_backend: zeal_protocol::BackendKind::Claude,
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+                pinned: false,
+                archived: false,
+                last_message_at: 1,
+                created_at: 1,
+            })
+            .collect();
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::SessionList { sessions },
+        });
+
+        // PageDown / PageUp move through long session lists, and Esc dismisses cleanly.
+        app.open_sessions_modal();
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::PageDown, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            app.active_modal(),
+            &ActiveModal::Sessions {
+                selected: PAGE_SCROLL_LINES as usize
+            }
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::PageUp, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(app.active_modal(), &ActiveModal::Sessions { selected: 0 });
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+
+        // Esc dismisses ModelMode, Handoff, and Rewind modals without emitting CancelTurn.
+        app.open_model_mode_modal();
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+
+        app.open_handoff_modal();
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+
+        app.open_rewind_modal();
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(app.active_modal(), &ActiveModal::None);
     }
 }
