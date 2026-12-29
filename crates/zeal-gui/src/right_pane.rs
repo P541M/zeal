@@ -1736,7 +1736,7 @@ pub fn format_relative_time(timestamp: i64, now_unix: i64) -> String {
 /// Whether a subagent is still at work.
 #[must_use]
 pub fn is_running(agent: &SubagentSummary) -> bool {
-    agent.status == "running"
+    agent.status.is_running()
 }
 
 fn normalize_workspace_key(path: &str) -> String {

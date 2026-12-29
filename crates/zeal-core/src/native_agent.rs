@@ -1826,6 +1826,62 @@ async fn run_tool_dispatch(
             })
             .await
         }
+        "update_plan" => {
+            #[derive(Deserialize)]
+            struct UpdatePlanEntryArg {
+                content: String,
+                #[serde(default)]
+                status: String,
+                #[serde(default, alias = "activeForm")]
+                active_form: Option<String>,
+            }
+            #[derive(Deserialize)]
+            struct UpdatePlanArgs {
+                #[serde(default)]
+                explanation: Option<String>,
+                entries: Vec<UpdatePlanEntryArg>,
+            }
+            match serde_json::from_value::<UpdatePlanArgs>(input_owned) {
+                Ok(args) => {
+                    let explanation =
+                        zeal_agents::normalize_plan_explanation(args.explanation.as_deref());
+                    let entries = zeal_agents::normalize_plan_entries(
+                        args.entries
+                            .into_iter()
+                            .map(|e| (e.content, e.status, e.active_form)),
+                    );
+                    if entries.is_empty() {
+                        let msg = "update_plan requires at least one non-empty entry".to_string();
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    } else {
+                        let count = entries.len();
+                        let _ = event_tx
+                            .send(BackendEvent::PlanUpdated {
+                                explanation,
+                                entries,
+                            })
+                            .await;
+                        let msg = format!(
+                            "Plan updated ({count} {})",
+                            if count == 1 { "step" } else { "steps" }
+                        );
+                        let d = NativeToolDisplay {
+                            summary: msg.clone(),
+                            output: None,
+                            total_bytes: None,
+                            truncated: false,
+                        };
+                        (msg, false, d)
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("invalid update_plan arguments: {e}");
+                    let d = NativeToolDisplay::from_text(&msg);
+                    (msg, true, d)
+                }
+            }
+        }
         other => match external_tool(external_tools, other) {
             Some(tools) => {
                 let result = tools.call(other, input_owned, cancel.clone()).await;
@@ -1902,6 +1958,7 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
             | "symbol_search"
             | "ast_outline"
             | "search_memory"
+            | "update_plan"
     )
 }
 
@@ -2165,6 +2222,32 @@ fn native_tool_definitions_for(memory_enabled: bool) -> Vec<ToolDefinition> {
                     "path": { "type": "string" }
                 },
                 "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "update_plan".to_string(),
+            description: "Publish or update a structured step-by-step task plan with discrete step statuses (pending, in_progress, completed, failed, cancelled).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "explanation": { "type": "string" },
+                    "entries": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string" },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "completed", "failed", "cancelled"]
+                                },
+                                "active_form": { "type": "string" }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["entries"]
             }),
         },
     ];

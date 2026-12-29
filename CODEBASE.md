@@ -223,7 +223,7 @@ Read each row as a route through `core/engine::handle_command`. The right side i
 | `CreateSession`, `ListSessions` | Store session creation and listing | `SessionCreated`, `SessionList` |
 | `RenameSession`, `PinSession`, `ArchiveSession`, `MoveSessionWorkspace`, `DeleteSession` | Session metadata, cancellation and store mutations | Refresh `SessionList`. Verify current selection after removal |
 | `SubscribeSession`, `ResyncSession` | `events_since` and transport replay | Ordered envelopes then `ReplayComplete` |
-| `SendPrompt`, `SendMessage`, `CancelTurn` | `enqueue_user_turn`, `run_single_turn`, session cancellation | `UserMessage`, `AgentStateChanged`, `ThinkingDelta`, `TokenDelta`, `ToolCallStarted`, `ToolCallOutput`, `ToolCallCompleted`, `UsageUpdated`, `TurnCompleted` as applicable |
+| `SendPrompt`, `SendMessage`, `CancelTurn` | `enqueue_user_turn`, `run_single_turn`, session cancellation | `UserMessage`, `AgentStateChanged`, `ThinkingDelta`, `TokenDelta`, `ToolCallStarted`, `ToolCallOutput`, `ToolCallCompleted`, `PlanUpdated`, `UsageUpdated`, `TurnCompleted`, `TurnCancelled` as applicable |
 | `ApprovePermission`, `DenyPermission` | Resolve pending request and wake waiting operation | Pair `PermissionRequested` and `PermissionResolved` by request ID |
 | `SetAutonomyMode`, `SetSessionBackend`, `SwitchBackend` | Session metadata versus explicit handoff | `SessionUpdated` for setters. Follow `HandoffCreated` and the next turn for switches |
 | `CheckProviderHealth` | Provider availability and rate limits | `ProviderHealthUpdated`, also inspect `RateLimitHit` during turns |
@@ -241,6 +241,8 @@ Read each row as a route through `core/engine::handle_command`. The right side i
 | `SendSideChatMessage`, `CancelSideChat`, `PromoteSideChatToMain` | `engine/side` | `SideChatQuestion`, `SideChatAnswer`, `SideChatPromoted` |
 | `ListExtensions`, `RestartMcpServer` | `list_extensions`, `restart_server` | `ExtensionList`, asynchronous `ExtensionNotice` |
 | `SpawnAgent` | `handle_spawn_agent` and orchestrator | `SubagentUpdated` |
+| `ListSubagents` | `core/engine::handle_command` and `core/store` | `SubagentList` |
+| `CancelAgent` | `core/engine::handle_command` and `orchestrator::cancel_agent` | `SubagentUpdated` |
 | `EnqueueTask`, `ListTasks`, `CancelTask` | Queue records, worker and cancellation | `TaskQueueUpdated` |
 | `RequestCrossReview`, `AddressReviewFindings` | `engine/review_dispatch` | `CrossReviewCompleted` and follow-up turn events. Check `HookCompleted` and `VerificationFailed` when gates run |
 | `SearchSessions`, `ResolveMentionQuery` | FTS and suggestion sources | `SessionSearchResults`, `MentionSuggestions` |

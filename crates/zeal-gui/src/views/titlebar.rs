@@ -319,6 +319,7 @@ pub(crate) fn render_titlebar(
                     status_kind,
                     ActivityStatusKind::WaitingApproval
                         | ActivityStatusKind::Failed
+                        | ActivityStatusKind::Cancelled
                         | ActivityStatusKind::Working
                 );
             let badge_color = activity::status_color(status_kind, tokens);
@@ -335,6 +336,7 @@ pub(crate) fn render_titlebar(
             let trigger_text = match status_kind {
                 ActivityStatusKind::WaitingApproval => Some("Approval"),
                 ActivityStatusKind::Failed => Some("Failed"),
+                ActivityStatusKind::Cancelled => Some("Cancelled"),
                 ActivityStatusKind::Working if state.activity.collapsed => Some("Working"),
                 _ => None,
             };

@@ -1015,6 +1015,46 @@ fn map_session_update(params: &Value) -> Vec<BackendEvent> {
             }
             events
         }
+        "plan" => {
+            let explanation = crate::normalize_plan_explanation(
+                update.get("explanation").and_then(Value::as_str),
+            );
+            let raw_entries = update
+                .get("entries")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let content = item
+                                .get("content")
+                                .or_else(|| item.get("step"))
+                                .and_then(Value::as_str)?
+                                .to_string();
+                            let status = item
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending")
+                                .to_string();
+                            let active = item
+                                .get("activeForm")
+                                .or_else(|| item.get("active_form"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            Some((content, status, active))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let entries = crate::normalize_plan_entries(raw_entries);
+            if entries.is_empty() {
+                Vec::new()
+            } else {
+                vec![BackendEvent::PlanUpdated {
+                    explanation,
+                    entries,
+                }]
+            }
+        }
         other => {
             debug!(update = other, "ignoring unknown ACP session/update");
             Vec::new()

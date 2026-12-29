@@ -550,7 +550,7 @@ fn v6_database_migrates_to_v7_and_keeps_all_data() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 14);
+    assert_eq!(ver, 15);
 
     for table in ["activity_events", "skills_state"] {
         let exists: i64 = conn
@@ -767,9 +767,16 @@ fn fill_other_tables(store: &EventStore, ws: &str, session_id: &str) {
             worktree_path: Some(worktree.path),
             branch_name: Some(worktree.branch),
             autonomy_mode: AutonomyMode::Supervised,
-            status: "completed".to_string(),
+            status: zeal_protocol::SubagentStatus::Completed,
+            prompt: "demo task".to_string(),
+            summary: None,
+            error: None,
+            diff_stat: None,
+            plan: Vec::new(),
+            recent_activity: Vec::new(),
             rate_limited_until: None,
             created_at: 1,
+            finished_at: Some(2),
         })
         .expect("agent");
     store

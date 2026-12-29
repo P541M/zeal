@@ -834,9 +834,8 @@ impl PermissionBroker {
             .map(str::to_string);
 
         let action = match tool_name {
-            "Read" | "LS" | "View" | "read_file" | "load_skill" | "ast_outline" => {
-                ToolActionKind::Read
-            }
+            "Read" | "LS" | "View" | "read_file" | "load_skill" | "ast_outline" | "update_plan"
+            | "TodoWrite" => ToolActionKind::Read,
             "Glob" | "Grep" | "search_files" | "list_files" | "symbol_search" | "search_memory" => {
                 ToolActionKind::Search
             }

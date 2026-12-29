@@ -926,3 +926,31 @@ async fn claude_refuses_bridge_token_without_sandbox_policy() {
         "expected SpawnFailed without sandbox_policy, got {res:?}"
     );
 }
+
+#[test]
+fn claude_todowrite_emits_structured_plan_updated() {
+    use zeal_agents::claude::{ParsedClaudeLine, parse_stream_line};
+    use zeal_protocol::PlanEntryStatus;
+
+    let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_todo","name":"TodoWrite","input":{"todos":[{"content":"Audit store","status":"completed"},{"content":"Wire UI","status":"in_progress","activeForm":"Wiring UI"},{"content":"Verify","status":"pending"}]}}]}}"#;
+    let ParsedClaudeLine::Events(evs) = parse_stream_line(line).unwrap().unwrap() else {
+        panic!("expected events");
+    };
+    assert!(matches!(
+        &evs[0],
+        BackendEvent::ToolCallStarted { tool_name, .. } if tool_name == "TodoWrite"
+    ));
+    let BackendEvent::PlanUpdated {
+        explanation,
+        entries,
+    } = &evs[1]
+    else {
+        panic!("expected PlanUpdated, got {:?}", evs[1]);
+    };
+    assert_eq!(explanation, &None);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].status, PlanEntryStatus::Completed);
+    assert_eq!(entries[1].status, PlanEntryStatus::InProgress);
+    assert_eq!(entries[1].active_form.as_deref(), Some("Wiring UI"));
+    assert_eq!(entries[2].status, PlanEntryStatus::Pending);
+}

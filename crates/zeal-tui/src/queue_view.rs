@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use zeal_protocol::{ClientCommand, SubagentSummary, TaskStatus, TaskSummary};
+use zeal_protocol::{ClientCommand, SubagentStatus, SubagentSummary, TaskStatus, TaskSummary};
 
 use std::cell::Cell;
 
@@ -20,10 +20,18 @@ pub struct QueueDrawerState {
 }
 
 impl QueueDrawerState {
+    fn total_items(&self) -> usize {
+        self.tasks.len() + self.subagents.len()
+    }
+
+    fn clamp_cursor(&mut self) {
+        self.cursor = self.cursor.min(self.total_items().saturating_sub(1));
+    }
+
     /// Replaces the displayed task list and clamps `cursor`.
     pub fn set_tasks(&mut self, tasks: Vec<TaskSummary>) {
         self.tasks = tasks;
-        self.cursor = self.cursor.min(self.tasks.len().saturating_sub(1));
+        self.clamp_cursor();
     }
 
     /// Inserts or updates a delegated subagent entry.
@@ -37,31 +45,46 @@ impl QueueDrawerState {
         } else {
             self.subagents.push(agent);
         }
+        self.clamp_cursor();
     }
 
-    /// Moves selection upward by one task row.
+    /// Moves selection upward by one row across tasks and subagents.
     pub fn move_up(&mut self) {
         self.cursor = self.cursor.saturating_sub(1);
     }
 
-    /// Moves selection downward by one task row.
+    /// Moves selection downward by one row across tasks and subagents.
     pub fn move_down(&mut self) {
-        self.cursor = (self.cursor + 1).min(self.tasks.len().saturating_sub(1));
+        self.cursor = (self.cursor + 1).min(self.total_items().saturating_sub(1));
     }
 
-    /// Builds a `CancelTask` command for the currently selected task.
+    /// Builds a `CancelTask` or targeted `CancelAgent` command for the selected row.
     #[must_use]
     pub fn cancel_selected_command(&self) -> Option<ClientCommand> {
-        let task = self.tasks.get(self.cursor)?;
-        Some(ClientCommand::CancelTask {
-            task_id: task.id.clone(),
-        })
+        if let Some(task) = self.tasks.get(self.cursor) {
+            return Some(ClientCommand::CancelTask {
+                task_id: task.id.clone(),
+            });
+        }
+        let agent_idx = self.cursor.checked_sub(self.tasks.len())?;
+        let agent = self.subagents.get(agent_idx)?;
+        agent
+            .status
+            .is_running()
+            .then(|| ClientCommand::CancelAgent {
+                session_id: agent.session_id.clone(),
+                agent_id: agent.agent_id.clone(),
+            })
     }
 
-    /// Returns the session ID to attach to when pressing `Enter` on a task.
+    /// Returns the session ID to attach to when pressing `Enter` on a task or subagent.
     #[must_use]
     pub fn selected_session_id(&self) -> Option<String> {
-        self.tasks.get(self.cursor)?.session_id.clone()
+        if let Some(task) = self.tasks.get(self.cursor) {
+            return task.session_id.clone();
+        }
+        let agent_idx = self.cursor.checked_sub(self.tasks.len())?;
+        self.subagents.get(agent_idx).map(|a| a.session_id.clone())
     }
 
     /// Renders the queue drawer overlay into `area`.
@@ -74,6 +97,7 @@ impl QueueDrawerState {
         frame.render_widget(Clear, area);
 
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut cursor_line = 0usize;
         if self.tasks.is_empty() {
             lines.push(Line::from("No queued background tasks."));
         } else {
@@ -83,11 +107,14 @@ impl QueueDrawerState {
             )));
             for (idx, task) in self.tasks.iter().enumerate() {
                 let is_cursor = idx == self.cursor;
+                if is_cursor {
+                    cursor_line = lines.len();
+                }
                 let marker = if is_cursor { "▶" } else { " " };
                 let (status_label, status_style) = match task.status {
                     TaskStatus::Queued => ("queued", theme.detail()),
                     TaskStatus::Running => ("running", theme.accent()),
-                    TaskStatus::Parked => ("parked", theme.warning()),
+                    TaskStatus::Parked => ("waiting approval", theme.warning()),
                     TaskStatus::Done => ("done", theme.success()),
                     TaskStatus::Failed => ("failed", theme.error()),
                     TaskStatus::Cancelled => ("cancelled", theme.muted()),
@@ -97,6 +124,13 @@ impl QueueDrawerState {
                     .map_or("auto", zeal_protocol::BackendKind::as_str);
                 let wt = task.worktree_id.as_deref().unwrap_or("local");
                 let prompt = escape_untrusted(task.prompt.lines().next().unwrap_or(""));
+                let err_suffix = (task.status == TaskStatus::Failed)
+                    .then_some(task.error.as_deref())
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|e| format!(" [err: {}]", escape_untrusted(e)))
+                    .unwrap_or_default();
                 let row_style = if is_cursor {
                     theme.selected()
                 } else {
@@ -104,7 +138,7 @@ impl QueueDrawerState {
                 };
                 lines.push(Line::from(Span::styled(
                     format!(
-                        "{marker} [{status_label:<9}] {} ({backend}, {wt}) — {prompt}",
+                        "{marker} [{status_label}] {} ({backend}, {wt}) — {prompt}{err_suffix}",
                         escape_untrusted(&task.id)
                     ),
                     row_style,
@@ -115,16 +149,44 @@ impl QueueDrawerState {
         if !self.subagents.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled("Subagents", theme.accent_bold())));
-            for agent in &self.subagents {
+            for (idx, agent) in self.subagents.iter().enumerate() {
+                let item_idx = self.tasks.len() + idx;
+                let is_cursor = item_idx == self.cursor;
+                if is_cursor {
+                    cursor_line = lines.len();
+                }
+                let marker = if is_cursor { "▶" } else { " " };
+                let (status_label, status_style) = match agent.status {
+                    SubagentStatus::Running => ("running", theme.accent()),
+                    SubagentStatus::Completed => ("completed", theme.success()),
+                    SubagentStatus::Failed => ("failed", theme.error()),
+                    SubagentStatus::Cancelled => ("cancelled", theme.muted()),
+                };
                 let wt = agent.worktree_id.as_deref().unwrap_or("shared");
+                let task_text = if !agent.prompt.trim().is_empty() {
+                    escape_untrusted(agent.prompt.lines().next().unwrap_or(""))
+                } else {
+                    escape_untrusted(&agent.agent_id)
+                };
+                let err_suffix = (agent.status == SubagentStatus::Failed)
+                    .then_some(agent.error.as_deref())
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|e| format!(" [err: {}]", escape_untrusted(e)))
+                    .unwrap_or_default();
+                let row_style = if is_cursor {
+                    theme.selected()
+                } else {
+                    status_style
+                };
                 lines.push(Line::from(Span::styled(
                     format!(
-                        "  [{}] {} ({}, {wt})",
-                        escape_untrusted(&agent.status),
+                        "{marker} [{status_label}] {} ({}, {wt}) — {task_text}{err_suffix}",
                         escape_untrusted(&agent.agent_id),
                         agent.backend.as_str(),
                     ),
-                    theme.detail(),
+                    row_style,
                 )));
             }
         }
@@ -132,8 +194,7 @@ impl QueueDrawerState {
         let inner_height = usize::from(area.height.saturating_sub(2));
         let max_scroll = lines.len().saturating_sub(inner_height);
         let mut scroll = self.scroll.get().min(max_scroll);
-        if !self.tasks.is_empty() && inner_height > 0 {
-            let cursor_line = 1 + self.cursor;
+        if self.total_items() > 0 && inner_height > 0 {
             if cursor_line < scroll {
                 scroll = cursor_line;
             } else if cursor_line >= scroll + inner_height {
@@ -213,11 +274,65 @@ mod tests {
             .join("\n");
 
         assert!(text.contains("running"), "missing running:\n{text}");
-        assert!(text.contains("parked"), "missing parked:\n{text}");
+        assert!(
+            text.contains("waiting approval"),
+            "missing waiting approval:\n{text}"
+        );
         assert!(text.contains("done"), "missing done:\n{text}");
         assert!(
             text.contains("awaiting approval"),
             "missing prompt:\n{text}"
+        );
+
+        // Moving into subagents emits targeted CancelAgent for running subagents.
+        drawer.upsert_subagent(SubagentSummary {
+            agent_id: "ag-42".to_string(),
+            parent_agent_id: None,
+            session_id: "sess-parent".to_string(),
+            backend: BackendKind::Claude,
+            model: None,
+            acp_agent: None,
+            worktree_id: None,
+            branch: None,
+            autonomy_mode: AutonomyMode::Plan,
+            status: SubagentStatus::Running,
+            prompt: "audit auth flow".to_string(),
+            summary: None,
+            error: None,
+            diff_stat: None,
+            plan: Vec::new(),
+            recent_activity: Vec::new(),
+            created_at: 1_760_000_001,
+            finished_at: None,
+        });
+        drawer.move_down();
+        drawer.move_down();
+        assert_eq!(
+            drawer.cancel_selected_command(),
+            Some(ClientCommand::CancelAgent {
+                session_id: "sess-parent".to_string(),
+                agent_id: "ag-42".to_string(),
+            })
+        );
+        assert_eq!(drawer.selected_session_id().as_deref(), Some("sess-parent"));
+
+        let mono_backend = TestBackend::new(100, 15);
+        let mut mono_terminal = Terminal::new(mono_backend).expect("mono terminal");
+        mono_terminal
+            .draw(|f| drawer.render_with_theme(f, f.area(), Theme::monochrome()))
+            .expect("mono draw");
+        let mbuf = mono_terminal.backend().buffer();
+        let mtext: String = (0..mbuf.area.height)
+            .map(|y| {
+                (0..mbuf.area.width)
+                    .map(|x| mbuf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            mtext.contains("audit auth flow"),
+            "missing subagent prompt:\n{mtext}"
         );
     }
 

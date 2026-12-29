@@ -819,8 +819,16 @@ async fn child_descendant_cannot_prompt_promote_or_restart() {
             question_seq: None,
         },
         ClientCommand::RestartMcpServer {
-            session_id,
+            session_id: session_id.clone(),
             server: "docs".to_string(),
+        },
+        ClientCommand::ListSubagents {
+            session_id: Some(session_id.clone()),
+        },
+        ClientCommand::ListSubagents { session_id: None },
+        ClientCommand::CancelAgent {
+            session_id,
+            agent_id: "ag-1".to_string(),
         },
     ];
     for command in commands {

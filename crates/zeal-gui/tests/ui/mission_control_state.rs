@@ -553,10 +553,20 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             parent_agent_id: None,
             session_id: "s1".to_string(),
             backend: BackendKind::Claude,
+            model: None,
+            acp_agent: None,
             worktree_id: None,
             branch: None,
             autonomy_mode: AutonomyMode::Supervised,
-            status: "running".to_string(),
+            status: zeal_protocol::SubagentStatus::Running,
+            prompt: "Inspect files".to_string(),
+            summary: None,
+            error: None,
+            diff_stat: None,
+            plan: Vec::new(),
+            recent_activity: Vec::new(),
+            created_at: 1,
+            finished_at: None,
         },
     }));
     assert_eq!(state.left_pane.subagents.len(), 1);
@@ -1495,16 +1505,30 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         .collect();
     assert_eq!(order, ["running", "queued", "done-new", "done-old"]);
 
-    for (id, status) in [("a", "completed"), ("b", "running"), ("c", "completed")] {
+    for (id, status) in [
+        ("a", zeal_protocol::SubagentStatus::Completed),
+        ("b", zeal_protocol::SubagentStatus::Running),
+        ("c", zeal_protocol::SubagentStatus::Completed),
+    ] {
         state.left_pane.upsert_subagent(SubagentSummary {
             agent_id: id.to_string(),
             parent_agent_id: None,
             session_id: id.to_string(),
             backend: BackendKind::Claude,
+            model: None,
+            acp_agent: None,
             worktree_id: None,
             branch: None,
             autonomy_mode: AutonomyMode::Supervised,
-            status: status.to_string(),
+            status,
+            prompt: format!("task {id}"),
+            summary: None,
+            error: None,
+            diff_stat: None,
+            plan: Vec::new(),
+            recent_activity: Vec::new(),
+            created_at: 1,
+            finished_at: None,
         });
     }
     let order: Vec<&str> = state
@@ -2096,10 +2120,20 @@ fn activity_priority_hiding_cost_label_and_session_switch_reset() {
         parent_agent_id: None,
         session_id: "s1".to_string(),
         backend: BackendKind::Claude,
+        model: None,
+        acp_agent: None,
         worktree_id: None,
         branch: Some("reviewer".to_string()),
         autonomy_mode: AutonomyMode::Supervised,
-        status: "waiting for input".to_string(),
+        status: zeal_protocol::SubagentStatus::Failed,
+        prompt: "Review diff".to_string(),
+        summary: None,
+        error: Some("lint failed".to_string()),
+        diff_stat: None,
+        plan: Vec::new(),
+        recent_activity: Vec::new(),
+        created_at: 1,
+        finished_at: Some(2),
     });
     state.left_pane.set_tasks(vec![
         TaskSummary {
@@ -2157,7 +2191,7 @@ fn activity_priority_hiding_cost_label_and_session_switch_reset() {
         r,
         ActivityRow::Subagent {
             agent_id,
-            is_waiting_or_failed: true,
+            status: zeal_protocol::SubagentStatus::Failed,
             ..
         } if agent_id == "agent-1"
     )));
@@ -2814,4 +2848,161 @@ fn open_side_chat_preserves_main() {
     // Missing source falls back to transcript focus gracefully.
     assert_eq!(state.return_to_source_message(999), None);
     assert_eq!(state.key_target(), KeyTarget::Conversation);
+}
+
+#[test]
+fn live_task_plan_subagent_cards_and_activity_priority() {
+    use zeal_gui::actions::PendingConfirmation;
+    use zeal_gui::state::{ActivityAction, ActivityRow, ActivityStatusKind, ChatBlock};
+    use zeal_protocol::{PlanEntry, PlanEntryStatus, SubagentStatus};
+
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    // 1. Structured plan updates produce discrete counts with zero percentages,
+    // and auto-collapse when an approval arrives.
+    assert!(state.session_plan.is_empty());
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::PlanUpdated {
+            explanation: Some("Executing checklist".to_string()),
+            entries: vec![
+                PlanEntry {
+                    content: "Inspect protocol".to_string(),
+                    status: PlanEntryStatus::Completed,
+                    active_form: None,
+                },
+                PlanEntry {
+                    content: "Wire daemon".to_string(),
+                    status: PlanEntryStatus::InProgress,
+                    active_form: Some("Wiring daemon".to_string()),
+                },
+                PlanEntry {
+                    content: "Run tests".to_string(),
+                    status: PlanEntryStatus::Pending,
+                    active_form: None,
+                },
+            ],
+        },
+    ));
+    let summary = state.session_plan.summary_label().expect("summary");
+    assert_eq!(summary, "1 of 3 steps · Wiring daemon");
+    assert!(!summary.contains('%'));
+    state.toggle_session_plan();
+    assert!(state.session_plan.expanded);
+
+    // Plan appears in Activity rows.
+    assert!(state.activity_rows().iter().any(|r| matches!(
+        r,
+        ActivityRow::Plan {
+            completed: 1,
+            total: 3,
+            failed: 0,
+            ..
+        }
+    )));
+
+    // 2. Subagent cards deduplicate across live updates and replay, and auto-expand on failure.
+    let running_agent = SubagentSummary {
+        agent_id: "ag-1".to_string(),
+        parent_agent_id: None,
+        session_id: "s1".to_string(),
+        backend: BackendKind::Codex,
+        model: Some("o4-mini".to_string()),
+        acp_agent: None,
+        worktree_id: Some("wt-1".to_string()),
+        branch: Some("zeal/s1/wt-1".to_string()),
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        status: SubagentStatus::Running,
+        prompt: "Audit authentication".to_string(),
+        summary: None,
+        error: None,
+        diff_stat: None,
+        plan: Vec::new(),
+        recent_activity: Vec::new(),
+        created_at: 100,
+        finished_at: None,
+    };
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::SubagentUpdated {
+            agent: running_agent.clone(),
+        },
+    ));
+    let mut failed_agent = running_agent;
+    failed_agent.status = SubagentStatus::Failed;
+    failed_agent.error = Some("exit code 1".to_string());
+    failed_agent.finished_at = Some(105);
+    state.apply_event(global_env(ServerEvent::SubagentList {
+        session_id: Some("s1".to_string()),
+        agents: vec![failed_agent],
+    }));
+
+    let card_count = state
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, ChatBlock::SubagentCard { agent_id, .. } if agent_id == "ag-1"))
+        .count();
+    assert_eq!(card_count, 1, "subagent card must be deduplicated");
+    assert!(state.blocks.iter().any(|b| matches!(
+        b,
+        ChatBlock::SubagentCard {
+            agent_id,
+            expanded: true
+        } if agent_id == "ag-1"
+    )));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Failed);
+
+    // 3. Pending approval outranks failure and auto-collapses the plan strip.
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::PermissionRequested {
+            request_id: "req-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "run_shell".to_string(),
+            summary: "cargo test".to_string(),
+            detail: "cargo test".to_string(),
+        },
+    ));
+    assert!(!state.session_plan.expanded);
+    assert_eq!(
+        state.activity_status().0,
+        ActivityStatusKind::WaitingApproval
+    );
+
+    // 4. Targeted StopAgent confirmation emits CancelAgent (not CancelTurn).
+    let cmds = PendingConfirmation::StopAgent {
+        session_id: "s1".to_string(),
+        agent_id: "ag-1".to_string(),
+    }
+    .into_commands();
+    assert_eq!(
+        cmds,
+        vec![ClientCommand::CancelAgent {
+            session_id: "s1".to_string(),
+            agent_id: "ag-1".to_string(),
+        }]
+    );
+
+    // 5. ActivityAction::CancelAgent emits targeted CancelAgent.
+    assert_eq!(
+        state.apply_activity_action(ActivityAction::CancelAgent {
+            session_id: "s1".to_string(),
+            agent_id: "ag-1".to_string(),
+        }),
+        Some(ClientCommand::CancelAgent {
+            session_id: "s1".to_string(),
+            agent_id: "ag-1".to_string(),
+        })
+    );
+
+    // 6. Session switch clears session plan and session subagents; TurnCancelled is tracked.
+    state.select_session("s2".to_string());
+    assert!(state.session_plan.is_empty());
+    assert!(state.session_subagents.is_empty());
+    state.apply_event(env("s2", 1, ServerEvent::TurnCancelled));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Cancelled);
 }

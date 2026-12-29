@@ -770,6 +770,48 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
             }
         }
 
+        "turn/plan/updated" => {
+            let explanation = crate::normalize_plan_explanation(
+                params.get("explanation").and_then(Value::as_str),
+            );
+            let raw_entries = params
+                .get("plan")
+                .or_else(|| params.get("entries"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let content = item
+                                .get("step")
+                                .or_else(|| item.get("content"))
+                                .and_then(Value::as_str)?
+                                .to_string();
+                            let status = item
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending")
+                                .to_string();
+                            let active = item
+                                .get("activeForm")
+                                .or_else(|| item.get("active_form"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            Some((content, status, active))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let entries = crate::normalize_plan_entries(raw_entries);
+            if entries.is_empty() {
+                Vec::new()
+            } else {
+                vec![BackendEvent::PlanUpdated {
+                    explanation,
+                    entries,
+                }]
+            }
+        }
+
         "turn/completed" => vec![BackendEvent::TurnCompleted],
 
         other => {

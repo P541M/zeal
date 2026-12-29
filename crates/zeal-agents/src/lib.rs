@@ -317,6 +317,10 @@ pub enum BackendEvent {
     ContextTainted {
         source: String,
     },
+    PlanUpdated {
+        explanation: Option<String>,
+        entries: Vec<zeal_protocol::PlanEntry>,
+    },
     TurnCompleted,
 }
 
@@ -550,6 +554,61 @@ pub(crate) fn summarize_json_tool_input(
         (!summary.is_empty()).then_some(summary),
         detail,
     )
+}
+
+/// Maximum number of structured plan entries retained per update.
+pub const MAX_PLAN_ENTRIES: usize = 64;
+/// Maximum character length for a single plan step's content or active form.
+pub const MAX_PLAN_ENTRY_CHARS: usize = 200;
+/// Maximum character length for a plan update's optional explanation.
+pub const MAX_PLAN_EXPLANATION_CHARS: usize = 240;
+
+/// Maps backend-specific plan step status strings into Zeal's discrete [`zeal_protocol::PlanEntryStatus`].
+#[must_use]
+pub fn parse_plan_entry_status(raw: &str) -> zeal_protocol::PlanEntryStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "in_progress" | "inprogress" | "in-progress" | "running" | "active" => {
+            zeal_protocol::PlanEntryStatus::InProgress
+        }
+        "completed" | "complete" | "done" | "finished" => zeal_protocol::PlanEntryStatus::Completed,
+        "failed" | "error" => zeal_protocol::PlanEntryStatus::Failed,
+        "cancelled" | "canceled" | "skipped" => zeal_protocol::PlanEntryStatus::Cancelled,
+        _ => zeal_protocol::PlanEntryStatus::Pending,
+    }
+}
+
+/// Normalizes an optional plan explanation string to a single bounded line.
+#[must_use]
+pub fn normalize_plan_explanation(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(|s| truncate_single_line(s, MAX_PLAN_EXPLANATION_CHARS))?;
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Normalizes raw plan entries from any backend into a bounded, non-empty list.
+#[must_use]
+pub fn normalize_plan_entries<I>(entries: I) -> Vec<zeal_protocol::PlanEntry>
+where
+    I: IntoIterator<Item = (String, String, Option<String>)>,
+{
+    let mut out = Vec::new();
+    for (raw_content, raw_status, raw_active) in entries {
+        if out.len() >= MAX_PLAN_ENTRIES {
+            break;
+        }
+        let content = truncate_single_line(&raw_content, MAX_PLAN_ENTRY_CHARS);
+        if content.is_empty() {
+            continue;
+        }
+        let active_form = raw_active
+            .map(|s| truncate_single_line(&s, MAX_PLAN_ENTRY_CHARS))
+            .filter(|s| !s.is_empty());
+        out.push(zeal_protocol::PlanEntry {
+            content,
+            status: parse_plan_entry_status(&raw_status),
+            active_form,
+        });
+    }
+    out
 }
 
 #[cfg(test)]

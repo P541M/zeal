@@ -10,9 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeal_protocol::{
     ActivityKind, AuditLogEntry, AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary,
-    CrossReviewSummary, EventEnvelope, PermissionDecision, ReviewFinding, ServerEvent,
-    SessionSearchMatch, SessionSummary, TaskIsolation, TaskStatus, TaskSummary, WorktreeStatus,
-    WorktreeSummary,
+    CrossReviewSummary, EventEnvelope, PermissionDecision, PlanEntry, ReviewFinding, ServerEvent,
+    SessionSearchMatch, SessionSummary, SubagentActivityStep, SubagentStatus, SubagentSummary,
+    TaskIsolation, TaskStatus, TaskSummary, WorktreeStatus, WorktreeSummary,
 };
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
@@ -24,7 +24,8 @@ use zeal_protocol::{
 /// Version 12 adds checkout baselines.
 /// Version 13 adds session pull request links and discovery consent.
 /// Version 14 adds tool_call_details for bounded tool output paging.
-const SCHEMA_VERSION: i64 = 14;
+/// Version 15 adds delegated subagent prompt, progress, outcome, and completion metadata.
+const SCHEMA_VERSION: i64 = 15;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,9 +89,43 @@ pub struct AgentRecord {
     pub worktree_path: Option<String>,
     pub branch_name: Option<String>,
     pub autonomy_mode: AutonomyMode,
-    pub status: String,
+    pub status: SubagentStatus,
+    pub prompt: String,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub diff_stat: Option<String>,
+    pub plan: Vec<PlanEntry>,
+    pub recent_activity: Vec<SubagentActivityStep>,
     pub rate_limited_until: Option<i64>,
     pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+impl AgentRecord {
+    /// Converts this record into a wire [`SubagentSummary`].
+    #[must_use]
+    pub fn to_summary(&self) -> SubagentSummary {
+        SubagentSummary {
+            agent_id: self.id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            session_id: self.session_id.clone(),
+            backend: self.backend,
+            model: self.model.clone(),
+            acp_agent: self.acp_agent.clone(),
+            worktree_id: self.worktree_id.clone(),
+            branch: self.branch_name.clone(),
+            autonomy_mode: self.autonomy_mode,
+            status: self.status,
+            prompt: self.prompt.clone(),
+            summary: self.summary.clone(),
+            error: self.error.clone(),
+            diff_stat: self.diff_stat.clone(),
+            plan: self.plan.clone(),
+            recent_activity: self.recent_activity.clone(),
+            created_at: self.created_at,
+            finished_at: self.finished_at,
+        }
+    }
 }
 
 /// Persisted background queue task record (§11.2).
@@ -515,7 +550,16 @@ impl EventStore {
                 autonomy_mode TEXT NOT NULL,
                 status TEXT NOT NULL,
                 rate_limited_until INTEGER,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                model TEXT,
+                acp_agent TEXT,
+                prompt TEXT NOT NULL DEFAULT '',
+                summary TEXT,
+                error TEXT,
+                diff_stat TEXT,
+                plan_json TEXT NOT NULL DEFAULT '[]',
+                activity_json TEXT NOT NULL DEFAULT '[]',
+                finished_at INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_agents_session
                 ON agents(session_id, created_at);
@@ -652,6 +696,13 @@ impl EventStore {
         ensure_column(&tx, "sessions", "deleted_at", "INTEGER")?;
         ensure_column(&tx, "agents", "model", "TEXT")?;
         ensure_column(&tx, "agents", "acp_agent", "TEXT")?;
+        ensure_column(&tx, "agents", "prompt", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&tx, "agents", "summary", "TEXT")?;
+        ensure_column(&tx, "agents", "error", "TEXT")?;
+        ensure_column(&tx, "agents", "diff_stat", "TEXT")?;
+        ensure_column(&tx, "agents", "plan_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        ensure_column(&tx, "agents", "activity_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        ensure_column(&tx, "agents", "finished_at", "INTEGER")?;
         ensure_column(&tx, "workspaces", "canonical_key", "TEXT")?;
         ensure_column(
             &tx,
@@ -2342,13 +2393,19 @@ impl EventStore {
     }
 
     pub fn insert_agent(&self, record: &AgentRecord) -> Result<(), CoreError> {
+        let plan_json = serde_json::to_string(&record.plan)?;
+        let activity_json = serde_json::to_string(&record.recent_activity)?;
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO agents (
                 id, session_id, parent_agent_id, backend_type, external_session_id,
                 worktree_id, worktree_path, branch_name, autonomy_mode, status,
-                rate_limited_until, created_at, model, acp_agent
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                rate_limited_until, created_at, model, acp_agent,
+                prompt, summary, error, diff_stat, plan_json, activity_json, finished_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+            )",
             params![
                 record.id,
                 record.session_id,
@@ -2359,23 +2416,134 @@ impl EventStore {
                 record.worktree_path,
                 record.branch_name,
                 autonomy_mode_to_str(record.autonomy_mode),
-                record.status,
+                record.status.as_str(),
                 record.rate_limited_until,
                 record.created_at,
                 record.model,
                 record.acp_agent,
+                record.prompt,
+                record.summary,
+                record.error,
+                record.diff_stat,
+                plan_json,
+                activity_json,
+                record.finished_at,
             ],
         )?;
         Ok(())
     }
 
-    pub fn update_agent_status(&self, agent_id: &str, status: &str) -> Result<(), CoreError> {
+    pub fn update_agent_status(
+        &self,
+        agent_id: &str,
+        status: SubagentStatus,
+    ) -> Result<(), CoreError> {
         let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE agents SET status = ?1 WHERE id = ?2",
-            params![status, agent_id],
+            params![status.as_str(), agent_id],
         )?;
         Ok(())
+    }
+
+    pub fn restart_agent_for_message(&self, agent_id: &str, prompt: &str) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents
+             SET status = ?1, prompt = ?2, error = NULL, finished_at = NULL
+             WHERE id = ?3",
+            params![SubagentStatus::Running.as_str(), prompt, agent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_progress(
+        &self,
+        agent_id: &str,
+        plan: &[PlanEntry],
+        recent_activity: &[SubagentActivityStep],
+    ) -> Result<(), CoreError> {
+        let plan_json = serde_json::to_string(plan)?;
+        let activity_json = serde_json::to_string(recent_activity)?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents SET plan_json = ?1, activity_json = ?2 WHERE id = ?3",
+            params![plan_json, activity_json, agent_id],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_agent(
+        &self,
+        agent_id: &str,
+        status: SubagentStatus,
+        summary: Option<&str>,
+        error: Option<&str>,
+        diff_stat: Option<&str>,
+        plan: &[PlanEntry],
+        recent_activity: &[SubagentActivityStep],
+        finished_at: i64,
+    ) -> Result<(), CoreError> {
+        let plan_json = serde_json::to_string(plan)?;
+        let activity_json = serde_json::to_string(recent_activity)?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents
+             SET status = ?1, summary = ?2, error = ?3, diff_stat = ?4,
+                 plan_json = ?5, activity_json = ?6, finished_at = ?7
+             WHERE id = ?8",
+            params![
+                status.as_str(),
+                summary,
+                error,
+                diff_stat,
+                plan_json,
+                activity_json,
+                finished_at,
+                agent_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn recover_interrupted_agents(
+        &self,
+        finished_at: i64,
+    ) -> Result<Vec<AgentRecord>, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stmt = tx.prepare(
+            "SELECT a.id, a.session_id, a.parent_agent_id, a.backend_type, a.external_session_id,
+                    a.worktree_id, a.worktree_path, a.branch_name, a.autonomy_mode, a.status,
+                    a.rate_limited_until, a.created_at, a.model, a.acp_agent,
+                    a.prompt, a.summary, a.error, a.diff_stat, a.plan_json, a.activity_json,
+                    a.finished_at
+             FROM agents a
+             JOIN sessions s ON s.id = a.session_id
+             WHERE a.status = 'running' AND s.deleted_at IS NULL
+             ORDER BY a.created_at ASC",
+        )?;
+        let rows = stmt.query_map([], read_agent_row)?;
+        let mut recovered = Vec::new();
+        for row in rows {
+            let mut rec = agent_record_from_row(row?)?;
+            rec.status = SubagentStatus::Failed;
+            rec.error = Some("interrupted by daemon restart".to_string());
+            rec.finished_at = Some(finished_at);
+            recovered.push(rec);
+        }
+        drop(stmt);
+        tx.execute(
+            "UPDATE agents
+             SET status = 'failed',
+                 error = COALESCE(error, 'interrupted by daemon restart'),
+                 finished_at = COALESCE(finished_at, ?1)
+             WHERE status = 'running'",
+            params![finished_at],
+        )?;
+        tx.commit()?;
+        Ok(recovered)
     }
 
     pub fn update_agent_external_session(
@@ -2397,7 +2565,8 @@ impl EventStore {
             .query_row(
                 "SELECT id, session_id, parent_agent_id, backend_type, external_session_id,
                         worktree_id, worktree_path, branch_name, autonomy_mode, status,
-                        rate_limited_until, created_at, model, acp_agent
+                        rate_limited_until, created_at, model, acp_agent,
+                        prompt, summary, error, diff_stat, plan_json, activity_json, finished_at
                  FROM agents
                  WHERE id = ?1",
                 params![agent_id],
@@ -2411,14 +2580,39 @@ impl EventStore {
     pub fn list_agents_for_session(&self, session_id: &str) -> Result<Vec<AgentRecord>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, parent_agent_id, backend_type, external_session_id,
-                    worktree_id, worktree_path, branch_name, autonomy_mode, status,
-                    rate_limited_until, created_at, model, acp_agent
-             FROM agents
-             WHERE session_id = ?1
-             ORDER BY created_at ASC",
+            "SELECT a.id, a.session_id, a.parent_agent_id, a.backend_type, a.external_session_id,
+                    a.worktree_id, a.worktree_path, a.branch_name, a.autonomy_mode, a.status,
+                    a.rate_limited_until, a.created_at, a.model, a.acp_agent,
+                    a.prompt, a.summary, a.error, a.diff_stat, a.plan_json, a.activity_json,
+                    a.finished_at
+             FROM agents a
+             JOIN sessions s ON s.id = a.session_id
+             WHERE a.session_id = ?1 AND s.deleted_at IS NULL
+             ORDER BY a.created_at ASC",
         )?;
         let rows = stmt.query_map(params![session_id], read_agent_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(agent_record_from_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_recent_agents(&self, limit: usize) -> Result<Vec<AgentRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.session_id, a.parent_agent_id, a.backend_type, a.external_session_id,
+                    a.worktree_id, a.worktree_path, a.branch_name, a.autonomy_mode, a.status,
+                    a.rate_limited_until, a.created_at, a.model, a.acp_agent,
+                    a.prompt, a.summary, a.error, a.diff_stat, a.plan_json, a.activity_json,
+                    a.finished_at
+             FROM agents a
+             JOIN sessions s ON s.id = a.session_id
+             WHERE s.deleted_at IS NULL
+             ORDER BY a.created_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 500) as i64], read_agent_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(agent_record_from_row(row?)?);
@@ -3422,74 +3616,83 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
     })
 }
 
-type RawAgentRow = (
-    String,
-    String,
-    Option<String>,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    String,
-    Option<i64>,
-    i64,
-    Option<String>,
-    Option<String>,
-);
+struct RawAgentRow {
+    id: String,
+    session_id: String,
+    parent_agent_id: Option<String>,
+    backend_str: String,
+    external_session_id: Option<String>,
+    worktree_id: Option<String>,
+    worktree_path: Option<String>,
+    branch_name: Option<String>,
+    mode_str: String,
+    status_str: String,
+    rate_limited_until: Option<i64>,
+    created_at: i64,
+    model: Option<String>,
+    acp_agent: Option<String>,
+    prompt: String,
+    summary: Option<String>,
+    error: Option<String>,
+    diff_stat: Option<String>,
+    plan_json: String,
+    activity_json: String,
+    finished_at: Option<i64>,
+}
 
 fn read_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAgentRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
-        row.get(11)?,
-        row.get(12)?,
-        row.get(13)?,
-    ))
+    Ok(RawAgentRow {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        parent_agent_id: row.get(2)?,
+        backend_str: row.get(3)?,
+        external_session_id: row.get(4)?,
+        worktree_id: row.get(5)?,
+        worktree_path: row.get(6)?,
+        branch_name: row.get(7)?,
+        mode_str: row.get(8)?,
+        status_str: row.get(9)?,
+        rate_limited_until: row.get(10)?,
+        created_at: row.get(11)?,
+        model: row.get(12)?,
+        acp_agent: row.get(13)?,
+        prompt: row.get(14)?,
+        summary: row.get(15)?,
+        error: row.get(16)?,
+        diff_stat: row.get(17)?,
+        plan_json: row.get(18)?,
+        activity_json: row.get(19)?,
+        finished_at: row.get(20)?,
+    })
 }
 
 fn agent_record_from_row(row: RawAgentRow) -> Result<AgentRecord, CoreError> {
-    let (
-        id,
-        session_id,
-        parent_agent_id,
-        backend_str,
-        external_session_id,
-        worktree_id,
-        worktree_path,
-        branch_name,
-        mode_str,
-        status,
-        rate_limited_until,
-        created_at,
-        model,
-        acp_agent,
-    ) = row;
+    let status = SubagentStatus::parse(&row.status_str).unwrap_or(SubagentStatus::Failed);
+    let plan: Vec<PlanEntry> = serde_json::from_str(&row.plan_json).unwrap_or_default();
+    let recent_activity: Vec<SubagentActivityStep> =
+        serde_json::from_str(&row.activity_json).unwrap_or_default();
     Ok(AgentRecord {
-        id,
-        session_id,
-        parent_agent_id,
-        backend: backend_kind_from_str(&backend_str)?,
-        model,
-        acp_agent,
-        external_session_id,
-        worktree_id,
-        worktree_path,
-        branch_name,
-        autonomy_mode: autonomy_mode_from_str(&mode_str)?,
+        id: row.id,
+        session_id: row.session_id,
+        parent_agent_id: row.parent_agent_id,
+        backend: backend_kind_from_str(&row.backend_str)?,
+        model: row.model,
+        acp_agent: row.acp_agent,
+        external_session_id: row.external_session_id,
+        worktree_id: row.worktree_id,
+        worktree_path: row.worktree_path,
+        branch_name: row.branch_name,
+        autonomy_mode: autonomy_mode_from_str(&row.mode_str)?,
         status,
-        rate_limited_until,
-        created_at,
+        prompt: row.prompt,
+        summary: row.summary,
+        error: row.error,
+        diff_stat: row.diff_stat,
+        plan,
+        recent_activity,
+        rate_limited_until: row.rate_limited_until,
+        created_at: row.created_at,
+        finished_at: row.finished_at,
     })
 }
 
@@ -3964,6 +4167,9 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SideChatPromoted { .. } => "side_chat_promoted",
         ServerEvent::ExtensionList { .. } => "extension_list",
         ServerEvent::SubagentUpdated { .. } => "subagent_updated",
+        ServerEvent::SubagentList { .. } => "subagent_list",
+        ServerEvent::TurnCancelled => "turn_cancelled",
+        ServerEvent::PlanUpdated { .. } => "plan_updated",
         ServerEvent::TaskQueueUpdated { .. } => "task_queue_updated",
         ServerEvent::CrossReviewCompleted { .. } => "cross_review_completed",
         ServerEvent::SessionSearchResults { .. } => "session_search_results",

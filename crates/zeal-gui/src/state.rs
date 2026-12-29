@@ -1,6 +1,9 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
+use crate::activity_model::{
+    SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
+};
 use crate::browser_model::{complete_url, key_to_input};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
@@ -551,6 +554,10 @@ pub enum ChatBlock {
         streaming: bool,
     },
     ToolGroup(ToolActivityGroup),
+    SubagentCard {
+        agent_id: String,
+        expanded: bool,
+    },
     SystemNotice(String),
     HandoffDivider {
         from: BackendKind,
@@ -1330,6 +1337,7 @@ impl ActivityState {
 pub enum ActivityStatusKind {
     WaitingApproval,
     Failed,
+    Cancelled,
     Working,
     Idle,
 }
@@ -1341,6 +1349,7 @@ impl ActivityStatusKind {
         match self {
             Self::WaitingApproval => "Waiting for approval",
             Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
             Self::Working => "Working",
             Self::Idle => "Idle",
         }
@@ -1389,11 +1398,28 @@ pub enum ActivityRow {
     },
     PullRequest(ActivityPullOverview),
     LinkPr,
+    Plan {
+        completed: usize,
+        total: usize,
+        failed: usize,
+        active_step: Option<String>,
+    },
     Subagent {
         agent_id: String,
+        session_id: String,
         label: String,
-        status: String,
-        is_waiting_or_failed: bool,
+        backend: String,
+        status: zeal_protocol::SubagentStatus,
+        can_cancel: bool,
+    },
+    BackgroundTask {
+        task_id: String,
+        session_id: Option<String>,
+        label: String,
+        backend: String,
+        status: TaskStatus,
+        error: Option<String>,
+        can_cancel: bool,
     },
     Tasks {
         completed: usize,
@@ -1418,7 +1444,14 @@ pub enum ActivityAction {
     OpenReview,
     OpenPull(String),
     LinkPull,
+    TogglePlan,
     FocusAgent(String),
+    CancelAgent {
+        session_id: String,
+        agent_id: String,
+    },
+    OpenTaskSession(String),
+    CancelTask(String),
     Refresh,
 }
 
@@ -1478,6 +1511,10 @@ pub struct GuiState {
     pub thinking_started_at: Option<Instant>,
     pub pending_approvals: VecDeque<PendingApproval>,
     pub latest_verification: Option<ActivityVerification>,
+    pub session_plan: SessionPlanState,
+    pub session_subagents: Vec<zeal_protocol::SubagentSummary>,
+    pub turn_outcome: SessionTurnOutcome,
+    pub focused_agent_id: Option<String>,
     pub activity: ActivityState,
     pub selected_approval: usize,
     pub permission_review_open: bool,
@@ -1596,6 +1633,10 @@ impl GuiState {
             thinking_started_at: None,
             pending_approvals: VecDeque::new(),
             latest_verification: None,
+            session_plan: SessionPlanState::default(),
+            session_subagents: Vec::new(),
+            turn_outcome: SessionTurnOutcome::Idle,
+            focused_agent_id: None,
             activity: ActivityState::default(),
             selected_approval: 0,
             permission_review_open: false,
@@ -1926,6 +1967,10 @@ impl GuiState {
         self.latest_verification = None;
         self.selected_approval = 0;
         self.permission_review_open = false;
+        self.session_plan.clear();
+        self.session_subagents.clear();
+        self.turn_outcome = SessionTurnOutcome::Idle;
+        self.focused_agent_id = None;
         self.active_worktree_id = None;
         self.active_worktree_path = None;
         self.active_worktree_branch = None;
@@ -2818,6 +2863,10 @@ impl GuiState {
         self.latest_verification = None;
         self.selected_approval = 0;
         self.permission_review_open = false;
+        self.session_plan.clear();
+        self.session_subagents.clear();
+        self.turn_outcome = SessionTurnOutcome::Idle;
+        self.focused_agent_id = None;
         self.context_gauge = ContextGauge::default();
         self.sync_context_window_for_active_model();
         self.right_pane.reset_session_views();
@@ -2887,7 +2936,7 @@ impl GuiState {
     }
 
     /// Computes the highest-priority session status for the Activity trigger
-    /// and header: approvals and failures always outrank running and idle states.
+    /// and header: approvals and failures always outrank cancelled, running, and idle states.
     #[must_use]
     pub fn activity_status(&self) -> (ActivityStatusKind, String) {
         if !self.pending_approvals.is_empty() {
@@ -2899,6 +2948,15 @@ impl GuiState {
             };
             return (ActivityStatusKind::WaitingApproval, label);
         }
+        if self
+            .linked_session_task()
+            .is_some_and(|t| t.status == TaskStatus::Parked)
+        {
+            return (
+                ActivityStatusKind::WaitingApproval,
+                "Waiting for approval".to_string(),
+            );
+        }
         if let Some(ref verif) = self.latest_verification
             && verif.failed
         {
@@ -2907,12 +2965,20 @@ impl GuiState {
                 format!("Failed: {}", verif.label),
             );
         }
+        if matches!(self.turn_outcome, SessionTurnOutcome::Failed { .. }) {
+            return (ActivityStatusKind::Failed, "Turn failed".to_string());
+        }
         if let Some(active) = self.active_session_id.as_deref() {
             let failed_agent = self
-                .left_pane
-                .subagents
+                .session_subagents
                 .iter()
-                .any(|a| a.session_id == active && a.status.eq_ignore_ascii_case("failed"));
+                .chain(
+                    self.left_pane
+                        .subagents
+                        .iter()
+                        .filter(|a| a.session_id == active),
+                )
+                .any(|a| a.status == zeal_protocol::SubagentStatus::Failed);
             if failed_agent {
                 return (ActivityStatusKind::Failed, "Subagent failed".to_string());
             }
@@ -2930,8 +2996,19 @@ impl GuiState {
         {
             return (ActivityStatusKind::Failed, "Tool call failed".to_string());
         }
-        if self.streaming {
+        let any_running_agent = self.session_subagents.iter().any(|a| a.status.is_running());
+        let running_task = self
+            .linked_session_task()
+            .is_some_and(|t| t.status == TaskStatus::Running);
+        if self.streaming || any_running_agent || running_task {
             return (ActivityStatusKind::Working, "Working".to_string());
+        }
+        if matches!(self.turn_outcome, SessionTurnOutcome::Cancelled)
+            || self
+                .linked_session_task()
+                .is_some_and(|t| t.status == TaskStatus::Cancelled)
+        {
+            return (ActivityStatusKind::Cancelled, "Cancelled".to_string());
         }
         (ActivityStatusKind::Idle, "Idle".to_string())
     }
@@ -3018,38 +3095,98 @@ impl GuiState {
         }
         rows.push(ActivityRow::LinkPr);
 
-        let mut session_agents: Vec<&zeal_protocol::SubagentSummary> = self
-            .left_pane
-            .subagents
-            .iter()
-            .filter(|a| a.session_id == active_sid)
-            .collect();
-        session_agents.sort_by_key(|a| {
-            let s = a.status.to_ascii_lowercase();
-            let priority = if s.contains("wait") || s.contains("input") || s == "failed" {
-                0
-            } else if s == "running" {
-                1
+        if !self.session_plan.is_empty() {
+            let c = self.session_plan.counts();
+            rows.push(ActivityRow::Plan {
+                completed: c.completed,
+                total: c.total,
+                failed: c.failed,
+                active_step: self
+                    .session_plan
+                    .active_step_label()
+                    .map(|s| first_line_preview(s, 48)),
+            });
+        }
+
+        let mut session_agents: Vec<&zeal_protocol::SubagentSummary> =
+            if !self.session_subagents.is_empty() {
+                self.session_subagents.iter().collect()
             } else {
-                2
+                self.left_pane
+                    .subagents
+                    .iter()
+                    .filter(|a| a.session_id == active_sid)
+                    .collect()
             };
-            (priority, a.agent_id.as_str())
+        session_agents.sort_by_key(|a| {
+            let priority = match a.status {
+                zeal_protocol::SubagentStatus::Failed => 0,
+                zeal_protocol::SubagentStatus::Running => 1,
+                zeal_protocol::SubagentStatus::Cancelled => 2,
+                zeal_protocol::SubagentStatus::Completed => 3,
+            };
+            (priority, a.created_at, a.agent_id.as_str())
         });
         for agent in session_agents {
-            let lower = agent.status.to_ascii_lowercase();
-            let is_waiting_or_failed =
-                lower.contains("wait") || lower.contains("input") || lower == "failed";
-            let label = agent
-                .branch
-                .as_deref()
-                .filter(|b| !b.is_empty())
-                .unwrap_or(agent.agent_id.as_str())
-                .to_string();
+            let label = if !agent.prompt.trim().is_empty() {
+                first_line_preview(&agent.prompt, 48)
+            } else {
+                agent
+                    .branch
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or(agent.agent_id.as_str())
+                    .to_string()
+            };
             rows.push(ActivityRow::Subagent {
                 agent_id: agent.agent_id.clone(),
+                session_id: agent.session_id.clone(),
                 label,
-                status: agent.status.clone(),
-                is_waiting_or_failed,
+                backend: backend_display_label(agent.backend, agent.acp_agent.as_deref()),
+                status: agent.status,
+                can_cancel: agent.status.is_running(),
+            });
+        }
+
+        let mut visible_tasks: Vec<&zeal_protocol::TaskSummary> = self
+            .left_pane
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.session_id.as_deref() == Some(active_sid)
+                    || matches!(
+                        t.status,
+                        TaskStatus::Parked | TaskStatus::Failed | TaskStatus::Running
+                    )
+            })
+            .collect();
+        visible_tasks.sort_by_key(|t| {
+            let rank = match t.status {
+                TaskStatus::Parked => 0,
+                TaskStatus::Failed => 1,
+                TaskStatus::Running => 2,
+                TaskStatus::Queued => 3,
+                TaskStatus::Cancelled => 4,
+                TaskStatus::Done => 5,
+            };
+            (rank, std::cmp::Reverse(t.created_at))
+        });
+        for task in visible_tasks.into_iter().take(4) {
+            let backend = task
+                .backend
+                .map(|b| backend_display_label(b, task.acp_agent.as_deref()))
+                .unwrap_or_else(|| "auto".to_string());
+            rows.push(ActivityRow::BackgroundTask {
+                task_id: task.id.clone(),
+                session_id: task.session_id.clone(),
+                label: first_line_preview(&task.prompt, 44),
+                backend,
+                status: task.status,
+                error: task.error.clone(),
+                can_cancel: matches!(
+                    task.status,
+                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Parked
+                ),
             });
         }
 
@@ -3208,8 +3345,27 @@ impl GuiState {
                 self.open_link_pr();
                 None
             }
+            ActivityAction::TogglePlan => {
+                self.toggle_session_plan();
+                None
+            }
             ActivityAction::FocusAgent(agent_id) => {
-                if self.sessions.iter().any(|s| s.session_id == agent_id) {
+                if self.active_session_subagent(&agent_id).is_some() {
+                    self.open_agent_detail(&agent_id);
+                    if !self.activity.pinned {
+                        self.activity.open = false;
+                        self.activity.collapsed = false;
+                    }
+                } else if let Some(target_sid) = self
+                    .left_pane
+                    .subagents
+                    .iter()
+                    .find(|a| a.agent_id == agent_id)
+                    .map(|a| a.session_id.clone())
+                {
+                    self.select_session(target_sid);
+                    self.focused_agent_id = Some(agent_id);
+                } else if self.sessions.iter().any(|s| s.session_id == agent_id) {
                     self.select_session(agent_id);
                 } else {
                     self.left_pane_open = true;
@@ -3218,7 +3374,125 @@ impl GuiState {
                 }
                 None
             }
+            ActivityAction::CancelAgent {
+                session_id,
+                agent_id,
+            } => Some(ClientCommand::CancelAgent {
+                session_id,
+                agent_id,
+            }),
+            ActivityAction::OpenTaskSession(session_id) => {
+                self.select_session(session_id);
+                if !self.activity.pinned {
+                    self.activity.open = false;
+                    self.activity.collapsed = false;
+                }
+                None
+            }
+            ActivityAction::CancelTask(task_id) => Some(ClientCommand::CancelTask { task_id }),
             ActivityAction::Refresh => self.request_summary_refresh(),
+        }
+    }
+
+    /// Returns the background task linked to the currently active session, if any.
+    #[must_use]
+    pub fn linked_session_task(&self) -> Option<&zeal_protocol::TaskSummary> {
+        let active = self.active_session_id.as_deref()?;
+        self.left_pane
+            .tasks
+            .iter()
+            .find(|t| t.session_id.as_deref() == Some(active))
+    }
+
+    /// Looks up a delegated subagent belonging to the active session.
+    #[must_use]
+    pub fn active_session_subagent(
+        &self,
+        agent_id: &str,
+    ) -> Option<&zeal_protocol::SubagentSummary> {
+        if let Some(found) = self
+            .session_subagents
+            .iter()
+            .find(|a| a.agent_id == agent_id)
+        {
+            return Some(found);
+        }
+        let active = self.active_session_id.as_deref()?;
+        self.left_pane
+            .subagents
+            .iter()
+            .find(|a| a.session_id == active && a.agent_id == agent_id)
+    }
+
+    /// Toggles expansion of the docked structured plan strip.
+    pub fn toggle_session_plan(&mut self) {
+        if !self.session_plan.is_empty() {
+            self.session_plan.expanded = !self.session_plan.expanded;
+        }
+    }
+
+    /// Toggles expansion of an inline [`ChatBlock::SubagentCard`].
+    pub fn toggle_subagent_card(&mut self, agent_id: &str) {
+        for block in &mut self.blocks {
+            if let ChatBlock::SubagentCard {
+                agent_id: id,
+                expanded,
+            } = block
+                && id == agent_id
+            {
+                *expanded = !*expanded;
+                return;
+            }
+        }
+    }
+
+    /// Ensures a deduplicated inline [`ChatBlock::SubagentCard`] exists for `agent_id`
+    /// and expands it for inspection.
+    pub fn open_agent_detail(&mut self, agent_id: &str) {
+        self.focused_agent_id = Some(agent_id.to_string());
+        for block in &mut self.blocks {
+            if let ChatBlock::SubagentCard {
+                agent_id: id,
+                expanded,
+            } = block
+                && id == agent_id
+            {
+                *expanded = true;
+                return;
+            }
+        }
+        self.blocks.push(ChatBlock::SubagentCard {
+            agent_id: agent_id.to_string(),
+            expanded: true,
+        });
+    }
+
+    fn upsert_session_subagent(&mut self, agent: zeal_protocol::SubagentSummary) {
+        let should_expand = agent.status == zeal_protocol::SubagentStatus::Failed
+            || self.focused_agent_id.as_deref() == Some(agent.agent_id.as_str());
+        let agent_id = agent.agent_id.clone();
+        if let Some(existing) = self
+            .session_subagents
+            .iter_mut()
+            .find(|a| a.agent_id == agent.agent_id)
+        {
+            *existing = agent;
+        } else {
+            self.session_subagents.push(agent);
+        }
+        if let Some(ChatBlock::SubagentCard { expanded, .. }) = self
+            .blocks
+            .iter_mut()
+            .find(|b| matches!(b, ChatBlock::SubagentCard { agent_id: id, .. } if id == &agent_id))
+        {
+            if should_expand {
+                *expanded = true;
+            }
+        } else {
+            self.blocks.push(ChatBlock::SubagentCard {
+                agent_id,
+                expanded: should_expand,
+            });
         }
     }
 
@@ -3965,6 +4239,7 @@ impl GuiState {
                 | ServerEvent::ProviderHealthUpdated { .. }
                 | ServerEvent::TaskQueueUpdated { .. }
                 | ServerEvent::SubagentUpdated { .. }
+                | ServerEvent::SubagentList { .. }
                 | ServerEvent::DiffUpdated { .. }
                 | ServerEvent::SessionChanges { .. }
                 | ServerEvent::SessionPulls { .. }
@@ -4290,6 +4565,7 @@ impl GuiState {
                 detail,
                 details,
             } => {
+                self.session_plan.expanded = false;
                 if let Some(pos) = self
                     .pending_approvals
                     .iter()
@@ -4329,6 +4605,9 @@ impl GuiState {
                         self.selected_approval = 0;
                     }
                 }
+                self.turn_outcome = SessionTurnOutcome::WaitingApproval {
+                    count: self.pending_approvals.len(),
+                };
             }
             ServerEvent::PermissionResolved {
                 request_id,
@@ -4393,10 +4672,29 @@ impl GuiState {
                     backend.as_str()
                 )));
             }
+            ServerEvent::PlanUpdated {
+                explanation,
+                entries,
+            } => {
+                self.session_plan.explanation = explanation;
+                self.session_plan.entries = entries;
+                if !self.pending_approvals.is_empty() {
+                    self.session_plan.expanded = false;
+                }
+            }
             ServerEvent::TurnCompleted => {
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.thinking_started_at = None;
+                self.turn_outcome = SessionTurnOutcome::Completed;
+                self.finish_streaming_assistant();
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
+            }
+            ServerEvent::TurnCancelled => {
+                self.streaming = false;
+                self.turn_started_at = None;
+                self.thinking_started_at = None;
+                self.turn_outcome = SessionTurnOutcome::Cancelled;
                 self.finish_streaming_assistant();
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
             }
@@ -4405,6 +4703,9 @@ impl GuiState {
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.thinking_started_at = None;
+                self.turn_outcome = SessionTurnOutcome::Failed {
+                    message: message.clone(),
+                };
                 self.finish_streaming_assistant();
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Failed);
                 self.blocks.push(ChatBlock::SystemNotice(message));
@@ -4857,7 +5158,22 @@ impl GuiState {
                 self.left_pane.set_tasks(tasks);
             }
             ServerEvent::SubagentUpdated { agent } => {
-                self.left_pane.upsert_subagent(agent);
+                let matches_active =
+                    self.active_session_id.as_deref() == Some(agent.session_id.as_str());
+                self.left_pane.upsert_subagent(agent.clone());
+                if matches_active {
+                    self.upsert_session_subagent(agent);
+                }
+            }
+            ServerEvent::SubagentList { session_id, agents } => {
+                let matches_active = session_id.is_some()
+                    && self.active_session_id.as_deref() == session_id.as_deref();
+                for agent in agents {
+                    self.left_pane.upsert_subagent(agent.clone());
+                    if matches_active {
+                        self.upsert_session_subagent(agent);
+                    }
+                }
             }
             ServerEvent::ProviderHealthUpdated { providers } => {
                 self.setup.provider_health = providers.clone();

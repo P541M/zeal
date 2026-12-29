@@ -13,7 +13,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +344,78 @@ pub struct TaskSummary {
     pub finished_at: Option<i64>,
 }
 
+/// Discrete lifecycle status for one structured plan entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEntryStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// One step in a structured task plan emitted by an agent backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub content: String,
+    pub status: PlanEntryStatus,
+    #[serde(default)]
+    pub active_form: Option<String>,
+}
+
+/// Lifecycle status of a delegated child subagent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl SubagentStatus {
+    /// Returns the stable lowercase string identifier for this status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Returns `true` while the delegated subagent is actively executing.
+    #[must_use]
+    pub const fn is_running(self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    /// Parses a persisted lowercase subagent status string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// Compact redacted activity step recorded for a delegated child subagent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentActivityStep {
+    pub tool_name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
 /// Wire summary for a delegated child subagent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentSummary {
@@ -353,11 +425,31 @@ pub struct SubagentSummary {
     pub session_id: String,
     pub backend: BackendKind,
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+    #[serde(default)]
     pub worktree_id: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
     pub autonomy_mode: AutonomyMode,
-    pub status: String,
+    pub status: SubagentStatus,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub diff_stat: Option<String>,
+    #[serde(default)]
+    pub plan: Vec<PlanEntry>,
+    #[serde(default)]
+    pub recent_activity: Vec<SubagentActivityStep>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub finished_at: Option<i64>,
 }
 
 /// Severity level of an inline cross-agent review finding.
@@ -1508,6 +1600,16 @@ pub enum ClientCommand {
         #[serde(default)]
         read_only: bool,
     },
+    /// Lists persisted delegated subagents (all recent when `session_id` is `None`).
+    ListSubagents {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    /// Cancels a specific running delegated subagent (and its nested descendants).
+    CancelAgent {
+        session_id: String,
+        agent_id: String,
+    },
     /// Enqueues an unattended background task in the persistent task queue.
     EnqueueTask {
         workspace_root: String,
@@ -1736,6 +1838,8 @@ impl ClientCommand {
                 | Self::PromoteSideChatToMain { .. }
                 | Self::RestartMcpServer { .. }
                 | Self::SpawnAgent { .. }
+                | Self::ListSubagents { .. }
+                | Self::CancelAgent { .. }
                 | Self::EnqueueTask { .. }
                 | Self::CancelTask { .. }
                 | Self::RequestCrossReview { .. }
@@ -1876,6 +1980,12 @@ pub enum ServerEvent {
         message: String,
     },
     TurnCompleted,
+    TurnCancelled,
+    PlanUpdated {
+        #[serde(default)]
+        explanation: Option<String>,
+        entries: Vec<PlanEntry>,
+    },
     Error {
         message: String,
     },
@@ -2036,6 +2146,12 @@ pub enum ServerEvent {
     },
     SubagentUpdated {
         agent: SubagentSummary,
+    },
+    /// Direct reply to [`ClientCommand::ListSubagents`] (never persisted).
+    SubagentList {
+        #[serde(default)]
+        session_id: Option<String>,
+        agents: Vec<SubagentSummary>,
     },
     TaskQueueUpdated {
         tasks: Vec<TaskSummary>,
@@ -2230,7 +2346,8 @@ impl ServerEvent {
             | Self::SessionChanges { .. }
             | Self::SessionPulls { .. }
             | Self::SessionPullsUpdated { .. }
-            | Self::ToolCallOutputPage { .. } => true,
+            | Self::ToolCallOutputPage { .. }
+            | Self::SubagentList { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }
@@ -2248,6 +2365,8 @@ impl ServerEvent {
             | Self::UsageUpdated { .. }
             | Self::RateLimitHit { .. }
             | Self::TurnCompleted
+            | Self::TurnCancelled
+            | Self::PlanUpdated { .. }
             | Self::Error { .. }
             | Self::CommandRejected { .. }
             | Self::WorkspaceTrustStatus { .. }

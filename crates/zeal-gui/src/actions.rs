@@ -104,8 +104,9 @@ pub enum PendingConfirmation {
         rows: u16,
         cols: u16,
     },
-    StopAgents {
+    StopAgent {
         session_id: String,
+        agent_id: String,
     },
     DeleteProviderApiKey {
         provider: LlmProviderKind,
@@ -143,7 +144,7 @@ impl PendingConfirmation {
             Self::MergeWorktreeHunks { .. } => "Confirm Merge Hunks",
             Self::CloseTerminal { .. } => "Close Terminal",
             Self::RestartTerminal { .. } => "Restart Terminal",
-            Self::StopAgents { .. } => "Stop Subagents",
+            Self::StopAgent { .. } => "Stop Subagent",
             Self::DeleteProviderApiKey { .. } => "Delete API Key",
             Self::CleanupOrphanWorktrees { .. } => "Clean Up Orphan Worktrees",
             Self::DeleteMemory { .. } => "Delete Memory",
@@ -196,9 +197,10 @@ impl PendingConfirmation {
                 "A shell is running in this terminal. It ends, with everything it started."
                     .to_string()
             }
-            Self::StopAgents { .. } => {
-                "Stops the current turn of the session and all of its subagents.".to_string()
-            }
+            Self::StopAgent { agent_id, .. } => format!(
+                "Stops delegated subagent {} and any nested child agents without cancelling the parent turn.",
+                sanitize_single_line(agent_id)
+            ),
             Self::DeleteProviderApiKey { provider } => format!(
                 "Remove the stored {} API key from the OS keychain.",
                 provider_label(*provider)
@@ -283,7 +285,13 @@ impl PendingConfirmation {
                     },
                 ];
             }
-            Self::StopAgents { session_id } => ClientCommand::CancelTurn { session_id },
+            Self::StopAgent {
+                session_id,
+                agent_id,
+            } => ClientCommand::CancelAgent {
+                session_id,
+                agent_id,
+            },
             Self::DeleteProviderApiKey { provider } => {
                 ClientCommand::DeleteProviderApiKey { provider }
             }
@@ -607,6 +615,7 @@ pub fn commands_for_left_pane_open(_state: &GuiState) -> Vec<ClientCommand> {
     vec![
         ClientCommand::ListSessions,
         ClientCommand::ListTasks,
+        ClientCommand::ListSubagents { session_id: None },
         ClientCommand::CheckProviderHealth,
     ]
 }
@@ -696,7 +705,13 @@ pub fn commands_for_session(
                 session_id: session_id.clone(),
             },
         },
-        ClientCommand::ListWorktrees { session_id },
+        ClientCommand::ListWorktrees {
+            session_id: session_id.clone(),
+        },
+        ClientCommand::ListSubagents {
+            session_id: Some(session_id),
+        },
+        ClientCommand::ListTasks,
     ];
     if state.has_workspace() {
         commands.push(ClientCommand::GetWorkspaceInfo {

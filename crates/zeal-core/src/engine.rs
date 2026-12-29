@@ -240,6 +240,7 @@ impl BackendRegistry {
 
 /// Result of executing a [`ClientCommand`] against [`CoreEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CommandOutcome {
     Accepted {
         session_id: Option<String>,
@@ -1643,8 +1644,9 @@ impl CoreEngine {
         }
     }
 
-    /// Recover interrupted tasks and dispatch persisted work once the daemon owns IPC.
+    /// Recover interrupted tasks/subagents and dispatch persisted work once the daemon owns IPC.
     pub async fn start_task_queue(&self) {
+        self.orchestrator.recover_interrupted().await;
         self.queue.start().await;
     }
 
@@ -3291,6 +3293,42 @@ impl CoreEngine {
                     .await
             }
 
+            ClientCommand::ListSubagents { session_id } => {
+                let store = Arc::clone(&self.store);
+                let sid = session_id.clone();
+                let records = blocking(move || match sid {
+                    Some(id) => store.list_agents_for_session(&id),
+                    None => store.list_recent_agents(100),
+                })
+                .await?;
+                let agents = records
+                    .iter()
+                    .map(crate::store::AgentRecord::to_summary)
+                    .collect();
+                Ok(CommandOutcome::Direct(ServerEvent::SubagentList {
+                    session_id,
+                    agents,
+                }))
+            }
+
+            ClientCommand::CancelAgent {
+                session_id,
+                agent_id,
+            } => {
+                let store = Arc::clone(&self.store);
+                let aid = agent_id.clone();
+                let record = blocking(move || store.get_agent(&aid)).await?;
+                if record.session_id != session_id {
+                    return Err(CoreError::InvalidData(format!(
+                        "agent '{agent_id}' does not belong to session '{session_id}'"
+                    )));
+                }
+                self.orchestrator.cancel_agent(&session_id, &agent_id);
+                Ok(CommandOutcome::Accepted {
+                    session_id: Some(session_id),
+                })
+            }
+
             ClientCommand::EnqueueTask {
                 workspace_root,
                 prompt,
@@ -4859,7 +4897,9 @@ async fn run_single_turn(
             }
             shared.emit(sid_task, ServerEvent::TurnCompleted).await;
         }
-        TurnEnd::Cancelled => {}
+        TurnEnd::Cancelled => {
+            shared.emit(sid_task, ServerEvent::TurnCancelled).await;
+        }
         TurnEnd::Failed(message) => {
             shared
                 .emit(

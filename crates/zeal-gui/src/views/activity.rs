@@ -1,6 +1,7 @@
 //! Collapsible session Activity popover anchored top-right inside the conversation canvas.
 
 use crate::actions::{InputFocus, sanitize_single_line};
+use crate::activity_model::{subagent_status_label, task_status_label};
 use crate::icons::{Icon, lucide_icon};
 use crate::state::{
     ACTIVITY_TOP_INSET_PX, ActivityAction, ActivityRow, ActivityState, ActivityStatusKind,
@@ -13,11 +14,13 @@ use gpui::{
     BoxShadow, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     Styled, div, point, prelude::*, px, rgba,
 };
+use zeal_protocol::{SubagentStatus, TaskStatus};
 
 pub(crate) fn status_color(kind: ActivityStatusKind, tokens: &ThemeTokens) -> u32 {
     match kind {
         ActivityStatusKind::WaitingApproval => tokens.warning,
         ActivityStatusKind::Failed => tokens.danger,
+        ActivityStatusKind::Cancelled => tokens.text_secondary,
         ActivityStatusKind::Working => tokens.accent_text,
         ActivityStatusKind::Idle => tokens.text_secondary,
     }
@@ -27,6 +30,7 @@ pub(crate) fn status_icon(kind: ActivityStatusKind) -> Icon {
     match kind {
         ActivityStatusKind::WaitingApproval => Icon::ShieldExclamationPoint,
         ActivityStatusKind::Failed => Icon::TriangleExclamationPoint,
+        ActivityStatusKind::Cancelled => Icon::X,
         ActivityStatusKind::Working => Icon::Activity,
         ActivityStatusKind::Idle => Icon::Clock,
     }
@@ -244,7 +248,9 @@ fn render_activity_row(
                     ActivityStatusKind::WaitingApproval => tokens.status_warning_bg,
                     ActivityStatusKind::Failed => tokens.status_danger_bg,
                     ActivityStatusKind::Working => tokens.accent_soft,
-                    ActivityStatusKind::Idle => tokens.surface_row_hover,
+                    ActivityStatusKind::Cancelled | ActivityStatusKind::Idle => {
+                        tokens.surface_row_hover
+                    }
                 }))
                 .child(
                     div()
@@ -495,20 +501,104 @@ fn render_activity_row(
             )
             .child(lucide_icon(Icon::ChevronRight, 12.0, tokens.text_secondary))
             .into_any_element(),
-        ActivityRow::Subagent {
-            agent_id,
-            label,
-            status,
-            is_waiting_or_failed,
+        ActivityRow::Plan {
+            completed,
+            total,
+            failed,
+            active_step,
         } => {
-            let fg = if status.eq_ignore_ascii_case("failed") {
+            let fg = if failed > 0 {
                 tokens.danger
-            } else if is_waiting_or_failed {
-                tokens.warning
+            } else if completed == total && total > 0 {
+                tokens.success
             } else {
                 tokens.text_secondary
             };
+            let noun = if total == 1 { "step" } else { "steps" };
+            let count_text = if failed > 0 {
+                format!("{completed} of {total} {noun} · {failed} failed")
+            } else {
+                format!("{completed} of {total} {noun}")
+            };
+            div()
+                .id(("activity-plan", idx))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .px(px(space::SM))
+                .py(px(space::SM))
+                .rounded(px(radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .tooltip(text_tooltip("Toggle structured plan details", tokens))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.dispatch_activity_action(ActivityAction::TogglePlan, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::SM))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .child(lucide_icon(Icon::FileText, 13.0, tokens.text_secondary))
+                                .child(
+                                    div()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .child("Plan"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::XS))
+                                .flex_shrink_0()
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(fg))
+                                .child(count_text)
+                                .child(lucide_icon(
+                                    Icon::ChevronRight,
+                                    12.0,
+                                    tokens.text_secondary,
+                                )),
+                        ),
+                )
+                .when_some(active_step, |el, step| {
+                    el.child(
+                        div()
+                            .pl(px(21.0))
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .truncate()
+                            .child(sanitize_single_line(&step)),
+                    )
+                })
+                .into_any_element()
+        }
+        ActivityRow::Subagent {
+            agent_id,
+            session_id,
+            label,
+            backend,
+            status,
+            can_cancel,
+        } => {
+            let fg = match status {
+                SubagentStatus::Running => tokens.accent_text,
+                SubagentStatus::Completed => tokens.success,
+                SubagentStatus::Failed => tokens.danger,
+                SubagentStatus::Cancelled => tokens.text_secondary,
+            };
             let target_id = agent_id.clone();
+            let cancel_sid = session_id;
+            let cancel_aid = agent_id.clone();
             div()
                 .id(("activity-agent", idx))
                 .cursor_pointer()
@@ -520,24 +610,42 @@ fn render_activity_row(
                 .py(px(space::SM))
                 .rounded(px(radius::ROW))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                .tooltip(text_tooltip(sanitize_single_line(&agent_id), tokens))
+                .tooltip(text_tooltip(
+                    format!("{} ({backend})", sanitize_single_line(&label)),
+                    tokens,
+                ))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.dispatch_activity_action(ActivityAction::FocusAgent(target_id.clone()), cx);
                 }))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(space::SM))
+                        .flex_col()
+                        .gap(px(1.0))
                         .min_w_0()
-                        .child(lucide_icon(Icon::Bot, 13.0, tokens.text_secondary))
+                        .flex_1()
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::XS))
                                 .min_w_0()
-                                .truncate()
-                                .text_size(px(font_size::TRIGGER))
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(middle_elide(&sanitize_single_line(&label), 24)),
+                                .child(lucide_icon(Icon::Bot, 13.0, fg))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .child(middle_elide(&sanitize_single_line(&label), 28)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(17.0))
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(format!("{backend} · {}", subagent_status_label(status))),
                         ),
                 )
                 .child(
@@ -546,10 +654,150 @@ fn render_activity_row(
                         .items_center()
                         .gap(px(space::XS))
                         .flex_shrink_0()
-                        .text_size(px(font_size::CAPTION))
-                        .text_color(ThemeTokens::color(fg))
-                        .child(sanitize_single_line(&status))
+                        .when(can_cancel, |el| {
+                            el.child(
+                                div()
+                                    .id(("activity-agent-stop", idx))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .tooltip(text_tooltip("Stop subagent", tokens))
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.dispatch_activity_action(
+                                            ActivityAction::CancelAgent {
+                                                session_id: cancel_sid.clone(),
+                                                agent_id: cancel_aid.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Stop"),
+                            )
+                        })
                         .child(lucide_icon(Icon::ChevronRight, 12.0, tokens.text_secondary)),
+                )
+                .into_any_element()
+        }
+        ActivityRow::BackgroundTask {
+            task_id,
+            session_id,
+            label,
+            backend,
+            status,
+            error,
+            can_cancel,
+        } => {
+            let fg = match status {
+                TaskStatus::Parked => tokens.warning,
+                TaskStatus::Failed => tokens.danger,
+                TaskStatus::Running => tokens.accent_text,
+                TaskStatus::Done => tokens.success,
+                TaskStatus::Queued | TaskStatus::Cancelled => tokens.text_secondary,
+            };
+            let icon = match status {
+                TaskStatus::Parked => Icon::ShieldExclamationPoint,
+                TaskStatus::Failed => Icon::TriangleExclamationPoint,
+                TaskStatus::Done => Icon::Check,
+                TaskStatus::Cancelled => Icon::X,
+                TaskStatus::Running | TaskStatus::Queued => Icon::Activity,
+            };
+            let open_sid = session_id.clone();
+            let cancel_tid = task_id;
+            div()
+                .id(("activity-bg-task", idx))
+                .when(open_sid.is_some(), |el| {
+                    let sid = open_sid.clone().unwrap_or_default();
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.dispatch_activity_action(
+                                ActivityAction::OpenTaskSession(sid.clone()),
+                                cx,
+                            );
+                        }))
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .px(px(space::SM))
+                .py(px(space::SM))
+                .rounded(px(radius::ROW))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::XS))
+                                .min_w_0()
+                                .child(lucide_icon(icon, 12.5, fg))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .child(middle_elide(&sanitize_single_line(&label), 28)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(16.0))
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(fg))
+                                .truncate()
+                                .child(match error {
+                                    Some(ref err) if status == TaskStatus::Failed => format!(
+                                        "{backend} · {} — {}",
+                                        task_status_label(status),
+                                        sanitize_single_line(err)
+                                    ),
+                                    _ => format!("{backend} · {}", task_status_label(status)),
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .flex_shrink_0()
+                        .when(can_cancel, |el| {
+                            el.child(
+                                div()
+                                    .id(("activity-task-cancel", idx))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .tooltip(text_tooltip("Cancel background task", tokens))
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.dispatch_activity_action(
+                                            ActivityAction::CancelTask(cancel_tid.clone()),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Cancel"),
+                            )
+                        })
+                        .when(open_sid.is_some(), |el| {
+                            el.child(lucide_icon(Icon::ChevronRight, 12.0, tokens.text_secondary))
+                        }),
                 )
                 .into_any_element()
         }

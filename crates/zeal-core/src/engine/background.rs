@@ -289,6 +289,32 @@ pub(crate) fn client_event(event: BackendEvent) -> Option<ServerEvent> {
         BackendEvent::ContextTainted { source } => ServerEvent::ContextTainted {
             source: redact_secrets(&source),
         },
+        BackendEvent::PlanUpdated {
+            explanation,
+            entries,
+        } => {
+            let entries: Vec<zeal_protocol::PlanEntry> = entries
+                .into_iter()
+                .map(|e| zeal_protocol::PlanEntry {
+                    content: zeal_protocol::sanitize_single_line_text(&redact_secrets(&e.content)),
+                    status: e.status,
+                    active_form: e
+                        .active_form
+                        .map(|s| zeal_protocol::sanitize_single_line_text(&redact_secrets(&s)))
+                        .filter(|s| !s.is_empty()),
+                })
+                .filter(|e| !e.content.is_empty())
+                .collect();
+            if entries.is_empty() {
+                return None;
+            }
+            ServerEvent::PlanUpdated {
+                explanation: explanation
+                    .map(|s| zeal_protocol::sanitize_single_line_text(&redact_secrets(&s)))
+                    .filter(|s| !s.is_empty()),
+                entries,
+            }
+        }
         BackendEvent::ExternalSessionId(_)
         | BackendEvent::RateLimitHit { .. }
         | BackendEvent::TurnCompleted => return None,
