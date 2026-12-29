@@ -15,7 +15,7 @@ use zeal_protocol::{
 };
 
 /// Default home page opened when a user opens a fresh Browser tab.
-pub const DEFAULT_BROWSER_HOME_URL: &str = "https://www.google.com/";
+pub const DEFAULT_BROWSER_HOME_URL: &str = zeal_core::DEFAULT_NEW_TAB_URL;
 /// Console and network entries kept for each list.
 pub const MAX_LOG_ENTRIES: usize = 200;
 /// Largest picture of a page that is decoded.
@@ -40,6 +40,66 @@ pub enum BrowserSubTab {
     Page,
     Console,
     Network,
+}
+
+/// What Enter in the URL bar asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressEntry {
+    Open(SecretText),
+    Search(SecretText),
+}
+
+/// Tells an address from a search. A local path, a local address and text that can hold
+/// credentials are never searched: the text would reach the search engine.
+#[must_use]
+pub fn parse_address(typed: &str) -> Option<AddressEntry> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return None;
+    }
+    let open = |url: String| Some(AddressEntry::Open(url.into()));
+    if typed.contains("://") || typed.starts_with("about:") {
+        return open(typed.to_string());
+    }
+    let drive = matches!(typed.as_bytes(), [letter, b':', b'\\' | b'/', ..]
+        if letter.is_ascii_alphabetic());
+    if drive
+        || ["\\", "/", "./", "../", ".\\", "..\\", "~/", "~\\"]
+            .iter()
+            .any(|start| typed.starts_with(start))
+    {
+        return open(typed.to_string());
+    }
+    let first = typed.split_whitespace().next().unwrap_or_default();
+    let authority = first.split(['/', '?', '#']).next().unwrap_or_default();
+    if is_local_or_ip(authority) || (authority.contains('@') && authority.contains(':')) {
+        return open(complete_url(typed));
+    }
+    if typed.contains(char::is_whitespace) {
+        return Some(AddressEntry::Search(typed.into()));
+    }
+    if typed.contains([':', '/', '@']) || authority.trim_matches('.').contains('.') {
+        return open(complete_url(typed));
+    }
+    Some(AddressEntry::Search(typed.into()))
+}
+
+/// Whether `authority` names this computer or is an IP address, with or without a port.
+fn is_local_or_ip(authority: &str) -> bool {
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => match authority.rsplit_once(':') {
+            // More than one colon is an IPv6 address without a port.
+            Some((host, port))
+                if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                host
+            }
+            _ => authority,
+        },
+    }
+    .to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost") || host.parse::<std::net::IpAddr>().is_ok()
 }
 
 /// High-level visual state of the Browser page area.

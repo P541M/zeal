@@ -42,7 +42,7 @@ use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
 use crate::shortcuts::{Movement, ShortcutAction, scrolled};
 use crate::state::{
     ActivityAction, GuiState, NewProjectField, NewProjectMode, SetupAgentMode, SetupFocus,
-    SetupStep, format_prompt_with_attachments,
+    SetupStep, WebLinkAction, format_prompt_with_attachments,
 };
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{
@@ -3038,7 +3038,27 @@ impl ZealGuiApp {
             self.send(cmd);
         }
         if let Some(url) = open_url {
-            cx.open_url(&url);
+            self.open_web_link(&url, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens a web link where the settings say.
+    pub(crate) fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        match self.state.web_link_action(url) {
+            WebLinkAction::System(url) => cx.open_url(&url),
+            WebLinkAction::Embedded(command) => {
+                self.state.right_pane_open = true;
+                self.state.saved_panes_before_focus = None;
+                // Not `select_right_tab`: the start page must not load in front of the link.
+                self.state.right_pane.open_tab(RightPaneTab::Browser);
+                self.state.right_pane.browser.home_navigated = true;
+                self.after_right_tab_activated(RightPaneTab::Browser, cx);
+                self.send(command);
+            }
+            WebLinkAction::Refused(reason) => {
+                self.state.status_message = Some(reason.to_string());
+            }
         }
         cx.notify();
     }
@@ -3098,7 +3118,7 @@ impl ZealGuiApp {
         cx: &mut Context<Self>,
     ) {
         if pr.is_valid() {
-            cx.open_url(&pr.url());
+            self.open_web_link(&pr.url(), cx);
         }
     }
 
@@ -3482,6 +3502,7 @@ impl ZealGuiApp {
             SettingsFocus::AllowedOrigin => edit(&mut self.state.settings.allowed_origin_input),
             SettingsFocus::BlockedOrigin => edit(&mut self.state.settings.blocked_origin_input),
             SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
+            SettingsFocus::NewTabUrl => edit(self.state.settings.new_tab_input_mut()),
         }
     }
 
@@ -3616,6 +3637,7 @@ impl ZealGuiApp {
                 SettingsFocus::DefaultModel => self.apply_default_model_input(cx),
                 SettingsFocus::AllowedOrigin => self.add_origin(OriginList::Allowed, cx),
                 SettingsFocus::BlockedOrigin => self.add_origin(OriginList::Blocked, cx),
+                SettingsFocus::NewTabUrl => self.save_new_tab_url(cx),
                 SettingsFocus::AllowlistHost => self.add_allowlist_host(cx),
                 SettingsFocus::MemoryFilter => {
                     if let Some(sid) = self.state.active_session_id.clone() {

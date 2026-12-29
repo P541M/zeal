@@ -14,7 +14,10 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
-use zeal_core::config::{BrowserViewport, ZealConfig, reset_tui_defaults_toml, set_tui_theme_toml};
+use zeal_core::config::{
+    BrowserViewport, LinkTarget, SearchProvider, ZealConfig, reset_tui_defaults_toml,
+    set_tui_theme_toml,
+};
 use zeal_protocol::{
     ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
     NamedCount, ProfileStats, ProviderKeyStatus, SandboxMode, SandboxSupport, SecretText,
@@ -1216,6 +1219,16 @@ fn browser_lines(raw: &str, theme: Theme) -> Vec<Line<'static>> {
         BrowserViewport::Desktop => "desktop",
         BrowserViewport::Mobile => "mobile",
     };
+    let links = match browser.open_links {
+        LinkTarget::System => "system",
+        LinkTarget::Embedded => "embedded",
+    };
+    let search = match browser.search_provider {
+        SearchProvider::Google => "google",
+        SearchProvider::DuckDuckGo => "duckduckgo",
+        SearchProvider::Bing => "bing",
+        SearchProvider::Brave => "brave",
+    };
     let mut lines = vec![heading("Browser", theme)];
     lines.extend(
         [
@@ -1227,7 +1240,13 @@ fn browser_lines(raw: &str, theme: Theme) -> Vec<Line<'static>> {
             ),
             format!("allowed_origins: {}", list(&browser.allowed_origins)),
             format!("blocked_origins: {}", list(&browser.blocked_origins)),
-            "enabled and the lists apply at once, the rest at the next browser start.".to_string(),
+            format!(
+                "open_links: {links}  search_provider: {search}  zoom_percent: {}",
+                browser.zoom_percent
+            ),
+            format!("new_tab_url: {}", shown(&browser.new_tab_url)),
+            "These, enabled and the lists apply at once, the rest at the next browser start."
+                .to_string(),
             "Page JavaScript asks first, also in Auto-Workspace; only YOLO does not.".to_string(),
         ]
         .into_iter()
@@ -1642,6 +1661,8 @@ mod tests {
             "attach_errors: true",
             "allowed_origins: (none)",
             "blocked_origins: ads.test",
+            "open_links: system  search_provider: google  zoom_percent: 100",
+            "new_tab_url: https://www.google.com/",
             "at the next browser start",
             "only YOLO",
         ] {

@@ -2861,7 +2861,9 @@ pub enum ClientCommand {
         url: SecretText,
     },
     /// Opens the start page in `session_id`'s browser, if that session has no page yet.
-    OpenBrowserTab { session_id: String },
+    OpenBrowserTab {
+        session_id: String,
+    },
     /// Searches the web for `query` with the provider from the settings, on behalf of the user.
     SearchBrowser {
         session_id: String,

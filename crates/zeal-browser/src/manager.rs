@@ -454,7 +454,10 @@ impl BrowserManager {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "could not change the zoom");
-                self.notice(&page.session, Some("the zoom could not be changed".to_string()));
+                self.notice(
+                    &page.session,
+                    Some("the zoom could not be changed".to_string()),
+                );
             }
         }
     }
@@ -773,7 +776,9 @@ impl BrowserManager {
         lock(&browser.pages).insert(cdp_session.clone(), Arc::clone(&page));
         // Held while the zoom is read and set, so that a change meanwhile comes after it.
         let turn = page.turn.lock().await;
-        let set_up = page.setup(browser.mobile, self.options().zoom_percent).await;
+        let set_up = page
+            .setup(browser.mobile, self.options().zoom_percent)
+            .await;
         drop(turn);
         if let Err(err) = set_up {
             lock(&browser.pages).remove(&cdp_session);

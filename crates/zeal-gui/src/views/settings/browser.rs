@@ -1,13 +1,15 @@
 use super::{
-    group_label, grouped_card, option_pill, row_divider, section_heading, segment_pill,
-    segmented_group, setting_row, toggle_switch,
+    group_label, grouped_card, icon_pill, option_pill, row_divider, section_heading, segment_pill,
+    segmented_group, setting_row, stepper_pill, toggle_switch,
 };
 use crate::actions::sanitize_single_line;
-use crate::settings_model::{OriginList, SettingsFocus, format_bytes};
+use crate::icons::Icon;
+use crate::settings_model::{NewTabChoice, OriginList, SettingsFocus, format_bytes, next_zoom};
 use crate::theme::{ThemeTokens, radius};
 use crate::views::{ZealGuiApp, caret_bar};
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
-use zeal_core::config::BrowserViewport;
+use zeal_core::config::{BrowserViewport, LinkTarget, SearchProvider};
+use zeal_protocol::ClientCommand;
 
 impl ZealGuiApp {
     pub(crate) fn add_origin(&mut self, list: OriginList, cx: &mut Context<Self>) {
@@ -21,6 +23,20 @@ impl ZealGuiApp {
 
     fn remove_origin(&mut self, list: OriginList, entry: &str, cx: &mut Context<Self>) {
         if let Some(command) = self.state.settings.remove_origin(list, entry)
+            && !self.send(command)
+        {
+            self.state.settings.saving_config = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_new_tab_url(&mut self, cx: &mut Context<Self>) {
+        let command = self.state.settings.save_new_tab_url();
+        self.send_setting(command, cx);
+    }
+
+    fn send_setting(&mut self, command: Option<ClientCommand>, cx: &mut Context<Self>) {
+        if let Some(command) = command
             && !self.send(command)
         {
             self.state.settings.saving_config = false;
@@ -78,12 +94,13 @@ fn toggle_row(
     )
 }
 
-/// Two values of one key, each as `(label, TOML literal, selected)`.
-fn choice_row(
+/// The values of one key, each as `(label, TOML literal, selected)`.
+fn choice_row<const N: usize>(
     id: &'static str,
     title: &str,
+    description: Option<&str>,
     key: &'static str,
-    choices: [(&str, &'static str, bool); 2],
+    choices: [(&str, &'static str, bool); N],
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::Div {
@@ -95,7 +112,199 @@ fn choice_row(
             }),
         ));
     }
-    setting_row(title, None, group, tokens)
+    setting_row(title, description, group, tokens)
+}
+
+/// A one-line text field of the settings.
+fn text_field(
+    app: &ZealGuiApp,
+    id: &'static str,
+    text: &str,
+    placeholder: &str,
+    focus: SettingsFocus,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::Stateful<gpui::Div> {
+    let focused = app.state.settings.focus == focus;
+    let empty = text.is_empty();
+    div()
+        .id(id)
+        .cursor_text()
+        .flex_1()
+        .min_w_0()
+        .h(px(30.0))
+        .px_2p5()
+        .rounded(px(radius::CONTROL))
+        .when(focused, |field| {
+            field
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_focus))
+        })
+        .bg(ThemeTokens::color(tokens.surface_canvas))
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .text_xs()
+        .text_color(ThemeTokens::color(if empty {
+            tokens.text_muted
+        } else {
+            tokens.text_primary
+        }))
+        .when(focused && empty, |row| {
+            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+        })
+        .child(if empty {
+            placeholder.to_string()
+        } else {
+            sanitize_single_line(text)
+        })
+        .when(focused && !empty, |row| {
+            row.child(caret_bar(app.caret_visible, 13.0, tokens))
+        })
+        .on_click(cx.listener(move |app, _ev, _w, cx| {
+            app.state.settings.focus = focus;
+            cx.notify();
+        }))
+}
+
+fn zoom_row(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>) -> gpui::Div {
+    let zoom = app.state.settings.parsed_config.browser.zoom_percent;
+    let step = |index, icon, up, cx: &mut Context<ZealGuiApp>| {
+        let pill = icon_pill(("br-zoom", index), icon, tokens);
+        if next_zoom(zoom, up).is_none() {
+            return pill.cursor_default().opacity(0.4);
+        }
+        pill.on_click(cx.listener(move |app, _ev, _w, cx| {
+            let command = app.state.settings.step_zoom(up);
+            app.send_setting(command, cx);
+        }))
+    };
+    let stepper = stepper_pill(
+        format!("{zoom}%"),
+        step(0, Icon::Minus, false, cx),
+        step(1, Icon::Plus, true, cx),
+        tokens,
+    );
+    let reset = option_pill(("br-zoom-reset", 0), "Reset", false, tokens);
+    let reset = if zoom == 100 {
+        reset.cursor_default().opacity(0.4)
+    } else {
+        reset.on_click(cx.listener(|app, _ev, _w, cx| {
+            app.remove_config_key("browser", "zoom_percent", cx);
+        }))
+    };
+    setting_row(
+        "Default zoom",
+        Some("Applies to every page, also while an agent uses it."),
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(stepper)
+            .child(reset),
+        tokens,
+    )
+}
+
+fn browsing_card(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::Div {
+    let settings = &app.state.settings;
+    let browser = &settings.parsed_config.browser;
+    let links = browser.open_links;
+    let search = browser.search_provider;
+    let new_tab = settings.new_tab_choice();
+
+    let mut tabs = segmented_group(tokens);
+    for (index, (label, choice)) in [
+        ("Google", NewTabChoice::Google),
+        ("Blank", NewTabChoice::Blank),
+        ("Custom", NewTabChoice::Custom),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        tabs = tabs.child(
+            segment_pill(("br-newtab", index), label, new_tab == choice, tokens).on_click(
+                cx.listener(move |app, _ev, _w, cx| {
+                    let command = app.state.settings.select_new_tab(choice);
+                    app.send_setting(command, cx);
+                }),
+            ),
+        );
+    }
+
+    let mut card = grouped_card(tokens)
+        .child(choice_row(
+            "br-links",
+            "Open web links in",
+            Some("Zeal's browser has its own profile, so you may need to sign in."),
+            "open_links",
+            [
+                ("System browser", "\"system\"", links == LinkTarget::System),
+                (
+                    "Zeal browser",
+                    "\"embedded\"",
+                    links == LinkTarget::Embedded,
+                ),
+            ],
+            tokens,
+            cx,
+        ))
+        .child(row_divider(tokens))
+        .child(choice_row(
+            "br-search",
+            "Search engine",
+            Some("Used when you press Enter on text that is not an address."),
+            "search_provider",
+            [
+                ("Google", "\"google\"", search == SearchProvider::Google),
+                (
+                    "DuckDuckGo",
+                    "\"duckduckgo\"",
+                    search == SearchProvider::DuckDuckGo,
+                ),
+                ("Bing", "\"bing\"", search == SearchProvider::Bing),
+                ("Brave", "\"brave\"", search == SearchProvider::Brave),
+            ],
+            tokens,
+            cx,
+        ))
+        .child(row_divider(tokens))
+        .child(setting_row(
+            "New tab page",
+            Some("A public page keeps local pages closed in the other chats of this project."),
+            tabs,
+            tokens,
+        ));
+    if new_tab == NewTabChoice::Custom {
+        card = card.child(
+            div()
+                .px_4()
+                .pb_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(text_field(
+                    app,
+                    "br-newtab-input",
+                    settings.new_tab_input(),
+                    "https://example.com",
+                    SettingsFocus::NewTabUrl,
+                    tokens,
+                    cx,
+                ))
+                .child(
+                    option_pill(("br-newtab-save", 0), "Save", false, tokens)
+                        .on_click(cx.listener(|app, _ev, _w, cx| app.save_new_tab_url(cx))),
+                ),
+        );
+    }
+    card.child(row_divider(tokens))
+        .child(zoom_row(app, tokens, cx))
 }
 
 fn origin_card(
@@ -123,8 +332,6 @@ fn origin_card(
             "br-blocked-add",
         ),
     };
-    let focused = settings.focus == focus;
-
     let mut card = grouped_card(tokens);
     for (index, entry) in entries.iter().enumerate() {
         let removed = entry.clone();
@@ -140,43 +347,7 @@ fn origin_card(
             .child(row_divider(tokens));
     }
 
-    let field = div()
-        .id(input_id)
-        .cursor_text()
-        .flex_1()
-        .min_w_0()
-        .h(px(30.0))
-        .px_2p5()
-        .rounded(px(radius::CONTROL))
-        .when(focused, |field| {
-            field
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_focus))
-        })
-        .bg(ThemeTokens::color(tokens.surface_canvas))
-        .flex()
-        .items_center()
-        .text_xs()
-        .text_color(ThemeTokens::color(if input.is_empty() {
-            tokens.text_muted
-        } else {
-            tokens.text_primary
-        }))
-        .when(focused && input.is_empty(), |row| {
-            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-        })
-        .child(if input.is_empty() {
-            "host or host:port".to_string()
-        } else {
-            sanitize_single_line(input)
-        })
-        .when(focused && !input.is_empty(), |row| {
-            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-        })
-        .on_click(cx.listener(move |app, _ev, _w, cx| {
-            app.state.settings.focus = focus;
-            cx.notify();
-        }));
+    let field = text_field(app, input_id, input, "host or host:port", focus, tokens, cx);
 
     card.child(
         div()
@@ -270,6 +441,7 @@ pub(super) fn render_browser_section(
         .child(choice_row(
             "br-viewport",
             "Viewport",
+            None,
             "viewport",
             [
                 (
@@ -290,6 +462,7 @@ pub(super) fn render_browser_section(
         .child(choice_row(
             "br-headless",
             "Browser window",
+            None,
             "headless",
             [
                 ("Headless", "true", browser.headless),
@@ -336,10 +509,12 @@ pub(super) fn render_browser_section(
                 ))
                 .child(row_divider(tokens))
                 .child(note(
-                    "Turning the browser tools off or on and changes to the two address lists apply at once. The other settings apply at the next browser start.",
+                    "Turning the browser tools off or on, the two address lists and the browsing settings apply at once. The other settings apply at the next browser start.",
                     tokens,
                 )),
         )
+        .child(group_label("Browsing", tokens))
+        .child(browsing_card(app, tokens, cx))
         .child(group_label("General", tokens))
         .child(general)
         .child(group_label("Allowed origins", tokens))

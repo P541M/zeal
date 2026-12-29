@@ -429,8 +429,7 @@ impl Page {
                         self.locate(element).await?
                     }
                     None => {
-                        let (width, height, _) =
-                            viewport(mobile, self.zoom.load(Ordering::SeqCst));
+                        let (width, height, _) = viewport(mobile, self.zoom.load(Ordering::SeqCst));
                         (i64::from(width / 2), i64::from(height / 2))
                     }
                 };
@@ -574,11 +573,7 @@ fn viewport(mobile: bool, zoom_percent: u16) -> (u32, u32, f64) {
     let zoom = u32::from(zoom_percent.max(1));
     // Rounded to the nearest pixel.
     let side = |base: u32| (base * 100 + zoom / 2) / zoom;
-    (
-        side(width),
-        side(height),
-        f64::from(scale * zoom) / 100.0,
-    )
+    (side(width), side(height), f64::from(scale * zoom) / 100.0)
 }
 
 /// The parameters of `Emulation.setDeviceMetricsOverride`.

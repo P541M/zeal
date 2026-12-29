@@ -233,7 +233,10 @@ async fn zoom_applies_to_new_and_open_pages() {
         .into_iter()
         .rfind(|call| call.params["type"] == "mouseWheel")
         .expect("wheel");
-    assert_eq!((&wheel.params["x"], &wheel.params["y"]), (&json!(320), &json!(200)));
+    assert_eq!(
+        (&wheel.params["x"], &wheel.params["y"]),
+        (&json!(320), &json!(200))
+    );
 
     f.manager.set_options(zoomed(&f, 100));
     browser.wait_count(METRICS, 2).await;

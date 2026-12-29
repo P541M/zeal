@@ -181,8 +181,8 @@ fn open_github_link_button(
     Some(
         action_button(id, label, false, tokens)
             .tooltip(text_tooltip(tip, tokens))
-            .on_click(cx.listener(move |_app, _ev, _w, cx| {
-                cx.open_url(&safe);
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                app.open_web_link(&safe, cx);
             }))
             .into_any_element(),
     )

@@ -1038,8 +1038,7 @@ async fn a_browser_that_is_off_says_so_in_its_pane() {
         "{outcome:?}"
     );
     page_status(&mut pages, |phase, _, message| {
-        phase == BrowserPhase::Closed
-            && message.is_some_and(|message| message.contains("disabled"))
+        phase == BrowserPhase::Closed && message.is_some_and(|message| message.contains("disabled"))
     })
     .await;
 }

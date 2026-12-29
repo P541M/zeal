@@ -737,7 +737,7 @@ pub(crate) fn render_browser_tab(
                     overflow_menu_row(
                         "browser-menu-home",
                         Icon::Globe,
-                        "Home (google.com)".to_string(),
+                        "Home".to_string(),
                         false,
                         tokens,
                     )
@@ -951,8 +951,8 @@ fn render_page(
                 Icon::Globe,
                 tokens.text_secondary,
                 "Browser ready",
-                "Enter an address above, or ask the agent to open a page.".to_string(),
-                Some(("browser-open-home", "Open Google", true)),
+                "Search or enter an address above, or ask the agent to open a page.".to_string(),
+                Some(("browser-open-home", "Open home page", true)),
                 tokens,
                 cx,
             )
