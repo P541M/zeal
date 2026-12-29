@@ -966,11 +966,7 @@ impl TuiApp {
         self.model = None;
         self.acp_agent = None;
         if let Some(sid) = self.session_id.as_deref()
-            && let Some(summary) = self
-                .sessions
-                .iter()
-                .find(|s| s.session_id == sid)
-                .cloned()
+            && let Some(summary) = self.sessions.iter().find(|s| s.session_id == sid).cloned()
         {
             self.active_backend = summary.active_backend;
             self.model = summary.model;
@@ -1302,10 +1298,7 @@ impl TuiApp {
                         if is_custom_native && let Some(custom) = explicit_model {
                             choices.push(ModelModeChoice {
                                 option: ModelModeOption::SetBackend(BackendKind::Native),
-                                label: format!(
-                                    "Backend: Native ({})",
-                                    escape_untrusted(custom)
-                                ),
+                                label: format!("Backend: Native ({})", escape_untrusted(custom)),
                                 model: Some(custom.to_string()),
                                 acp_agent: None,
                                 available: Some(true),
@@ -1365,11 +1358,7 @@ impl TuiApp {
                     {
                         choices.push(ModelModeChoice {
                             option: opt.clone(),
-                            label: format!(
-                                "{} ({})",
-                                opt.label(),
-                                escape_untrusted(explicit)
-                            ),
+                            label: format!("{} ({})", opt.label(), escape_untrusted(explicit)),
                             model: Some(explicit.to_string()),
                             acp_agent: None,
                             available,
@@ -2288,11 +2277,8 @@ impl TuiApp {
             ServerEvent::SessionList { sessions } => {
                 self.sessions = sessions;
                 if let Some(sid) = self.session_id.as_deref()
-                    && let Some(summary) = self
-                        .sessions
-                        .iter()
-                        .find(|s| s.session_id == sid)
-                        .cloned()
+                    && let Some(summary) =
+                        self.sessions.iter().find(|s| s.session_id == sid).cloned()
                 {
                     self.active_backend = summary.active_backend;
                     self.model = summary.model;
@@ -3181,7 +3167,12 @@ impl TuiApp {
 
     fn status_backend_label(&self) -> String {
         if self.active_backend == BackendKind::Acp {
-            return match self.acp_agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return match self
+                .acp_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(agent) => format!("acp/{}", escape_untrusted(agent)),
                 None => "acp".to_string(),
             };
@@ -3192,8 +3183,7 @@ impl TuiApp {
             && self.settings_loaded
         {
             self.parsed_settings_config().and_then(|cfg| {
-                zeal_protocol::explicit_model(Some(&cfg.llm.default_model))
-                    .map(ToString::to_string)
+                zeal_protocol::explicit_model(Some(&cfg.llm.default_model)).map(ToString::to_string)
             })
         } else {
             None
@@ -8900,10 +8890,7 @@ mod tests {
                 },
             },
         });
-        assert_eq!(
-            app.status_backend_label(),
-            "claude/opus → claude-opus-4-8"
-        );
+        assert_eq!(app.status_backend_label(), "claude/opus → claude-opus-4-8");
 
         // Escape sequence in reported ID must be neutralized.
         app.apply_event(EventEnvelope {
@@ -8981,7 +8968,10 @@ mod tests {
             .collect();
         assert_eq!(claude_rows.len(), 2);
         assert!(claude_rows[0].is_active);
-        assert_eq!(claude_rows[0].label, "Backend: Claude Code (my-org/custom-claude)");
+        assert_eq!(
+            claude_rows[0].label,
+            "Backend: Claude Code (my-org/custom-claude)"
+        );
         assert_eq!(
             claude_rows[0].model.as_deref(),
             Some("my-org/custom-claude")

@@ -1859,7 +1859,8 @@ fn render_turn_summary(
     };
 
     let summary = &block.summary;
-    let meta_parts = format_turn_usage_segments(&summary.models, summary.elapsed_ms, &summary.usage);
+    let meta_parts =
+        format_turn_usage_segments(&summary.models, summary.elapsed_ms, &summary.usage);
     let meta_text = meta_parts.join(" · ");
 
     // Tier 1: Ordinary completed chat reply — quiet borderless single-line muted footer.

@@ -5647,7 +5647,9 @@ async fn run_single_turn(
     };
     let (ledger_provider, ledger_model) = resolve_ledger_model(
         backend_kind,
-        reported_ledger_model.as_deref().or(session_model.as_deref()),
+        reported_ledger_model
+            .as_deref()
+            .or(session_model.as_deref()),
         &shared.config.llm.default_model,
     );
     let turn_usage = scope.usage.lock().map(|u| u.clone()).unwrap_or_default();

@@ -2423,7 +2423,9 @@ impl GuiState {
             && self.settings.config_loaded
             && self.settings.config_problem.is_none()
         {
-            return zeal_protocol::explicit_model(Some(&self.settings.parsed_config.llm.default_model));
+            return zeal_protocol::explicit_model(Some(
+                &self.settings.parsed_config.llm.default_model,
+            ));
         }
         None
     }
@@ -2464,13 +2466,9 @@ impl GuiState {
             && let zeal_protocol::ModelIdentity::DefaultConfirmed { model } = self.model_identity()
         {
             let catalog = crate::models::curated_catalog(&self.available_backends);
-            if let Some(matched) = catalog
-                .iter()
-                .find(|entry| {
-                    entry.backend == self.active_backend
-                        && zeal_protocol::same_model(&entry.id, model)
-                })
-            {
+            if let Some(matched) = catalog.iter().find(|entry| {
+                entry.backend == self.active_backend && zeal_protocol::same_model(&entry.id, model)
+            }) {
                 spec.supported_reasoning = matched.supported_reasoning.clone();
                 spec.unset_display_reasoning = matched.unset_display_reasoning;
                 spec.context_window_tokens = matched.context_window_tokens;
@@ -2495,8 +2493,7 @@ impl GuiState {
             catalog
                 .iter()
                 .find(|entry| {
-                    entry.backend == self.active_backend
-                        && zeal_protocol::same_model(&entry.id, id)
+                    entry.backend == self.active_backend && zeal_protocol::same_model(&entry.id, id)
                 })
                 .map_or_else(|| id.to_string(), |entry| entry.display_name.clone())
         };

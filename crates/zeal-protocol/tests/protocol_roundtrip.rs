@@ -10,12 +10,11 @@ use zeal_protocol::{
     KeptWorktree, LlmProviderKind, MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange,
     MemoryEntry, MemoryProvenance, MemoryScope, MentionSuggestion, MentionSuggestionKind,
     ModelReport, NamedCount, PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource,
-    PinnedItem,
-    PluginInfo, ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus, ReviewFinding,
-    ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
-    SkillState, SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation, TaskStatus,
-    TaskSummary, TurnFailureKind, UsageRow, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState,
-    WorktreeStatus, WorktreeSummary, read_frame, write_frame,
+    PinnedItem, PluginInfo, ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus,
+    ReviewFinding, ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary,
+    SkillInfo, SkillState, SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation,
+    TaskStatus, TaskSummary, TurnFailureKind, UsageRow, WorkspaceFileEntry, WorkspaceRef,
+    WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame, write_frame,
 };
 
 #[tokio::test]

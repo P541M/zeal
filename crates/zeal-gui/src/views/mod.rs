@@ -923,9 +923,7 @@ impl ZealGuiApp {
         self.state.workspace_root = workspace_root.clone();
         self.state.begin_new_session();
         self.initial_list_requested = false;
-        self.send(ClientCommand::GetWorkspaceInfo {
-            workspace_root,
-        });
+        self.send(ClientCommand::GetWorkspaceInfo { workspace_root });
         self.send(create_cmd);
         cx.notify();
     }
@@ -1215,10 +1213,8 @@ impl ZealGuiApp {
 
         let prev_backend = self.state.active_backend;
         self.state.snapshot_backend();
-        let clamped = crate::models::reasoning_for_selection(
-            spec,
-            self.state.active_reasoning_level(),
-        );
+        let clamped =
+            crate::models::reasoning_for_selection(spec, self.state.active_reasoning_level());
         let wire_effort = clamped.map(|lvl| lvl.as_wire_str().to_string());
         let wire_model = if spec.id.is_empty() {
             None

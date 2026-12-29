@@ -1545,13 +1545,9 @@ mod tests {
         assert_eq!(parsed.llm.default_model, "openai/gpt-5.4");
 
         // Switching to a CLI backend with a model must leave [llm] default_model untouched.
-        let claude_updated = set_default_backend_toml(
-            &updated,
-            BackendKind::Claude,
-            Some("claude-opus-4-6"),
-            None,
-        )
-        .expect("update claude");
+        let claude_updated =
+            set_default_backend_toml(&updated, BackendKind::Claude, Some("claude-opus-4-6"), None)
+                .expect("update claude");
         let claude_parsed =
             ZealConfig::parse(Path::new("config.toml"), &claude_updated).expect("reparse claude");
         assert_eq!(

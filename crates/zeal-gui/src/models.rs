@@ -579,9 +579,7 @@ fn synthesize_fallback_spec(
                 } else {
                     ProviderBrand::Anthropic
                 };
-                let bare = model_id
-                    .split_once('/')
-                    .map_or(model_id, |(_, rest)| rest);
+                let bare = model_id.split_once('/').map_or(model_id, |(_, rest)| rest);
                 (brand, bare.to_string(), model_id.to_string())
             }
             None => (
@@ -714,7 +712,9 @@ pub fn visible_provider_groups(
             .cloned()
             .collect();
         match brand {
-            ProviderBrand::ClaudeCode => models.insert(0, provider_default_spec(BackendKind::Claude)),
+            ProviderBrand::ClaudeCode => {
+                models.insert(0, provider_default_spec(BackendKind::Claude))
+            }
             ProviderBrand::Codex => models.insert(0, provider_default_spec(BackendKind::Codex)),
             _ => {}
         }
@@ -1056,7 +1056,10 @@ mod tests {
                 assert!(active.is_provider_default());
                 assert_eq!(active.id, "");
                 assert_eq!(active.context_window_label(), "");
-                assert_eq!(reasoning_for_selection(&active, Some(ReasoningLevel::High)), None);
+                assert_eq!(
+                    reasoning_for_selection(&active, Some(ReasoningLevel::High)),
+                    None
+                );
 
                 // Reversing group and model order must yield the exact same default row.
                 let mut reversed: Vec<ProviderGroup> = groups

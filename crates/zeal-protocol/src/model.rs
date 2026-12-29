@@ -211,11 +211,7 @@ mod tests {
                 model: "claude-opus-4-6-20260514"
             }
         );
-        let dated_iso = report(
-            BackendKind::Codex,
-            Some("gpt-5.4"),
-            "gpt-5.4-2026-03-01",
-        );
+        let dated_iso = report(BackendKind::Codex, Some("gpt-5.4"), "gpt-5.4-2026-03-01");
         assert_eq!(
             identify_model(BackendKind::Codex, Some("gpt-5.4"), Some(&dated_iso)),
             ModelIdentity::Confirmed {
@@ -300,11 +296,7 @@ mod tests {
 
         // Changed selection does not reuse old report
         assert_eq!(
-            identify_model(
-                BackendKind::Claude,
-                Some("claude-opus-4-6"),
-                Some(&exact)
-            ),
+            identify_model(BackendKind::Claude, Some("claude-opus-4-6"), Some(&exact)),
             ModelIdentity::Requested {
                 model: "claude-opus-4-6"
             }

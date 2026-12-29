@@ -684,10 +684,7 @@ pub fn reconcile_interrupted_summary(events: &[EventEnvelope]) -> Option<TurnSum
         match &env.event {
             ServerEvent::ModelReported { report } => {
                 let model = report.model.trim();
-                if !model.is_empty()
-                    && models.len() < 8
-                    && !models.iter().any(|m| m == model)
-                {
+                if !model.is_empty() && models.len() < 8 && !models.iter().any(|m| m == model) {
                     models.push(model.to_string());
                 }
             }

@@ -3653,7 +3653,10 @@ fn composer_separates_default_requested_and_reported_model() {
     let t = state.model_trigger();
     assert_eq!(t.name, "Claude Opus 4.6");
     assert_eq!(t.note, None);
-    assert!(t.tooltip.contains("Last answered by `claude-opus-4-6-20260514`"));
+    assert!(
+        t.tooltip
+            .contains("Last answered by `claude-opus-4-6-20260514`")
+    );
 
     // 6. Report arriving while streaming keeps the assistant block open.
     state.apply_event(env(

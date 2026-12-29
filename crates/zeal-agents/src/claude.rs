@@ -368,7 +368,9 @@ impl AgentBackend for ClaudeCodeBackend {
 /// Parses one NDJSON line emitted by Claude Code `stream-json`.
 ///
 fn extract_claude_model(value: &Value, pointer: &str) -> Option<String> {
-    if value.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+    if value
+        .get("parent_tool_use_id")
+        .is_some_and(|v| !v.is_null())
         || value.get("agent_id").is_some_and(|v| !v.is_null())
     {
         return None;

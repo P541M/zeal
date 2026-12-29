@@ -283,9 +283,7 @@ async fn openai_streams_text_tool_calls_and_usage() {
     while let Some(ev) = rx.recv().await {
         events.push(ev);
     }
-    assert!(events.contains(&LlmStreamEvent::ModelReported(
-        "gpt-5-2025-08-07".into()
-    )));
+    assert!(events.contains(&LlmStreamEvent::ModelReported("gpt-5-2025-08-07".into())));
     assert_eq!(
         events
             .iter()
@@ -347,9 +345,7 @@ async fn gemini_streams_thought_text_function_call_and_usage() {
     while let Some(ev) = rx.recv().await {
         events.push(ev);
     }
-    assert!(events.contains(&LlmStreamEvent::ModelReported(
-        "gemini-2.5-pro-001".into()
-    )));
+    assert!(events.contains(&LlmStreamEvent::ModelReported("gemini-2.5-pro-001".into())));
     assert_eq!(
         events
             .iter()
