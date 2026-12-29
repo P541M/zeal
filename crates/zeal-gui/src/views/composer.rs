@@ -12,6 +12,7 @@ use crate::anim::{
 use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
 use crate::settings_model::{SettingsSection, format_compact_number};
+use crate::text_cursor::caret_index;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
@@ -250,17 +251,40 @@ pub(crate) fn render_composer(
                         } else {
                             StyledText::new(text_display)
                         };
-                        *app.composer_layout.borrow_mut() = Some(styled.layout().clone());
+                        let layout = styled.layout().clone();
+                        *app.composer_layout.borrow_mut() = Some(layout.clone());
+                        let show_caret = focused && selection.is_none() && app.caret_visible;
+                        let caret_idx = caret_index(&state.composer_text, app.composer_selection);
+                        let caret_color = ThemeTokens::color(tokens.accent);
                         div()
+                            .relative()
                             .w_full()
                             .min_w_0()
                             .pl(px(2.0))
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .child(div().min_w_0().max_w_full().child(styled))
-                            .when(focused && selection.is_none(), |row| {
-                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
+                            .child(styled)
+                            .when(show_caret, |el| {
+                                el.child(
+                                    canvas(
+                                        |_bounds, _window, _cx| (),
+                                        move |_bounds, (), window, _cx| {
+                                            if let Some(pos) = layout.position_for_index(caret_idx)
+                                            {
+                                                let height = layout.line_height();
+                                                window.paint_quad(quad(
+                                                    Bounds::new(pos, size(px(1.5), height)),
+                                                    Corners::default(),
+                                                    caret_color,
+                                                    Edges::default(),
+                                                    gpui::transparent_black(),
+                                                    gpui::BorderStyle::default(),
+                                                ));
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full(),
+                                )
                             })
                             .into_any_element()
                     };
@@ -1821,6 +1845,7 @@ fn render_slash_popover(
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.composer_text = format!("{cmd_owned} ");
+                    app.composer_selection = None;
                     app.state.slash_open = false;
                     cx.notify();
                 }))
