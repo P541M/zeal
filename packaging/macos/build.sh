@@ -517,10 +517,11 @@ verify_cli_tarball() {
   if command -v otool >/dev/null 2>&1; then
     local libs
     libs="$(otool -L "$cli_dir/zeal")"
-    if printf '%s\n' "$libs" | grep -Eq 'AppKit\.framework|Metal\.framework'; then
-      die "lightweight CLI binary unexpectedly links AppKit or Metal framework"
+    # AppKit is expected: mac-notification-sys links it for desktop notifications.
+    if grep -q 'Metal\.framework' <<<"$libs"; then
+      die "lightweight CLI binary unexpectedly links the Metal framework"
     fi
-    log "Verified lightweight CLI binary has no AppKit/Metal linkage"
+    log "Verified lightweight CLI binary has no Metal linkage"
   fi
   rm -rf "$cli_dir"
   log "Verified CLI tarball: $cli_tar"
@@ -791,6 +792,10 @@ chmod 755 "$STANDALONE_BIN"
 assert_reported_version "$STANDALONE_BIN"
 
 if [[ "$SKIP_CLI_ARCHIVE" != "true" ]]; then
+  cli_tree="$(cargo tree -p zeal-cli --no-default-features --locked --target "$TARGET" -e normal --prefix none)"
+  if grep -Eq '^(zeal-gui|gpui) v' <<<"$cli_tree"; then
+    die "lightweight zeal-cli dependency graph unexpectedly includes zeal-gui or gpui"
+  fi
   log "Building lightweight CLI/TUI zeal-cli (--no-default-features) for $TARGET ($CHANNEL)"
   # Reuse $TARGET_DIR after copying out the full desktop binary above.
   cargo build --release --locked -p zeal-cli --no-default-features --target "$TARGET"
