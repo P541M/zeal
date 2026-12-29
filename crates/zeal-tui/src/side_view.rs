@@ -1,10 +1,10 @@
 //! Side Chat panel state and renderer for the Zeal TUI.
 
 use crate::app::wrapped_line_count;
+use crate::theme::Theme;
 use crate::trust_view::escape_untrusted;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use std::cell::Cell;
@@ -112,6 +112,11 @@ impl SideChatView {
 
     /// Renders the side chat panel into `area`, at the latest entry unless the user scrolled.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
+        self.render_with_theme(frame, area, Theme::detect());
+    }
+
+    /// Renders the side chat panel into `area` using `theme`.
+    pub fn render_with_theme(&self, frame: &mut Frame, area: Rect, theme: Theme) {
         if area.height < 3 || area.width < 4 {
             return;
         }
@@ -128,7 +133,7 @@ impl SideChatView {
         if self.entries.is_empty() {
             lines.push(Line::from(Span::styled(
                 "No side questions yet. Use /side <question>.",
-                Style::default().fg(Color::DarkGray),
+                theme.muted(),
             )));
         } else {
             for entry in &self.entries {
@@ -137,12 +142,7 @@ impl SideChatView {
                         let cleaned = escape_untrusted(part.trim_end_matches('\r'));
                         if idx == 0 {
                             lines.push(Line::from(vec![
-                                Span::styled(
-                                    "Q: ".to_string(),
-                                    Style::default()
-                                        .fg(Color::Green)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
+                                Span::styled("Q: ".to_string(), theme.success_bold()),
                                 Span::raw(cleaned),
                             ]));
                         } else {
@@ -155,7 +155,7 @@ impl SideChatView {
                     None => {
                         lines.push(Line::from(Span::styled(
                             "  (waiting for answer…)",
-                            Style::default().fg(Color::DarkGray),
+                            theme.muted(),
                         )));
                     }
                     Some(Ok(ans)) => {
@@ -164,17 +164,9 @@ impl SideChatView {
                             let cleaned = escape_untrusted(part.trim_end_matches('\r'));
                             if idx == 0 {
                                 lines.push(Line::from(vec![
-                                    Span::styled(
-                                        "A: ".to_string(),
-                                        Style::default()
-                                            .fg(Color::Magenta)
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
+                                    Span::styled("A: ".to_string(), theme.side_accent_bold()),
                                     Span::raw(cleaned),
-                                    Span::styled(
-                                        promoted_suffix.to_string(),
-                                        Style::default().fg(Color::Cyan),
-                                    ),
+                                    Span::styled(promoted_suffix.to_string(), theme.accent()),
                                 ]));
                             } else {
                                 lines.push(Line::from(Span::raw(format!("   {cleaned}"))));
@@ -185,7 +177,7 @@ impl SideChatView {
                         let cleaned = escape_untrusted(err.trim_end_matches('\r'));
                         lines.push(Line::from(Span::styled(
                             format!("Error: {cleaned}"),
-                            Style::default().fg(Color::Red),
+                            theme.error(),
                         )));
                     }
                 }
@@ -203,7 +195,7 @@ impl SideChatView {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Magenta))
+                    .border_style(theme.border_side())
                     .title(title),
             )
             .wrap(Wrap { trim: false })

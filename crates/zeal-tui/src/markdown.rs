@@ -1,12 +1,18 @@
 //! Lightweight streaming-safe Markdown renderer for ratatui.
 
-use ratatui::style::{Color, Modifier, Style};
+use crate::theme::Theme;
 use ratatui::text::{Line, Span};
 
 /// Renders Markdown text into owned ratatui [`Line`]s without panicking on
 /// partial streaming input (such as unclosed code fences or unmatched markers).
 #[must_use]
 pub fn render_markdown_lines(input: &str) -> Vec<Line<'static>> {
+    render_markdown_lines_with_theme(input, Theme::detect())
+}
+
+/// Renders Markdown text into owned ratatui [`Line`]s using the given [`Theme`].
+#[must_use]
+pub fn render_markdown_lines_with_theme(input: &str, theme: Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut in_code_block = false;
     let mut code_lang = String::new();
@@ -19,10 +25,7 @@ pub fn render_markdown_lines(input: &str) -> Vec<Line<'static>> {
             if in_code_block {
                 in_code_block = false;
                 code_lang.clear();
-                lines.push(Line::from(Span::styled(
-                    "└─".to_string(),
-                    Style::default().fg(Color::DarkGray),
-                )));
+                lines.push(Line::from(Span::styled("└─".to_string(), theme.muted())));
             } else {
                 in_code_block = true;
                 code_lang = after_fence.trim().to_string();
@@ -31,10 +34,7 @@ pub fn render_markdown_lines(input: &str) -> Vec<Line<'static>> {
                 } else {
                     format!("┌─ {code_lang}")
                 };
-                lines.push(Line::from(Span::styled(
-                    header,
-                    Style::default().fg(Color::DarkGray),
-                )));
+                lines.push(Line::from(Span::styled(header, theme.muted())));
             }
             continue;
         }
@@ -42,20 +42,15 @@ pub fn render_markdown_lines(input: &str) -> Vec<Line<'static>> {
         if in_code_block {
             lines.push(Line::from(Span::styled(
                 format!("│ {line}"),
-                Style::default().fg(Color::Gray),
+                theme.detail(),
             )));
             continue;
         }
 
         if let Some((level, heading_text)) = parse_heading(trimmed) {
-            let color = match level {
-                1 => Color::Cyan,
-                2 => Color::LightCyan,
-                _ => Color::Blue,
-            };
             lines.push(Line::from(Span::styled(
                 heading_text.to_string(),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                theme.heading(level),
             )));
             continue;
         }
@@ -64,21 +59,15 @@ pub fn render_markdown_lines(input: &str) -> Vec<Line<'static>> {
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
         {
-            let mut spans = vec![Span::styled(
-                "• ".to_string(),
-                Style::default().fg(Color::Cyan),
-            )];
-            spans.extend(parse_inline_spans(rest));
+            let mut spans = vec![Span::styled("• ".to_string(), theme.accent())];
+            spans.extend(parse_inline_spans(rest, theme));
             lines.push(Line::from(spans));
             continue;
         }
 
         if let Some((prefix, rest)) = parse_numbered_list(trimmed) {
-            let mut spans = vec![Span::styled(
-                format!("{prefix} "),
-                Style::default().fg(Color::Cyan),
-            )];
-            spans.extend(parse_inline_spans(rest));
+            let mut spans = vec![Span::styled(format!("{prefix} "), theme.accent())];
+            spans.extend(parse_inline_spans(rest, theme));
             lines.push(Line::from(spans));
             continue;
         }
@@ -86,7 +75,7 @@ pub fn render_markdown_lines(input: &str) -> Vec<Line<'static>> {
         if line.is_empty() {
             lines.push(Line::from(""));
         } else {
-            lines.push(Line::from(parse_inline_spans(line)));
+            lines.push(Line::from(parse_inline_spans(line, theme)));
         }
     }
 
@@ -119,7 +108,7 @@ fn parse_numbered_list(trimmed: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
+fn parse_inline_spans(text: &str, theme: Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut buf = String::new();
     let mut chars = text.char_indices().peekable();
@@ -128,7 +117,7 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
 
     while let Some((idx, ch)) = chars.next() {
         if ch == '`' {
-            flush_span(&mut spans, &mut buf, bold, code);
+            flush_span(&mut spans, &mut buf, bold, code, theme);
             code = !code;
             continue;
         }
@@ -139,31 +128,37 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
                 .is_some_and(|&(next_idx, next_ch)| next_ch == '*' && next_idx == idx + 1)
         {
             chars.next();
-            flush_span(&mut spans, &mut buf, bold, code);
+            flush_span(&mut spans, &mut buf, bold, code, theme);
             bold = !bold;
             continue;
         }
         buf.push(ch);
     }
 
-    flush_span(&mut spans, &mut buf, bold, code);
+    flush_span(&mut spans, &mut buf, bold, code, theme);
     if spans.is_empty() {
         spans.push(Span::raw(String::new()));
     }
     spans
 }
 
-fn flush_span(spans: &mut Vec<Span<'static>>, buf: &mut String, bold: bool, code: bool) {
+fn flush_span(
+    spans: &mut Vec<Span<'static>>,
+    buf: &mut String,
+    bold: bool,
+    code: bool,
+    theme: Theme,
+) {
     if buf.is_empty() {
         return;
     }
     let text = std::mem::take(buf);
     let style = if code {
-        Style::default().fg(Color::Yellow)
+        theme.inline_code()
     } else if bold {
-        Style::default().add_modifier(Modifier::BOLD)
+        theme.bold()
     } else {
-        Style::default()
+        theme.text()
     };
     spans.push(Span::styled(text, style));
 }

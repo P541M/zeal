@@ -2,16 +2,16 @@
 
 use crate::diff_view::DiffReviewState;
 use crate::keys::{Movement, Preset, movement_for};
-use crate::markdown::render_markdown_lines;
+use crate::markdown::render_markdown_lines_with_theme;
 use crate::queue_view::QueueDrawerState;
 use crate::settings_view::{SettingsContext, SettingsModalState, SettingsTab};
 use crate::side_view::SideChatView;
 use crate::slash::ExtensionSection;
+use crate::theme::Theme;
 use crate::trust_view::{TrustReview, escape_untrusted};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
@@ -263,12 +263,21 @@ pub struct TuiApp {
     /// Stored in a [`Cell`] so `render(&self, frame)` clamps it cleanly against
     /// the rendered wrapped line count.
     scroll_from_bottom: Cell<u16>,
+    /// Active terminal color palette (`NO_COLOR` / `TERM=dumb` aware).
+    theme: Theme,
 }
 
 impl TuiApp {
-    /// Creates a new [`TuiApp`] for the given connection mode and optional session ID.
+    /// Creates a new [`TuiApp`] for the given connection mode and optional session ID,
+    /// detecting color support from the process environment (`NO_COLOR`, `TERM`).
     #[must_use]
     pub fn new(mode: ConnectionMode, session_id: Option<String>) -> Self {
+        Self::with_theme(mode, session_id, Theme::detect())
+    }
+
+    /// Creates a new [`TuiApp`] with an explicit [`Theme`].
+    #[must_use]
+    pub fn with_theme(mode: ConnectionMode, session_id: Option<String>, theme: Theme) -> Self {
         Self {
             mode,
             session_id,
@@ -306,7 +315,19 @@ impl TuiApp {
             pending_extension_section: None,
             input: String::new(),
             scroll_from_bottom: Cell::new(0),
+            theme,
         }
+    }
+
+    /// Returns the active [`Theme`].
+    #[must_use]
+    pub const fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    /// Replaces the active [`Theme`].
+    pub const fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
     }
 
     /// Returns the currently active session ID, if known.
@@ -1445,7 +1466,7 @@ impl TuiApp {
             format!(" | {cooldown_badges}")
         };
         let trust_suffix = if self.trust.as_ref().is_some_and(|t| t.state.is_restricted()) {
-            " | READ-ONLY: untrusted config (Ctrl+T)"
+            " | [WARN] READ-ONLY: untrusted config (Ctrl+T)"
         } else {
             ""
         };
@@ -1459,12 +1480,7 @@ impl TuiApp {
             self.input_tokens,
             self.output_tokens,
         );
-        let status_bar = Paragraph::new(status_text).style(
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
+        let status_bar = Paragraph::new(status_text).style(self.theme.status_bar());
         frame.render_widget(status_bar, chunks[0]);
 
         // 2. Center scrollable transcript panel (+ optional Side Chat panel)
@@ -1504,7 +1520,7 @@ impl TuiApp {
         }
 
         if let Some(area) = side_area {
-            self.side_chat.render(frame, area);
+            self.side_chat.render_with_theme(frame, area, self.theme);
         }
 
         // 3. Conditional inline permission approval card
@@ -1525,12 +1541,7 @@ impl TuiApp {
                 let mut card_lines = Vec::new();
                 if fully_shown {
                     card_lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("{} ", pending.tool_name),
-                            Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
-                        ),
+                        Span::styled(format!("{} ", pending.tool_name), self.theme.warning_bold()),
                         Span::raw(truncate_single_line(
                             &escape_untrusted(&pending.summary),
                             chunks[2].width.saturating_sub(
@@ -1539,25 +1550,15 @@ impl TuiApp {
                         )),
                     ]));
                     for line in detail_lines {
-                        card_lines.push(Line::from(Span::styled(
-                            line,
-                            Style::default().fg(Color::Gray),
-                        )));
+                        card_lines.push(Line::from(Span::styled(line, self.theme.detail())));
                     }
                     card_lines.push(Line::from(Span::styled(
                         "[y] Allow once  [n] Deny",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
+                        self.theme.success_bold(),
                     )));
                 } else if inner_height >= 2 {
                     card_lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("{} ", pending.tool_name),
-                            Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
-                        ),
+                        Span::styled(format!("{} ", pending.tool_name), self.theme.warning_bold()),
                         Span::raw(truncate_single_line(
                             &escape_untrusted(&pending.summary),
                             chunks[2].width.saturating_sub(
@@ -1569,23 +1570,16 @@ impl TuiApp {
                         .into_iter()
                         .take(inner_height.saturating_sub(2))
                     {
-                        card_lines.push(Line::from(Span::styled(
-                            line,
-                            Style::default().fg(Color::Gray),
-                        )));
+                        card_lines.push(Line::from(Span::styled(line, self.theme.detail())));
                     }
                     card_lines.push(Line::from(Span::styled(
-                        "enlarge the window to approve  [n] Deny",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
+                        "! enlarge the window to approve  [n] Deny",
+                        self.theme.warning_bold(),
                     )));
                 } else if inner_height == 1 {
                     card_lines.push(Line::from(Span::styled(
-                        "enlarge the window to approve  [n] Deny",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
+                        "! enlarge the window to approve  [n] Deny",
+                        self.theme.warning_bold(),
                     )));
                 }
                 card_lines
@@ -1605,18 +1599,8 @@ impl TuiApp {
                     escaped_tool.chars().count() + 1 + server_badge.chars().count() + 1;
                 // The server chooses the name of the tool, so it must not push the label away.
                 let mut header_spans = vec![
-                    Span::styled(
-                        format!("{server_badge} "),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        escaped_tool,
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
+                    Span::styled(format!("{server_badge} "), self.theme.accent_bold()),
+                    Span::styled(escaped_tool, self.theme.warning_bold()),
                 ];
                 if inner_width > header_prefix_len + 4 && !escaped_summary.is_empty() {
                     let rem = u16::try_from(inner_width.saturating_sub(header_prefix_len))
@@ -1632,31 +1616,24 @@ impl TuiApp {
                 let detail_rows = inner_height.saturating_sub(2);
                 if detail_lines.len() <= detail_rows {
                     for line in detail_lines {
-                        card_lines.push(Line::from(Span::styled(
-                            line,
-                            Style::default().fg(Color::Gray),
-                        )));
+                        card_lines.push(Line::from(Span::styled(line, self.theme.detail())));
                     }
                 } else if detail_rows > 0 {
                     let shown_rows = detail_rows.saturating_sub(1);
                     for line in detail_lines.iter().take(shown_rows) {
-                        card_lines.push(Line::from(Span::styled(
-                            line.clone(),
-                            Style::default().fg(Color::Gray),
-                        )));
+                        card_lines
+                            .push(Line::from(Span::styled(line.clone(), self.theme.detail())));
                     }
                     let hidden_chars = detail_lines[shown_rows..].join(" ").chars().count().max(1);
                     card_lines.push(Line::from(Span::styled(
                         format!("... ({hidden_chars} more chars hidden)"),
-                        Style::default().fg(Color::Yellow),
+                        self.theme.warning(),
                     )));
                 }
 
                 card_lines.push(Line::from(Span::styled(
                     "[y] Allow once  [a] Allow session  [n] Deny",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
+                    self.theme.success_bold(),
                 )));
                 card_lines
             } else {
@@ -1664,9 +1641,7 @@ impl TuiApp {
                     Line::from(vec![
                         Span::styled(
                             format!("{} ", escape_untrusted(&pending.tool_name)),
-                            Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
+                            self.theme.warning_bold(),
                         ),
                         Span::raw(escape_untrusted(&pending.summary)),
                     ]),
@@ -1675,21 +1650,19 @@ impl TuiApp {
                             &escape_untrusted(&pending.detail),
                             chunks[2].width.saturating_sub(4),
                         ),
-                        Style::default().fg(Color::Gray),
+                        self.theme.detail(),
                     )),
                     Line::from(Span::styled(
                         "[y] Allow once  [a] Allow session  [n] Deny",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
+                        self.theme.success_bold(),
                     )),
                 ]
             };
             let card = Paragraph::new(approval_lines).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Yellow))
-                    .title("Permission Required"),
+                    .border_style(self.theme.border_warning())
+                    .title("[APPROVAL] Permission Required"),
             );
             frame.render_widget(card, chunks[2]);
         } else {
@@ -1709,10 +1682,18 @@ impl TuiApp {
             }
             composer_text.push_str(line);
         }
+        let composer_border = if self.active_modal == ActiveModal::None {
+            self.theme.border_focus()
+        } else {
+            self.theme.text()
+        };
         let input_widget = Paragraph::new(composer_text).block(
-            Block::default().borders(Borders::ALL).title(
-                "Prompt (Enter: send | Alt+Enter: newline | /: commands | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+H: handoff | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+,: settings | Ctrl+C: detach)",
-            ),
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(composer_border)
+                .title(
+                    "Prompt (Enter: send | Alt+Enter: newline | /: commands | Ctrl+O: tools | Ctrl+B: sessions | Ctrl+P: mode | Ctrl+H: handoff | Ctrl+R: rewind | Ctrl+T: trust | Ctrl+,: settings | Ctrl+C: detach)",
+                ),
         );
         frame.render_widget(input_widget, chunks[3]);
 
@@ -1758,14 +1739,14 @@ impl TuiApp {
             }
             ActiveModal::DiffReview => {
                 let area = centered_rect(90, 80, frame.area());
-                self.diff_review.render(frame, area);
+                self.diff_review.render_with_theme(frame, area, self.theme);
             }
             ActiveModal::Handoff { selected } => {
                 self.render_handoff_modal(frame, selected);
             }
             ActiveModal::Queue => {
                 let area = centered_rect(90, 80, frame.area());
-                self.queue_drawer.render(frame, area);
+                self.queue_drawer.render_with_theme(frame, area, self.theme);
             }
             ActiveModal::Settings => {
                 let full = frame.area();
@@ -1777,7 +1758,8 @@ impl TuiApp {
                 };
                 let context = settings_context(&self.session_id, &self.trust);
                 let approval_waits = self.pending_approval.is_some();
-                self.settings.render(frame, area, context, approval_waits);
+                self.settings
+                    .render(frame, area, context, approval_waits, self.theme);
             }
         }
     }
@@ -1790,12 +1772,7 @@ impl TuiApp {
                     for (idx, part) in content.split('\n').enumerate() {
                         if idx == 0 {
                             lines.push(Line::from(vec![
-                                Span::styled(
-                                    "You: ".to_string(),
-                                    Style::default()
-                                        .fg(Color::Green)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
+                                Span::styled("You: ".to_string(), self.theme.success_bold()),
                                 Span::raw(part.to_string()),
                             ]));
                         } else {
@@ -1804,17 +1781,12 @@ impl TuiApp {
                     }
                 }
                 TranscriptItem::Assistant(content) => {
-                    let md_lines = render_markdown_lines(content);
+                    let md_lines = render_markdown_lines_with_theme(content, self.theme);
                     for (idx, mut md_line) in md_lines.into_iter().enumerate() {
                         if idx == 0 {
                             md_line.spans.insert(
                                 0,
-                                Span::styled(
-                                    "Zeal: ".to_string(),
-                                    Style::default()
-                                        .fg(Color::Cyan)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
+                                Span::styled("Zeal: ".to_string(), self.theme.accent_bold()),
                             );
                         }
                         lines.push(md_line);
@@ -1827,22 +1799,14 @@ impl TuiApp {
                         } else {
                             format!("  {part}")
                         };
-                        lines.push(Line::from(Span::styled(
-                            text,
-                            Style::default().fg(Color::DarkGray),
-                        )));
+                        lines.push(Line::from(Span::styled(text, self.theme.muted())));
                     }
                 }
                 TranscriptItem::System(content) => {
                     for (idx, part) in content.split('\n').enumerate() {
                         if idx == 0 {
                             lines.push(Line::from(vec![
-                                Span::styled(
-                                    "System: ".to_string(),
-                                    Style::default()
-                                        .fg(Color::Yellow)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
+                                Span::styled("System: ".to_string(), self.theme.warning_bold()),
                                 Span::raw(part.to_string()),
                             ]));
                         } else {
@@ -1853,35 +1817,22 @@ impl TuiApp {
                 TranscriptItem::ToolGroup(group) => {
                     if self.tool_tree_expanded {
                         for tool in group {
-                            let status = if !tool.completed {
-                                "…"
+                            let (status, status_style) = if !tool.completed {
+                                ("… [RUN]", self.theme.warning())
                             } else if tool.is_error {
-                                "✗"
+                                ("✗ [ERR]", self.theme.error())
                             } else {
-                                "✓"
-                            };
-                            let status_color = if tool.is_error {
-                                Color::Red
-                            } else if tool.completed {
-                                Color::Green
-                            } else {
-                                Color::Yellow
+                                ("✓ [OK]", self.theme.success())
                             };
                             lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("  {status} "),
-                                    Style::default().fg(status_color),
-                                ),
-                                Span::styled(
-                                    escape_untrusted(&tool.tool_name),
-                                    Style::default().add_modifier(Modifier::BOLD),
-                                ),
+                                Span::styled(format!("  {status} "), status_style),
+                                Span::styled(escape_untrusted(&tool.tool_name), self.theme.bold()),
                                 Span::raw(format!(" {}", escape_untrusted(&tool.input_summary))),
                             ]));
                             if let Some(preview) = &tool.output_preview {
                                 lines.push(Line::from(Span::styled(
                                     format!("      {}", escape_untrusted(preview)),
-                                    Style::default().fg(Color::DarkGray),
+                                    self.theme.muted(),
                                 )));
                             }
                         }
@@ -1889,15 +1840,20 @@ impl TuiApp {
                         let count = group.len();
                         let noun = if count == 1 { "tool" } else { "tools" };
                         let has_err = group.iter().any(|t| t.is_error);
-                        let label = if has_err {
-                            format!("> Ran {count} {noun} (with errors) [Ctrl+O to expand]")
+                        let (label, style) = if has_err {
+                            (
+                                format!(
+                                    "> Ran {count} {noun} [ERR] (with errors) [Ctrl+O to expand]"
+                                ),
+                                self.theme.error(),
+                            )
                         } else {
-                            format!("> Ran {count} {noun} [Ctrl+O to expand]")
+                            (
+                                format!("> Ran {count} {noun} [Ctrl+O to expand]"),
+                                self.theme.muted(),
+                            )
                         };
-                        lines.push(Line::from(Span::styled(
-                            label,
-                            Style::default().fg(Color::DarkGray),
-                        )));
+                        lines.push(Line::from(Span::styled(label, style)));
                     }
                 }
             }
@@ -1913,12 +1869,9 @@ impl TuiApp {
         for (idx, sess) in self.sessions.iter().enumerate() {
             let marker = if idx == selected { "▶ " } else { "  " };
             let style = if idx == selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                self.theme.selected()
             } else {
-                Style::default()
+                self.theme.text()
             };
             lines.push(Line::from(Span::styled(
                 format!(
@@ -1934,12 +1887,9 @@ impl TuiApp {
         let new_idx = self.sessions.len();
         let new_marker = if selected == new_idx { "▶ " } else { "  " };
         let new_style = if selected == new_idx {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
+            self.theme.selected()
         } else {
-            Style::default().fg(Color::Green)
+            self.theme.success()
         };
         lines.push(Line::from(Span::styled(
             format!("{new_marker}+ New session"),
@@ -1949,6 +1899,7 @@ impl TuiApp {
         let modal = Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_style(self.theme.border_focus())
                 .title("Sessions (Enter: switch | Esc: close)"),
         );
         frame.render_widget(modal, area);
@@ -1970,27 +1921,36 @@ impl TuiApp {
                 .take(height)
                 .map(|(idx, checkpoint)| {
                     let (marker, style) = if idx == selected {
-                        let color = if confirm { Color::Yellow } else { Color::Cyan };
-                        let style = Style::default()
-                            .fg(Color::Black)
-                            .bg(color)
-                            .add_modifier(Modifier::BOLD);
-                        ("▶ ", style)
+                        if confirm {
+                            ("▶ [CONFIRM] ", self.theme.selected_warning())
+                        } else {
+                            ("▶ ", self.theme.selected())
+                        }
                     } else {
-                        ("  ", Style::default())
+                        ("  ", self.theme.text())
                     };
                     let text = format!("{marker}{}", checkpoint_label(checkpoint));
                     Line::from(Span::styled(truncate_single_line(&text, width), style))
                 })
                 .collect(),
         };
-        let title = if confirm {
-            "Rewind files and conversation to here? (Enter: rewind | Esc: back)"
+        let (title, border_style) = if confirm {
+            (
+                "Rewind files and conversation to here? (Enter: rewind | Esc: back)",
+                self.theme.border_warning(),
+            )
         } else {
-            "Rewind (Enter: choose | Esc: close)"
+            (
+                "Rewind (Enter: choose | Esc: close)",
+                self.theme.border_focus(),
+            )
         };
-        let modal =
-            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
+        let modal = Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style)
+                .title(title),
+        );
         frame.render_widget(modal, area);
     }
 
@@ -2001,7 +1961,7 @@ impl TuiApp {
 
         let width = usize::from(area.width.saturating_sub(2));
         let height = usize::from(area.height.saturating_sub(2));
-        let lines = review.lines(width);
+        let lines = review.lines(width, self.theme);
         let max_scroll = lines.len().saturating_sub(height);
         self.trust_max_scroll.set(max_scroll);
         let scroll = scroll.min(max_scroll);
@@ -2017,9 +1977,9 @@ impl TuiApp {
         let modal = Paragraph::new(visible).block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
+                .border_style(self.theme.border_warning())
                 .title(format!(
-                    "Workspace Trust (Up/Down: scroll{action} | Esc: close)"
+                    "[APPROVAL] Workspace Trust (Up/Down: scroll{action} | Esc: close)"
                 )),
         );
         frame.render_widget(modal, area);
@@ -2033,12 +1993,9 @@ impl TuiApp {
         for (idx, opt) in MODEL_MODE_OPTIONS.iter().enumerate() {
             let marker = if idx == selected { "▶ " } else { "  " };
             let style = if idx == selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                self.theme.selected()
             } else {
-                Style::default()
+                self.theme.text()
             };
             lines.push(Line::from(Span::styled(
                 format!("{marker}{}", opt.label()),
@@ -2049,6 +2006,7 @@ impl TuiApp {
         let modal = Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_style(self.theme.border_focus())
                 .title("Mode / Backend (Enter: apply | Esc: close)"),
         );
         frame.render_widget(modal, area);
@@ -2062,12 +2020,9 @@ impl TuiApp {
         for (idx, opt) in HANDOFF_OPTIONS.iter().enumerate() {
             let marker = if idx == selected { "▶ " } else { "  " };
             let style = if idx == selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                self.theme.selected()
             } else {
-                Style::default()
+                self.theme.text()
             };
             lines.push(Line::from(Span::styled(
                 format!("{marker}{}", opt.label),
@@ -2078,6 +2033,7 @@ impl TuiApp {
         let modal = Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_style(self.theme.border_focus())
                 .title("Handoff Session (Enter: switch | Esc: close)"),
         );
         frame.render_widget(modal, area);
@@ -3947,5 +3903,485 @@ mod tests {
             rendered.contains("Updates: Zeal 0.1.0 is up to date.\\u{1b}"),
             "{rendered}"
         );
+    }
+
+    fn render_buffer(app: &TuiApp, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("create test terminal");
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("draw frame");
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn assert_buffer_monochrome(buf: &ratatui::buffer::Buffer, context: &str) {
+        use ratatui::style::Color;
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                assert_eq!(
+                    cell.fg,
+                    Color::Reset,
+                    "{context}: cell ({x},{y}) {:?} has non-Reset fg {:?}",
+                    cell.symbol(),
+                    cell.fg
+                );
+                assert_eq!(
+                    cell.bg,
+                    Color::Reset,
+                    "{context}: cell ({x},{y}) {:?} has non-Reset bg {:?}",
+                    cell.symbol(),
+                    cell.bg
+                );
+            }
+        }
+    }
+
+    fn assert_buffer_readable_palette(buf: &ratatui::buffer::Buffer, context: &str) {
+        use ratatui::style::Color;
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                if cell.bg == Color::Reset {
+                    assert!(
+                        !matches!(
+                            cell.fg,
+                            Color::White
+                                | Color::Black
+                                | Color::Gray
+                                | Color::DarkGray
+                                | Color::LightRed
+                                | Color::LightGreen
+                                | Color::LightYellow
+                                | Color::LightBlue
+                                | Color::LightMagenta
+                                | Color::LightCyan
+                        ),
+                        "{context}: cell ({x},{y}) {:?} uses unreadable fg {:?} on default bg",
+                        cell.symbol(),
+                        cell.fg
+                    );
+                }
+            }
+        }
+    }
+
+    fn build_rich_app(theme: Theme) -> TuiApp {
+        use zeal_protocol::{
+            ApiKeySource, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff,
+            FileDiffStatus, LlmProviderKind, ProviderKeyStatus, ReviewFinding, ReviewSeverity,
+            TaskIsolation, TaskStatus, TaskSummary,
+        };
+
+        let mut app = TuiApp::with_theme(ConnectionMode::Daemon, Some("s1".to_string()), theme);
+        let env = |seq, event| EventEnvelope {
+            session_id: "s1".to_string(),
+            seq,
+            event,
+        };
+        app.apply_event(env(
+            1,
+            ServerEvent::UserMessage {
+                content: "check status".to_string(),
+            },
+        ));
+        app.apply_event(env(
+            2,
+            ServerEvent::ThinkingDelta {
+                text: "planning".to_string(),
+            },
+        ));
+        app.apply_event(env(
+            3,
+            ServerEvent::ToolCallStarted {
+                call_id: "ok-1".to_string(),
+                tool_name: "Read".to_string(),
+                input_summary: "src/lib.rs".to_string(),
+            },
+        ));
+        app.apply_event(env(
+            4,
+            ServerEvent::ToolCallCompleted {
+                call_id: "ok-1".to_string(),
+                is_error: false,
+                summary: "42 lines".to_string(),
+            },
+        ));
+        app.apply_event(env(
+            5,
+            ServerEvent::ToolCallStarted {
+                call_id: "err-1".to_string(),
+                tool_name: "Bash".to_string(),
+                input_summary: "cargo test".to_string(),
+            },
+        ));
+        app.apply_event(env(
+            6,
+            ServerEvent::ToolCallCompleted {
+                call_id: "err-1".to_string(),
+                is_error: true,
+                summary: "exit 1".to_string(),
+            },
+        ));
+        app.apply_event(env(
+            7,
+            ServerEvent::ToolCallStarted {
+                call_id: "run-1".to_string(),
+                tool_name: "Grep".to_string(),
+                input_summary: "Theme".to_string(),
+            },
+        ));
+        app.apply_event(env(
+            8,
+            ServerEvent::TokenDelta {
+                text: "# Summary\nCheck **bold** and `code`.\n```rust\nfn main() {}\n```"
+                    .to_string(),
+            },
+        ));
+        // Keep tools expanded so status indicators render in the transcript.
+        app.toggle_tool_tree();
+        app.apply_event(env(
+            9,
+            ServerEvent::PermissionRequested {
+                request_id: "req-1".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "Bash".to_string(),
+                summary: "Run deploy".to_string(),
+                detail: "{\"command\":\"deploy\"}".to_string(),
+            },
+        ));
+        app.apply_event(direct(ServerEvent::WorkspaceTrustStatus {
+            workspace_root: "/repo".to_string(),
+            state: WorkspaceTrustState::Untrusted,
+            bundle_sha256: Some("aa".repeat(32)),
+            files: vec![ProjectConfigFile {
+                path: ".zeal/config.toml".to_string(),
+                content: "enabled = true".to_string(),
+            }],
+            notices: vec!["untrusted config".to_string()],
+        }));
+        // Close auto-opened trust modal so main view renders first.
+        app.dismiss_trust_review();
+        app.apply_event(env(
+            11,
+            ServerEvent::SessionList {
+                sessions: vec![SessionSummary {
+                    session_id: "s1".to_string(),
+                    title: "Main Session".to_string(),
+                    workspace_root: "/repo".to_string(),
+                    active_backend: BackendKind::Native,
+                    model: None,
+                    acp_agent: None,
+                    reasoning_effort: None,
+                    autonomy_mode: AutonomyMode::Supervised,
+                    created_at: 1_760_000_000,
+                    last_message_at: 1_760_000_000,
+                    pinned: false,
+                    archived: false,
+                }],
+            },
+        ));
+        app.apply_event(env(
+            12,
+            ServerEvent::DiffUpdated {
+                worktree_id: "wt-1".to_string(),
+                files: vec![FileDiff {
+                    path: "src/app.rs".to_string(),
+                    status: FileDiffStatus::Modified,
+                    hunks: vec![DiffHunk {
+                        id: "h1".to_string(),
+                        old_start: 1,
+                        old_lines: 2,
+                        new_start: 1,
+                        new_lines: 2,
+                        lines: vec![
+                            DiffLine {
+                                kind: DiffLineKind::Context,
+                                content: "let x = 1;".to_string(),
+                            },
+                            DiffLine {
+                                kind: DiffLineKind::Remove,
+                                content: "let y = 2;".to_string(),
+                            },
+                            DiffLine {
+                                kind: DiffLineKind::Add,
+                                content: "let y = 3;".to_string(),
+                            },
+                        ],
+                    }],
+                }],
+            },
+        ));
+        app.apply_event(env(
+            13,
+            ServerEvent::CrossReviewCompleted {
+                review: CrossReviewSummary {
+                    id: "rev-1".to_string(),
+                    session_id: "s1".to_string(),
+                    worktree_id: "wt-1".to_string(),
+                    author_backend: BackendKind::Native,
+                    reviewer_backend: BackendKind::Claude,
+                    status: "completed".to_string(),
+                    findings: vec![
+                        ReviewFinding {
+                            file: "src/app.rs".to_string(),
+                            line: Some(2),
+                            severity: ReviewSeverity::Critical,
+                            comment: "check bounds".to_string(),
+                        },
+                        ReviewFinding {
+                            file: "src/app.rs".to_string(),
+                            line: Some(1),
+                            severity: ReviewSeverity::Warning,
+                            comment: "unused".to_string(),
+                        },
+                    ],
+                    created_at: 1_760_000_000,
+                },
+            },
+        ));
+        app.apply_event(env(
+            14,
+            ServerEvent::TaskQueueUpdated {
+                tasks: vec![
+                    TaskSummary {
+                        id: "t-1".to_string(),
+                        workspace_root: "/repo".to_string(),
+                        session_id: Some("s1".to_string()),
+                        prompt: "run tests".to_string(),
+                        backend: Some(BackendKind::Native),
+                        acp_agent: None,
+                        isolation: TaskIsolation::Worktree,
+                        autonomy_mode: AutonomyMode::Supervised,
+                        status: TaskStatus::Done,
+                        worktree_id: None,
+                        error: None,
+                        created_at: 1_760_000_000,
+                        finished_at: None,
+                    },
+                    TaskSummary {
+                        id: "t-2".to_string(),
+                        workspace_root: "/repo".to_string(),
+                        session_id: Some("s1".to_string()),
+                        prompt: "lint".to_string(),
+                        backend: Some(BackendKind::Native),
+                        acp_agent: None,
+                        isolation: TaskIsolation::Worktree,
+                        autonomy_mode: AutonomyMode::Supervised,
+                        status: TaskStatus::Failed,
+                        worktree_id: None,
+                        error: Some("failed".to_string()),
+                        created_at: 1_760_000_000,
+                        finished_at: None,
+                    },
+                ],
+            },
+        ));
+        app.apply_event(env(
+            15,
+            ServerEvent::SettingsSnapshot {
+                raw_toml: SecretText::new(String::new()),
+                sha256: "0".repeat(64),
+                provider_keys: vec![ProviderKeyStatus {
+                    provider: LlmProviderKind::Anthropic,
+                    source: ApiKeySource::Keychain,
+                }],
+                available_backends: Vec::new(),
+                restart_required: vec!["ipc".to_string()],
+                problem: Some("bad syntax".to_string()),
+                sandbox_support: None,
+            },
+        ));
+        app
+    }
+
+    #[test]
+    fn monochrome_mode_renders_no_explicit_colors_and_keeps_focus_and_status_markers() {
+        use crate::theme::ColorMode;
+        use ratatui::style::Modifier;
+
+        let mode = ColorMode::from_env(Some("1"), Some("xterm-256color"));
+        assert_eq!(mode, ColorMode::Monochrome);
+
+        let mut app = build_rich_app(Theme::new(mode));
+
+        // 1. Main view with transcript, expanded tools, approval card, and status bar.
+        let main_buf = render_buffer(&app, 120, 36);
+        assert_buffer_monochrome(&main_buf, "main view");
+        let main_text = buffer_text(&main_buf);
+        assert!(
+            main_text.contains("[WARN] READ-ONLY: untrusted config"),
+            "{main_text}"
+        );
+        assert!(
+            main_text.contains("[APPROVAL] Permission Required"),
+            "{main_text}"
+        );
+        assert!(main_text.contains("✓ [OK]"), "{main_text}");
+        assert!(main_text.contains("✗ [ERR]"), "{main_text}");
+        assert!(main_text.contains("… [RUN]"), "{main_text}");
+        // Status bar uses REVERSED modifier so it stays distinct without color.
+        assert!(
+            main_buf[(0, 0)].modifier.contains(Modifier::REVERSED),
+            "status bar must use REVERSED in monochrome mode"
+        );
+
+        // 2. Sessions modal keeps selection visible via REVERSED + ▶ marker.
+        app.open_sessions_modal();
+        let sess_buf = render_buffer(&app, 100, 30);
+        assert_buffer_monochrome(&sess_buf, "sessions modal");
+        let sess_text = buffer_text(&sess_buf);
+        assert!(sess_text.contains("▶ Main Session"), "{sess_text}");
+        assert!(
+            (0..sess_buf.area.height).any(|y| (0..sess_buf.area.width)
+                .any(|x| sess_buf[(x, y)].modifier.contains(Modifier::REVERSED) && y > 0)),
+            "selected row in sessions modal must use REVERSED in monochrome mode"
+        );
+
+        // 3. Diff review modal (opened before diff + review events arrive).
+        app.open_diff_review_modal();
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 20,
+            event: ServerEvent::DiffUpdated {
+                worktree_id: "wt-1".to_string(),
+                files: vec![zeal_protocol::FileDiff {
+                    path: "src/app.rs".to_string(),
+                    status: zeal_protocol::FileDiffStatus::Modified,
+                    hunks: vec![zeal_protocol::DiffHunk {
+                        id: "h1".to_string(),
+                        old_start: 1,
+                        old_lines: 2,
+                        new_start: 1,
+                        new_lines: 2,
+                        lines: vec![
+                            zeal_protocol::DiffLine {
+                                kind: zeal_protocol::DiffLineKind::Context,
+                                content: "let x = 1;".to_string(),
+                            },
+                            zeal_protocol::DiffLine {
+                                kind: zeal_protocol::DiffLineKind::Remove,
+                                content: "let y = 2;".to_string(),
+                            },
+                            zeal_protocol::DiffLine {
+                                kind: zeal_protocol::DiffLineKind::Add,
+                                content: "let y = 3;".to_string(),
+                            },
+                        ],
+                    }],
+                }],
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 21,
+            event: ServerEvent::CrossReviewCompleted {
+                review: zeal_protocol::CrossReviewSummary {
+                    id: "rev-1".to_string(),
+                    session_id: "s1".to_string(),
+                    worktree_id: "wt-1".to_string(),
+                    author_backend: BackendKind::Native,
+                    reviewer_backend: BackendKind::Claude,
+                    status: "completed".to_string(),
+                    findings: vec![
+                        zeal_protocol::ReviewFinding {
+                            file: "src/app.rs".to_string(),
+                            line: Some(2),
+                            severity: zeal_protocol::ReviewSeverity::Critical,
+                            comment: "check bounds".to_string(),
+                        },
+                        zeal_protocol::ReviewFinding {
+                            file: "src/app.rs".to_string(),
+                            line: Some(1),
+                            severity: zeal_protocol::ReviewSeverity::Warning,
+                            comment: "unused".to_string(),
+                        },
+                    ],
+                    created_at: 1_760_000_000,
+                },
+            },
+        });
+        let diff_buf = render_buffer(&app, 110, 30);
+        assert_buffer_monochrome(&diff_buf, "diff modal");
+        let diff_text = buffer_text(&diff_buf);
+        assert!(diff_text.contains("[CRITICAL]"), "{diff_text}");
+        assert!(diff_text.contains("[WARN]"), "{diff_text}");
+
+        // 4. Queue modal.
+        app.open_queue_modal();
+        let queue_buf = render_buffer(&app, 100, 30);
+        assert_buffer_monochrome(&queue_buf, "queue modal");
+        let queue_text = buffer_text(&queue_buf);
+        assert!(queue_text.contains("[done"), "{queue_text}");
+        assert!(queue_text.contains("[failed"), "{queue_text}");
+
+        // 5. Settings modal (Config tab with error & restart warning + active tab bracket).
+        app.open_settings_modal(SettingsTab::Config);
+        app.apply_event(direct(ServerEvent::SettingsSnapshot {
+            raw_toml: SecretText::new(String::new()),
+            sha256: "0".repeat(64),
+            provider_keys: vec![zeal_protocol::ProviderKeyStatus {
+                provider: zeal_protocol::LlmProviderKind::Anthropic,
+                source: zeal_protocol::ApiKeySource::Keychain,
+            }],
+            available_backends: Vec::new(),
+            restart_required: vec!["ipc".to_string()],
+            problem: Some("bad syntax".to_string()),
+            sandbox_support: None,
+        }));
+        let settings_buf = render_buffer(&app, 100, 30);
+        assert_buffer_monochrome(&settings_buf, "settings modal");
+        let settings_text = buffer_text(&settings_buf);
+        assert!(settings_text.contains("[Config]"), "{settings_text}");
+        assert!(
+            settings_text.contains("[WARN] Takes effect after a restart"),
+            "{settings_text}"
+        );
+        assert!(
+            settings_text.contains("[ERR] bad syntax"),
+            "{settings_text}"
+        );
+    }
+
+    #[test]
+    fn empty_no_color_preserves_color_mode_with_readable_light_dark_palette() {
+        use crate::theme::ColorMode;
+        use ratatui::style::Color;
+
+        let mode = ColorMode::from_env(Some(""), None);
+        assert_eq!(mode, ColorMode::Color);
+
+        let mut app = build_rich_app(Theme::new(mode));
+
+        let main_buf = render_buffer(&app, 120, 36);
+        assert_buffer_readable_palette(&main_buf, "main view");
+        let has_color = (0..main_buf.area.height).any(|y| {
+            (0..main_buf.area.width)
+                .any(|x| main_buf[(x, y)].fg != Color::Reset || main_buf[(x, y)].bg != Color::Reset)
+        });
+        assert!(has_color, "empty NO_COLOR should preserve ANSI colors");
+
+        app.open_diff_review_modal();
+        let diff_buf = render_buffer(&app, 110, 30);
+        assert_buffer_readable_palette(&diff_buf, "diff modal");
+
+        app.open_queue_modal();
+        let queue_buf = render_buffer(&app, 100, 30);
+        assert_buffer_readable_palette(&queue_buf, "queue modal");
+
+        app.open_settings_modal(SettingsTab::Config);
+        let settings_buf = render_buffer(&app, 100, 30);
+        assert_buffer_readable_palette(&settings_buf, "settings modal");
     }
 }

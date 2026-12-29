@@ -1,9 +1,9 @@
 //! Background task queue & delegated subagents drawer (`Ctrl+Q`).
 
+use crate::theme::Theme;
 use crate::trust_view::escape_untrusted;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use zeal_protocol::{ClientCommand, SubagentSummary, TaskStatus, TaskSummary};
@@ -66,6 +66,11 @@ impl QueueDrawerState {
 
     /// Renders the queue drawer overlay into `area`.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
+        self.render_with_theme(frame, area, Theme::detect());
+    }
+
+    /// Renders the queue drawer overlay into `area` using `theme`.
+    pub fn render_with_theme(&self, frame: &mut Frame, area: Rect, theme: Theme) {
         frame.render_widget(Clear, area);
 
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -74,20 +79,18 @@ impl QueueDrawerState {
         } else {
             lines.push(Line::from(Span::styled(
                 "Background Tasks",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                theme.accent_bold(),
             )));
             for (idx, task) in self.tasks.iter().enumerate() {
                 let is_cursor = idx == self.cursor;
                 let marker = if is_cursor { "▶" } else { " " };
-                let (status_label, status_color) = match task.status {
-                    TaskStatus::Queued => ("queued", Color::Gray),
-                    TaskStatus::Running => ("running", Color::Cyan),
-                    TaskStatus::Parked => ("parked", Color::Yellow),
-                    TaskStatus::Done => ("done", Color::Green),
-                    TaskStatus::Failed => ("failed", Color::Red),
-                    TaskStatus::Cancelled => ("cancelled", Color::DarkGray),
+                let (status_label, status_style) = match task.status {
+                    TaskStatus::Queued => ("queued", theme.detail()),
+                    TaskStatus::Running => ("running", theme.accent()),
+                    TaskStatus::Parked => ("parked", theme.warning()),
+                    TaskStatus::Done => ("done", theme.success()),
+                    TaskStatus::Failed => ("failed", theme.error()),
+                    TaskStatus::Cancelled => ("cancelled", theme.muted()),
                 };
                 let backend = task
                     .backend
@@ -95,12 +98,9 @@ impl QueueDrawerState {
                 let wt = task.worktree_id.as_deref().unwrap_or("local");
                 let prompt = escape_untrusted(task.prompt.lines().next().unwrap_or(""));
                 let row_style = if is_cursor {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    theme.selected()
                 } else {
-                    Style::default().fg(status_color)
+                    status_style
                 };
                 lines.push(Line::from(Span::styled(
                     format!(
@@ -114,12 +114,7 @@ impl QueueDrawerState {
 
         if !self.subagents.is_empty() {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "Subagents",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )));
+            lines.push(Line::from(Span::styled("Subagents", theme.accent_bold())));
             for agent in &self.subagents {
                 let wt = agent.worktree_id.as_deref().unwrap_or("shared");
                 lines.push(Line::from(Span::styled(
@@ -129,7 +124,7 @@ impl QueueDrawerState {
                         escape_untrusted(&agent.agent_id),
                         agent.backend.as_str(),
                     ),
-                    Style::default().fg(Color::Gray),
+                    theme.detail(),
                 )));
             }
         }
@@ -151,7 +146,12 @@ impl QueueDrawerState {
         let title = "Task Queue (Up/Down: select | c: cancel | Enter: attach | Esc: close)";
         let widget = Paragraph::new(lines)
             .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0))
-            .block(Block::default().borders(Borders::ALL).title(title));
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(theme.border_focus())
+                    .title(title),
+            );
         frame.render_widget(widget, area);
     }
 }

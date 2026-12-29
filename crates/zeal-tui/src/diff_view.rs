@@ -1,9 +1,9 @@
 //! Interactive hunk-by-hunk worktree diff review overlay (`Ctrl+D`).
 
+use crate::theme::Theme;
 use crate::trust_view::escape_untrusted;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::cell::Cell;
@@ -156,6 +156,11 @@ impl DiffReviewState {
 
     /// Renders the diff review overlay into `area`.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
+        self.render_with_theme(frame, area, Theme::detect());
+    }
+
+    /// Renders the diff review overlay into `area` using `theme`.
+    pub fn render_with_theme(&self, frame: &mut Frame, area: Rect, theme: Theme) {
         frame.render_widget(Clear, area);
 
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -179,9 +184,7 @@ impl DiffReviewState {
                 };
                 lines.push(Line::from(Span::styled(
                     format!("[{status_tag}] {}", escape_untrusted(&file.path)),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
+                    theme.accent_bold(),
                 )));
 
                 // File-level findings or findings whose line falls outside displayed hunks.
@@ -209,7 +212,7 @@ impl DiffReviewState {
                                 Some(line) => !hunk_new_lines.contains(&(line as usize)),
                             }
                     }) {
-                        lines.push(render_finding_line(finding));
+                        lines.push(render_finding_line(finding, theme));
                     }
                 }
 
@@ -220,12 +223,9 @@ impl DiffReviewState {
                     let marker = if is_cursor { "▶" } else { " " };
                     let box_str = if checked { "[x]" } else { "[ ]" };
                     let header_style = if is_cursor {
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
+                        theme.selected()
                     } else {
-                        Style::default().fg(Color::Yellow)
+                        theme.warning()
                     };
                     lines.push(Line::from(Span::styled(
                         format!(
@@ -237,14 +237,14 @@ impl DiffReviewState {
 
                     let mut new_line_no = hunk.new_start;
                     for line in &hunk.lines {
-                        let (prefix, color) = match line.kind {
-                            DiffLineKind::Context => (" ", Color::Gray),
-                            DiffLineKind::Add => ("+", Color::Green),
-                            DiffLineKind::Remove => ("-", Color::Red),
+                        let (prefix, style) = match line.kind {
+                            DiffLineKind::Context => (" ", theme.detail()),
+                            DiffLineKind::Add => ("+", theme.success()),
+                            DiffLineKind::Remove => ("-", theme.error()),
                         };
                         lines.push(Line::from(Span::styled(
                             format!("    {prefix}{}", escape_untrusted(&line.content)),
-                            Style::default().fg(color),
+                            style,
                         )));
                         if line.kind != DiffLineKind::Remove {
                             if let Some(ref review) = self.review {
@@ -252,7 +252,7 @@ impl DiffReviewState {
                                     f.file == file.path
                                         && f.line.map(|n| n as usize) == Some(new_line_no)
                                 }) {
-                                    lines.push(render_finding_line(finding));
+                                    lines.push(render_finding_line(finding, theme));
                                 }
                             }
                             new_line_no += 1;
@@ -270,7 +270,7 @@ impl DiffReviewState {
                     .iter()
                     .filter(|f| !self.files.iter().any(|file| file.path == f.file))
                 {
-                    lines.push(render_finding_line(finding));
+                    lines.push(render_finding_line(finding, theme));
                 }
             }
         }
@@ -289,21 +289,25 @@ impl DiffReviewState {
         self.scroll.set(scroll);
         let visible: Vec<Line<'static>> = lines.into_iter().skip(scroll).take(max_lines).collect();
         let title = "Diff Review (Up/Down: hunk | Space: toggle | m: merge | r: review | f: fix | x: discard | Esc: close)";
-        let widget =
-            Paragraph::new(visible).block(Block::default().borders(Borders::ALL).title(title));
+        let widget = Paragraph::new(visible).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(theme.border_focus())
+                .title(title),
+        );
         frame.render_widget(widget, area);
     }
 }
 
-fn render_finding_line(finding: &ReviewFinding) -> Line<'static> {
-    let (label, color) = match finding.severity {
-        ReviewSeverity::Critical => ("CRITICAL", Color::Red),
-        ReviewSeverity::Warning => ("WARN", Color::Yellow),
-        ReviewSeverity::Info => ("INFO", Color::Cyan),
+fn render_finding_line(finding: &ReviewFinding, theme: Theme) -> Line<'static> {
+    let (label, style) = match finding.severity {
+        ReviewSeverity::Critical => ("CRITICAL", theme.error_italic()),
+        ReviewSeverity::Warning => ("WARN", theme.warning_italic()),
+        ReviewSeverity::Info => ("INFO", theme.accent_italic()),
     };
     Line::from(Span::styled(
         format!("      ↳ [{label}] {}", escape_untrusted(&finding.comment)),
-        Style::default().fg(color).add_modifier(Modifier::ITALIC),
+        style,
     ))
 }
 
