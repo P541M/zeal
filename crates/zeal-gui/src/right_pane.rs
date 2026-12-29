@@ -1679,6 +1679,23 @@ impl LeftPaneState {
         self.project_order = keys;
     }
 
+    /// Carries pin, name, collapse state and position over to a project's new folder.
+    pub fn move_project(&mut self, from: &str, to: &str) {
+        let (from, to) = (normalize_workspace_key(from), normalize_workspace_key(to));
+        if self.pinned_projects.remove(&from) {
+            self.pinned_projects.insert(to.clone());
+        }
+        if self.collapsed_projects.remove(&from) {
+            self.collapsed_projects.insert(to.clone());
+        }
+        if let Some(name) = self.project_display_names.remove(&from) {
+            self.project_display_names.insert(to.clone(), name);
+        }
+        if let Some(entry) = self.project_order.iter_mut().find(|key| **key == from) {
+            *entry = to;
+        }
+    }
+
     /// Removes local UI metadata for a deleted project.
     pub fn forget_project(&mut self, workspace_root: &str) {
         let key = normalize_workspace_key(workspace_root);
@@ -1758,7 +1775,7 @@ pub fn is_running(agent: &SubagentSummary) -> bool {
     agent.status.is_running()
 }
 
-fn normalize_workspace_key(path: &str) -> String {
+pub(crate) fn normalize_workspace_key(path: &str) -> String {
     let norm = path.replace('\\', "/").trim_end_matches('/').to_string();
     if cfg!(windows) {
         norm.to_ascii_lowercase()

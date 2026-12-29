@@ -289,6 +289,12 @@ pub(crate) fn render_confirmation_modal(
         pending,
         crate::actions::PendingConfirmation::EnableAutoMode { .. }
     );
+    // Nothing is lost by these, so they are not shown as a danger.
+    let is_reversible = matches!(
+        pending,
+        crate::actions::PendingConfirmation::HideProject { .. }
+            | crate::actions::PendingConfirmation::RelocateProject { .. }
+    );
     let offers_continue = matches!(
         pending,
         crate::actions::PendingConfirmation::RetryTurnWithSideEffects { .. }
@@ -338,6 +344,8 @@ pub(crate) fn render_confirmation_modal(
                                 16.0,
                                 if is_auto_warning {
                                     tokens.warning
+                                } else if is_reversible {
+                                    tokens.accent
                                 } else {
                                     tokens.danger
                                 },
@@ -405,6 +413,8 @@ pub(crate) fn render_confirmation_modal(
                                     .rounded_lg()
                                     .bg(ThemeTokens::color(if is_auto_warning {
                                         tokens.warning
+                                    } else if is_reversible {
+                                        tokens.accent
                                     } else {
                                         tokens.danger
                                     }))

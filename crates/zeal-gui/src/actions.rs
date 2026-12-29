@@ -133,6 +133,15 @@ pub enum PendingConfirmation {
         display_name: String,
         session_ids: Vec<String>,
     },
+    HideProject {
+        display_name: String,
+        session_ids: Vec<String>,
+    },
+    RelocateProject {
+        from: String,
+        to: String,
+        session_ids: Vec<String>,
+    },
     CloseRunningSideChat {
         session_id: String,
         tab_id: u64,
@@ -163,6 +172,8 @@ impl PendingConfirmation {
             Self::DeleteMemory { .. } => "Delete Memory",
             Self::EnableAutoMode { .. } => "Enable Auto Workspace Mode?",
             Self::DeleteProject { .. } => "Delete Project",
+            Self::HideProject { .. } => "Remove from Sidebar",
+            Self::RelocateProject { .. } => "Move Chats to Folder",
             Self::CloseRunningSideChat { .. } => "Close Running Side Chat?",
             Self::DiscardSettingsChanges => "Discard Unsaved Changes",
             Self::RetryTurnWithSideEffects { .. } => "Retry May Repeat Changes",
@@ -175,6 +186,8 @@ impl PendingConfirmation {
         match self {
             Self::EnableAutoMode { .. } => "I Understand, Enable Auto",
             Self::DeleteProject { .. } => "Delete Project",
+            Self::HideProject { .. } => "Archive Chats",
+            Self::RelocateProject { .. } => "Move Chats",
             Self::CloseRunningSideChat { .. } => "Cancel & Close",
             Self::RetryTurnWithSideEffects { .. } => "Retry Anyway",
             _ => "Confirm",
@@ -236,6 +249,24 @@ impl PendingConfirmation {
                 "Remove project \"{}\" and permanently delete its {} chat session(s) from Zeal. Files on disk will not be modified.",
                 sanitize_single_line(display_name),
                 session_ids.len()
+            ),
+            Self::HideProject {
+                display_name,
+                session_ids,
+            } => format!(
+                "Archive the {} chat(s) of \"{}\". The project leaves the sidebar. Chats and files are kept, and you can restore chats in Archived Chats.",
+                session_ids.len(),
+                sanitize_single_line(display_name)
+            ),
+            Self::RelocateProject {
+                from,
+                to,
+                session_ids,
+            } => format!(
+                "Move {} chat(s) from {} to {}. No files are moved or changed, and the new folder is not trusted by this.",
+                session_ids.len(),
+                sanitize_single_line(from),
+                sanitize_single_line(to)
             ),
             Self::CloseRunningSideChat { .. } => {
                 "This Side Chat is still waiting for an answer. Cancelling and closing it discards this draft and stops the request. Keep it open to continue waiting."
@@ -359,6 +390,26 @@ impl PendingConfirmation {
                 return session_ids
                     .into_iter()
                     .map(|session_id| ClientCommand::DeleteSession { session_id })
+                    .collect();
+            }
+            Self::HideProject { session_ids, .. } => {
+                return session_ids
+                    .into_iter()
+                    .map(|session_id| ClientCommand::ArchiveSession {
+                        session_id,
+                        archived: true,
+                    })
+                    .collect();
+            }
+            Self::RelocateProject {
+                to, session_ids, ..
+            } => {
+                return session_ids
+                    .into_iter()
+                    .map(|session_id| ClientCommand::MoveSessionWorkspace {
+                        session_id,
+                        workspace_root: to.clone(),
+                    })
                     .collect();
             }
             Self::CloseRunningSideChat {

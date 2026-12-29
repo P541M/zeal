@@ -11,6 +11,7 @@ use crate::models::{
     visible_provider_groups,
 };
 use crate::palette::CommandPaletteState;
+use crate::projects::ProjectsPage;
 use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts};
 use crate::settings_model::{SettingsFocus, SettingsSection, SettingsViewState};
 use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
@@ -1855,6 +1856,7 @@ pub struct GuiState {
     pub search_selected: usize,
     pub palette: CommandPaletteState,
     pub left_pane: LeftPaneState,
+    pub projects_page: ProjectsPage,
     pub right_pane: RightPaneState,
     /// The session whose page the daemon was asked to send pictures of.
     browser_watching: Option<String>,
@@ -1994,6 +1996,7 @@ impl GuiState {
             search_selected: 0,
             palette: CommandPaletteState::default(),
             left_pane: LeftPaneState::default(),
+            projects_page: ProjectsPage::default(),
             right_pane: RightPaneState::default(),
             browser_watching: None,
             left_pane_open: false,
@@ -5709,6 +5712,9 @@ impl GuiState {
                 }
                 return cmds;
             }
+            PendingConfirmation::RelocateProject { from, to, .. } => {
+                self.left_pane.move_project(from, to);
+            }
             PendingConfirmation::DeleteProject {
                 workspace_root,
                 session_ids,
@@ -7018,6 +7024,10 @@ impl GuiState {
                 files,
                 notices,
             } => {
+                // Only a reply to a query is current. A replayed event is history.
+                if event_seq == 0 {
+                    self.projects_page.note_trust(&workspace_root, state);
+                }
                 if same_workspace(&workspace_root, &self.workspace_root) {
                     self.trust_banner = Some(WorkspaceTrustBanner {
                         workspace_root,

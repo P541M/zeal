@@ -494,6 +494,7 @@ impl ZealGuiApp {
     /// Processes events for a short time. Returns `true` if some are left. `unfinished` is
     /// what the call before returned.
     fn drain_bridge_events(&mut self, unfinished: bool, cx: &mut Context<Self>) -> bool {
+        let mut projects_listed = false;
         let started = Instant::now();
         let mut changed = unfinished;
         let left = loop {
@@ -515,9 +516,17 @@ impl ZealGuiApp {
             changed = true;
             match event {
                 BridgeEvent::Disconnected(reason) => self.state.disconnect(reason),
-                BridgeEvent::Envelope(envelope) => self.apply_envelope(*envelope),
+                BridgeEvent::Envelope(envelope) => {
+                    projects_listed |= matches!(envelope.event, ServerEvent::SessionList { .. })
+                        && self.state.settings.open
+                        && self.state.settings.section == SettingsSection::Projects;
+                    self.apply_envelope(*envelope);
+                }
             }
         };
+        if projects_listed {
+            self.probe_projects(cx);
+        }
         if changed || self.state.thinking_started_at.is_some() {
             cx.notify();
         }
@@ -3211,9 +3220,29 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn confirm_pending_action(&mut self, cx: &mut Context<Self>) {
+        // Like archiving one chat, taking a project out of the sidebar leaves its chats.
+        let next_session = match &self.state.pending_confirmation {
+            Some(PendingConfirmation::HideProject { session_ids, .. })
+                if self
+                    .state
+                    .active_session_id
+                    .as_ref()
+                    .is_some_and(|active| session_ids.contains(active)) =>
+            {
+                self.state
+                    .sessions
+                    .iter()
+                    .find(|s| !s.archived && !session_ids.contains(&s.session_id))
+                    .map(|s| s.session_id.clone())
+            }
+            _ => None,
+        };
         let commands = self.state.confirm_pending_action();
         if !self.send_commands(commands) {
             self.state.in_flight = None;
+        }
+        if let Some(next_id) = next_session {
+            self.switch_to_session(next_id, cx);
         }
         cx.notify();
     }
@@ -3353,6 +3382,8 @@ impl ZealGuiApp {
             SettingsFocus::AllowedOrigin => edit(&mut self.state.settings.allowed_origin_input),
             SettingsFocus::BlockedOrigin => edit(&mut self.state.settings.blocked_origin_input),
             SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
+            SettingsFocus::ProjectSearch => edit(&mut self.state.projects_page.search),
+            SettingsFocus::ArchiveSearch => edit(&mut self.state.projects_page.archive_search),
         }
     }
 
@@ -3456,10 +3487,16 @@ impl ZealGuiApp {
 
         match key {
             "escape" => {
-                if self.state.settings.focus == SettingsFocus::SectionSearch
-                    && !self.state.settings.section_search.is_empty()
-                {
-                    self.state.settings.section_search.clear();
+                let search = match self.state.settings.focus {
+                    SettingsFocus::SectionSearch => Some(&mut self.state.settings.section_search),
+                    SettingsFocus::ProjectSearch => Some(&mut self.state.projects_page.search),
+                    SettingsFocus::ArchiveSearch => {
+                        Some(&mut self.state.projects_page.archive_search)
+                    }
+                    _ => None,
+                };
+                if let Some(search) = search.filter(|search| !search.is_empty()) {
+                    search.clear();
                     cx.notify();
                 } else {
                     self.request_close_settings(cx);
