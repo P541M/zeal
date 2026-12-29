@@ -4,6 +4,7 @@
 # Installs:
 #   ~/.local/bin/zeal
 #   ~/.local/share/applications/zeal.desktop
+#   ~/.local/share/icons/hicolor/512x512/apps/zeal.png
 #
 # Upgrades replace the binary atomically while preserving ~/.config/zeal,
 # ~/.local/state/zeal, and Secret Service keyring entries.
@@ -153,6 +154,15 @@ done < "$source_desktop" > "$tmp_desktop"
 chmod 0644 "$tmp_desktop"
 mv -f "$tmp_desktop" "$dest_desktop"
 trap - EXIT
+
+# The icon theme sits beside the applications directory, so --desktop-dir moves both.
+if [[ -f "$script_dir/zeal.png" ]]; then
+  icon_dir="$(dirname "$desktop_dir")/icons/hicolor/512x512/apps"
+  mkdir -p "$icon_dir"
+  cp "$script_dir/zeal.png" "$icon_dir/zeal.png"
+  chmod 0644 "$icon_dir/zeal.png"
+  printf 'Installed icon to %s\n' "$icon_dir/zeal.png"
+fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$desktop_dir" >/dev/null 2>&1 || true

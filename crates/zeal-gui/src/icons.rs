@@ -20,6 +20,19 @@ const PROVIDER_CODEX_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vi
 
 const PROVIDER_ACP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5.5" r="2.3"/><circle cx="5.8" cy="17.2" r="2.3"/><circle cx="18.2" cy="17.2" r="2.3"/><line x1="10.8" y1="7.6" x2="7" y2="15.1"/><line x1="13.2" y1="7.6" x2="17" y2="15.1"/><line x1="8.1" y1="17.2" x2="15.9" y2="17.2"/></svg>"#;
 
+const BRAND_MARK_PATH: &str = "brand/zeal-mark.svg";
+const BRAND_MARK_SVG: &[u8] = include_bytes!("../../../assets/brand/zeal-mark.svg");
+
+/// Renders the Zeal mark at `size_px`, tinted with a packed `0xRRGGBBAA` color token.
+#[must_use]
+pub fn brand_mark(size_px: f32, color: u32) -> Svg {
+    svg()
+        .path(BRAND_MARK_PATH)
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(ThemeTokens::color(color))
+}
+
 fn provider_asset_bytes(path: &str) -> Option<&'static [u8]> {
     match path {
         "providers/anthropic.svg" => Some(PROVIDER_ANTHROPIC_SVG),
@@ -37,6 +50,9 @@ pub struct LucideAssets;
 
 impl AssetSource for LucideAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == BRAND_MARK_PATH {
+            return Ok(Some(Cow::Borrowed(BRAND_MARK_SVG)));
+        }
         if let Some(bytes) = provider_asset_bytes(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }

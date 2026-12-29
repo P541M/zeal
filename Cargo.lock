@@ -8121,6 +8121,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm 0.28.1",
+ "embed-resource",
  "ratatui",
  "serde_json",
  "tempfile",

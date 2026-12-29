@@ -5,6 +5,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ZEAL_BUILD_COMMIT");
     println!("cargo:rerun-if-env-changed=ZEAL_BUILD_DATE");
 
+    embed_windows_icon();
+
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let channel_raw = env::var("ZEAL_BUILD_CHANNEL").unwrap_or_default();
     let channel = channel_raw.trim().to_ascii_lowercase();
@@ -28,6 +30,17 @@ fn main() {
     };
 
     println!("cargo:rustc-env=ZEAL_VERSION_STRING={version_string}");
+}
+
+fn embed_windows_icon() {
+    println!("cargo:rerun-if-changed=zeal.rc");
+    println!("cargo:rerun-if-changed=../../assets/brand/zeal.ico");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if let Err(err) = embed_resource::compile("zeal.rc", embed_resource::NONE).manifest_required() {
+        panic!("failed to embed the Windows icon: {err}");
+    }
 }
 
 fn sanitize_token(raw: &str) -> Option<String> {

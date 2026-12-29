@@ -10,6 +10,8 @@
     <string>zeal</string>
     <key>CFBundleGetInfoString</key>
     <string>@DISPLAY_VERSION@</string>
+    <key>CFBundleIconFile</key>
+    <string>zeal</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.p541m.zeal</string>
     <key>CFBundleInfoDictionaryVersion</key>

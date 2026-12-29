@@ -56,6 +56,7 @@ done
 
 dest_bin="$bin_dir/zeal"
 dest_desktop="$desktop_dir/zeal.desktop"
+dest_icon="$(dirname "$desktop_dir")/icons/hicolor/512x512/apps/zeal.png"
 
 if [[ -x "$dest_bin" ]]; then
   stop_args=(daemon stop)
@@ -88,6 +89,12 @@ if [[ -d "$bin_dir" ]]; then
     removed_any=true
   done
   shopt -u nullglob
+fi
+
+if [[ -e "$dest_icon" || -L "$dest_icon" ]]; then
+  rm -f "$dest_icon"
+  printf 'Removed %s\n' "$dest_icon"
+  removed_any=true
 fi
 
 if [[ -e "$dest_desktop" || -L "$dest_desktop" ]]; then
