@@ -1,6 +1,40 @@
 use crate::CoreError;
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
+
+/// Returns an extended-length (`\\?\`) Windows path when `path` is at or near
+/// `MAX_PATH` so `std::fs` and Win32 ACL calls succeed even when
+/// `LongPathsEnabled` is disabled.
+#[cfg(windows)]
+fn windows_long_path(path: &Path) -> Cow<'_, Path> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") || raw.encode_utf16().count() < 248 {
+        return Cow::Borrowed(path);
+    }
+    if let Some(unc) = raw.strip_prefix(r"\\") {
+        Cow::Owned(PathBuf::from(format!(r"\\?\UNC\{unc}")))
+    } else if path.is_absolute() {
+        Cow::Owned(PathBuf::from(format!(r"\\?\{raw}")))
+    } else if let Ok(cwd) = std::env::current_dir() {
+        let joined = cwd.join(path);
+        let joined_str = joined.to_string_lossy();
+        if joined_str.starts_with(r"\\?\") {
+            Cow::Owned(joined)
+        } else {
+            Cow::Owned(PathBuf::from(format!(r"\\?\{joined_str}")))
+        }
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_long_path(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
+}
 
 /// Writes `bytes` to `path` with owner-only filesystem permissions.
 ///
@@ -8,6 +42,7 @@ use std::path::Path;
 /// `bytes` are written so sensitive material (such as the daemon control token)
 /// is never written under permissive inherited ACLs.
 pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let fs_path = windows_long_path(path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
 
@@ -17,12 +52,14 @@ pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError>
         options.mode(0o600);
     }
 
-    let mut file = options.open(path).map_err(|source| CoreError::Io {
-        path: Some(path.to_path_buf()),
-        source,
-    })?;
+    let mut file = options
+        .open(fs_path.as_ref())
+        .map_err(|source| CoreError::Io {
+            path: Some(path.to_path_buf()),
+            source,
+        })?;
 
-    restrict_path_to_owner(path)?;
+    restrict_path_to_owner(fs_path.as_ref())?;
 
     file.write_all(bytes).map_err(|source| CoreError::Io {
         path: Some(path.to_path_buf()),
@@ -48,14 +85,16 @@ pub fn replace_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), CoreErro
     temp_name.push(name);
     temp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
     let temp = path.with_file_name(temp_name);
+    let fs_temp = windows_long_path(&temp);
+    let fs_path = windows_long_path(path);
     let replaced = write_owner_only_file(&temp, bytes).and_then(|()| {
-        std::fs::rename(&temp, path).map_err(|source| CoreError::Io {
+        std::fs::rename(fs_temp.as_ref(), fs_path.as_ref()).map_err(|source| CoreError::Io {
             path: Some(path.to_path_buf()),
             source,
         })
     });
     if replaced.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(fs_temp.as_ref());
     }
     replaced
 }
@@ -139,8 +178,12 @@ fn restrict_path_to_owner_windows(path: &Path) -> Result<(), CoreError> {
         }
     }
 
-    // Verify path exists before applying security descriptor.
-    let metadata = std::fs::metadata(path).map_err(|source| CoreError::Io {
+    // Apply the Windows extended-length prefix before canonicalize/metadata/SetNamedSecurityInfoW
+    // so unprefixed >260-char paths succeed under default LongPathsEnabled = 0.
+    let fs_path = windows_long_path(path);
+    let target_path =
+        std::fs::canonicalize(fs_path.as_ref()).unwrap_or_else(|_| fs_path.into_owned());
+    let metadata = std::fs::metadata(&target_path).map_err(|source| CoreError::Io {
         path: Some(path.to_path_buf()),
         source,
     })?;
@@ -275,7 +318,10 @@ fn restrict_path_to_owner_windows(path: &Path) -> Result<(), CoreError> {
     }
 
     // 5. Apply protected DACL to the target path.
-    let mut wide_path: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    let mut wide_path: Vec<u16> = OsStr::new(&target_path)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     // SAFETY: `wide_path` is NUL-terminated UTF-16 and `dacl` points inside live `_sd_guard`.
     let status = unsafe {
         SetNamedSecurityInfoW(

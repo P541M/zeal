@@ -212,7 +212,8 @@ pub struct SandboxSettings {
     pub network_allowlist: Vec<String>,
     /// Linux system call filter. Absent: on where possible; `true`: refused where not.
     pub syscall_filter: Option<bool>,
-    /// Runs sandboxed processes in a Windows AppContainer.
+    /// Runs sandboxed processes in a Windows AppContainer (experimental;
+    /// combinations with external agents are unverified).
     pub app_container: bool,
     /// Folders that the container may read, such as toolchains.
     pub app_container_read_roots: Vec<PathBuf>,
@@ -238,6 +239,18 @@ impl SandboxSettings {
 
     fn validate(&self) -> Result<(), String> {
         self.allowlist()?;
+        if self.max_processes == Some(0) {
+            return Err(
+                "sandbox.max_processes must be greater than zero (omit it for no limit)"
+                    .to_string(),
+            );
+        }
+        if self.max_memory_mb == Some(0) {
+            return Err(
+                "sandbox.max_memory_mb must be greater than zero (omit it for no limit)"
+                    .to_string(),
+            );
+        }
         // With the sandbox off, nothing would enforce these.
         let limits = [
             ("network_allowlist", !self.network_allowlist.is_empty()),

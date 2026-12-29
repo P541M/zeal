@@ -239,6 +239,9 @@ impl SettingsChange {
         };
         SettingsState {
             sandbox_support: SandboxSupport {
+                process_tree_kill: capabilities.process_tree_kill,
+                resource_quotas: capabilities.resource_quotas,
+                fs_write_isolation: capabilities.fs_write_isolation,
                 network_block: capabilities.network_block,
                 network_allowlist: capabilities.network_allowlist,
                 syscall_filter: capabilities.syscall_filter,

@@ -121,6 +121,9 @@ fn the_snapshot_says_what_the_system_can_enforce() {
 fn the_section_shows_what_is_enforced() {
     let none = SandboxSupport::default();
     let linux = SandboxSupport {
+        process_tree_kill: true,
+        resource_quotas: false,
+        fs_write_isolation: true,
         network_block: true,
         network_allowlist: true,
         syscall_filter: true,
@@ -131,6 +134,8 @@ fn the_section_shows_what_is_enforced() {
         ..linux
     };
     let containers = SandboxSupport {
+        process_tree_kill: true,
+        resource_quotas: true,
         app_container: true,
         ..none
     };
@@ -148,9 +153,29 @@ fn the_section_shows_what_is_enforced() {
         assert!(!columns[index + 1..].contains(note), "{note}");
     }
     assert!(columns[2].contains("refused"), "{}", columns[2]);
+    assert!(
+        columns[2].contains("filesystem write isolation"),
+        "{}",
+        columns[2]
+    );
+    assert!(
+        !columns[2].contains("resource quotas"),
+        "without resource_quotas support, note should not claim resource quotas: {}",
+        columns[2]
+    );
+    assert!(
+        network_note(&containers, &settings).contains("resource quotas"),
+        "with resource_quotas support, note should mention resource quotas"
+    );
     assert!(columns[3].contains("AppContainer"), "{}", columns[3]);
-    // Containers that are there, but not asked for, limit nothing.
-    assert_eq!(network_note(&containers, &settings), columns[2]);
+    assert!(columns[3].contains("experimental"), "{}", columns[3]);
+    assert!(columns[3].contains("unverified"), "{}", columns[3]);
+    // Containers that are there, but not asked for, do not enable container isolation.
+    assert!(
+        !network_note(&containers, &settings).contains("AppContainer"),
+        "{}",
+        network_note(&containers, &settings)
+    );
     assert!(network_note(&none, &contained).contains("refused"));
     let mut off = settings;
     off.mode = SandboxMode::Off;

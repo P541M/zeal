@@ -319,6 +319,23 @@ impl Drop for TempScriptGuard {
 #[cfg(not(windows))]
 struct TempScriptGuard;
 
+#[cfg(windows)]
+fn cmd_safe_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        return path.to_path_buf();
+    };
+    if stripped.encode_utf16().count() < 248 {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn build_shell_command(
     command: &str,
     cwd: &Path,
@@ -377,7 +394,7 @@ fn build_shell_command_with_env(
         }
         args.extend(["&&", "cmd.exe", "/D", "/Q", "/K", "echo", "off", "<"]);
         let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
-        args.push(script_path.to_string_lossy().into_owned());
+        args.push(cmd_safe_path(&script_path).to_string_lossy().into_owned());
         // The process is attached to its job only after it started. A container has to be
         // there from the start, so what starts is its launcher.
         let wrapped = SandboxRunner::try_wrap_command_argv(policy, "cmd.exe", &args)
@@ -405,6 +422,9 @@ fn build_shell_command_with_env(
         (c, TempScriptGuard)
     };
 
+    #[cfg(windows)]
+    cmd.cwd(cmd_safe_path(cwd));
+    #[cfg(not(windows))]
     cmd.cwd(cwd);
     cmd.env_clear();
     for (k, v) in SandboxRunner::build_env(policy, base_env) {

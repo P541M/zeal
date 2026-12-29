@@ -89,6 +89,51 @@ pub fn capabilities_without_container() -> SandboxCapabilities {
     }
 }
 
+/// Returns a concise Windows version/build label (e.g. `"Windows 11 (10.0.26100)"` or
+/// `"Windows 10 (10.0.19045)"`) using `RtlGetVersion` so manifest shimming does not mask it.
+#[must_use]
+pub fn windows_version_label() -> Option<String> {
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(version_info: *mut RtlOsVersionInfoW) -> i32;
+    }
+
+    let mut info = RtlOsVersionInfoW {
+        dw_os_version_info_size: u32::try_from(size_of::<RtlOsVersionInfoW>()).ok()?,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0; 128],
+    };
+    // SAFETY: `info` is initialized with its exact byte size and valid for writes.
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status != 0 {
+        return None;
+    }
+    let family = if info.dw_major_version == 10 && info.dw_build_number >= 22_000 {
+        "Windows 11"
+    } else if info.dw_major_version == 10 {
+        "Windows 10"
+    } else {
+        "Windows"
+    };
+    Some(format!(
+        "{family} ({}.{}.{})",
+        info.dw_major_version, info.dw_minor_version, info.dw_build_number
+    ))
+}
+
 /// Creates a Job Object configured with `policy` limits and assigns `pid` to it, with the
 /// processes that it has already started. One whose own parent has already ended is not found.
 ///

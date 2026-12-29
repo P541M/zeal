@@ -72,6 +72,16 @@ Windows user account or virtual machine without Zeal.
 6. Uninstall. The program, the Start menu entry and the `PATH` entry are gone; settings,
    sessions and keys are still there.
 
+### Windows 10 (1903+) & Windows 11 validation checklist
+
+Run these checks on both **Windows 10 (1903+)** and **Windows 11** (`x86_64`):
+
+- [ ] `zeal health` reports the expected Windows version/build, enforced capabilities (`process_tree_kill`, `resource_quotas`), default FS/network limitation notice, `NUL device in a container` status (`no` on Windows 10, `yes` on Windows 11), and experimental AppContainer notice.
+- [ ] TUI (`zeal`) restores raw mode, alternate screen, mouse capture, and cursor visibility cleanly on normal quit (`Ctrl+C`) and daemon stop (`zeal daemon stop --force`).
+- [ ] Cancelling a running shell/turn and stopping the daemon (`zeal daemon stop --force`) terminate spawned child and grandchild processes promptly (no orphaned background processes).
+- [ ] Opening a workspace whose path contains spaces, `&`, Unicode characters, or nested files exceeding 260 characters works across shell commands, file browsing/reading, and owner-only state files.
+- [ ] If testing experimental `app_container = true`: verify unsupported combinations (`read_only`, interactive terminal) fail closed with actionable remediation messages, profile folders are removed after exit, and `zeal sandbox revoke` restores recorded ACL grants cleanly.
+
 `zeal update` reads only **published** releases, so a draft cannot be tested with it. After
 publishing, run `zeal update --check` with the previous version, then `zeal update`.
 

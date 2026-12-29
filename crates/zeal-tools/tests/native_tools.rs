@@ -586,3 +586,85 @@ fn atomic_write_preserves_original_inode_and_permissions() {
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
     assert_eq!(path.metadata().unwrap().permissions(), permissions);
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn run_shell_cancel_kills_grandchild_process_tree() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let dir = TempDir::new().expect("tempdir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let root = dir.path().to_path_buf();
+    let command = format!(
+        "powershell -NoProfile -NonInteractive -Command \"$c=[Net.Sockets.TcpClient]::new('127.0.0.1',{port}); [void]$c.GetStream().ReadByte()\""
+    );
+
+    let shell_task = tokio::spawn(async move {
+        run_shell(
+            &root,
+            &RunShellArgs {
+                command,
+                cwd: None,
+                timeout_secs: Some(60),
+            },
+            None,
+            None,
+            cancel_child,
+        )
+        .await
+    });
+
+    let (mut grandchild_conn, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+        .await
+        .expect("grandchild should connect in time")
+        .expect("accept grandchild");
+
+    cancel.cancel();
+
+    let shell_res = tokio::time::timeout(Duration::from_secs(10), shell_task)
+        .await
+        .expect("run_shell should stop promptly after cancel")
+        .expect("join run_shell");
+    assert!(
+        matches!(shell_res, Err(ToolError::Cancelled)),
+        "expected Cancelled, got {shell_res:?}"
+    );
+
+    let mut buf = [0u8; 1];
+    let eof = tokio::time::timeout(Duration::from_secs(10), grandchild_conn.read(&mut buf))
+        .await
+        .expect("grandchild process outlived cancelled run_shell");
+    assert!(matches!(eof, Ok(0) | Err(_)), "expected EOF/reset: {eof:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shell_handles_spaces_ampersand_unicode_and_verbatim_cwd() {
+    let dir = TempDir::new().expect("tempdir");
+    let tricky = dir.path().join("R & D プロジェクト café");
+    std::fs::create_dir_all(&tricky).expect("mkdir tricky");
+    std::fs::write(tricky.join("marker.txt"), "ok\n").expect("write marker");
+
+    // Pass a canonicalized (\\?\) path to verify cmd_safe_path strips it for cmd.exe.
+    let verbatim = std::fs::canonicalize(&tricky).expect("canonicalize");
+    let out = run_shell(
+        &verbatim,
+        &RunShellArgs {
+            command: "type marker.txt".to_string(),
+            cwd: None,
+            timeout_secs: Some(30),
+        },
+        None,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("run_shell in tricky dir");
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert!(out.output.contains("ok"), "{out:?}");
+}

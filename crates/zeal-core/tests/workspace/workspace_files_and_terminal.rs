@@ -789,3 +789,69 @@ async fn unprivileged_caller_rejected_on_terminal_commands() {
         );
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn workspace_files_handle_spaces_unicode_and_long_paths_on_windows() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("R & D プロジェクト");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    // Build a nested directory exceeding 260 characters.
+    let seg = "long_segment_日本語_1234567890_abcdefghij";
+    let rel_dir = format!("{seg}/{seg}/{seg}/{seg}/{seg}/{seg}");
+    let abs_dir = std::path::PathBuf::from(format!(
+        r"\\?\{}\{}",
+        ws.display(),
+        rel_dir.replace('/', "\\")
+    ));
+    assert!(
+        abs_dir.as_os_str().to_string_lossy().len() > 260,
+        "test path must exceed 260 chars: {}",
+        abs_dir.display()
+    );
+    std::fs::create_dir_all(&abs_dir).expect("mkdir long dir");
+    std::fs::write(abs_dir.join("notes café.txt"), "hello long unicode\n").expect("write file");
+
+    let engine = new_engine(&dir);
+    let session_id = create_session(&engine, &ws).await;
+
+    let listed = engine
+        .handle_command(
+            ClientCommand::ListWorkspaceFiles {
+                session_id: session_id.clone(),
+                path: Some(rel_dir.clone()),
+            },
+            true,
+        )
+        .await
+        .expect("list long dir");
+    let entries = match listed {
+        CommandOutcome::Direct(ServerEvent::WorkspaceFileList { entries, .. }) => entries,
+        other => panic!("expected WorkspaceFileList, got {other:?}"),
+    };
+    let rel_file = format!("{rel_dir}/notes café.txt");
+    assert!(
+        entries.iter().any(|e| e.path == rel_file),
+        "expected {rel_file} in {entries:?}"
+    );
+
+    let read = engine
+        .handle_command(
+            ClientCommand::ReadWorkspaceFile {
+                session_id,
+                path: rel_file,
+                start_line: None,
+                end_line: None,
+            },
+            true,
+        )
+        .await
+        .expect("read long file");
+    match read {
+        CommandOutcome::Direct(ServerEvent::WorkspaceFileContent { content, .. }) => {
+            assert!(content.contains("hello long unicode"), "{content}");
+        }
+        other => panic!("expected WorkspaceFileContent, got {other:?}"),
+    }
+}

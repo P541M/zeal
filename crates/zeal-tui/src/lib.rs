@@ -23,6 +23,7 @@ pub use theme::{ColorMode, Theme};
 pub use trust_view::{TrustReview, escape_untrusted};
 pub use zeal_protocol::PROTOCOL_VERSION;
 
+use crossterm::cursor::Show;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
@@ -32,10 +33,10 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
-use std::io;
-use std::sync::Arc;
+use ratatui::backend::{Backend, CrosstermBackend};
+use std::io::{self, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -128,41 +129,118 @@ impl ClientConnection {
     }
 }
 
-/// RAII guard that enables raw mode, alternate screen, and mouse capture on
-/// entry, and always restores terminal state on drop.
-struct TerminalGuard;
+/// Tracks whether the real interactive terminal is currently in raw/alt-screen mode
+/// so the chained panic hook restores it before printing panic diagnostics.
+static REAL_TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_ONCE: Once = Once::new();
 
-impl TerminalGuard {
-    fn enter() -> Result<Self, TuiError> {
-        enable_raw_mode()?;
-        if let Err(err) = execute!(
+fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if REAL_TUI_ACTIVE.swap(false, Ordering::SeqCst) {
+                let _ = CrosstermOps.restore_screen();
+                let _ = CrosstermOps.disable_raw_mode();
+            }
+            prev(info);
+        }));
+    });
+}
+
+/// Low-level terminal lifecycle operations abstracted for deterministic unit testing.
+trait TerminalOps {
+    fn is_real_terminal(&self) -> bool {
+        false
+    }
+    fn enable_raw_mode(&self) -> io::Result<()>;
+    fn enter_screen(&self) -> io::Result<()>;
+    fn restore_screen(&self) -> io::Result<()>;
+    fn disable_raw_mode(&self) -> io::Result<()>;
+}
+
+struct CrosstermOps;
+
+impl TerminalOps for CrosstermOps {
+    fn is_real_terminal(&self) -> bool {
+        true
+    }
+
+    fn enable_raw_mode(&self) -> io::Result<()> {
+        enable_raw_mode()
+    }
+
+    fn enter_screen(&self) -> io::Result<()> {
+        execute!(
             io::stdout(),
             EnterAlternateScreen,
             EnableMouseCapture,
             EnableBracketedPaste
-        ) {
-            let _ = execute!(
-                io::stdout(),
-                DisableBracketedPaste,
-                DisableMouseCapture,
-                LeaveAlternateScreen
-            );
-            let _ = disable_raw_mode();
-            return Err(TuiError::Io(err));
-        }
-        Ok(Self)
+        )
+    }
+
+    fn restore_screen(&self) -> io::Result<()> {
+        let mut out = io::stdout();
+        execute!(
+            out,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            Show
+        )?;
+        out.flush()
+    }
+
+    fn disable_raw_mode(&self) -> io::Result<()> {
+        disable_raw_mode()
     }
 }
 
-impl Drop for TerminalGuard {
+/// RAII guard that enables raw mode, alternate screen, and mouse capture on
+/// entry, and always restores terminal state idempotently on drop.
+struct TerminalGuard<O: TerminalOps> {
+    ops: O,
+    restored: bool,
+}
+
+impl<O: TerminalOps> TerminalGuard<O> {
+    fn enter(ops: O) -> Result<Self, TuiError> {
+        if ops.is_real_terminal() {
+            install_panic_hook();
+        }
+        ops.enable_raw_mode()?;
+        if ops.is_real_terminal() {
+            REAL_TUI_ACTIVE.store(true, Ordering::SeqCst);
+        }
+        if let Err(err) = ops.enter_screen() {
+            if ops.is_real_terminal() {
+                REAL_TUI_ACTIVE.store(false, Ordering::SeqCst);
+            }
+            let _ = ops.restore_screen();
+            let _ = ops.disable_raw_mode();
+            return Err(TuiError::Io(err));
+        }
+        Ok(Self {
+            ops,
+            restored: false,
+        })
+    }
+
+    fn restore(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        if self.ops.is_real_terminal() && !REAL_TUI_ACTIVE.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.ops.restore_screen();
+        let _ = self.ops.disable_raw_mode();
+    }
+}
+
+impl<O: TerminalOps> Drop for TerminalGuard<O> {
     fn drop(&mut self) {
-        let _ = execute!(
-            io::stdout(),
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
-        let _ = disable_raw_mode();
+        self.restore();
     }
 }
 
@@ -752,13 +830,62 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
     }
 }
 
+trait TuiTransport {
+    fn mode(&self) -> ConnectionMode;
+    fn send_command(
+        &self,
+        cmd: ClientCommand,
+    ) -> impl std::future::Future<Output = Result<(), TuiError>>;
+    fn recv_event(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<EventEnvelope>, TuiError>>;
+}
+
+impl TuiTransport for ClientConnection {
+    fn mode(&self) -> ConnectionMode {
+        ClientConnection::mode(self)
+    }
+
+    async fn send_command(&self, cmd: ClientCommand) -> Result<(), TuiError> {
+        ClientConnection::send_command(self, cmd).await
+    }
+
+    async fn recv_event(&mut self) -> Result<Option<EventEnvelope>, TuiError> {
+        ClientConnection::recv_event(self).await
+    }
+}
+
 /// Runs the interactive ratatui shell over `conn` until the user detaches
 /// (`Ctrl+C`) or the backend connection closes.
 pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Result<(), TuiError> {
-    let _terminal_guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
+    run_tui_with(CrosstermOps, backend, &mut conn, opts, || {
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<Event>();
+        (Some(InputThreadGuard::spawn(input_tx)), input_rx)
+    })
+    .await
+}
+
+async fn run_tui_with<O, B, T, F>(
+    ops: O,
+    backend: B,
+    conn: &mut T,
+    opts: TuiLaunchOptions,
+    start_input: F,
+) -> Result<(), TuiError>
+where
+    O: TerminalOps,
+    B: Backend,
+    B::Error: std::fmt::Display,
+    T: TuiTransport,
+    F: FnOnce() -> (Option<InputThreadGuard>, mpsc::UnboundedReceiver<Event>),
+{
+    let _terminal_guard = TerminalGuard::enter(ops)?;
+    let mut terminal =
+        Terminal::new(backend).map_err(|err| TuiError::Io(io::Error::other(err.to_string())))?;
+    terminal
+        .clear()
+        .map_err(|err| TuiError::Io(io::Error::other(err.to_string())))?;
 
     let mut app = TuiApp::new(conn.mode(), opts.session_id.clone());
     app.set_explicit_backend(opts.explicit_backend);
@@ -791,14 +918,15 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
     // For the keybinding preset.
     conn.send_command(ClientCommand::GetSettings).await?;
 
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
-    let _input_guard = InputThreadGuard::spawn(input_tx);
+    let (_input_guard, mut input_rx) = start_input();
 
     loop {
         for command in app.take_commands() {
             conn.send_command(command).await?;
         }
-        terminal.draw(|frame| app.render(frame))?;
+        terminal
+            .draw(|frame| app.render(frame))
+            .map_err(|err| TuiError::Io(io::Error::other(err.to_string())))?;
 
         tokio::select! {
             recv_res = conn.recv_event() => {
@@ -2593,5 +2721,246 @@ mod tests {
         // Unknown backend shows usage and keeps input.
         assert_eq!(type_and_enter(&mut app, "/backend nope"), UiAction::None);
         assert_eq!(app.input(), "/backend nope");
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OpCall {
+        EnableRaw,
+        EnterScreen,
+        RestoreScreen,
+        DisableRaw,
+    }
+
+    struct FakeOps {
+        log: Arc<std::sync::Mutex<Vec<OpCall>>>,
+        fail_enter: bool,
+    }
+
+    impl FakeOps {
+        fn new(fail_enter: bool) -> (Self, Arc<std::sync::Mutex<Vec<OpCall>>>) {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    log: Arc::clone(&log),
+                    fail_enter,
+                },
+                log,
+            )
+        }
+    }
+
+    impl TerminalOps for FakeOps {
+        fn enable_raw_mode(&self) -> io::Result<()> {
+            self.log.lock().expect("log").push(OpCall::EnableRaw);
+            Ok(())
+        }
+
+        fn enter_screen(&self) -> io::Result<()> {
+            self.log.lock().expect("log").push(OpCall::EnterScreen);
+            if self.fail_enter {
+                Err(io::Error::other("enter screen failed"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn restore_screen(&self) -> io::Result<()> {
+            self.log.lock().expect("log").push(OpCall::RestoreScreen);
+            Ok(())
+        }
+
+        fn disable_raw_mode(&self) -> io::Result<()> {
+            self.log.lock().expect("log").push(OpCall::DisableRaw);
+            Ok(())
+        }
+    }
+
+    struct FakeTransport {
+        fail_send: bool,
+        panic_on_recv: bool,
+        events: mpsc::UnboundedReceiver<Option<EventEnvelope>>,
+    }
+
+    impl TuiTransport for FakeTransport {
+        fn mode(&self) -> ConnectionMode {
+            ConnectionMode::InProcess
+        }
+
+        async fn send_command(&self, _cmd: ClientCommand) -> Result<(), TuiError> {
+            if self.fail_send {
+                Err(TuiError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "transport send failed",
+                )))
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn recv_event(&mut self) -> Result<Option<EventEnvelope>, TuiError> {
+            if self.panic_on_recv {
+                panic!("simulated TUI panic");
+            }
+            match self.events.recv().await {
+                Some(ev) => Ok(ev),
+                None => Ok(None),
+            }
+        }
+    }
+
+    fn default_launch_opts() -> TuiLaunchOptions {
+        TuiLaunchOptions {
+            session_id: Some("s1".to_string()),
+            workspace_root: ".".to_string(),
+            backend: None,
+            model: None,
+            acp_agent: None,
+            autonomy_mode: None,
+            explicit_backend: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_restores_on_normal_quit() {
+        let (ops, log) = FakeOps::new(false);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let mut transport = FakeTransport {
+            fail_send: false,
+            panic_on_recv: false,
+            events: ev_rx,
+        };
+        let result = run_tui_with(ops, backend, &mut transport, default_launch_opts(), || {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+            (None, rx)
+        })
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            *log.lock().expect("log"),
+            vec![
+                OpCall::EnableRaw,
+                OpCall::EnterScreen,
+                OpCall::RestoreScreen,
+                OpCall::DisableRaw,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_restores_on_init_failure() {
+        let (ops, log) = FakeOps::new(true);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let mut transport = FakeTransport {
+            fail_send: false,
+            panic_on_recv: false,
+            events: ev_rx,
+        };
+        let result = run_tui_with(ops, backend, &mut transport, default_launch_opts(), || {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            (None, rx)
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            *log.lock().expect("log"),
+            vec![
+                OpCall::EnableRaw,
+                OpCall::EnterScreen,
+                OpCall::RestoreScreen,
+                OpCall::DisableRaw,
+            ]
+        );
+
+        // Also verify restoration when initial command send fails after enter succeeds.
+        let (ops2, log2) = FakeOps::new(false);
+        let backend2 = ratatui::backend::TestBackend::new(80, 24);
+        let (_ev_tx2, ev_rx2) = mpsc::unbounded_channel();
+        let mut transport2 = FakeTransport {
+            fail_send: true,
+            panic_on_recv: false,
+            events: ev_rx2,
+        };
+        let result2 = run_tui_with(
+            ops2,
+            backend2,
+            &mut transport2,
+            default_launch_opts(),
+            || {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                (None, rx)
+            },
+        )
+        .await;
+        assert!(result2.is_err());
+        assert_eq!(
+            *log2.lock().expect("log"),
+            vec![
+                OpCall::EnableRaw,
+                OpCall::EnterScreen,
+                OpCall::RestoreScreen,
+                OpCall::DisableRaw,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_restores_on_backend_disconnect() {
+        let (ops, log) = FakeOps::new(false);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        drop(ev_tx);
+        let mut transport = FakeTransport {
+            fail_send: false,
+            panic_on_recv: false,
+            events: ev_rx,
+        };
+        let result = run_tui_with(ops, backend, &mut transport, default_launch_opts(), || {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            (None, rx)
+        })
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            *log.lock().expect("log"),
+            vec![
+                OpCall::EnableRaw,
+                OpCall::EnterScreen,
+                OpCall::RestoreScreen,
+                OpCall::DisableRaw,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_restores_on_panic_unwind() {
+        let (ops, log) = FakeOps::new(false);
+        let handle = tokio::spawn(async move {
+            let backend = ratatui::backend::TestBackend::new(80, 24);
+            let (_ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let mut transport = FakeTransport {
+                fail_send: false,
+                panic_on_recv: true,
+                events: ev_rx,
+            };
+            let _ = run_tui_with(ops, backend, &mut transport, default_launch_opts(), || {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                (None, rx)
+            })
+            .await;
+        });
+        let join_err = handle.await.expect_err("task should panic");
+        assert!(join_err.is_panic());
+        assert_eq!(
+            *log.lock().expect("log"),
+            vec![
+                OpCall::EnableRaw,
+                OpCall::EnterScreen,
+                OpCall::RestoreScreen,
+                OpCall::DisableRaw,
+            ]
+        );
     }
 }

@@ -347,7 +347,11 @@ impl TerminalManager {
         // The shell would be started first and contained afterwards, and it is not known
         // whether it can use a pseudo console in a container. So nothing is started.
         if cfg!(windows) && policy.app_container && policy.mode != SandboxMode::Off {
-            return Err("The terminal is not available with app_container".to_string());
+            return Err(
+                "The terminal is not available with app_container; set sandbox.app_container = \
+                 false or sandbox.mode = \"off\" to use the interactive terminal"
+                    .to_string(),
+            );
         }
         SandboxRunner::validate_policy(policy).map_err(|err| err.to_string())?;
         #[cfg(windows)]

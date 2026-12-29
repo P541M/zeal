@@ -249,7 +249,9 @@ pub fn check_enforceable(
     }
     if policy.mode == SandboxMode::ReadOnly && !capabilities.fs_write_isolation {
         return Err(SandboxError::SetupFailed(
-            "sandbox mode 'read_only' cannot be enforced on this system".to_string(),
+            "sandbox mode 'read_only' cannot be enforced on this system; set sandbox.mode = \
+             \"workspace_write\" or \"off\" (requires Linux bwrap or macOS Seatbelt)"
+                .to_string(),
         ));
     }
     // A container limits the network too, but only of a policy that asks for one.
@@ -259,29 +261,36 @@ pub fn check_enforceable(
             "allow_network = false",
             !policy.allow_network,
             capabilities.network_block || container,
+            "set sandbox.allow_network = true, or enable sandbox.app_container = true on Windows \
+             (experimental)",
         ),
         (
             "network_allowlist",
             policy.proxy.is_some(),
             capabilities.network_allowlist || container,
+            "clear sandbox.network_allowlist, or enable sandbox.app_container = true on Windows \
+             (experimental)",
         ),
         (
             "syscall_filter",
             policy.syscall_filter == Some(true),
             capabilities.syscall_filter,
+            "remove sandbox.syscall_filter or set it to false (Linux with bwrap only)",
         ),
         (
             "app_container",
             policy.app_container,
             capabilities.app_container,
+            "set sandbox.app_container = false (experimental Windows AppContainer unavailable; \
+             run 'zeal health' for details)",
         ),
     ];
     match limits
         .iter()
-        .find(|(_, wanted, possible)| *wanted && !possible)
+        .find(|(_, wanted, possible, _)| *wanted && !possible)
     {
-        Some((name, _, _)) => Err(SandboxError::SetupFailed(format!(
-            "sandbox setting '{name}' cannot be enforced on this system"
+        Some((name, _, _, hint)) => Err(SandboxError::SetupFailed(format!(
+            "sandbox setting '{name}' cannot be enforced on this system; {hint}"
         ))),
         None => Ok(()),
     }
@@ -821,13 +830,20 @@ mod tests {
             );
             setting(&mut policy);
             let result = check_enforceable(&policy, capabilities).map_err(|err| err.to_string());
-            let expected = refused.map_or(Ok(()), |name| {
-                Err(format!(
-                    "sandbox setup failed: sandbox setting '{name}' cannot be enforced on this \
-                     system"
-                ))
-            });
-            assert_eq!(result, expected, "row {row}");
+            match refused {
+                None => assert_eq!(result, Ok(()), "row {row}"),
+                Some(name) => {
+                    let msg = result.expect_err(&format!("row {row} should be refused"));
+                    let prefix = format!(
+                        "sandbox setup failed: sandbox setting '{name}' cannot be enforced on \
+                         this system; "
+                    );
+                    assert!(
+                        msg.starts_with(&prefix) && msg.len() > prefix.len(),
+                        "row {row}: expected prefix + actionable hint, got {msg:?}"
+                    );
+                }
+            }
             policy.mode = SandboxMode::Off;
             assert!(check_enforceable(&policy, capabilities).is_ok());
         }

@@ -595,6 +595,9 @@ pub struct BackendAvailability {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxSupport {
+    pub process_tree_kill: bool,
+    pub resource_quotas: bool,
+    pub fs_write_isolation: bool,
     pub network_block: bool,
     pub network_allowlist: bool,
     pub syscall_filter: bool,

@@ -106,6 +106,14 @@ pub const TESTS: &[(&str, fn())] = &[
         "the_job_ends_everything_in_the_container",
         the_job_ends_everything_in_the_container,
     ),
+    (
+        "grant_and_revoke_handle_spaces_unicode_and_long_paths",
+        grant_and_revoke_handle_spaces_unicode_and_long_paths,
+    ),
+    (
+        "appcontainer_run_cleans_up_profile_and_revokes_all_granted_permissions",
+        appcontainer_run_cleans_up_profile_and_revokes_all_granted_permissions,
+    ),
 ];
 
 static LAUNCHER: OnceLock<PathBuf> = OnceLock::new();
@@ -1100,4 +1108,74 @@ fn the_job_ends_everything_in_the_container() {
         stdout.read_to_string(&mut rest).await.expect("ended");
         assert!(!profile_folder(&name).exists());
     });
+}
+
+fn grant_and_revoke_handle_spaces_unicode_and_long_paths() {
+    let setup = Setup::new();
+    let state = setup.path("state").join("sandbox");
+    let seg = "R & D café_日本語_1234567890_abcdefghij";
+    let mut nested = setup.workspace.clone();
+    for _ in 0..6 {
+        nested.push(seg);
+    }
+    let nested_str = nested.to_string_lossy();
+    let long_dir = if nested_str.starts_with(r"\\?\") {
+        nested
+    } else {
+        PathBuf::from(format!(r"\\?\{nested_str}"))
+    };
+    assert!(
+        long_dir.as_os_str().to_string_lossy().len() > 260,
+        "test path must exceed 260 chars: {}",
+        long_dir.display()
+    );
+    std::fs::create_dir_all(&long_dir).expect("mkdir long_dir");
+
+    let before = sddl(&long_dir);
+    let mut ledger = GrantLedger::open(&state).expect("ledger");
+    ledger
+        .grant(&long_dir, GrantRight::ReadWrite)
+        .expect("grant long unicode path");
+    assert_eq!(ledger_entries(&state), 1);
+    assert_ne!(sddl(&long_dir), before);
+
+    for (path, result) in ledger.revoke_all() {
+        result.unwrap_or_else(|err| panic!("revoke {}: {err}", path.display()));
+    }
+    assert_eq!(ledger_entries(&state), 0);
+    assert_eq!(
+        sddl(&long_dir).replace("D:AI", "D:"),
+        before.replace("D:AI", "D:")
+    );
+}
+
+fn appcontainer_run_cleans_up_profile_and_revokes_all_granted_permissions() {
+    if !containers_work() {
+        return;
+    }
+    let setup = Setup::new();
+    let before_ws = sddl(&setup.workspace);
+    let state = setup.path("state").join("sandbox");
+
+    block_on(async {
+        let child = start(&setup.policy, &["echo"]);
+        let name = child.container_name().expect("container").to_string();
+        let ran = finish(child, "hello").await;
+        assert_eq!(ran.code, Some(7), "{}{}", ran.out, ran.err);
+        assert!(!profile_folder(&name).exists());
+    });
+
+    assert!(
+        ledger_entries(&state) > 0,
+        "expected container run to record ACL grants"
+    );
+    let mut ledger = GrantLedger::open(&state).expect("ledger");
+    for (path, result) in ledger.revoke_all() {
+        result.unwrap_or_else(|err| panic!("revoke {}: {err}", path.display()));
+    }
+    assert_eq!(ledger_entries(&state), 0);
+    assert_eq!(
+        sddl(&setup.workspace).replace("D:AI", "D:"),
+        before_ws.replace("D:AI", "D:")
+    );
 }

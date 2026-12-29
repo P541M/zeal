@@ -1344,7 +1344,8 @@ async fn create_session(
 }
 
 /// Not a test of its own: an agent process that never answers. It tells the test that it
-/// runs, and its connection closes when it is gone.
+/// runs, and its connection closes when it is gone. When `waiting-grandchild=<addr>` is
+/// supplied, it spawns a grandchild process that holds a second connection.
 #[test]
 fn waiting_child() {
     let Some(address) =
@@ -1352,6 +1353,23 @@ fn waiting_child() {
     else {
         return;
     };
+    let _grandchild = std::env::args()
+        .find_map(|a| a.strip_prefix("waiting-grandchild=").map(String::from))
+        .map(|grandchild_addr| {
+            let exe = std::env::current_exe().expect("test executable");
+            std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "waiting_child",
+                    "--nocapture",
+                    &format!("waiting-child={grandchild_addr}"),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn grandchild")
+        });
     let mut stream = std::net::TcpStream::connect(address).expect("connect to the test");
     stream
         .set_read_timeout(Some(Duration::from_secs(300)))
@@ -1362,24 +1380,50 @@ fn waiting_child() {
 
 /// A daemon with a turn that never ends, because its agent does not answer.
 async fn start_busy_daemon() -> (RunningDaemon, DaemonClient, tokio::net::TcpStream) {
+    let (daemon, client, _session_id, child, _grandchild) =
+        start_busy_daemon_with_tree(false).await;
+    (daemon, client, child)
+}
+
+async fn start_busy_daemon_with_tree(
+    with_grandchild: bool,
+) -> (
+    RunningDaemon,
+    DaemonClient,
+    String,
+    tokio::net::TcpStream,
+    Option<tokio::net::TcpStream>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listen");
     let address = listener.local_addr().expect("address");
+    let gc_listener = if with_grandchild {
+        Some(
+            tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listen grandchild"),
+        )
+    } else {
+        None
+    };
     let exe = std::env::current_exe().expect("test executable");
+    let mut args = vec![
+        "--exact".to_string(),
+        "waiting_child".to_string(),
+        "--nocapture".to_string(),
+        format!("waiting-child={address}"),
+    ];
+    if let Some(ref l) = gc_listener {
+        let gc_addr = l.local_addr().expect("grandchild address");
+        args.push(format!("waiting-grandchild={gc_addr}"));
+    }
     let mut config = ZealConfig::default();
     config.acp.agents.insert(
         "waiter".to_string(),
         zeal_core::config::AcpAgentEntry {
             command: exe.to_string_lossy().into_owned(),
-            args: [
-                "--exact",
-                "waiting_child",
-                "--nocapture",
-                &format!("waiting-child={address}"),
-            ]
-            .map(String::from)
-            .to_vec(),
+            args,
             env: Default::default(),
         },
     );
@@ -1388,7 +1432,7 @@ async fn start_busy_daemon() -> (RunningDaemon, DaemonClient, tokio::net::TcpStr
     let session_id = create_session(&mut client, &daemon.paths.state_dir, Some("waiter")).await;
     client
         .send_command(ClientCommand::SendMessage {
-            session_id,
+            session_id: session_id.clone(),
             content: "wait".to_string(),
         })
         .await
@@ -1397,7 +1441,53 @@ async fn start_busy_daemon() -> (RunningDaemon, DaemonClient, tokio::net::TcpStr
         .await
         .expect("child in time")
         .expect("child connects");
-    (daemon, client, child)
+    let grandchild = match gc_listener {
+        Some(l) => {
+            let (gc, _) = timeout(HANG_GUARD, l.accept())
+                .await
+                .expect("grandchild in time")
+                .expect("grandchild connects");
+            Some(gc)
+        }
+        None => None,
+    };
+    (daemon, client, session_id, child, grandchild)
+}
+
+async fn start_terminal_grandchild(
+    client: &mut DaemonClient,
+    session_id: &str,
+) -> tokio::net::TcpStream {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen terminal grandchild");
+    let addr = listener.local_addr().expect("addr");
+    client
+        .send_command(ClientCommand::StartTerminal {
+            session_id: session_id.to_string(),
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .expect("start terminal");
+    wait_for(client, |e| matches!(e, ServerEvent::TerminalStarted { .. })).await;
+    let exe = std::env::current_exe().expect("test executable");
+    let cmd = format!(
+        "\"{}\" --exact waiting_child --nocapture waiting-child={addr}\r\n",
+        exe.display()
+    );
+    client
+        .send_command(ClientCommand::RunTerminalInput {
+            session_id: session_id.to_string(),
+            data: cmd.into(),
+        })
+        .await
+        .expect("run terminal input");
+    let (conn, _) = timeout(HANG_GUARD, listener.accept())
+        .await
+        .expect("terminal grandchild in time")
+        .expect("terminal grandchild connects");
+    conn
 }
 
 async fn gone(mut child: tokio::net::TcpStream) {
@@ -1622,6 +1712,50 @@ async fn ctrl_c_path_shuts_the_engine_down() {
     .await;
     ended(daemon.server).await;
     assert_eq!(daemon.engine.activity().await.terminals, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_turn_and_daemon_shutdown_kill_agent_and_terminal_grandchildren() {
+    // 1. CancelTurn kills both the external agent and its grandchild.
+    let (daemon, client, session_id, child, grandchild) = start_busy_daemon_with_tree(true).await;
+    let grandchild = grandchild.expect("grandchild");
+    client
+        .send_command(ClientCommand::CancelTurn {
+            session_id: session_id.clone(),
+        })
+        .await
+        .expect("cancel turn");
+    gone(child).await;
+    gone(grandchild).await;
+    let _ = DaemonClient::stop_daemon(&daemon.paths, true, HANG_GUARD)
+        .await
+        .expect("stop");
+    ended(daemon.server).await;
+
+    // 2. ShutdownDaemon { force: true } kills external agent + grandchild and terminal grandchild.
+    let (daemon, mut client, session_id, agent_child, agent_gc) =
+        start_busy_daemon_with_tree(true).await;
+    let agent_gc = agent_gc.expect("agent grandchild");
+    let term_gc = start_terminal_grandchild(&mut client, &session_id).await;
+    let outcome = DaemonClient::stop_daemon(&daemon.paths, true, HANG_GUARD)
+        .await
+        .expect("forced stop");
+    assert_eq!(outcome, StopOutcome::Stopped);
+    gone(agent_child).await;
+    gone(agent_gc).await;
+    gone(term_gc).await;
+    ended(daemon.server).await;
+
+    // 3. shutdown.cancel() (Ctrl+C path) kills external agent + grandchild and terminal grandchild.
+    let (daemon, mut client, session_id, agent_child, agent_gc) =
+        start_busy_daemon_with_tree(true).await;
+    let agent_gc = agent_gc.expect("agent grandchild");
+    let term_gc = start_terminal_grandchild(&mut client, &session_id).await;
+    daemon.shutdown.cancel();
+    gone(agent_child).await;
+    gone(agent_gc).await;
+    gone(term_gc).await;
+    ended(daemon.server).await;
 }
 
 #[tokio::test]

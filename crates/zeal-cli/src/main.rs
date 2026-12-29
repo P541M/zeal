@@ -1646,7 +1646,41 @@ async fn run_health(
         println!("  unavailable ({reason})");
     }
 
+    let mut enforced_list: Vec<&'static str> = Vec::new();
+    if sandbox_mode != zeal_protocol::SandboxMode::Off {
+        if capabilities.process_tree_kill {
+            enforced_list.push("process_tree_kill");
+        }
+        if capabilities.resource_quotas {
+            enforced_list.push("resource_quotas");
+        }
+        if capabilities.restricted_token {
+            enforced_list.push("restricted_token");
+        }
+        if capabilities.fs_write_isolation {
+            enforced_list.push("fs_write_isolation");
+        }
+        if capabilities.network_block {
+            enforced_list.push("network_block");
+        }
+        if capabilities.network_allowlist {
+            enforced_list.push("network_allowlist");
+        }
+        if capabilities.syscall_filter {
+            enforced_list.push("syscall_filter");
+        }
+        if config.sandbox.app_container && capabilities.app_container {
+            enforced_list.push("app_container (experimental)");
+        }
+    }
+    let enforced_summary = if enforced_list.is_empty() {
+        "none".to_string()
+    } else {
+        enforced_list.join(", ")
+    };
+
     println!("\nSandbox mode: {sandbox_mode:?}");
+    println!("  Enforced capabilities: {enforced_summary}");
     println!(
         "  process_tree_kill={} resource_quotas={} restricted_token={} fs_write_isolation={}",
         capabilities.process_tree_kill,
@@ -1661,12 +1695,37 @@ async fn run_health(
         capabilities.syscall_filter,
         capabilities.app_container
     );
+    if sandbox_mode != zeal_protocol::SandboxMode::Off
+        && !capabilities.fs_write_isolation
+        && !config.sandbox.app_container
+    {
+        if capabilities.resource_quotas {
+            println!(
+                "  Default limits: OS filesystem write isolation and network blocking are not enforced in default mode on this system; Zeal enforces process-tree kill, resource quotas, environment scrubbing, and permission checks."
+            );
+        } else {
+            println!(
+                "  Default limits: OS filesystem write isolation and network blocking are not enforced in default mode on this system; Zeal enforces process-tree kill, environment scrubbing, and permission checks."
+            );
+        }
+    }
+    #[cfg(windows)]
+    let os_context = zeal_sandbox::windows_version_label()
+        .map(|label| format!(" [{label}]"))
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let os_context = String::new();
     match nul_device {
-        Some(true) => println!("  NUL device in a container: yes"),
+        Some(true) => println!("  NUL device in a container: yes{os_context}"),
         Some(false) => println!(
-            "  NUL device in a container: no (git and Git Bash do not work with app_container)"
+            "  NUL device in a container: no{os_context} (git and Git Bash do not work with app_container)"
         ),
         None => {}
+    }
+    if cfg!(windows) || config.sandbox.app_container {
+        println!(
+            "  AppContainer: experimental; AppContainer + external-agent combinations are unverified."
+        );
     }
     for limit in not_enforceable {
         println!("  {limit} cannot be enforced on this system, so sandboxed processes are refused");

@@ -1476,7 +1476,27 @@ impl CoreEngine {
             self.state_dir.clone(),
         )));
         let temp_root = sandbox_temp_root(&self.state_dir);
-        SandboxNetwork::warm_up(&self.config().sandbox);
+        let cfg = self.config();
+        let sandbox_cfg = &cfg.sandbox;
+        let caps = if sandbox_cfg.app_container {
+            zeal_sandbox::SandboxRunner::capabilities()
+        } else {
+            zeal_sandbox::SandboxRunner::capabilities_without_container()
+        };
+        tracing::info!(
+            mode = ?sandbox_cfg.mode,
+            process_tree_kill = caps.process_tree_kill,
+            resource_quotas = caps.resource_quotas,
+            fs_write_isolation = caps.fs_write_isolation,
+            network_block = caps.network_block,
+            network_allowlist = caps.network_allowlist,
+            syscall_filter = caps.syscall_filter,
+            app_container = sandbox_cfg.app_container && caps.app_container,
+            default_fs_and_network_isolation =
+                caps.fs_write_isolation || (sandbox_cfg.app_container && caps.app_container),
+            "sandbox capabilities initialized"
+        );
+        SandboxNetwork::warm_up(sandbox_cfg);
         std::thread::spawn(move || {
             // Container profiles of runs that ended without removing them.
             #[cfg(windows)]
@@ -5514,6 +5534,48 @@ struct WorkspaceFileRead {
     content: String,
 }
 
+/// Returns an extended-length (`\\?\`) Windows path when `path` is absolute and
+/// close to or past `MAX_PATH` so `std::fs` calls succeed even without the
+/// Windows LongPathsEnabled registry setting. Policy/display paths stay stripped.
+#[cfg(windows)]
+fn windows_fs_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::borrow::Cow;
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") || raw.encode_utf16().count() < 248 {
+        return Cow::Borrowed(path);
+    }
+    if let Some(unc) = raw.strip_prefix(r"\\") {
+        Cow::Owned(PathBuf::from(format!(r"\\?\UNC\{unc}")))
+    } else if path.is_absolute() {
+        Cow::Owned(PathBuf::from(format!(r"\\?\{raw}")))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_fs_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::borrow::Cow;
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(PathBuf::from(format!(r"\\{unc}")))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        Cow::Owned(PathBuf::from(rest))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Borrowed(path)
+}
+
 fn list_workspace_directory(
     workspace_root: &Path,
     req_path: Option<&str>,
@@ -5532,7 +5594,7 @@ fn list_workspace_directory(
             if broker.is_protected_read_path(&canonical, &canonical_ws, overlay) {
                 return Err(PROTECTED_OR_INVALID_PATH_ERR.to_string());
             }
-            if !canonical.is_dir() {
+            if !windows_fs_path(&canonical).is_dir() {
                 return Err("path is not a directory".to_string());
             }
             (Some(rel), canonical)
@@ -5540,7 +5602,8 @@ fn list_workspace_directory(
         None => (None, canonical_ws.clone()),
     };
 
-    let mut builder = ignore::WalkBuilder::new(&target_dir);
+    let fs_target_dir = windows_fs_path(&target_dir);
+    let mut builder = ignore::WalkBuilder::new(fs_target_dir.as_ref());
     builder
         .max_depth(Some(1))
         .hidden(false)
@@ -5559,8 +5622,11 @@ fn list_workspace_directory(
             continue;
         }
         let entry_path = entry.path();
-        let Some(raw_rel_path) = crate::context::strip_workspace_prefix(entry_path, &canonical_ws)
-            .or_else(|| crate::context::strip_workspace_prefix(entry_path, workspace_root))
+        let stripped_entry = strip_windows_verbatim(entry_path);
+        let Some(raw_rel_path) =
+            crate::context::strip_workspace_prefix(&stripped_entry, &canonical_ws).or_else(|| {
+                crate::context::strip_workspace_prefix(&stripped_entry, workspace_root)
+            })
         else {
             continue;
         };
@@ -5639,14 +5705,15 @@ fn read_workspace_file_bounded(
         return Err(PROTECTED_OR_INVALID_PATH_ERR.to_string());
     }
 
-    let meta =
-        std::fs::metadata(&canonical_target).map_err(|err| format!("cannot access file: {err}"))?;
+    let fs_target = windows_fs_path(&canonical_target);
+    let meta = std::fs::metadata(fs_target.as_ref())
+        .map_err(|err| format!("cannot access file: {err}"))?;
     if !meta.is_file() {
         return Err("path is not a regular file".to_string());
     }
 
-    let file =
-        std::fs::File::open(&canonical_target).map_err(|err| format!("cannot open file: {err}"))?;
+    let file = std::fs::File::open(fs_target.as_ref())
+        .map_err(|err| format!("cannot open file: {err}"))?;
     let opened_meta = file
         .metadata()
         .map_err(|err| format!("cannot inspect file: {err}"))?;

@@ -753,3 +753,37 @@ fn an_unreadable_origin_entry_is_a_config_error() {
     let good = "[browser]\nallowed_origins = [\"a.test\", \"localhost:3000\", \"*.b.test\"]\n";
     ZealConfig::parse(path, good).expect("host patterns");
 }
+
+#[cfg(windows)]
+#[test]
+fn owner_only_file_handles_spaces_unicode_and_long_paths_on_windows() {
+    let tmp = TempDir::new().expect("tempdir");
+    let seg = "acl_folder_with spaces & café_日本語_1234567890";
+    let mut nested = tmp.path().to_path_buf();
+    for _ in 0..6 {
+        nested.push(seg);
+    }
+    let long_dir_verbatim = std::path::PathBuf::from(format!(r"\\?\{}", nested.display()));
+    assert!(
+        nested.as_os_str().to_string_lossy().len() > 260,
+        "test path must exceed 260 chars: {}",
+        nested.display()
+    );
+    fs::create_dir_all(&long_dir_verbatim).expect("mkdir long_dir");
+
+    // Pass an UNPREFIXED >260-char path directly to write_owner_only_file.
+    let unprefixed_file = nested.join("control token.txt");
+    assert!(
+        !unprefixed_file.to_string_lossy().starts_with(r"\\?\"),
+        "expected unprefixed path: {}",
+        unprefixed_file.display()
+    );
+    write_owner_only_file(&unprefixed_file, b"secret-long-path").expect("write_owner_only_file");
+
+    let verbatim_file = long_dir_verbatim.join("control token.txt");
+    assert_eq!(
+        fs::read(&verbatim_file).expect("read back"),
+        b"secret-long-path"
+    );
+    assert_windows_dacl_owner_only(&verbatim_file);
+}
