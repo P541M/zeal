@@ -64,6 +64,7 @@ pub struct TuiLaunchOptions {
     pub model: Option<String>,
     pub acp_agent: Option<String>,
     pub autonomy_mode: Option<AutonomyMode>,
+    pub explicit_backend: bool,
 }
 
 /// High-level action produced by [`handle_terminal_event`].
@@ -290,7 +291,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 && key.modifiers.contains(KeyModifiers::CONTROL)
             {
                 if matches!(app.active_modal(), ActiveModal::ModelMode { .. }) {
-                    app.close_modal();
+                    app.dismiss_model_mode_modal();
                 } else {
                     app.open_model_mode_modal();
                 }
@@ -381,7 +382,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 },
                 ActiveModal::ModelMode { selected } => match key.code {
                     KeyCode::Esc => {
-                        app.close_modal();
+                        app.dismiss_model_mode_modal();
                         return UiAction::None;
                     }
                     KeyCode::Up => {
@@ -401,37 +402,17 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                         return UiAction::None;
                     }
                     KeyCode::Enter => {
-                        app.close_modal();
-                        if let (Some(sid), Some(opt)) = (
-                            app.session_id().map(str::to_string),
-                            MODEL_MODE_OPTIONS.get(selected),
-                        ) {
-                            return match opt {
-                                ModelModeOption::SetAutonomy(mode) => {
-                                    UiAction::SendCommand(ClientCommand::SetAutonomyMode {
-                                        session_id: sid,
-                                        mode: *mode,
-                                    })
-                                }
-                                ModelModeOption::SetBackend(backend) => {
-                                    UiAction::SendCommand(ClientCommand::SetSessionBackend {
-                                        session_id: sid,
-                                        backend: *backend,
-                                        model: None,
-                                        acp_agent: None,
-                                        reasoning_effort: None,
-                                    })
-                                }
-                                ModelModeOption::SetAcpAgent(agent) => {
-                                    UiAction::SendCommand(ClientCommand::SetSessionBackend {
-                                        session_id: sid,
-                                        backend: BackendKind::Acp,
-                                        model: None,
-                                        acp_agent: Some((*agent).to_string()),
-                                        reasoning_effort: None,
-                                    })
-                                }
-                            };
+                        if let Some(cmd) = app.apply_model_mode_choice(selected, false) {
+                            return UiAction::SendCommand(cmd);
+                        }
+                        return UiAction::None;
+                    }
+                    KeyCode::Char('d')
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        if let Some(cmd) = app.apply_model_mode_choice(selected, true) {
+                            return UiAction::SendCommand(cmd);
                         }
                         return UiAction::None;
                     }
@@ -677,6 +658,27 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 app.open_help_modal();
                                 return UiAction::None;
                             }
+                            slash::SlashInput::OpenModelMode => {
+                                app.take_input();
+                                app.open_model_mode_modal();
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::SwitchBackend {
+                                backend,
+                                acp_agent,
+                                set_default,
+                            } => {
+                                app.take_input();
+                                if let Some(cmd) = app.switch_backend_command(
+                                    backend,
+                                    None,
+                                    acp_agent,
+                                    set_default,
+                                ) {
+                                    return UiAction::SendCommand(cmd);
+                                }
+                                return UiAction::None;
+                            }
                             slash::SlashInput::Usage(usage) => {
                                 app.show_notice(usage);
                                 return UiAction::None;
@@ -759,6 +761,10 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
     terminal.clear()?;
 
     let mut app = TuiApp::new(conn.mode(), opts.session_id.clone());
+    app.set_explicit_backend(opts.explicit_backend);
+    if opts.session_id.is_none() {
+        app.set_initial_session_backend(opts.backend, opts.model.clone(), opts.acp_agent.clone());
+    }
     let mut subscribed_session: Option<String> = None;
 
     if let Some(sid) = opts.session_id.clone() {
@@ -843,6 +849,11 @@ pub async fn run_tui(mut conn: ClientConnection, opts: TuiLaunchOptions) -> Resu
                     }
                     UiAction::CreateNewSession => {
                         app.reset_for_session(None);
+                        app.set_initial_session_backend(
+                            opts.backend,
+                            opts.model.clone(),
+                            opts.acp_agent.clone(),
+                        );
                         subscribed_session = None;
                         conn.send_command(ClientCommand::CreateSession {
                             workspace_root: opts.workspace_root.clone(),
@@ -2534,5 +2545,53 @@ mod tests {
             UiAction::None
         );
         assert_eq!(app.input(), "");
+    }
+
+    #[test]
+    fn backend_slash_command_switches_and_persists_default() {
+        use zeal_protocol::SecretText;
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::SettingsSnapshot {
+                raw_toml: SecretText::new(String::new()),
+                sha256: "sha-0".to_string(),
+                provider_keys: Vec::new(),
+                available_backends: Vec::new(),
+                restart_required: Vec::new(),
+                problem: None,
+                sandbox_support: None,
+            },
+        });
+
+        assert_eq!(
+            type_and_enter(&mut app, "/backend codex --default"),
+            UiAction::SendCommand(ClientCommand::SetSessionBackend {
+                session_id: "s1".to_string(),
+                backend: BackendKind::Codex,
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            })
+        );
+        let outbox = app.take_commands();
+        assert_eq!(outbox.len(), 1);
+        assert!(matches!(
+            &outbox[0],
+            ClientCommand::UpdateSettings { raw_toml, expected_sha256 }
+                if raw_toml.expose().contains("default_backend = \"codex\"")
+                    && expected_sha256.as_deref() == Some("sha-0")
+        ));
+
+        // `/backend` alone opens the backend selector modal.
+        assert_eq!(type_and_enter(&mut app, "/backend"), UiAction::None);
+        assert!(matches!(app.active_modal(), ActiveModal::ModelMode { .. }));
+        app.dismiss_model_mode_modal();
+
+        // Unknown backend shows usage and keeps input.
+        assert_eq!(type_and_enter(&mut app, "/backend nope"), UiAction::None);
+        assert_eq!(app.input(), "/backend nope");
     }
 }

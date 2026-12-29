@@ -88,6 +88,7 @@ fn rate_limit_marks_backend_cooling_down_and_auto_expires() {
 #[test]
 fn resolve_available_skips_rate_limited_and_errors_cleanly_when_all_limited() {
     let config = RoutingConfig {
+        default_backend: None,
         fallback_order: vec![BackendKind::Claude, BackendKind::Codex, BackendKind::Native],
         default_cooldown_secs: 300,
     };
@@ -243,5 +244,81 @@ async fn core_engine_broadcasts_provider_health_updated_on_rate_limit_hit() {
         ProviderHealthStatus::RateLimited {
             reset_at_unix: Some(future_reset),
         }
+    );
+}
+
+#[tokio::test]
+async fn create_session_honors_routing_default_backend_and_explicit_override() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("ws");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&ws).expect("create ws");
+    std::fs::create_dir_all(&state_dir).expect("create state");
+
+    let store = Arc::new(EventStore::open(&state_dir.join("zeal.db")).expect("open store"));
+    let mut cfg = ZealConfig::default();
+    cfg.routing.default_backend = Some(BackendKind::Codex);
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        cfg,
+        state_dir,
+        BackendRegistry::echo_only(),
+        BackendKind::Claude,
+    );
+
+    let ws_str = ws.to_string_lossy().into_owned();
+    let default_sid = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws_str.clone(),
+                title: Some("Default".to_string()),
+                backend: None,
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create default")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(
+        store.get_session(&default_sid).expect("get").active_backend,
+        BackendKind::Codex
+    );
+
+    let explicit_sid = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws_str,
+                title: Some("Explicit".to_string()),
+                backend: Some(BackendKind::Native),
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create explicit")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(
+        store
+            .get_session(&explicit_sid)
+            .expect("get")
+            .active_backend,
+        BackendKind::Native
     );
 }

@@ -18,6 +18,12 @@ pub(crate) enum SlashInput {
     ToggleSidePanel,
     OpenSettings(SettingsTab),
     OpenHelp,
+    OpenModelMode,
+    SwitchBackend {
+        backend: BackendKind,
+        acp_agent: Option<String>,
+        set_default: bool,
+    },
     Usage(&'static str),
     NotACommand,
 }
@@ -287,6 +293,50 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                 SlashInput::Usage("usage: /skills")
             }
         }
+        "/backend" => parse_backend(rest),
         _ => SlashInput::NotACommand,
+    }
+}
+
+fn parse_backend(rest: &str) -> SlashInput {
+    const USAGE: &str = "usage: /backend <claude|codex|native|acp|echo> [agent] [--default]";
+    if rest.is_empty() {
+        return SlashInput::OpenModelMode;
+    }
+    let mut set_default = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for tok in rest.split_whitespace() {
+        if tok == "--default" {
+            set_default = true;
+        } else {
+            positional.push(tok);
+        }
+    }
+    let Some(name) = positional.first().copied() else {
+        return SlashInput::Usage(USAGE);
+    };
+    let backend = match name.to_ascii_lowercase().as_str() {
+        "claude" => BackendKind::Claude,
+        "codex" => BackendKind::Codex,
+        "native" => BackendKind::Native,
+        "acp" => BackendKind::Acp,
+        "echo" => BackendKind::Echo,
+        _ => return SlashInput::Usage(USAGE),
+    };
+    let acp_agent = if backend == BackendKind::Acp {
+        if positional.len() > 2 {
+            return SlashInput::Usage(USAGE);
+        }
+        positional.get(1).map(|s| (*s).to_string())
+    } else {
+        if positional.len() > 1 {
+            return SlashInput::Usage(USAGE);
+        }
+        None
+    };
+    SlashInput::SwitchBackend {
+        backend,
+        acp_agent,
+        set_default,
     }
 }

@@ -1924,7 +1924,12 @@ impl CoreEngine {
                 acp_agent,
                 reasoning_effort,
             } => {
-                let resolved_backend = backend.unwrap_or(self.default_backend);
+                let resolved_backend = backend.unwrap_or_else(|| {
+                    self.config()
+                        .routing
+                        .default_backend
+                        .unwrap_or(self.default_backend)
+                });
                 let resolved_mode = cap_autonomy_for_caller(
                     autonomy_mode.unwrap_or(self.config().permissions.default_mode),
                     allow_privileged,
@@ -2632,7 +2637,10 @@ impl CoreEngine {
 
             ClientCommand::CheckProviderHealth => {
                 let config = self.config.current();
-                let default_backend = self.default_backend;
+                let default_backend = config
+                    .routing
+                    .default_backend
+                    .unwrap_or(self.default_backend);
                 let secrets = self.settings.as_ref().map(SettingsSource::secrets);
                 let rate_limits = Arc::clone(&self.rate_limits);
                 let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

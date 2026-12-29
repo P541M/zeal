@@ -310,6 +310,9 @@ impl Default for RepoMapConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoutingConfig {
+    /// Deliberately chosen default backend for newly created sessions.
+    /// `None` preserves the engine default (`claude`).
+    pub default_backend: Option<BackendKind>,
     /// Ordered list of backends tried when resolving an available backend.
     pub fallback_order: Vec<BackendKind>,
     /// Default cooldown duration in seconds when a rate-limit event omits `reset_at_unix`.
@@ -319,6 +322,7 @@ pub struct RoutingConfig {
 impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
+            default_backend: None,
             fallback_order: vec![
                 BackendKind::Claude,
                 BackendKind::Codex,
@@ -854,5 +858,374 @@ impl LiveConfig {
 impl From<ZealConfig> for LiveConfig {
     fn from(config: ZealConfig) -> Self {
         Self::new(config)
+    }
+}
+
+/// Updates `[routing] default_backend` (and optionally `[llm] default_model` or
+/// `[acp] default_agent`) in `raw`, preserving unrelated sections, comments,
+/// key ordering, and CRLF/LF line endings.
+///
+/// Validates the resulting document against [`ZealConfig::parse`] before returning.
+pub fn set_default_backend_toml(
+    raw: &str,
+    backend: BackendKind,
+    default_model: Option<&str>,
+    default_acp_agent: Option<&str>,
+) -> Result<String, String> {
+    let mut updated = upsert_toml_string_key(raw, "routing", "default_backend", backend.as_str())?;
+    if let Some(model) = default_model.map(str::trim).filter(|s| !s.is_empty()) {
+        updated = upsert_toml_string_key(&updated, "llm", "default_model", model)?;
+    }
+    if let Some(agent) = default_acp_agent.map(str::trim).filter(|s| !s.is_empty()) {
+        updated = upsert_toml_string_key(&updated, "acp", "default_agent", agent)?;
+    }
+    ZealConfig::parse(Path::new("config.toml"), &updated).map_err(|err| err.to_string())?;
+    Ok(updated)
+}
+
+fn upsert_toml_string_key(
+    raw: &str,
+    target_table: &str,
+    target_key: &str,
+    value: &str,
+) -> Result<String, String> {
+    let before: toml::Table = toml::from_str(raw)
+        .map_err(|_| "config.toml has syntax errors; edit it in Settings -> Config".to_string())?;
+    let value_literal = toml::Value::String(value.to_string()).to_string();
+    let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let mut lines = split_toml_lines(raw);
+    let mut current_table = String::new();
+    let mut table_header_count = 0usize;
+    let mut in_target_table = false;
+    let mut table_insert_idx: Option<usize> = None;
+    let mut key_line_idx: Option<usize> = None;
+    let mut multiline_delim: Option<&'static str> = None;
+    let mut bracket_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+
+    for (idx, (line, _)) in lines.iter().enumerate() {
+        if let Some(delim) = multiline_delim {
+            if line.contains(delim) {
+                multiline_delim = None;
+            }
+            continue;
+        }
+        if bracket_depth > 0 || brace_depth > 0 {
+            let (bd, cd, md) = scan_toml_nesting(line, bracket_depth, brace_depth);
+            bracket_depth = bd;
+            brace_depth = cd;
+            multiline_delim = md;
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let header = strip_toml_comment(trimmed);
+            let is_array = header.starts_with("[[");
+            let name = if is_array {
+                header.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
+            } else {
+                header.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            }
+            .ok_or_else(|| format!("complex TOML header near [{target_table}]"))?;
+            let normalized = name.split('.').map(str::trim).collect::<Vec<_>>().join(".");
+            if is_array && normalized == target_table {
+                return Err(format!(
+                    "[{target_table}] is an array of tables; edit config.toml directly"
+                ));
+            }
+            current_table = normalized;
+            if current_table == target_table {
+                table_header_count += 1;
+                if table_header_count > 1 {
+                    return Err(format!(
+                        "duplicate [{target_table}] header; edit config.toml directly"
+                    ));
+                }
+                in_target_table = true;
+                table_insert_idx = Some(idx + 1);
+            } else {
+                in_target_table = false;
+            }
+            continue;
+        }
+
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            return Err("unrecognized line in config.toml; edit it directly".to_string());
+        };
+        let lhs_trimmed = lhs.trim();
+        if current_table.is_empty()
+            && (lhs_trimmed == target_table || lhs_trimmed.starts_with(&format!("{target_table}.")))
+        {
+            return Err(format!(
+                "[{target_table}] uses inline or dotted keys; edit config.toml directly"
+            ));
+        }
+
+        let (bd, cd, md) = scan_toml_nesting(rhs, 0, 0);
+        if in_target_table {
+            table_insert_idx = Some(idx + 1);
+            if lhs_trimmed == target_key {
+                if bd > 0 || cd > 0 || md.is_some() {
+                    return Err(format!(
+                        "'{target_key}' spans multiple lines; edit config.toml directly"
+                    ));
+                }
+                if key_line_idx.is_some() {
+                    return Err(format!(
+                        "duplicate key '{target_key}'; edit config.toml directly"
+                    ));
+                }
+                key_line_idx = Some(idx);
+            }
+        }
+        bracket_depth = bd;
+        brace_depth = cd;
+        multiline_delim = md;
+    }
+
+    if let Some(idx) = key_line_idx {
+        let (content, ending) = &lines[idx];
+        let (lhs, rhs) = content
+            .split_once('=')
+            .ok_or_else(|| format!("could not update '{target_key}'; edit config.toml directly"))?;
+        let comment = trailing_toml_comment(rhs)?;
+        let eq_space = if lhs.ends_with(' ') || lhs.ends_with('\t') {
+            ""
+        } else {
+            " "
+        };
+        let ending_owned = ending.clone();
+        lines[idx] = (
+            format!("{lhs}{eq_space}= {value_literal}{comment}"),
+            ending_owned,
+        );
+    } else if let Some(insert_idx) = table_insert_idx {
+        if insert_idx > 0 && lines[insert_idx - 1].1.is_empty() {
+            lines[insert_idx - 1].1 = nl.to_string();
+        }
+        lines.insert(
+            insert_idx,
+            (format!("{target_key} = {value_literal}"), nl.to_string()),
+        );
+    } else {
+        if !lines.is_empty() {
+            if let Some(last) = lines.last_mut()
+                && last.1.is_empty()
+            {
+                last.1 = nl.to_string();
+            }
+            if lines.last().is_some_and(|(txt, _)| !txt.trim().is_empty()) {
+                lines.push((String::new(), nl.to_string()));
+            }
+        }
+        lines.push((format!("[{target_table}]"), nl.to_string()));
+        lines.push((format!("{target_key} = {value_literal}"), nl.to_string()));
+    }
+
+    let mut output = String::new();
+    for (content, ending) in lines {
+        output.push_str(&content);
+        output.push_str(&ending);
+    }
+
+    let after: toml::Table = toml::from_str(&output)
+        .map_err(|_| "generated config.toml failed validation; edit it directly".to_string())?;
+    let mut expected = before;
+    let table_val = expected
+        .entry(target_table.to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let toml::Value::Table(tbl) = table_val else {
+        return Err(format!(
+            "[{target_table}] is not a table; edit config.toml directly"
+        ));
+    };
+    tbl.insert(
+        target_key.to_string(),
+        toml::Value::String(value.to_string()),
+    );
+    if after != expected {
+        return Err(format!(
+            "refused to apply ambiguous edit to [{target_table}].{target_key}"
+        ));
+    }
+    Ok(output)
+}
+
+fn split_toml_lines(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            if i > start && bytes[i - 1] == b'\r' {
+                out.push((raw[start..i - 1].to_string(), "\r\n".to_string()));
+            } else {
+                out.push((raw[start..i].to_string(), "\n".to_string()));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < raw.len() {
+        out.push((raw[start..].to_string(), String::new()));
+    }
+    out
+}
+
+fn strip_toml_comment(trimmed: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return trimmed[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    trimmed
+}
+
+fn trailing_toml_comment(rhs: &str) -> Result<&str, String> {
+    let trimmed = rhs.trim_start();
+    if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+        return Err("multi-line string value; edit config.toml directly".to_string());
+    }
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut brackets = 0i32;
+    let mut braces = 0i32;
+    for (idx, ch) in rhs.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '[' if !in_double && !in_single => brackets += 1,
+            ']' if !in_double && !in_single => brackets -= 1,
+            '{' if !in_double && !in_single => braces += 1,
+            '}' if !in_double && !in_single => braces -= 1,
+            '#' if !in_double && !in_single => {
+                let ws_start = rhs[..idx].trim_end_matches([' ', '\t']).len();
+                return Ok(&rhs[ws_start..]);
+            }
+            _ => {}
+        }
+    }
+    if brackets != 0 || braces != 0 {
+        return Err("unclosed bracket or brace; edit config.toml directly".to_string());
+    }
+    Ok("")
+}
+
+fn scan_toml_nesting(
+    line: &str,
+    mut brackets: i32,
+    mut braces: i32,
+) -> (i32, i32, Option<&'static str>) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_double && !in_single {
+            if b == b'#' {
+                break;
+            }
+            if bytes[i..].starts_with(b"\"\"\"") {
+                if let Some(end) = bytes[i + 3..].windows(3).position(|w| w == b"\"\"\"") {
+                    i += 6 + end;
+                    continue;
+                }
+                return (brackets, braces, Some("\"\"\""));
+            }
+            if bytes[i..].starts_with(b"'''") {
+                if let Some(end) = bytes[i + 3..].windows(3).position(|w| w == b"'''") {
+                    i += 6 + end;
+                    continue;
+                }
+                return (brackets, braces, Some("'''"));
+            }
+        }
+        match b {
+            b'\\' if in_double => escaped = true,
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'[' if !in_double && !in_single => brackets += 1,
+            b']' if !in_double && !in_single => brackets -= 1,
+            b'{' if !in_double && !in_single => braces += 1,
+            b'}' if !in_double && !in_single => braces -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (brackets, braces, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routing_default_backend_defaults_to_none_and_parses() {
+        assert_eq!(RoutingConfig::default().default_backend, None);
+        let parsed = ZealConfig::parse(
+            Path::new("config.toml"),
+            "[routing]\ndefault_backend = \"codex\"\n",
+        )
+        .expect("parse routing.default_backend");
+        assert_eq!(parsed.routing.default_backend, Some(BackendKind::Codex));
+    }
+
+    #[test]
+    fn set_default_backend_toml_preserves_comments_and_updates_keys() {
+        let initial = "# user comment\n[logging]\nlevel = \"debug\"\n\n[routing]\ndefault_backend = \"claude\" # keep\n";
+        let updated =
+            set_default_backend_toml(initial, BackendKind::Native, Some("openai/gpt-5.4"), None)
+                .expect("update toml");
+        assert!(updated.contains("# user comment"));
+        assert!(updated.contains("level = \"debug\""));
+        assert!(updated.contains("default_backend = \"native\" # keep"));
+        assert!(updated.contains("[llm]\ndefault_model = \"openai/gpt-5.4\""));
+        let parsed = ZealConfig::parse(Path::new("config.toml"), &updated).expect("reparse");
+        assert_eq!(parsed.routing.default_backend, Some(BackendKind::Native));
+        assert_eq!(parsed.llm.default_model, "openai/gpt-5.4");
+    }
+
+    #[test]
+    fn set_default_backend_toml_handles_empty_and_refuses_inline_table() {
+        let updated = set_default_backend_toml("", BackendKind::Codex, None, None).expect("empty");
+        assert_eq!(updated, "[routing]\ndefault_backend = \"codex\"\n");
+        let err = set_default_backend_toml(
+            "routing = { default_backend = \"claude\" }\n",
+            BackendKind::Codex,
+            None,
+            None,
+        )
+        .expect_err("inline table must be refused");
+        assert!(err.contains("routing"), "{err}");
     }
 }
