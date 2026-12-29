@@ -686,6 +686,53 @@ impl KeybindingsConfig {
     }
 }
 
+/// Allowed `[tui] theme` preset names.
+pub const TUI_THEMES: [&str; 6] = [
+    "default",
+    "ocean",
+    "forest",
+    "amber",
+    "high_contrast",
+    "monochrome",
+];
+
+/// Appearance and shortcut settings for the terminal UI (`[tui]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TuiConfig {
+    /// Color preset for the TUI: `default`, `ocean`, `forest`, `amber`,
+    /// `high_contrast`, or `monochrome`. Ignored when `NO_COLOR` is nonempty
+    /// or `TERM=dumb`.
+    pub theme: String,
+    /// Custom TUI shortcuts keyed by action name (`help`, `sessions`,
+    /// `model_mode`, `handoff`, `tool_tree`, `rewind`, `diff_review`, `queue`,
+    /// `trust`, `settings`).
+    pub shortcuts: BTreeMap<String, String>,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            theme: "default".to_string(),
+            shortcuts: BTreeMap::new(),
+        }
+    }
+}
+
+impl TuiConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !TUI_THEMES.contains(&self.theme.as_str()) {
+            return Err(format!("theme must be one of: {}", TUI_THEMES.join(", ")));
+        }
+        for (action, keys) in &self.shortcuts {
+            if keys.trim().is_empty() {
+                return Err(format!("the shortcut of '{action}' must not be empty"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Viewport preset for the managed browser (`[browser] viewport`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -787,6 +834,7 @@ pub struct ZealConfig {
     pub appearance: AppearanceConfig,
     pub notifications: NotificationConfig,
     pub keybindings: KeybindingsConfig,
+    pub tui: TuiConfig,
     pub browser: BrowserSettings,
     pub updates: UpdateSettings,
 }
@@ -836,7 +884,10 @@ impl ZealConfig {
         self.browser.patterns().map_err(section("browser"))?;
         self.sandbox.validate().map_err(section("sandbox"))?;
         self.appearance.validate().map_err(section("appearance"))?;
-        self.keybindings.validate().map_err(section("keybindings"))
+        self.keybindings
+            .validate()
+            .map_err(section("keybindings"))?;
+        self.tui.validate().map_err(section("tui"))
     }
 }
 
@@ -891,6 +942,175 @@ pub fn set_default_backend_toml(
     }
     if let Some(agent) = default_acp_agent.map(str::trim).filter(|s| !s.is_empty()) {
         updated = upsert_toml_string_key(&updated, "acp", "default_agent", agent)?;
+    }
+    ZealConfig::parse(Path::new("config.toml"), &updated).map_err(|err| err.to_string())?;
+    Ok(updated)
+}
+
+/// Updates `[tui] theme` in `raw`, preserving unrelated sections, comments,
+/// key ordering, and CRLF/LF line endings.
+///
+/// Validates both the theme name and the resulting document against [`ZealConfig::parse`].
+pub fn set_tui_theme_toml(raw: &str, theme: &str) -> Result<String, String> {
+    if !TUI_THEMES.contains(&theme) {
+        return Err(format!("theme must be one of: {}", TUI_THEMES.join(", ")));
+    }
+    let updated = upsert_toml_string_key(raw, "tui", "theme", theme)?;
+    ZealConfig::parse(Path::new("config.toml"), &updated).map_err(|err| err.to_string())?;
+    Ok(updated)
+}
+
+/// Clears all entries in `[tui.shortcuts]` while preserving unrelated sections
+/// (including `[tui] theme` and desktop `[keybindings.bindings]`), comments,
+/// and CRLF/LF line endings.
+pub fn reset_tui_shortcuts_toml(raw: &str) -> Result<String, String> {
+    let before: toml::Table = toml::from_str(raw)
+        .map_err(|_| "config.toml has syntax errors; edit it in Settings -> Config".to_string())?;
+    let mut lines = split_toml_lines(raw);
+    let mut current_table = String::new();
+    let mut section_start: Option<usize> = None;
+    let mut section_end: Option<usize> = None;
+    let mut multiline_delim: Option<&'static str> = None;
+    let mut bracket_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let mut found_header = false;
+
+    for (idx, (line, _)) in lines.iter().enumerate() {
+        if let Some(delim) = multiline_delim {
+            if line.contains(delim) {
+                multiline_delim = None;
+            }
+            continue;
+        }
+        if bracket_depth > 0 || brace_depth > 0 {
+            let (bd, cd, md) = scan_toml_nesting(line, bracket_depth, brace_depth);
+            bracket_depth = bd;
+            brace_depth = cd;
+            multiline_delim = md;
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let header = strip_toml_comment(trimmed);
+            let is_array = header.starts_with("[[");
+            let name = if is_array {
+                header.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
+            } else {
+                header.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            }
+            .ok_or_else(|| "complex TOML header near [tui.shortcuts]".to_string())?;
+            let normalized = name.split('.').map(str::trim).collect::<Vec<_>>().join(".");
+            if is_array && normalized == "tui.shortcuts" {
+                return Err(
+                    "[tui.shortcuts] is an array of tables; edit config.toml directly".to_string(),
+                );
+            }
+            if section_start.is_some() && section_end.is_none() {
+                section_end = Some(idx);
+            }
+            current_table = normalized;
+            if current_table == "tui.shortcuts" {
+                if found_header {
+                    return Err(
+                        "duplicate [tui.shortcuts] header; edit config.toml directly".to_string(),
+                    );
+                }
+                found_header = true;
+                section_start = Some(idx);
+            }
+            continue;
+        }
+
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            return Err("unrecognized line in config.toml; edit it directly".to_string());
+        };
+        let lhs_trimmed = lhs.trim();
+        if (current_table.is_empty()
+            && (lhs_trimmed == "tui.shortcuts"
+                || lhs_trimmed.starts_with("tui.shortcuts.")
+                || lhs_trimmed == "tui"))
+            || (current_table == "tui"
+                && (lhs_trimmed == "shortcuts" || lhs_trimmed.starts_with("shortcuts.")))
+        {
+            return Err(
+                "[tui.shortcuts] uses inline or dotted keys; edit config.toml directly".to_string(),
+            );
+        }
+
+        let (bd, cd, md) = scan_toml_nesting(rhs, 0, 0);
+        bracket_depth = bd;
+        brace_depth = cd;
+        multiline_delim = md;
+    }
+
+    if let Some(mut start) = section_start {
+        let mut end = section_end.unwrap_or(lines.len());
+        if end == lines.len() {
+            while start > 0 && lines[start - 1].0.trim().is_empty() {
+                start -= 1;
+            }
+        } else {
+            while end > start + 1 && lines[end - 1].0.trim().is_empty() {
+                end -= 1;
+            }
+            if end < lines.len() && start > 0 && !lines[start - 1].0.trim().is_empty() {
+                // Keep a single blank line separator before the next section header.
+                let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+                lines.drain(start..end);
+                lines.insert(start, (String::new(), nl.to_string()));
+            } else {
+                lines.drain(start..end);
+            }
+        }
+        if section_end.is_none() {
+            lines.drain(start..end);
+        }
+    } else if before
+        .get("tui")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|t| t.contains_key("shortcuts"))
+    {
+        return Err(
+            "[tui.shortcuts] uses inline or dotted keys; edit config.toml directly".to_string(),
+        );
+    }
+
+    let mut output = String::new();
+    for (content, ending) in lines {
+        output.push_str(&content);
+        output.push_str(&ending);
+    }
+
+    let after: toml::Table = toml::from_str(&output)
+        .map_err(|_| "generated config.toml failed validation; edit it directly".to_string())?;
+    let mut expected = before;
+    if let Some(toml::Value::Table(tui)) = expected.get_mut("tui") {
+        tui.remove("shortcuts");
+    }
+    if after != expected {
+        return Err("refused to apply ambiguous edit to [tui.shortcuts]".to_string());
+    }
+    ZealConfig::parse(Path::new("config.toml"), &output).map_err(|err| err.to_string())?;
+    Ok(output)
+}
+
+/// Resets `[tui] theme` to `"default"` (when present or non-default) and clears
+/// `[tui.shortcuts]`, preserving all unrelated sections including desktop
+/// `[keybindings.bindings]`, comments, and CRLF/LF line endings.
+pub fn reset_tui_defaults_toml(raw: &str) -> Result<String, String> {
+    let mut updated = reset_tui_shortcuts_toml(raw)?;
+    let table: toml::Table = toml::from_str(&updated)
+        .map_err(|_| "config.toml has syntax errors; edit it in Settings -> Config".to_string())?;
+    let has_theme_key = table
+        .get("tui")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|t| t.contains_key("theme"));
+    if has_theme_key {
+        updated = upsert_toml_string_key(&updated, "tui", "theme", "default")?;
     }
     ZealConfig::parse(Path::new("config.toml"), &updated).map_err(|err| err.to_string())?;
     Ok(updated)
@@ -1240,5 +1460,108 @@ mod tests {
         )
         .expect_err("inline table must be refused");
         assert!(err.contains("routing"), "{err}");
+    }
+
+    #[test]
+    fn tui_config_defaults_parses_and_validates() {
+        let defaults = ZealConfig::default();
+        assert_eq!(defaults.tui.theme, "default");
+        assert!(defaults.tui.shortcuts.is_empty());
+
+        let parsed = ZealConfig::parse(
+            Path::new("config.toml"),
+            "[tui]\ntheme = \"ocean\"\n\n[tui.shortcuts]\nhelp = \"f2\"\nsessions = \"ctrl+k\"\n",
+        )
+        .expect("parse valid [tui]");
+        assert_eq!(parsed.tui.theme, "ocean");
+        assert_eq!(
+            parsed.tui.shortcuts.get("help").map(String::as_str),
+            Some("f2")
+        );
+        assert_eq!(
+            parsed.tui.shortcuts.get("sessions").map(String::as_str),
+            Some("ctrl+k")
+        );
+
+        let bad_theme = ZealConfig::parse(Path::new("config.toml"), "[tui]\ntheme = \"neon\"\n")
+            .expect_err("invalid theme must fail");
+        assert!(bad_theme.to_string().contains("[tui]"), "{bad_theme}");
+
+        let empty_shortcut = ZealConfig::parse(
+            Path::new("config.toml"),
+            "[tui.shortcuts]\nhelp = \"   \"\n",
+        )
+        .expect_err("empty shortcut must fail");
+        assert!(
+            empty_shortcut.to_string().contains("[tui]"),
+            "{empty_shortcut}"
+        );
+    }
+
+    #[test]
+    fn tui_toml_helpers_preserve_comments_crlf_and_desktop_bindings() {
+        let initial = "# header\r\n[keybindings]\r\npreset = \"vim\"\r\n\r\n[keybindings.bindings]\r\npalette = \"ctrl+shift+p\"\r\n\r\n[tui]\r\ntheme = \"amber\" # warm\r\n\r\n[tui.shortcuts]\r\nhelp = \"f2\"\r\nsessions = \"ctrl+k\"\r\n\r\n[logging]\r\nlevel = \"debug\"\r\n";
+
+        let themed = set_tui_theme_toml(initial, "forest").expect("set theme");
+        assert!(themed.contains("\r\n"), "must preserve CRLF:\n{themed:?}");
+        assert!(themed.contains("# header"));
+        assert!(themed.contains("theme = \"forest\" # warm"));
+        assert!(themed.contains("palette = \"ctrl+shift+p\""));
+        assert!(themed.contains("help = \"f2\""));
+
+        assert!(set_tui_theme_toml(initial, "invalid").is_err());
+
+        let cleared = reset_tui_shortcuts_toml(&themed).expect("reset shortcuts");
+        assert!(cleared.contains("\r\n"), "must preserve CRLF:\n{cleared:?}");
+        assert!(cleared.contains("theme = \"forest\" # warm"));
+        assert!(cleared.contains("palette = \"ctrl+shift+p\""));
+        assert!(cleared.contains("[logging]\r\nlevel = \"debug\""));
+        assert!(!cleared.contains("[tui.shortcuts]"));
+        assert!(!cleared.contains("help = \"f2\""));
+        let parsed =
+            ZealConfig::parse(Path::new("config.toml"), &cleared).expect("reparse cleared");
+        assert_eq!(parsed.tui.theme, "forest");
+        assert!(parsed.tui.shortcuts.is_empty());
+        assert_eq!(
+            parsed
+                .keybindings
+                .bindings
+                .get("palette")
+                .map(String::as_str),
+            Some("ctrl+shift+p")
+        );
+
+        let reset = reset_tui_defaults_toml(&themed).expect("reset defaults");
+        assert!(reset.contains("\r\n"), "must preserve CRLF:\n{reset:?}");
+        assert!(reset.contains("theme = \"default\" # warm"));
+        assert!(reset.contains("palette = \"ctrl+shift+p\""));
+        assert!(!reset.contains("[tui.shortcuts]"));
+        let parsed = ZealConfig::parse(Path::new("config.toml"), &reset).expect("reparse reset");
+        assert_eq!(parsed.tui.theme, "default");
+        assert!(parsed.tui.shortcuts.is_empty());
+        assert_eq!(parsed.keybindings.preset, "vim");
+        assert_eq!(
+            parsed
+                .keybindings
+                .bindings
+                .get("palette")
+                .map(String::as_str),
+            Some("ctrl+shift+p")
+        );
+
+        // Trailing [tui.shortcuts] block without subsequent section.
+        let trailing = "[tui]\ntheme = \"ocean\"\n\n[tui.shortcuts]\nhelp = \"f2\"\n";
+        let trailing_cleared = reset_tui_shortcuts_toml(trailing).expect("trailing reset");
+        assert_eq!(trailing_cleared, "[tui]\ntheme = \"ocean\"\n");
+
+        // Inline and dotted forms are refused cleanly.
+        assert!(
+            reset_tui_shortcuts_toml(
+                "tui = { theme = \"ocean\", shortcuts = { help = \"f2\" } }\n"
+            )
+            .is_err()
+        );
+        assert!(reset_tui_shortcuts_toml("[tui]\nshortcuts = { help = \"f2\" }\n").is_err());
+        assert!(reset_tui_shortcuts_toml("tui.shortcuts.help = \"f2\"\n").is_err());
     }
 }
