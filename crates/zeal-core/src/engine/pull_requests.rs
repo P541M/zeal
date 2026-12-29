@@ -2,26 +2,28 @@
 
 use super::changes::WorktreeCreationState;
 use super::turn_context::without_mentions;
-use super::{CallerId, CommandOutcome, CoreEngine, blocking, workspace_globs};
+use super::{CallerId, CommandOutcome, CoreEngine, blocking, record_audit, workspace_globs};
 use crate::CoreError;
 use crate::github::{
-    CachedReviewSnapshot, map_github_error, sanitize_multiline_text, strip_ansi_and_controls,
-    validate_commit_sha,
+    CachedReviewSnapshot, GitHubError, map_github_error, sanitize_error_text,
+    sanitize_multiline_text, strip_ansi_and_controls, validate_commit_sha,
 };
-use crate::store::now_unix_secs;
+use crate::store::{PermissionAuditRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeal_protocol::{
     BackendKind, EventEnvelope, FeedbackPreview, FeedbackSourceId, GitHubCredentialRole,
-    GitHubTokenInput, HookStage, PullDraftEvidence, PullIntent, PullKey, PullLookupOutcome,
-    PullMutationOutcome, PullRecord, PullRemoteOption, PullSource, ReviewFailureKind,
-    ReviewSection, ReviewTarget, ServerEvent, ToolCallStatus, WorktreeStatus, redact_secrets,
+    GitHubTokenInput, HookStage, PendingPullPreview, PermissionDecision, PullDraftEvidence,
+    PullIntent, PullKey, PullLookupOutcome, PullMergeMethod, PullMutationOutcome, PullRecord,
+    PullRemoteOption, PullSource, ReviewFailureKind, ReviewSection, ReviewTarget, ServerEvent,
+    ToolCallStatus, WorktreeStatus, redact_secrets,
 };
 use zeal_workspace::{
     GitBinary, find_git, github_origin, is_builtin_secret, matches_protected_glob,
@@ -474,6 +476,7 @@ pub(super) async fn handle_set_session_pull(
         engine
             .feedback_previews
             .clear_session_pull(&session_id, &key);
+        engine.pull_mutations.clear_session_pull(&session_id, &key);
     }
     broadcast_pulls_updated(engine, session_id.clone(), links, discovery_enabled);
     Ok(CommandOutcome::Accepted {
@@ -2411,61 +2414,1241 @@ pub(super) async fn handle_build_pull_draft(
     }))
 }
 
+const PULL_MUTATION_TTL_SECS: i64 = 60;
+const MAX_PULL_MUTATION_PREVIEWS: usize = 64;
+
+#[derive(Debug, Clone)]
+struct StoredPullMutation {
+    caller_id: CallerId,
+    session_id: String,
+    account_id: String,
+    target_repo: String,
+    target_lock_key: String,
+    pull: Option<PullKey>,
+    intent: PullIntent,
+    created_at_unix: i64,
+    expires_at_unix: i64,
+}
+
+/// In-memory store for caller-bound, single-use GitHub PR mutation previews.
+///
+/// Never persisted to SQLite. Tracks per-target async write locks and unresolved
+/// `OutcomeUnknown` targets requiring explicit reconciliation before new intents.
+#[derive(Default)]
+pub(super) struct PullMutationStore {
+    entries: Mutex<HashMap<String, StoredPullMutation>>,
+    target_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    ambiguous_targets: Mutex<HashSet<String>>,
+}
+
+impl PullMutationStore {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&self, entry: StoredPullMutation) -> String {
+        let preview_id = Uuid::new_v4().to_string();
+        let now = entry.created_at_unix;
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, v| v.expires_at_unix > now);
+        while map.len() >= MAX_PULL_MUTATION_PREVIEWS {
+            let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.created_at_unix)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_key);
+        }
+        map.insert(preview_id.clone(), entry);
+        preview_id
+    }
+
+    fn cancel(&self, preview_id: &str, caller_id: CallerId) -> bool {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if map
+            .get(preview_id)
+            .is_some_and(|e| e.caller_id == caller_id)
+        {
+            map.remove(preview_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn consume(&self, preview_id: &str, caller_id: CallerId) -> Result<StoredPullMutation, String> {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(existing) = map.get(preview_id) else {
+            return Err("No matching PR mutation preview found.".to_string());
+        };
+        if existing.caller_id != caller_id {
+            return Err("PR mutation preview belongs to a different connection.".to_string());
+        }
+        match map.remove(preview_id) {
+            Some(entry) => Ok(entry),
+            None => Err("No matching PR mutation preview found.".to_string()),
+        }
+    }
+
+    fn target_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .target_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            locks
+                .entry(key.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn mark_ambiguous(&self, target_key: &str) {
+        self.ambiguous_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(target_key.to_string());
+    }
+
+    fn is_ambiguous(&self, target_key: &str) -> bool {
+        self.ambiguous_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(target_key)
+    }
+
+    fn clear_ambiguous(&self, target_key: &str) {
+        self.ambiguous_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(target_key);
+    }
+
+    pub(super) fn clear_caller(&self, caller_id: CallerId) {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, v| v.caller_id != caller_id);
+    }
+
+    pub(super) fn clear_account(&self, account_id: &str) {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, v| v.account_id != account_id);
+    }
+
+    pub(super) fn clear_session(&self, session_id: &str) {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, v| v.session_id != session_id);
+    }
+
+    pub(super) fn clear_session_pull(&self, session_id: &str, pull: &PullKey) {
+        let owner_lower = pull.owner.to_ascii_lowercase();
+        let repo_lower = pull.repo.to_ascii_lowercase();
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, v| {
+            let matches_pull = v.pull.as_ref().is_some_and(|p| {
+                p.owner.eq_ignore_ascii_case(&owner_lower)
+                    && p.repo.eq_ignore_ascii_case(&repo_lower)
+                    && p.number == pull.number
+            });
+            !(v.session_id == session_id && matches_pull)
+        });
+    }
+}
+
+fn target_key_for_repo(owner: &str, repo: &str) -> String {
+    format!(
+        "{}/{}",
+        owner.trim().to_ascii_lowercase(),
+        repo.trim().to_ascii_lowercase()
+    )
+}
+
+fn target_key_for_pull(pull: &PullKey) -> String {
+    format!(
+        "{}/{}#{}",
+        pull.owner.trim().to_ascii_lowercase(),
+        pull.repo.trim().to_ascii_lowercase(),
+        pull.number
+    )
+}
+
+fn merge_method_str(method: PullMergeMethod) -> &'static str {
+    match method {
+        PullMergeMethod::Merge => "merge",
+        PullMergeMethod::Squash => "squash",
+        PullMergeMethod::Rebase => "rebase",
+    }
+}
+
+fn intent_operation_name(intent: &PullIntent) -> &'static str {
+    match intent {
+        PullIntent::Create { .. } => "create",
+        PullIntent::Update { .. } => "update",
+        PullIntent::Merge { .. } => "merge",
+    }
+}
+
+fn intent_target_display(intent: &PullIntent) -> String {
+    match intent {
+        PullIntent::Create {
+            repo_owner,
+            repo_name,
+            base_branch,
+            head_branch,
+            ..
+        } => format!("{repo_owner}/{repo_name} ({head_branch} -> {base_branch})"),
+        PullIntent::Update { pull, .. } | PullIntent::Merge { pull, .. } => {
+            format!("{}/{}#{}", pull.owner, pull.repo, pull.number)
+        }
+    }
+}
+
+fn validate_branch_name(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(format!("Invalid {label} branch name."));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn check_mergeable_meta(
+    meta: &crate::github::FetchedPullMeta,
+    expected_sha: &str,
+) -> Result<(), String> {
+    if meta.merged || meta.state != "open" {
+        return Err(format!(
+            "Pull request is not open (current state: {}).",
+            meta.state
+        ));
+    }
+    if meta.draft {
+        return Err("Draft pull requests cannot be merged.".to_string());
+    }
+    if meta.head_sha != expected_sha {
+        return Err(
+            "Pull request head SHA changed; refresh and create a fresh preview.".to_string(),
+        );
+    }
+    match meta.mergeable {
+        Some(true) => {}
+        Some(false) => {
+            return Err("Pull request is not mergeable (conflicts or failing checks).".to_string());
+        }
+        None => {
+            return Err(
+                "GitHub has not finished computing mergeability yet; try again shortly."
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(state) = meta.mergeable_state.as_deref()
+        && matches!(state, "dirty" | "blocked" | "behind" | "draft" | "unstable")
+    {
+        return Err(format!(
+            "Pull request cannot be merged right now (mergeable_state: {state})."
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_github_mutation_audit(
+    engine: &CoreEngine,
+    session_id: &str,
+    account_id: &str,
+    operation: &str,
+    target: &str,
+    outcome_kind: &str,
+    allowed: bool,
+    created_at: i64,
+) {
+    let args_json = serde_json::json!({
+        "operation": operation,
+        "target": target,
+        "account_id": account_id,
+        "outcome": outcome_kind,
+    })
+    .to_string();
+    record_audit(
+        &engine.store,
+        PermissionAuditRecord {
+            id: Uuid::new_v4().to_string(),
+            session_id: session_id.to_string(),
+            agent_id: None,
+            backend: "github".to_string(),
+            tool_name: format!("github_pr_{operation}"),
+            args_json,
+            decision: if allowed {
+                PermissionDecision::AllowOnce
+            } else {
+                PermissionDecision::Deny
+            },
+            rule_matched: outcome_kind.to_string(),
+            decided_by: "user_confirmed".to_string(),
+            created_at,
+        },
+    )
+    .await;
+}
+
 pub(super) async fn handle_prepare_pull_mutation(
-    _caller_id: CallerId,
+    engine: &CoreEngine,
+    caller_id: CallerId,
     request_id: u64,
-    _session_id: String,
-    _account_id: String,
-    _intent: Box<PullIntent>,
+    session_id: String,
+    account_id: String,
+    intent: Box<PullIntent>,
 ) -> Result<CommandOutcome, CoreError> {
+    let reject = |msg: String| {
+        Ok(CommandOutcome::Direct(ServerEvent::PullMutationPrepared {
+            request_id,
+            preview: None,
+            error: Some(msg),
+        }))
+    };
+
+    // Verify target session exists before issuing a preview.
+    let store = Arc::clone(&engine.store);
+    let sid_check = session_id.clone();
+    match blocking(move || store.get_session(&sid_check)).await {
+        Ok(_) => {}
+        Err(CoreError::SessionNotFound(_)) => {
+            return reject("Target session does not exist.".to_string());
+        }
+        Err(err) => return Err(err),
+    }
+
+    // Validate intent shape and derive target repository/lock keys.
+    let (normalized_intent, target_repo_raw, target_lock_key, pull_opt, summary) = match *intent {
+        PullIntent::Create {
+            repo_owner,
+            repo_name,
+            base_branch,
+            head_owner,
+            head_repo,
+            head_branch,
+            head_sha,
+            title,
+            body,
+        } => {
+            let Some(valid_target) = (PullKey {
+                owner: repo_owner,
+                repo: repo_name,
+                number: 1,
+            })
+            .validated() else {
+                return reject("Invalid target repository.".to_string());
+            };
+            let Some(valid_head) = (PullKey {
+                owner: head_owner,
+                repo: head_repo,
+                number: 1,
+            })
+            .validated() else {
+                return reject("Invalid head repository.".to_string());
+            };
+            let base = match validate_branch_name(&base_branch, "base") {
+                Ok(b) => b,
+                Err(e) => return reject(e),
+            };
+            let head = match validate_branch_name(&head_branch, "head") {
+                Ok(b) => b,
+                Err(e) => return reject(e),
+            };
+            let sha = match validate_commit_sha(&head_sha) {
+                Ok(s) => s,
+                Err(e) => return reject(e.to_string()),
+            };
+            let clean_title = title.trim().to_string();
+            if clean_title.is_empty() {
+                return reject("Pull request title cannot be empty.".to_string());
+            }
+            let repo_slug = format!("{}/{}", valid_target.owner, valid_target.repo);
+            let lock_key = target_key_for_repo(&valid_target.owner, &valid_target.repo);
+            let short_sha: String = sha.chars().take(7).collect();
+            let summary = format!(
+                "Create PR on {repo_slug}: {}:{} → {} ({short_sha})",
+                valid_head.owner, head, base
+            );
+            (
+                PullIntent::Create {
+                    repo_owner: valid_target.owner,
+                    repo_name: valid_target.repo,
+                    base_branch: base,
+                    head_owner: valid_head.owner,
+                    head_repo: valid_head.repo,
+                    head_branch: head,
+                    head_sha: sha,
+                    title: clean_title,
+                    body,
+                },
+                repo_slug,
+                lock_key,
+                None,
+                summary,
+            )
+        }
+        PullIntent::Update {
+            pull,
+            expected_head_sha,
+            original_title,
+            original_body,
+            new_title,
+            new_body,
+        } => {
+            let Some(valid_pull) = pull.validated() else {
+                return reject("Invalid pull request key.".to_string());
+            };
+            let sha = match validate_commit_sha(&expected_head_sha) {
+                Ok(s) => s,
+                Err(e) => return reject(e.to_string()),
+            };
+            let title_changed = new_title != original_title;
+            let body_changed = new_body != original_body;
+            if !title_changed && !body_changed {
+                return reject("No title or description changes to update.".to_string());
+            }
+            if title_changed && new_title.trim().is_empty() {
+                return reject("Pull request title cannot be empty.".to_string());
+            }
+            let repo_slug = format!("{}/{}", valid_pull.owner, valid_pull.repo);
+            let lock_key = target_key_for_pull(&valid_pull);
+            let changed_label = match (title_changed, body_changed) {
+                (true, true) => "title and description",
+                (true, false) => "title",
+                (false, true) => "description",
+                (false, false) => "nothing",
+            };
+            let short_sha: String = sha.chars().take(7).collect();
+            let summary = format!(
+                "Update {changed_label} on {repo_slug}#{} (head {short_sha})",
+                valid_pull.number
+            );
+            (
+                PullIntent::Update {
+                    pull: valid_pull.clone(),
+                    expected_head_sha: sha,
+                    original_title,
+                    original_body,
+                    new_title,
+                    new_body,
+                },
+                repo_slug,
+                lock_key,
+                Some(valid_pull),
+                summary,
+            )
+        }
+        PullIntent::Merge {
+            pull,
+            base_branch,
+            expected_head_sha,
+            method,
+        } => {
+            let Some(valid_pull) = pull.validated() else {
+                return reject("Invalid pull request key.".to_string());
+            };
+            let base = match validate_branch_name(&base_branch, "base") {
+                Ok(b) => b,
+                Err(e) => return reject(e),
+            };
+            let sha = match validate_commit_sha(&expected_head_sha) {
+                Ok(s) => s,
+                Err(e) => return reject(e.to_string()),
+            };
+            let repo_slug = format!("{}/{}", valid_pull.owner, valid_pull.repo);
+            let lock_key = target_key_for_pull(&valid_pull);
+            let short_sha: String = sha.chars().take(7).collect();
+            let method_str = merge_method_str(method);
+            let summary = format!(
+                "Merge {repo_slug}#{} into {base} via {method_str} (head {short_sha})",
+                valid_pull.number
+            );
+            (
+                PullIntent::Merge {
+                    pull: valid_pull.clone(),
+                    base_branch: base,
+                    expected_head_sha: sha,
+                    method,
+                },
+                repo_slug,
+                lock_key,
+                Some(valid_pull),
+                summary,
+            )
+        }
+    };
+
+    // Require explicit reconciliation if an earlier mutation on this target had OutcomeUnknown.
+    if engine.pull_mutations.is_ambiguous(&target_lock_key) {
+        return reject(
+            "A previous mutation on this target has an unknown outcome. Reconcile with GitHub before preparing a new action."
+                .to_string(),
+        );
+    }
+
+    // Verify identity match and per-repo write grant WITHOUT touching the write secret.
+    let (normalized_repo, account_login) = match engine
+        .github
+        .check_write_grant(&account_id, &target_repo_raw)
+    {
+        Ok(v) => v,
+        Err(err) => return reject(err.to_string()),
+    };
+
+    // Fetch fresh remote preconditions using READ credentials only.
+    let reader = match engine.github.read_client(&account_id) {
+        Ok(r) => r,
+        Err(err) => return reject(map_github_error(&err).1),
+    };
+
+    match &normalized_intent {
+        PullIntent::Create {
+            repo_owner,
+            repo_name,
+            base_branch,
+            head_owner,
+            head_repo,
+            head_branch,
+            head_sha,
+            ..
+        } => {
+            match reader
+                .find_open_pull_by_branch_pair(
+                    repo_owner,
+                    repo_name,
+                    head_owner,
+                    head_branch,
+                    base_branch,
+                )
+                .await
+            {
+                Ok(Some(existing)) => {
+                    return reject(format!(
+                        "An open pull request already exists for {head_owner}:{head_branch} -> {base_branch}: #{} ({}).",
+                        existing.pull.number, existing.html_url
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => return reject(map_github_error(&err).1),
+            }
+            match reader
+                .fetch_branch_head_sha(head_owner, head_repo, head_branch)
+                .await
+            {
+                Ok(remote_sha) if remote_sha == *head_sha => {}
+                Ok(_) => {
+                    return reject(
+                        "Published head branch SHA changed on GitHub; refresh draft before creating a PR."
+                            .to_string(),
+                    );
+                }
+                Err(err) => return reject(map_github_error(&err).1),
+            }
+        }
+        PullIntent::Update {
+            pull,
+            expected_head_sha,
+            original_title,
+            original_body,
+            ..
+        } => {
+            let meta = match reader.fetch_pull_summary(pull).await {
+                Ok(m) => m,
+                Err(err) => return reject(map_github_error(&err).1),
+            };
+            if meta.head_sha != *expected_head_sha {
+                return reject(
+                    "Pull request head SHA changed; refresh and create a fresh preview."
+                        .to_string(),
+                );
+            }
+            if meta.title != *original_title || meta.body != *original_body {
+                return reject(
+                    "Pull request title or description changed on GitHub; refresh comparison before updating."
+                        .to_string(),
+                );
+            }
+        }
+        PullIntent::Merge {
+            pull,
+            expected_head_sha,
+            ..
+        } => {
+            let meta = match reader.fetch_pull_summary(pull).await {
+                Ok(m) => m,
+                Err(err) => return reject(map_github_error(&err).1),
+            };
+            if let Err(reason) = check_mergeable_meta(&meta, expected_head_sha) {
+                return reject(reason);
+            }
+        }
+    }
+
+    let now = engine.github.now();
+    let expires_at_unix = now.saturating_add(PULL_MUTATION_TTL_SECS);
+    let preview_id = engine.pull_mutations.insert(StoredPullMutation {
+        caller_id,
+        session_id: session_id.clone(),
+        account_id: account_id.clone(),
+        target_repo: normalized_repo,
+        target_lock_key,
+        pull: pull_opt,
+        intent: normalized_intent.clone(),
+        created_at_unix: now,
+        expires_at_unix,
+    });
+
     Ok(CommandOutcome::Direct(ServerEvent::PullMutationPrepared {
         request_id,
-        preview: None,
-        error: Some("GitHub PR mutations are not configured yet.".to_string()),
+        preview: Some(Box::new(PendingPullPreview {
+            preview_id,
+            session_id,
+            account_id,
+            intent: normalized_intent,
+            account_login,
+            summary,
+            expires_at_unix,
+        })),
+        error: None,
     }))
 }
 
 pub(super) async fn handle_cancel_pull_mutation(
-    _caller_id: CallerId,
+    engine: &CoreEngine,
+    caller_id: CallerId,
     preview_id: String,
 ) -> Result<CommandOutcome, CoreError> {
+    let cancelled = engine.pull_mutations.cancel(&preview_id, caller_id);
     Ok(CommandOutcome::Direct(ServerEvent::PullMutationCancelled {
         preview_id,
-        cancelled: false,
+        cancelled,
     }))
 }
 
 pub(super) async fn handle_confirm_pull_mutation(
-    _caller_id: CallerId,
+    engine: &CoreEngine,
+    caller_id: CallerId,
     preview_id: String,
 ) -> Result<CommandOutcome, CoreError> {
+    // 1. Atomically consume the single-use preview BEFORE any async work.
+    let entry = match engine.pull_mutations.consume(&preview_id, caller_id) {
+        Ok(e) => e,
+        Err(reason) => {
+            return Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+                preview_id: Some(preview_id),
+                request_id: None,
+                outcome: PullMutationOutcome::Rejected { reason },
+            }));
+        }
+    };
+
+    let now = engine.github.now();
+    let op_name = intent_operation_name(&entry.intent);
+    let target_display = intent_target_display(&entry.intent);
+
+    // 2. Check 60s expiry using injected/system clock.
+    if now >= entry.expires_at_unix {
+        record_github_mutation_audit(
+            engine,
+            &entry.session_id,
+            &entry.account_id,
+            op_name,
+            &target_display,
+            "precondition_failed",
+            false,
+            now,
+        )
+        .await;
+        return Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+            preview_id: Some(preview_id),
+            request_id: None,
+            outcome: PullMutationOutcome::PreconditionFailed {
+                reason: "PR mutation preview expired; create a fresh preview.".to_string(),
+            },
+        }));
+    }
+
+    // 3. Serialize writes per target.
+    let lock = engine.pull_mutations.target_lock(&entry.target_lock_key);
+    let _guard = lock.lock().await;
+
+    // 4. Reject if an unresolved OutcomeUnknown exists for this target.
+    if engine.pull_mutations.is_ambiguous(&entry.target_lock_key) {
+        return Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+            preview_id: Some(preview_id),
+            request_id: None,
+            outcome: PullMutationOutcome::PreconditionFailed {
+                reason: "Target has an unresolved unknown outcome. Reconcile with GitHub first."
+                    .to_string(),
+            },
+        }));
+    }
+
+    // 5. Recheck write grant & identity match BEFORE touching write secrets.
+    let writer = match engine
+        .github
+        .write_client_for(&entry.account_id, &entry.target_repo)
+    {
+        Ok(w) => w,
+        Err(err) => {
+            record_github_mutation_audit(
+                engine,
+                &entry.session_id,
+                &entry.account_id,
+                op_name,
+                &target_display,
+                "rejected",
+                false,
+                now,
+            )
+            .await;
+            return Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+                preview_id: Some(preview_id),
+                request_id: None,
+                outcome: PullMutationOutcome::Rejected {
+                    reason: err.to_string(),
+                },
+            }));
+        }
+    };
+
+    // 6. Recheck fresh remote state using READ credentials only.
+    let reader = match engine.github.read_client(&entry.account_id) {
+        Ok(r) => r,
+        Err(err) => {
+            let reason = map_github_error(&err).1;
+            return Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+                preview_id: Some(preview_id),
+                request_id: None,
+                outcome: PullMutationOutcome::PreconditionFailed { reason },
+            }));
+        }
+    };
+
+    let outcome = match entry.intent {
+        PullIntent::Create {
+            repo_owner,
+            repo_name,
+            base_branch,
+            head_owner,
+            head_repo,
+            head_branch,
+            head_sha,
+            title,
+            body,
+        } => {
+            match reader
+                .find_open_pull_by_branch_pair(
+                    &repo_owner,
+                    &repo_name,
+                    &head_owner,
+                    &head_branch,
+                    &base_branch,
+                )
+                .await
+            {
+                Ok(Some(existing)) => {
+                    record_github_mutation_audit(
+                        engine,
+                        &entry.session_id,
+                        &entry.account_id,
+                        op_name,
+                        &target_display,
+                        "already_exists",
+                        false,
+                        now,
+                    )
+                    .await;
+                    PullMutationOutcome::AlreadyExists {
+                        url: existing.html_url.clone(),
+                        message: format!(
+                            "An open pull request already exists: #{}.",
+                            existing.pull.number
+                        ),
+                        existing_pull: existing.pull,
+                    }
+                }
+                Ok(None) => {
+                    match reader
+                        .fetch_branch_head_sha(&head_owner, &head_repo, &head_branch)
+                        .await
+                    {
+                        Ok(remote_sha) if remote_sha == head_sha => {
+                            let head_spec = if head_owner.eq_ignore_ascii_case(&repo_owner)
+                                && head_repo.eq_ignore_ascii_case(&repo_name)
+                            {
+                                head_branch.clone()
+                            } else {
+                                format!("{head_owner}:{head_branch}")
+                            };
+                            match writer
+                                .create_pull(
+                                    &repo_owner,
+                                    &repo_name,
+                                    &base_branch,
+                                    &head_spec,
+                                    &title,
+                                    &body,
+                                )
+                                .await
+                            {
+                                Ok((created_key, url, created_sha)) => {
+                                    let store = Arc::clone(&engine.store);
+                                    let sid = entry.session_id.clone();
+                                    let key_clone = created_key.clone();
+                                    let link_res = blocking(move || {
+                                        store.set_session_pull_link(
+                                            &sid,
+                                            &key_clone,
+                                            true,
+                                            PullSource::Created,
+                                        )
+                                    })
+                                    .await;
+                                    engine
+                                        .review_cache
+                                        .clear_session_pull(&entry.session_id, &created_key);
+                                    let (link_error, message, outcome_tag) = match link_res {
+                                        Ok((links, discovery_enabled)) => {
+                                            broadcast_pulls_updated(
+                                                engine,
+                                                entry.session_id.clone(),
+                                                links,
+                                                discovery_enabled,
+                                            );
+                                            (
+                                                None,
+                                                format!("Created PR #{}.", created_key.number),
+                                                "succeeded",
+                                            )
+                                        }
+                                        Err(err) => (
+                                            Some(sanitize_error_text(&err.to_string())),
+                                            format!(
+                                                "Created PR #{} on GitHub, but linking it to the session failed. Use Link PR to attach it.",
+                                                created_key.number
+                                            ),
+                                            "succeeded_unlinked",
+                                        ),
+                                    };
+                                    record_github_mutation_audit(
+                                        engine,
+                                        &entry.session_id,
+                                        &entry.account_id,
+                                        op_name,
+                                        &format!(
+                                            "{}/{}#{}",
+                                            created_key.owner, created_key.repo, created_key.number
+                                        ),
+                                        outcome_tag,
+                                        true,
+                                        now,
+                                    )
+                                    .await;
+                                    PullMutationOutcome::Succeeded {
+                                        pull: Some(created_key),
+                                        url: Some(url),
+                                        head_sha: created_sha,
+                                        link_error,
+                                        message,
+                                    }
+                                }
+                                Err(err) => {
+                                    map_write_error(
+                                        engine,
+                                        &entry.session_id,
+                                        &entry.account_id,
+                                        &entry.target_lock_key,
+                                        op_name,
+                                        &target_display,
+                                        (repo_owner, repo_name),
+                                        None,
+                                        err,
+                                        now,
+                                    )
+                                    .await
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            record_github_mutation_audit(
+                                engine,
+                                &entry.session_id,
+                                &entry.account_id,
+                                op_name,
+                                &target_display,
+                                "precondition_failed",
+                                false,
+                                now,
+                            )
+                            .await;
+                            PullMutationOutcome::PreconditionFailed {
+                                reason: "Published head branch SHA changed before submission; refresh and preview again."
+                                    .to_string(),
+                            }
+                        }
+                        Err(err) => PullMutationOutcome::PreconditionFailed {
+                            reason: map_github_error(&err).1,
+                        },
+                    }
+                }
+                Err(err) => PullMutationOutcome::PreconditionFailed {
+                    reason: map_github_error(&err).1,
+                },
+            }
+        }
+        PullIntent::Update {
+            pull,
+            expected_head_sha,
+            original_title,
+            original_body,
+            new_title,
+            new_body,
+        } => match reader.fetch_pull_summary(&pull).await {
+            Ok(meta) => {
+                if meta.head_sha != expected_head_sha
+                    || meta.title != original_title
+                    || meta.body != original_body
+                {
+                    record_github_mutation_audit(
+                        engine,
+                        &entry.session_id,
+                        &entry.account_id,
+                        op_name,
+                        &target_display,
+                        "precondition_failed",
+                        false,
+                        now,
+                    )
+                    .await;
+                    PullMutationOutcome::PreconditionFailed {
+                        reason: "Pull request changed on GitHub before submission. Your edits were preserved; refresh comparison before retrying."
+                            .to_string(),
+                    }
+                } else {
+                    let patch_title = (new_title != original_title).then_some(new_title.as_str());
+                    let patch_body = (new_body != original_body).then_some(new_body.as_str());
+                    match writer.update_pull(&pull, patch_title, patch_body).await {
+                        Ok((url, updated_sha)) => {
+                            engine
+                                .review_cache
+                                .clear_session_pull(&entry.session_id, &pull);
+                            record_github_mutation_audit(
+                                engine,
+                                &entry.session_id,
+                                &entry.account_id,
+                                op_name,
+                                &target_display,
+                                "succeeded",
+                                true,
+                                now,
+                            )
+                            .await;
+                            PullMutationOutcome::Succeeded {
+                                message: format!("Updated PR #{}.", pull.number),
+                                pull: Some(pull),
+                                url: Some(url),
+                                head_sha: updated_sha,
+                                link_error: None,
+                            }
+                        }
+                        Err(err) => {
+                            map_write_error(
+                                engine,
+                                &entry.session_id,
+                                &entry.account_id,
+                                &entry.target_lock_key,
+                                op_name,
+                                &target_display,
+                                (pull.owner.clone(), pull.repo.clone()),
+                                Some(pull),
+                                err,
+                                now,
+                            )
+                            .await
+                        }
+                    }
+                }
+            }
+            Err(err) => PullMutationOutcome::PreconditionFailed {
+                reason: map_github_error(&err).1,
+            },
+        },
+        PullIntent::Merge {
+            pull,
+            expected_head_sha,
+            method,
+            ..
+        } => match reader.fetch_pull_summary(&pull).await {
+            Ok(meta) => {
+                if let Err(reason) = check_mergeable_meta(&meta, &expected_head_sha) {
+                    record_github_mutation_audit(
+                        engine,
+                        &entry.session_id,
+                        &entry.account_id,
+                        op_name,
+                        &target_display,
+                        "precondition_failed",
+                        false,
+                        now,
+                    )
+                    .await;
+                    PullMutationOutcome::PreconditionFailed { reason }
+                } else {
+                    match writer
+                        .merge_pull(&pull, &expected_head_sha, merge_method_str(method))
+                        .await
+                    {
+                        Ok(merged_sha) => {
+                            engine
+                                .review_cache
+                                .clear_session_pull(&entry.session_id, &pull);
+                            let url = pull.canonical_url();
+                            record_github_mutation_audit(
+                                engine,
+                                &entry.session_id,
+                                &entry.account_id,
+                                op_name,
+                                &target_display,
+                                "succeeded",
+                                true,
+                                now,
+                            )
+                            .await;
+                            PullMutationOutcome::Succeeded {
+                                message: format!("Merged PR #{}.", pull.number),
+                                pull: Some(pull),
+                                url: Some(url),
+                                head_sha: merged_sha,
+                                link_error: None,
+                            }
+                        }
+                        Err(err) => {
+                            map_write_error(
+                                engine,
+                                &entry.session_id,
+                                &entry.account_id,
+                                &entry.target_lock_key,
+                                op_name,
+                                &target_display,
+                                (pull.owner.clone(), pull.repo.clone()),
+                                Some(pull),
+                                err,
+                                now,
+                            )
+                            .await
+                        }
+                    }
+                }
+            }
+            Err(err) => PullMutationOutcome::PreconditionFailed {
+                reason: map_github_error(&err).1,
+            },
+        },
+    };
+
     Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
         preview_id: Some(preview_id),
         request_id: None,
-        outcome: PullMutationOutcome::Rejected {
-            reason: "No matching PR mutation preview found.".to_string(),
-        },
+        outcome,
     }))
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn map_write_error(
+    engine: &CoreEngine,
+    session_id: &str,
+    account_id: &str,
+    target_lock_key: &str,
+    op_name: &str,
+    target_display: &str,
+    target_repo: (String, String),
+    pull: Option<PullKey>,
+    err: GitHubError,
+    now: i64,
+) -> PullMutationOutcome {
+    match err {
+        GitHubError::Timeout | GitHubError::Transport(_) => {
+            engine.pull_mutations.mark_ambiguous(target_lock_key);
+            record_github_mutation_audit(
+                engine,
+                session_id,
+                account_id,
+                op_name,
+                target_display,
+                "outcome_unknown",
+                false,
+                now,
+            )
+            .await;
+            PullMutationOutcome::OutcomeUnknown {
+                reason: "Connection lost after sending the request to GitHub. Outcome is unknown — do not retry automatically; reconcile with GitHub first."
+                    .to_string(),
+                target_repo,
+                pull,
+            }
+        }
+        GitHubError::Api {
+            status, message, ..
+        } => {
+            record_github_mutation_audit(
+                engine,
+                session_id,
+                account_id,
+                op_name,
+                target_display,
+                "rejected",
+                false,
+                now,
+            )
+            .await;
+            PullMutationOutcome::Rejected {
+                reason: sanitize_error_text(&format!(
+                    "GitHub rejected the request (HTTP {status}): {message}"
+                )),
+            }
+        }
+        other => {
+            record_github_mutation_audit(
+                engine,
+                session_id,
+                account_id,
+                op_name,
+                target_display,
+                "rejected",
+                false,
+                now,
+            )
+            .await;
+            PullMutationOutcome::Rejected {
+                reason: sanitize_error_text(&other.to_string()),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_reconcile_pull_mutation(
+    engine: &CoreEngine,
     _caller_id: CallerId,
     request_id: u64,
-    _session_id: String,
-    _account_id: String,
-    _target_repo: Box<(String, String)>,
-    _pull: Option<Box<PullKey>>,
-    _base_branch: Option<String>,
-    _head_owner: Option<String>,
-    _head_repo: Option<String>,
-    _head_branch: Option<String>,
+    session_id: String,
+    account_id: String,
+    target_repo: Box<(String, String)>,
+    pull: Option<Box<PullKey>>,
+    base_branch: Option<String>,
+    head_owner: Option<String>,
+    head_repo: Option<String>,
+    head_branch: Option<String>,
 ) -> Result<CommandOutcome, CoreError> {
+    let reader = match engine.github.read_client(&account_id) {
+        Ok(r) => r,
+        Err(err) => {
+            return Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+                preview_id: None,
+                request_id: Some(request_id),
+                outcome: PullMutationOutcome::Rejected {
+                    reason: map_github_error(&err).1,
+                },
+            }));
+        }
+    };
+
+    let (repo_owner, repo_name) = *target_repo;
+    let outcome = if let Some(pull_box) = pull {
+        let Some(valid_pull) = pull_box.validated() else {
+            return Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+                preview_id: None,
+                request_id: Some(request_id),
+                outcome: PullMutationOutcome::Rejected {
+                    reason: "Invalid pull request key for reconciliation.".to_string(),
+                },
+            }));
+        };
+        let lock_key = target_key_for_pull(&valid_pull);
+        match reader.fetch_pull_summary(&valid_pull).await {
+            Ok(meta) => {
+                engine.pull_mutations.clear_ambiguous(&lock_key);
+                engine
+                    .review_cache
+                    .clear_session_pull(&session_id, &valid_pull);
+                let msg = if meta.merged {
+                    format!("Reconciled: PR #{} is merged on GitHub.", valid_pull.number)
+                } else {
+                    format!(
+                        "Reconciled: PR #{} is {} on GitHub (head {}).",
+                        valid_pull.number,
+                        meta.state,
+                        meta.head_sha.chars().take(7).collect::<String>()
+                    )
+                };
+                PullMutationOutcome::Succeeded {
+                    pull: Some(valid_pull),
+                    url: Some(meta.html_url),
+                    head_sha: Some(meta.head_sha),
+                    link_error: None,
+                    message: msg,
+                }
+            }
+            Err(err) => PullMutationOutcome::Rejected {
+                reason: map_github_error(&err).1,
+            },
+        }
+    } else {
+        let (Some(base), Some(h_owner), Some(h_branch)) = (
+            base_branch.as_deref(),
+            head_owner.as_deref(),
+            head_branch.as_deref(),
+        ) else {
+            return Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+                preview_id: None,
+                request_id: Some(request_id),
+                outcome: PullMutationOutcome::Rejected {
+                    reason:
+                        "Reconciling a create requires base_branch, head_owner, and head_branch."
+                            .to_string(),
+                },
+            }));
+        };
+        let _ = head_repo;
+        let lock_key = target_key_for_repo(&repo_owner, &repo_name);
+        match reader
+            .find_open_pull_by_branch_pair(&repo_owner, &repo_name, h_owner, h_branch, base)
+            .await
+        {
+            Ok(Some(existing)) => {
+                engine.pull_mutations.clear_ambiguous(&lock_key);
+                PullMutationOutcome::AlreadyExists {
+                    url: existing.html_url.clone(),
+                    message: format!(
+                        "Reconciled: found open PR #{} for {h_owner}:{h_branch} -> {base}.",
+                        existing.pull.number
+                    ),
+                    existing_pull: existing.pull,
+                }
+            }
+            Ok(None) => {
+                engine.pull_mutations.clear_ambiguous(&lock_key);
+                PullMutationOutcome::PreconditionFailed {
+                    reason: format!(
+                        "Reconciled: no open PR found for {h_owner}:{h_branch} -> {base}. You may prepare a new Create preview."
+                    ),
+                }
+            }
+            Err(err) => PullMutationOutcome::Rejected {
+                reason: map_github_error(&err).1,
+            },
+        }
+    };
+
     Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
         preview_id: None,
         request_id: Some(request_id),
-        outcome: PullMutationOutcome::Rejected {
-            reason: "GitHub reconciliation is not configured yet.".to_string(),
-        },
+        outcome,
     }))
 }

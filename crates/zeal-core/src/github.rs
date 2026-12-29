@@ -1192,7 +1192,9 @@ impl GitHubAccountManager {
         )
     }
 
-    fn now(&self) -> i64 {
+    /// Returns the current Unix timestamp from the account manager's clock.
+    #[must_use]
+    pub fn now(&self) -> i64 {
         (self.clock.read().unwrap_or_else(PoisonError::into_inner))()
     }
 
@@ -1465,6 +1467,23 @@ impl GitHubAccountManager {
         })
     }
 
+    /// Verifies identity match and non-secret repository grant without reading
+    /// the write secret. Returns `(normalized_repo, verified_login)`.
+    pub fn check_write_grant(
+        &self,
+        account_id: &str,
+        target_repo: &str,
+    ) -> Result<(String, String), GitHubError> {
+        let normalized_repo = normalize_repo_slug(target_repo)?;
+        let cfg = self.account_snapshot(account_id)?;
+        verify_write_grant(&cfg, &normalized_repo)?;
+        let login = cfg
+            .write_login
+            .or(cfg.read_login)
+            .ok_or(GitHubError::SignedOut)?;
+        Ok((normalized_repo, login))
+    }
+
     /// Returns a write client strictly for `target_repo` after verifying identity match
     /// and non-secret repository grant. Does NOT retrieve the write secret yet.
     pub fn write_client_for(
@@ -1508,6 +1527,9 @@ pub struct FetchedPullMeta {
     pub head_sha: String,
     pub state: String,
     pub draft: bool,
+    pub merged: bool,
+    pub mergeable: Option<bool>,
+    pub mergeable_state: Option<String>,
     pub title: String,
     pub body: String,
     pub html_url: String,
@@ -1516,6 +1538,15 @@ pub struct FetchedPullMeta {
     pub head_ref: String,
     pub head_owner: Option<String>,
     pub head_repo: Option<String>,
+}
+
+/// Summary of an existing open PR discovered for a branch pair.
+#[derive(Debug, Clone)]
+pub struct OpenPullSummary {
+    pub pull: PullKey,
+    pub head_sha: Option<String>,
+    pub html_url: String,
+    pub title: String,
 }
 
 /// One checks page together with validated GitHub Actions job URLs and any partial error.
@@ -1646,9 +1677,9 @@ impl GitHubReadClient {
             .get("draft")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let state = if val.get("merged").and_then(serde_json::Value::as_bool) == Some(true)
-            || val.get("merged_at").is_some_and(|v| !v.is_null())
-        {
+        let merged = val.get("merged").and_then(serde_json::Value::as_bool) == Some(true)
+            || val.get("merged_at").is_some_and(|v| !v.is_null());
+        let state = if merged {
             "merged".to_string()
         } else {
             val.get("state")
@@ -1656,6 +1687,11 @@ impl GitHubReadClient {
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| "open".to_string())
         };
+        let mergeable = val.get("mergeable").and_then(serde_json::Value::as_bool);
+        let mergeable_state = val
+            .get("mergeable_state")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.to_ascii_lowercase());
         let title = val
             .get("title")
             .and_then(serde_json::Value::as_str)
@@ -1737,6 +1773,9 @@ impl GitHubReadClient {
             head_sha,
             state,
             draft,
+            merged,
+            mergeable,
+            mergeable_state,
             title,
             body,
             html_url,
@@ -1746,6 +1785,130 @@ impl GitHubReadClient {
             head_owner,
             head_repo,
         })
+    }
+
+    /// Lists open pull requests matching `(head_owner:head_branch, base_branch)`
+    /// against `(repo_owner, repo_name)` using read credentials only.
+    pub async fn find_open_pull_by_branch_pair(
+        &self,
+        repo_owner: &str,
+        repo_name: &str,
+        head_owner: &str,
+        head_branch: &str,
+        base_branch: &str,
+    ) -> Result<Option<OpenPullSummary>, GitHubError> {
+        let valid_repo = (PullKey {
+            owner: repo_owner.to_string(),
+            repo: repo_name.to_string(),
+            number: 1,
+        })
+        .validated()
+        .ok_or_else(|| GitHubError::InvalidInput("Invalid target repository.".to_string()))?;
+        let head_owner = head_owner.trim();
+        let head_branch = head_branch.trim();
+        let base_branch = base_branch.trim();
+        if head_owner.is_empty() || head_branch.is_empty() || base_branch.is_empty() {
+            return Err(GitHubError::InvalidInput(
+                "Branch pair fields must not be empty.".to_string(),
+            ));
+        }
+        let val = self
+            .get_json(
+                vec![
+                    "repos".to_string(),
+                    valid_repo.owner.clone(),
+                    valid_repo.repo.clone(),
+                    "pulls".to_string(),
+                ],
+                vec![
+                    ("state".to_string(), "open".to_string()),
+                    ("head".to_string(), format!("{head_owner}:{head_branch}")),
+                    ("base".to_string(), base_branch.to_string()),
+                    ("per_page".to_string(), "5".to_string()),
+                ],
+            )
+            .await?;
+        let Some(items) = val.as_array() else {
+            return Ok(None);
+        };
+        for item in items {
+            let Some(number) = item
+                .get("number")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|n| *n >= 1)
+            else {
+                continue;
+            };
+            let pull = PullKey {
+                owner: valid_repo.owner.clone(),
+                repo: valid_repo.repo.clone(),
+                number,
+            };
+            let head_sha = item
+                .pointer("/head/sha")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| validate_commit_sha(s).ok());
+            let html_url = item
+                .get("html_url")
+                .and_then(serde_json::Value::as_str)
+                .and_then(validate_github_html_url)
+                .unwrap_or_else(|| pull.canonical_url());
+            let title = item
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(sanitize_pull_text)
+                .unwrap_or_default();
+            return Ok(Some(OpenPullSummary {
+                pull,
+                head_sha,
+                html_url,
+                title,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Fetches the current published commit SHA for `branch` on `(owner, repo)`.
+    pub async fn fetch_branch_head_sha(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<String, GitHubError> {
+        let valid_repo = (PullKey {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            number: 1,
+        })
+        .validated()
+        .ok_or_else(|| GitHubError::InvalidInput("Invalid head repository.".to_string()))?;
+        let branch = branch.trim();
+        if branch.is_empty() || branch.chars().any(char::is_control) {
+            return Err(GitHubError::InvalidInput(
+                "Invalid branch name.".to_string(),
+            ));
+        }
+        let val = self
+            .get_json(
+                vec![
+                    "repos".to_string(),
+                    valid_repo.owner,
+                    valid_repo.repo,
+                    "branches".to_string(),
+                    branch.to_string(),
+                ],
+                Vec::new(),
+            )
+            .await?;
+        let raw_sha = val
+            .pointer("/commit/sha")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                GitHubError::InvalidResponse(
+                    "branch response did not include commit.sha".to_string(),
+                )
+            })?;
+        validate_commit_sha(raw_sha)
     }
 
     /// Fetches one page of check runs, legacy statuses, and Actions jobs for `head_sha`,
@@ -3066,6 +3229,169 @@ impl GitHubWriteClient {
     ) -> Result<serde_json::Value, GitHubError> {
         self.send_mutation(GitHubMethod::Put, path_segments, body)
             .await
+    }
+
+    /// Creates a new pull request on the authorized target repository.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_pull(
+        &self,
+        repo_owner: &str,
+        repo_name: &str,
+        base_branch: &str,
+        head_spec: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(PullKey, String, Option<String>), GitHubError> {
+        let valid = (PullKey {
+            owner: repo_owner.to_string(),
+            repo: repo_name.to_string(),
+            number: 1,
+        })
+        .validated()
+        .ok_or_else(|| GitHubError::InvalidInput("Invalid target repository.".to_string()))?;
+        let payload = serde_json::json!({
+            "title": title,
+            "body": body,
+            "head": head_spec,
+            "base": base_branch,
+        });
+        let val = self
+            .post_json(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "pulls".to_string(),
+                ],
+                payload,
+            )
+            .await?;
+        let number = val
+            .get("number")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| {
+                GitHubError::InvalidResponse(
+                    "create PR response did not include a valid number".to_string(),
+                )
+            })?;
+        let created = PullKey {
+            owner: valid.owner,
+            repo: valid.repo,
+            number,
+        };
+        let url = val
+            .get("html_url")
+            .and_then(serde_json::Value::as_str)
+            .and_then(validate_github_html_url)
+            .unwrap_or_else(|| created.canonical_url());
+        let head_sha = val
+            .pointer("/head/sha")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| validate_commit_sha(s).ok());
+        Ok((created, url, head_sha))
+    }
+
+    /// Patches only the changed `title` and/or `body` fields on a pull request.
+    pub async fn update_pull(
+        &self,
+        pull: &PullKey,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<(String, Option<String>), GitHubError> {
+        let valid = pull
+            .validated()
+            .ok_or_else(|| GitHubError::InvalidInput("Invalid pull request key.".to_string()))?;
+        let mut obj = serde_json::Map::new();
+        if let Some(t) = title {
+            obj.insert(
+                "title".to_string(),
+                serde_json::Value::String(t.to_string()),
+            );
+        }
+        if let Some(b) = body {
+            obj.insert("body".to_string(), serde_json::Value::String(b.to_string()));
+        }
+        if obj.is_empty() {
+            return Err(GitHubError::InvalidInput(
+                "No changed fields to update.".to_string(),
+            ));
+        }
+        let val = self
+            .patch_json(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "pulls".to_string(),
+                    valid.number.to_string(),
+                ],
+                serde_json::Value::Object(obj),
+            )
+            .await?;
+        let url = val
+            .get("html_url")
+            .and_then(serde_json::Value::as_str)
+            .and_then(validate_github_html_url)
+            .unwrap_or_else(|| valid.canonical_url());
+        let head_sha = val
+            .pointer("/head/sha")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| validate_commit_sha(s).ok());
+        Ok((url, head_sha))
+    }
+
+    /// Merges a pull request with the expected head SHA and explicit method.
+    /// Never bypasses branch protections and never deletes the head branch.
+    pub async fn merge_pull(
+        &self,
+        pull: &PullKey,
+        expected_head_sha: &str,
+        merge_method: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        let valid = pull
+            .validated()
+            .ok_or_else(|| GitHubError::InvalidInput("Invalid pull request key.".to_string()))?;
+        let sha = validate_commit_sha(expected_head_sha)?;
+        if !matches!(merge_method, "merge" | "squash" | "rebase") {
+            return Err(GitHubError::InvalidInput(
+                "Unsupported merge method.".to_string(),
+            ));
+        }
+        let payload = serde_json::json!({
+            "sha": sha,
+            "merge_method": merge_method,
+        });
+        let val = self
+            .put_json(
+                vec![
+                    "repos".to_string(),
+                    valid.owner,
+                    valid.repo,
+                    "pulls".to_string(),
+                    valid.number.to_string(),
+                    "merge".to_string(),
+                ],
+                payload,
+            )
+            .await?;
+        if val.get("merged").and_then(serde_json::Value::as_bool) != Some(true) {
+            let msg = val
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(sanitize_error_text)
+                .unwrap_or_else(|| "GitHub did not confirm the merge.".to_string());
+            return Err(GitHubError::Api {
+                status: 405,
+                message: msg,
+                retry_after_unix: None,
+            });
+        }
+        let merged_sha = val
+            .get("sha")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| validate_commit_sha(s).ok());
+        Ok(merged_sha)
     }
 }
 

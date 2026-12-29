@@ -2273,6 +2273,9 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn rebuild_pull_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(Some(cmd)) = self.state.cancel_pull_mutation() {
+            self.send(cmd);
+        }
         if let Some(cmd) = self.state.rebuild_pull_draft() {
             self.send(cmd);
         }
@@ -2285,6 +2288,9 @@ impl ZealGuiApp {
         repo: String,
         cx: &mut Context<Self>,
     ) {
+        if let Some(Some(cmd)) = self.state.cancel_pull_mutation() {
+            self.send(cmd);
+        }
         if let Some(cmd) = self.state.select_draft_remote(owner, repo) {
             self.send(cmd);
         }
@@ -2313,6 +2319,9 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn close_pull_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(Some(cmd)) = self.state.cancel_pull_mutation() {
+            self.send(cmd);
+        }
         if let Some(key) = self
             .state
             .active_review()
@@ -2327,6 +2336,67 @@ impl ZealGuiApp {
         }
     }
 
+    pub(crate) fn prepare_draft_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.prepare_draft_mutation() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn prepare_merge_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.prepare_merge_mutation() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_pull_merge_method(
+        &mut self,
+        method: zeal_protocol::PullMergeMethod,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some(cmd)) = self.state.cancel_pull_mutation() {
+            self.send(cmd);
+        }
+        self.state.set_pull_merge_method(method);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_pull_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(opt_cmd) = self.state.cancel_pull_mutation() {
+            if let Some(cmd) = opt_cmd {
+                self.send(cmd);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_pull_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.confirm_pull_mutation() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reconcile_pull_mutation(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.reconcile_pull_mutation() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn link_mutation_pull(
+        &mut self,
+        key: zeal_protocol::PullKey,
+        source: zeal_protocol::PullSource,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.state.link_mutation_pull(key, source) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
     fn handle_pull_review_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
@@ -2334,11 +2404,22 @@ impl ZealGuiApp {
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
 
         if key == "escape" {
+            if let Some(opt_cmd) = self.state.cancel_pull_mutation() {
+                if let Some(cmd) = opt_cmd {
+                    self.send(cmd);
+                }
+                cx.notify();
+                return;
+            }
             if let Some(key_back) = self
                 .state
                 .active_review()
                 .filter(|r| {
-                    r.draft_mode && !r.draft_dirty && !r.draft.discard_confirm && !r.feedback.open
+                    r.draft_mode
+                        && !r.draft_dirty
+                        && !r.draft.discard_confirm
+                        && !r.feedback.open
+                        && !r.mutation.has_active_preview()
                 })
                 .and_then(|r| r.return_to_review.clone())
             {
@@ -2347,6 +2428,27 @@ impl ZealGuiApp {
             }
             if self.state.handle_pull_review_escape() {
                 cx.notify();
+            }
+            return;
+        }
+
+        // Keyboard support for the dedicated mutation confirmation dialog (Cancel focused by default).
+        if let Some(review) = self.state.active_review()
+            && review.mutation.preview.is_some()
+        {
+            match key {
+                "tab" | "left" | "right" => {
+                    self.state.toggle_pull_mutation_focus();
+                    cx.notify();
+                }
+                "enter" | "space" => {
+                    if review.mutation.cancel_focused {
+                        self.cancel_pull_mutation(cx);
+                    } else {
+                        self.confirm_pull_mutation(cx);
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -3289,9 +3391,18 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
-        if key == "escape" && self.state.handle_pull_review_escape() {
-            cx.notify();
-            return;
+        if key == "escape" {
+            if let Some(opt_cmd) = self.state.cancel_pull_mutation() {
+                if let Some(cmd) = opt_cmd {
+                    self.send(cmd);
+                }
+                cx.notify();
+                return;
+            }
+            if self.state.handle_pull_review_escape() {
+                cx.notify();
+                return;
+            }
         }
         if target == KeyTarget::ActivityTrigger {
             if matches!(key, "enter" | "space") && !event.is_held {

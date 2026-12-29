@@ -1517,6 +1517,68 @@ impl PullDraftState {
     }
 }
 
+/// Ephemeral in-memory state for a single-use PR mutation preview and recovery banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullMutationPanelState {
+    pub preparing: bool,
+    pub confirming: bool,
+    pub reconciling: bool,
+    pub pending_request_id: Option<u64>,
+    pub preview: Option<zeal_protocol::PendingPullPreview>,
+    pub cancel_focused: bool,
+    pub prepare_error: Option<String>,
+    pub last_outcome: Option<zeal_protocol::PullMutationOutcome>,
+    pub unresolved_unknown: bool,
+    pub unresolved_repo: Option<(String, String)>,
+    pub unresolved_pull: Option<zeal_protocol::PullKey>,
+    pub unresolved_base: Option<String>,
+    pub unresolved_head_owner: Option<String>,
+    pub unresolved_head_repo: Option<String>,
+    pub unresolved_head_branch: Option<String>,
+    pub merge_method: zeal_protocol::PullMergeMethod,
+}
+
+impl Default for PullMutationPanelState {
+    fn default() -> Self {
+        Self {
+            preparing: false,
+            confirming: false,
+            reconciling: false,
+            pending_request_id: None,
+            preview: None,
+            cancel_focused: true,
+            prepare_error: None,
+            last_outcome: None,
+            unresolved_unknown: false,
+            unresolved_repo: None,
+            unresolved_pull: None,
+            unresolved_base: None,
+            unresolved_head_owner: None,
+            unresolved_head_repo: None,
+            unresolved_head_branch: None,
+            merge_method: zeal_protocol::PullMergeMethod::Merge,
+        }
+    }
+}
+
+impl PullMutationPanelState {
+    /// Returns `true` when a confirmation preview or in-flight prepare is active.
+    #[must_use]
+    pub fn has_active_preview(&self) -> bool {
+        self.preview.is_some() || self.preparing
+    }
+
+    /// Clears transient preview/error state while preserving `unresolved_unknown` tracking.
+    pub fn clear_preview(&mut self) {
+        self.preparing = false;
+        self.confirming = false;
+        self.pending_request_id = None;
+        self.preview = None;
+        self.cancel_focused = true;
+        self.prepare_error = None;
+    }
+}
+
 /// Ephemeral in-memory state for the Right Pane GitHub PR Review view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullReviewState {
@@ -1533,6 +1595,7 @@ pub struct PullReviewState {
     pub job_logs: std::collections::BTreeMap<(String, u64), ReviewJobLogState>,
     pub selected_feedback: Vec<zeal_protocol::FeedbackSourceId>,
     pub feedback: ReviewFeedbackPanelState,
+    pub mutation: PullMutationPanelState,
     pub disconnected: bool,
     pub unlinked: bool,
     pub draft_mode: bool,
@@ -1554,6 +1617,7 @@ impl PullReviewState {
         self.job_logs.clear();
         self.selected_feedback.clear();
         self.feedback = ReviewFeedbackPanelState::default();
+        self.mutation.clear_preview();
     }
 }
 
@@ -3058,6 +3122,7 @@ impl GuiState {
             job_logs: std::collections::BTreeMap::new(),
             selected_feedback: Vec::new(),
             feedback: ReviewFeedbackPanelState::default(),
+            mutation: PullMutationPanelState::default(),
             disconnected,
             unlinked: false,
             draft_mode: false,
@@ -3129,6 +3194,7 @@ impl GuiState {
             job_logs: std::collections::BTreeMap::new(),
             selected_feedback: Vec::new(),
             feedback: ReviewFeedbackPanelState::default(),
+            mutation: PullMutationPanelState::default(),
             disconnected,
             unlinked: false,
             draft_mode: true,
@@ -3201,6 +3267,7 @@ impl GuiState {
             job_logs: std::collections::BTreeMap::new(),
             selected_feedback: Vec::new(),
             feedback: ReviewFeedbackPanelState::default(),
+            mutation: PullMutationPanelState::default(),
             disconnected: account_info.2,
             unlinked: false,
             draft_mode: true,
@@ -3363,6 +3430,9 @@ impl GuiState {
         if matches!(field, PullDraftField::Title | PullDraftField::Body) {
             review.draft_dirty = review.draft.has_unsaved_edits();
         }
+        if review.mutation.has_active_preview() {
+            review.mutation.clear_preview();
+        }
         true
     }
 
@@ -3443,10 +3513,14 @@ impl GuiState {
     }
 
     /// Handles `Escape` while GitHub PR Review is open, unwinding one level
-    /// (dismissing discard confirmation, then feedback preview, before closing the view).
+    /// (dismissing mutation confirmation, discard confirmation, then feedback preview,
+    /// before closing the view).
     pub fn handle_pull_review_escape(&mut self) -> bool {
         if self.pull_review.is_none() {
             return false;
+        }
+        if self.cancel_pull_mutation().is_some() {
+            return true;
         }
         if self.keep_editing_draft() {
             return true;
@@ -3462,6 +3536,337 @@ impl GuiState {
                 .is_some_and(|r| r.draft.discard_confirm);
         }
         true
+    }
+
+    /// Selects the merge method (`merge` / `squash` / `rebase`) for a separate Merge PR preview.
+    pub fn set_pull_merge_method(&mut self, method: zeal_protocol::PullMergeMethod) {
+        if let Some(review) = self.pull_review.as_mut() {
+            if review.mutation.confirming {
+                return;
+            }
+            review.mutation.merge_method = method;
+            review.mutation.clear_preview();
+        }
+    }
+
+    /// Prepares a Create or Update PR mutation preview from the active draft.
+    pub fn prepare_draft_mutation(&mut self) -> Option<ClientCommand> {
+        let request_id = self.next_review_request_id();
+        let review = self.pull_review.as_mut()?;
+        if !review.draft_mode
+            || review.disconnected
+            || review.mutation.confirming
+            || review.mutation.unresolved_unknown
+        {
+            return None;
+        }
+        let account_id = review.account_id.clone()?;
+        let session_id = review.session_id.clone();
+        let intent = if let Some(ref pull) = review.draft.existing_pull {
+            if !review.draft.has_remote_diff() {
+                review.mutation.prepare_error =
+                    Some("Edit title or description before previewing an update.".to_string());
+                return None;
+            }
+            let head_sha = review
+                .draft
+                .evidence
+                .as_ref()
+                .and_then(|ev| ev.head_sha.clone())
+                .or_else(|| review.resolved_head_sha.clone())?;
+            let orig_title = review.draft.original_title.clone()?;
+            let orig_body = review.draft.original_body.clone()?;
+            review.mutation.unresolved_repo = Some((pull.owner.clone(), pull.repo.clone()));
+            review.mutation.unresolved_pull = Some(pull.clone());
+            zeal_protocol::PullIntent::Update {
+                pull: pull.clone(),
+                expected_head_sha: head_sha,
+                original_title: orig_title,
+                original_body: orig_body,
+                new_title: review.draft.title.clone(),
+                new_body: review.draft.body.clone(),
+            }
+        } else {
+            let ev = review.draft.evidence.as_ref()?;
+            if !ev.head_published {
+                review.mutation.prepare_error =
+                    Some("Publish the head branch before creating a pull request.".to_string());
+                return None;
+            }
+            let (repo_owner, repo_name) = review
+                .draft
+                .selected_remote
+                .clone()
+                .or_else(|| ev.target_repo.clone())?;
+            let head_sha = ev.head_sha.clone()?;
+            let base_branch = review.draft.base_branch.trim().to_string();
+            let head_branch = review.draft.head_branch.trim().to_string();
+            let head_owner = if review.draft.head_owner.trim().is_empty() {
+                repo_owner.clone()
+            } else {
+                review.draft.head_owner.trim().to_string()
+            };
+            let head_repo = if review.draft.head_repo.trim().is_empty() {
+                repo_name.clone()
+            } else {
+                review.draft.head_repo.trim().to_string()
+            };
+            if base_branch.is_empty()
+                || head_branch.is_empty()
+                || review.draft.title.trim().is_empty()
+            {
+                review.mutation.prepare_error = Some(
+                    "Repository, base branch, head branch, and title are required.".to_string(),
+                );
+                return None;
+            }
+            review.mutation.unresolved_repo = Some((repo_owner.clone(), repo_name.clone()));
+            review.mutation.unresolved_pull = None;
+            review.mutation.unresolved_base = Some(base_branch.clone());
+            review.mutation.unresolved_head_owner = Some(head_owner.clone());
+            review.mutation.unresolved_head_repo = Some(head_repo.clone());
+            review.mutation.unresolved_head_branch = Some(head_branch.clone());
+            zeal_protocol::PullIntent::Create {
+                repo_owner,
+                repo_name,
+                base_branch,
+                head_owner,
+                head_repo,
+                head_branch,
+                head_sha,
+                title: review.draft.title.clone(),
+                body: review.draft.body.clone(),
+            }
+        };
+        review.mutation.preparing = true;
+        review.mutation.pending_request_id = Some(request_id);
+        review.mutation.preview = None;
+        review.mutation.cancel_focused = true;
+        review.mutation.prepare_error = None;
+        Some(ClientCommand::PreparePullMutation {
+            request_id,
+            session_id,
+            account_id,
+            intent: Box::new(intent),
+        })
+    }
+
+    /// Prepares a separate Merge PR mutation preview for the currently open pull request.
+    pub fn prepare_merge_mutation(&mut self) -> Option<ClientCommand> {
+        let request_id = self.next_review_request_id();
+        let review = self.pull_review.as_mut()?;
+        if review.draft_mode
+            || review.disconnected
+            || review.unlinked
+            || review.mutation.confirming
+            || review.mutation.unresolved_unknown
+        {
+            return None;
+        }
+        let target = review.target.clone()?;
+        let head_sha = review.resolved_head_sha.clone()?;
+        let base_branch = self
+            .pulls
+            .iter()
+            .find(|r| r.link.key.identity_key() == target.pull.identity_key())
+            .and_then(|r| r.metadata.as_ref())
+            .map(|m| m.base_branch.clone())
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| "main".to_string());
+        let method = review.mutation.merge_method;
+        review.mutation.unresolved_repo =
+            Some((target.pull.owner.clone(), target.pull.repo.clone()));
+        review.mutation.unresolved_pull = Some(target.pull.clone());
+        review.mutation.preparing = true;
+        review.mutation.pending_request_id = Some(request_id);
+        review.mutation.preview = None;
+        review.mutation.cancel_focused = true;
+        review.mutation.prepare_error = None;
+        Some(ClientCommand::PreparePullMutation {
+            request_id,
+            session_id: target.session_id,
+            account_id: target.account_id,
+            intent: Box::new(zeal_protocol::PullIntent::Merge {
+                pull: target.pull,
+                base_branch,
+                expected_head_sha: head_sha,
+                method,
+            }),
+        })
+    }
+
+    /// Cancels the active PR mutation confirmation and returns a server cancel command if needed.
+    /// Returns `Some(None)` if a local preparing/error state was dismissed without a preview ID.
+    pub fn cancel_pull_mutation(&mut self) -> Option<Option<ClientCommand>> {
+        let review = self.pull_review.as_mut()?;
+        if review.mutation.confirming {
+            return Some(None);
+        }
+        if !review.mutation.has_active_preview() && review.mutation.prepare_error.is_none() {
+            return None;
+        }
+        let preview_id = review.mutation.preview.take().map(|p| p.preview_id);
+        review.mutation.clear_preview();
+        Some(preview_id.map(|preview_id| ClientCommand::CancelPullMutation { preview_id }))
+    }
+
+    /// Confirms and dispatches the active single-use PR mutation preview.
+    pub fn confirm_pull_mutation(&mut self) -> Option<ClientCommand> {
+        let review = self.pull_review.as_mut()?;
+        if review.disconnected || review.mutation.confirming {
+            return None;
+        }
+        let preview = review.mutation.preview.as_ref()?;
+        let preview_id = preview.preview_id.clone();
+        review.mutation.confirming = true;
+        review.mutation.prepare_error = None;
+        Some(ClientCommand::ConfirmPullMutation { preview_id })
+    }
+
+    /// Requests read-only reconciliation after an `OutcomeUnknown` mutation.
+    pub fn reconcile_pull_mutation(&mut self) -> Option<ClientCommand> {
+        let request_id = self.next_review_request_id();
+        let review = self.pull_review.as_mut()?;
+        if review.disconnected || review.mutation.reconciling {
+            return None;
+        }
+        let account_id = review.account_id.clone()?;
+        let target_repo = review.mutation.unresolved_repo.clone()?;
+        review.mutation.reconciling = true;
+        review.mutation.pending_request_id = Some(request_id);
+        Some(ClientCommand::ReconcilePullMutation {
+            request_id,
+            session_id: review.session_id.clone(),
+            account_id,
+            target_repo: Box::new(target_repo),
+            pull: review.mutation.unresolved_pull.clone().map(Box::new),
+            base_branch: review.mutation.unresolved_base.clone(),
+            head_owner: review.mutation.unresolved_head_owner.clone(),
+            head_repo: review.mutation.unresolved_head_repo.clone(),
+            head_branch: review.mutation.unresolved_head_branch.clone(),
+        })
+    }
+
+    /// Links a created or discovered PR key to the active session via the #95 link path.
+    pub fn link_mutation_pull(
+        &mut self,
+        key: zeal_protocol::PullKey,
+        source: zeal_protocol::PullSource,
+    ) -> Option<ClientCommand> {
+        let session_id = self.pull_review.as_ref()?.session_id.clone();
+        Some(ClientCommand::SetSessionPull {
+            session_id,
+            key,
+            linked: true,
+            source: Some(source),
+        })
+    }
+
+    /// Toggles keyboard focus between Cancel (default) and Confirm inside the mutation dialog.
+    pub fn toggle_pull_mutation_focus(&mut self) {
+        if let Some(review) = self.pull_review.as_mut()
+            && review.mutation.preview.is_some()
+        {
+            review.mutation.cancel_focused = !review.mutation.cancel_focused;
+        }
+    }
+
+    fn apply_pull_mutation_prepared(
+        &mut self,
+        request_id: u64,
+        preview: Option<zeal_protocol::PendingPullPreview>,
+        error: Option<String>,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.mutation.pending_request_id != Some(request_id) {
+            return;
+        }
+        review.mutation.preparing = false;
+        review.mutation.pending_request_id = None;
+        review.mutation.cancel_focused = true;
+        review.mutation.preview = preview;
+        review.mutation.prepare_error = error;
+    }
+
+    fn apply_pull_mutation_cancelled(&mut self, preview_id: String, _cancelled: bool) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review
+            .mutation
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.preview_id == preview_id)
+        {
+            review.mutation.clear_preview();
+        }
+    }
+
+    fn apply_pull_mutation_result(
+        &mut self,
+        preview_id: Option<String>,
+        request_id: Option<u64>,
+        outcome: zeal_protocol::PullMutationOutcome,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        let matches_preview = preview_id.as_deref().is_some_and(|id| {
+            review
+                .mutation
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.preview_id == id)
+        });
+        let matches_req = request_id.is_some() && review.mutation.pending_request_id == request_id;
+        if !matches_preview
+            && !matches_req
+            && !review.mutation.confirming
+            && !review.mutation.reconciling
+        {
+            return;
+        }
+        review.mutation.confirming = false;
+        review.mutation.reconciling = false;
+        review.mutation.pending_request_id = None;
+        review.mutation.preview = None;
+        review.mutation.cancel_focused = true;
+        match &outcome {
+            zeal_protocol::PullMutationOutcome::OutcomeUnknown {
+                target_repo, pull, ..
+            } => {
+                review.mutation.unresolved_unknown = true;
+                review.mutation.unresolved_repo = Some(target_repo.clone());
+                review.mutation.unresolved_pull = pull.clone();
+            }
+            zeal_protocol::PullMutationOutcome::Succeeded {
+                head_sha,
+                link_error,
+                ..
+            } => {
+                review.mutation.unresolved_unknown = false;
+                if link_error.is_none() && review.draft_mode {
+                    review.draft_dirty = false;
+                    review.draft.initial_title = review.draft.title.clone();
+                    review.draft.initial_body = review.draft.body.clone();
+                    if review.draft.existing_pull.is_some() {
+                        review.draft.original_title = Some(review.draft.title.clone());
+                        review.draft.original_body = Some(review.draft.body.clone());
+                    }
+                }
+                if let Some(sha) = head_sha.as_ref() {
+                    review.resolved_head_sha = Some(sha.clone());
+                }
+            }
+            zeal_protocol::PullMutationOutcome::AlreadyExists { .. }
+            | zeal_protocol::PullMutationOutcome::PreconditionFailed { .. } => {
+                review.mutation.unresolved_unknown = false;
+            }
+            zeal_protocol::PullMutationOutcome::Rejected { .. } => {}
+        }
+        review.mutation.last_outcome = Some(outcome);
     }
 
     /// Toggles selection of one feedback source for explicit preview/send.
@@ -6966,11 +7371,27 @@ impl GuiState {
             } => {
                 self.apply_pull_draft_built(request_id, session_id, draft.map(|b| *b), error);
             }
-            ServerEvent::BrowserInfo { .. }
-            | ServerEvent::PullMutationPrepared { .. }
-            | ServerEvent::PullMutationCancelled { .. }
-            | ServerEvent::PullMutationResult { .. }
-            | ServerEvent::DaemonStopping { .. } => {}
+            ServerEvent::PullMutationPrepared {
+                request_id,
+                preview,
+                error,
+            } => {
+                self.apply_pull_mutation_prepared(request_id, preview.map(|b| *b), error);
+            }
+            ServerEvent::PullMutationCancelled {
+                preview_id,
+                cancelled,
+            } => {
+                self.apply_pull_mutation_cancelled(preview_id, cancelled);
+            }
+            ServerEvent::PullMutationResult {
+                preview_id,
+                request_id,
+                outcome,
+            } => {
+                self.apply_pull_mutation_result(preview_id, request_id, outcome);
+            }
+            ServerEvent::BrowserInfo { .. } | ServerEvent::DaemonStopping { .. } => {}
         }
         if self.blocks.len() < self.block_seqs.len() {
             self.block_seqs.truncate(self.blocks.len());

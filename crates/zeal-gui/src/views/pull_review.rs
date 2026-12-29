@@ -14,9 +14,9 @@ use crate::views::right_pane::middle_elide;
 use crate::views::{ZealGuiApp, text_tooltip};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_protocol::{
-    CheckRunDetail, FeedbackSourceId, IssueComment, LegacyStatusDetail, RequestedReviewer,
-    ReviewComment, ReviewFailureKind, ReviewSection, ReviewThread, SubmittedReview,
-    WorkflowJobDetail,
+    CheckRunDetail, FeedbackSourceId, IssueComment, LegacyStatusDetail, PendingPullPreview,
+    PullIntent, PullMergeMethod, PullMutationOutcome, PullSource, RequestedReviewer, ReviewComment,
+    ReviewFailureKind, ReviewSection, ReviewThread, SubmittedReview, WorkflowJobDetail,
 };
 
 fn safe_github_url(url: &str) -> Option<&str> {
@@ -547,6 +547,21 @@ pub(crate) fn render_pull_review(
         cx,
     );
 
+    let confirmation_panel = review
+        .mutation
+        .preview
+        .as_ref()
+        .map(|p| render_pull_mutation_confirm_panel(&review, p, mono_family, tokens, cx));
+    let outcome_banner = if review.mutation.preview.is_none() {
+        review
+            .mutation
+            .last_outcome
+            .as_ref()
+            .map(|o| render_pull_mutation_outcome_banner(&review, o, tokens, cx))
+    } else {
+        None
+    };
+
     if review.draft_mode {
         return div()
             .id("pull-review-pane")
@@ -557,11 +572,18 @@ pub(crate) fn render_pull_review(
             .flex_col()
             .overflow_hidden()
             .child(header)
+            .when_some(outcome_banner, |el, b| el.child(b))
+            .when_some(confirmation_panel, |el, p| el.child(p))
             .child(render_draft_view(&review, mono_family, tokens, cx))
             .into_any_element();
     }
 
     let tabs = render_section_tabs(&review, tokens, cx);
+    let merge_bar = if !review.disconnected && !review.unlinked && review.target.is_some() {
+        Some(render_merge_bar(&review, tokens, cx))
+    } else {
+        None
+    };
     let body_content = if review.disconnected {
         render_disconnected_state(&review, fallback_url.as_deref(), tokens, cx).into_any_element()
     } else if review.unlinked {
@@ -612,6 +634,9 @@ pub(crate) fn render_pull_review(
         .flex_col()
         .overflow_hidden()
         .child(header)
+        .when_some(outcome_banner, |el, b| el.child(b))
+        .when_some(confirmation_panel, |el, p| el.child(p))
+        .when_some(merge_bar, |el, m| el.child(m))
         .child(tabs)
         .child(body)
         .when_some(footer, |el, f| el.child(f))
@@ -1760,6 +1785,54 @@ fn render_draft_view(
         );
     }
 
+    let prepare_label = if is_update {
+        "Preview Update PR"
+    } else {
+        "Preview Create PR"
+    };
+    let can_prepare = !review.disconnected
+        && !review.mutation.preparing
+        && !review.mutation.confirming
+        && !review.mutation.unresolved_unknown
+        && review.account_id.is_some()
+        && if is_update {
+            draft.has_remote_diff() && draft.original_title.is_some()
+        } else {
+            evidence.is_some_and(|e| e.head_published)
+                && draft.selected_remote.is_some()
+                && !draft.base_branch.trim().is_empty()
+                && !draft.head_branch.trim().is_empty()
+                && !draft.title.trim().is_empty()
+        };
+
+    if let Some(err) = review.mutation.prepare_error.as_deref() {
+        scroll_body = scroll_body.child(
+            div()
+                .id("pull-draft-mutation-error")
+                .rounded(px(radius::ROW))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.danger))
+                .bg(ThemeTokens::color(tokens.status_danger_bg))
+                .p(px(space::SM))
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .child(lucide_icon(
+                    Icon::TriangleExclamationPoint,
+                    13.0,
+                    tokens.danger,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(sanitize_untrusted_text(err)),
+                ),
+        );
+    }
+
     let footer = div()
         .id("pull-draft-footer")
         .flex_shrink_0()
@@ -1792,10 +1865,22 @@ fn render_draft_view(
                 ),
         )
         .child(
-            div()
-                .text_size(px(font_size::CAPTION))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child("No write sent · confirm before publish"),
+            action_button(
+                "pull-draft-preview-mutation",
+                if review.mutation.preparing {
+                    "Checking…"
+                } else {
+                    prepare_label
+                },
+                can_prepare,
+                tokens,
+            )
+            .when(!can_prepare, |el| el.opacity(0.5))
+            .when(can_prepare, |el| {
+                el.on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.prepare_draft_mutation(cx);
+                }))
+            }),
         );
 
     div()
@@ -1806,6 +1891,456 @@ fn render_draft_view(
         .overflow_hidden()
         .child(scroll_body)
         .child(footer)
+}
+
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn merge_method_label(method: PullMergeMethod) -> &'static str {
+    match method {
+        PullMergeMethod::Merge => "Merge",
+        PullMergeMethod::Squash => "Squash",
+        PullMergeMethod::Rebase => "Rebase",
+    }
+}
+
+fn render_merge_bar(
+    review: &PullReviewState,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let can_merge = !review.disconnected
+        && !review.unlinked
+        && review.resolved_head_sha.is_some()
+        && !review.mutation.preparing
+        && !review.mutation.confirming
+        && !review.mutation.unresolved_unknown;
+    let active_method = review.mutation.merge_method;
+
+    let bar = div()
+        .id("pull-review-merge-bar")
+        .flex_shrink_0()
+        .px(px(space::MD))
+        .py(px(space::XS))
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .children([
+                    PullMergeMethod::Merge,
+                    PullMergeMethod::Squash,
+                    PullMergeMethod::Rebase,
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, method)| {
+                    action_button(
+                        ("pull-merge-method", idx),
+                        merge_method_label(method),
+                        active_method == method,
+                        tokens,
+                    )
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.set_pull_merge_method(method, cx);
+                    }))
+                })),
+        )
+        .child(
+            action_button(
+                "pull-review-merge-btn",
+                if review.mutation.preparing {
+                    "Checking…"
+                } else {
+                    "Merge PR"
+                },
+                false,
+                tokens,
+            )
+            .tooltip(text_tooltip(
+                "Prepare a single-use merge confirmation (never deletes branch or bypasses protections)",
+                tokens,
+            ))
+            .when(!can_merge, |el| el.opacity(0.5))
+            .when(can_merge, |el| {
+                el.on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.prepare_merge_mutation(cx);
+                }))
+            }),
+        );
+
+    let mut wrapper = div().flex().flex_col().child(bar);
+    if let Some(err) = review.mutation.prepare_error.as_deref() {
+        wrapper = wrapper.child(
+            div()
+                .px(px(space::MD))
+                .py(px(space::XS))
+                .bg(ThemeTokens::color(tokens.status_danger_bg))
+                .border_b_1()
+                .border_color(ThemeTokens::color(tokens.danger))
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(sanitize_untrusted_text(err)),
+        );
+    }
+    wrapper
+}
+
+fn render_pull_mutation_confirm_panel(
+    review: &PullReviewState,
+    preview: &PendingPullPreview,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let remaining = preview.expires_at_unix.saturating_sub(current_unix_secs());
+    let expired = remaining <= 0;
+    let primary_label = match &preview.intent {
+        PullIntent::Create { .. } => "Create PR",
+        PullIntent::Update { .. } => "Update PR",
+        PullIntent::Merge { .. } => "Merge PR",
+    };
+    let cancel_focused = review.mutation.cancel_focused;
+    let confirming = review.mutation.confirming;
+    let can_confirm = !expired && !confirming && !review.disconnected;
+
+    let mut panel = div()
+        .id("pull-mutation-confirm-panel")
+        .flex_shrink_0()
+        .p(px(space::MD))
+        .border_b_1()
+        .border_color(ThemeTokens::color(if expired {
+            tokens.danger
+        } else {
+            tokens.warning
+        }))
+        .bg(ThemeTokens::color(if expired {
+            tokens.status_danger_bg
+        } else {
+            tokens.status_warning_bg
+        }))
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .child(lucide_icon(
+                            Icon::TriangleExclamationPoint,
+                            14.0,
+                            if expired {
+                                tokens.danger
+                            } else {
+                                tokens.warning
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(format!("Confirm {primary_label}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(mono_family)
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(if expired {
+                            tokens.danger
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .child(if expired {
+                            "Expired — cancel and prepare again".to_string()
+                        } else {
+                            format!("Expires in {remaining}s")
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(font_size::TRIGGER))
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(sanitize_untrusted_text(&preview.summary)),
+        )
+        .child(
+            div()
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(format!(
+                    "Account: {} · Single-use authorization (never pushes or deletes branches).",
+                    sanitize_single_line(&preview.account_login)
+                )),
+        );
+
+    if let PullIntent::Update {
+        original_title,
+        original_body,
+        new_title,
+        new_body,
+        ..
+    } = &preview.intent
+    {
+        panel = panel.child(render_proposed_diff(
+            Some(original_title.as_str()),
+            Some(original_body.as_str()),
+            new_title,
+            new_body,
+            mono_family,
+            tokens,
+        ));
+    }
+
+    panel.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .child(
+                action_button("pull-mutation-cancel", "Cancel", cancel_focused, tokens).when(
+                    !confirming,
+                    |el| {
+                        el.on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.cancel_pull_mutation(cx);
+                        }))
+                    },
+                ),
+            )
+            .child(
+                action_button(
+                    "pull-mutation-confirm",
+                    if confirming {
+                        "Submitting…"
+                    } else {
+                        primary_label
+                    },
+                    !cancel_focused && can_confirm,
+                    tokens,
+                )
+                .when(!can_confirm, |el| el.opacity(0.5))
+                .when(can_confirm, |el| {
+                    el.on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.confirm_pull_mutation(cx);
+                    }))
+                }),
+            ),
+    )
+}
+
+fn render_pull_mutation_outcome_banner(
+    review: &PullReviewState,
+    outcome: &PullMutationOutcome,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let (
+        icon,
+        border_color,
+        bg_color,
+        title,
+        body,
+        url_opt,
+        link_target,
+        show_reconcile,
+        show_refresh,
+    ) = match outcome {
+        PullMutationOutcome::Succeeded {
+            pull,
+            url,
+            link_error,
+            message,
+            ..
+        } => (
+            if link_error.is_some() {
+                Icon::TriangleExclamationPoint
+            } else {
+                Icon::Check
+            },
+            if link_error.is_some() {
+                tokens.warning
+            } else {
+                tokens.status_ready_text
+            },
+            if link_error.is_some() {
+                tokens.status_warning_bg
+            } else {
+                tokens.surface_raised
+            },
+            if link_error.is_some() {
+                "Created PR (not linked yet)"
+            } else {
+                "Completed"
+            },
+            sanitize_untrusted_text(message),
+            url.as_deref(),
+            link_error
+                .as_ref()
+                .and(pull.clone())
+                .map(|p| (p, PullSource::Created)),
+            false,
+            false,
+        ),
+        PullMutationOutcome::AlreadyExists {
+            existing_pull,
+            url,
+            message,
+        } => (
+            Icon::TriangleExclamationPoint,
+            tokens.warning,
+            tokens.status_warning_bg,
+            "PR already exists",
+            sanitize_untrusted_text(message),
+            Some(url.as_str()),
+            Some((existing_pull.clone(), PullSource::Manual)),
+            false,
+            false,
+        ),
+        PullMutationOutcome::PreconditionFailed { reason } => (
+            Icon::TriangleExclamationPoint,
+            tokens.warning,
+            tokens.status_warning_bg,
+            "Comparison out of date",
+            sanitize_untrusted_text(reason),
+            None,
+            None,
+            false,
+            true,
+        ),
+        PullMutationOutcome::Rejected { reason } => (
+            Icon::X,
+            tokens.danger,
+            tokens.status_danger_bg,
+            "GitHub rejected request",
+            sanitize_untrusted_text(reason),
+            None,
+            None,
+            false,
+            false,
+        ),
+        PullMutationOutcome::OutcomeUnknown { reason, .. } => (
+            Icon::TriangleExclamationPoint,
+            tokens.warning,
+            tokens.status_warning_bg,
+            "Outcome unknown",
+            sanitize_untrusted_text(reason),
+            None,
+            None,
+            true,
+            false,
+        ),
+    };
+
+    div()
+        .id("pull-mutation-outcome-banner")
+        .flex_shrink_0()
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .border_b_1()
+        .border_color(ThemeTokens::color(border_color))
+        .bg(ThemeTokens::color(bg_color))
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .child(lucide_icon(icon, 13.0, border_color))
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(body),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(space::XS))
+                .when(show_reconcile, |el| {
+                    el.child(
+                        action_button(
+                            "pull-mutation-reconcile",
+                            if review.mutation.reconciling {
+                                "Reconciling…"
+                            } else {
+                                "Reconcile with GitHub"
+                            },
+                            true,
+                            tokens,
+                        )
+                        .when(!review.mutation.reconciling, |el| {
+                            el.on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.reconcile_pull_mutation(cx);
+                            }))
+                        }),
+                    )
+                })
+                .when_some(link_target, |el, (key, source)| {
+                    el.child(
+                        action_button("pull-mutation-link", "Link PR", true, tokens).on_click(
+                            cx.listener(move |app, _ev, _w, cx| {
+                                app.link_mutation_pull(key.clone(), source, cx);
+                            }),
+                        ),
+                    )
+                })
+                .when(show_refresh, |el| {
+                    el.child(
+                        action_button("pull-mutation-refresh", "Refresh", false, tokens).on_click(
+                            cx.listener(|app, _ev, _w, cx| {
+                                if app.state.active_review().is_some_and(|r| r.draft_mode) {
+                                    app.rebuild_pull_draft(cx);
+                                } else {
+                                    app.refresh_pull_review(cx);
+                                }
+                            }),
+                        ),
+                    )
+                })
+                .when_some(url_opt, |el, url| {
+                    el.when_some(
+                        open_github_link_button(
+                            "pull-mutation-open",
+                            "Open on GitHub",
+                            url,
+                            tokens,
+                            cx,
+                        ),
+                        |el, btn| el.child(btn),
+                    )
+                }),
+        )
 }
 
 fn render_checks_section(

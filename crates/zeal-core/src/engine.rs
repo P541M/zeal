@@ -1279,6 +1279,7 @@ pub struct CoreEngine {
     github: Arc<GitHubAccountManager>,
     review_cache: Arc<ReviewCache>,
     feedback_previews: Arc<pull_requests::FeedbackPreviewStore>,
+    pull_mutations: Arc<pull_requests::PullMutationStore>,
     next_caller_id: Arc<std::sync::atomic::AtomicU64>,
     caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>>,
 }
@@ -1423,6 +1424,7 @@ impl CoreEngine {
         ));
         let review_cache = Arc::new(ReviewCache::new());
         let feedback_previews = Arc::new(pull_requests::FeedbackPreviewStore::new());
+        let pull_mutations = Arc::new(pull_requests::PullMutationStore::new());
         let github = Arc::new(GitHubAccountManager::new(
             &state_dir,
             Arc::new(InMemorySecretStore::new()),
@@ -1430,17 +1432,21 @@ impl CoreEngine {
         {
             let cache = Arc::clone(&review_cache);
             let previews = Arc::clone(&feedback_previews);
+            let mutations = Arc::clone(&pull_mutations);
             github.add_disconnect_hook(Arc::new(move |account_id| {
                 cache.clear_account(account_id);
                 previews.clear_account(account_id);
+                mutations.clear_account(account_id);
             }));
         }
         let caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let previews = Arc::clone(&feedback_previews);
+            let mutations = Arc::clone(&pull_mutations);
             let hook: CallerRevokeHook = Arc::new(move |caller_id| {
                 previews.clear_caller(caller_id);
+                mutations.clear_caller(caller_id);
             });
             match caller_revocation_hooks.lock() {
                 Ok(mut guard) => guard.push(hook),
@@ -1491,6 +1497,7 @@ impl CoreEngine {
             github,
             review_cache,
             feedback_previews,
+            pull_mutations,
             next_caller_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             caller_revocation_hooks,
         }
@@ -1713,9 +1720,11 @@ impl CoreEngine {
         {
             let cache = Arc::clone(&self.review_cache);
             let previews = Arc::clone(&self.feedback_previews);
+            let mutations = Arc::clone(&self.pull_mutations);
             self.github.add_disconnect_hook(Arc::new(move |account_id| {
                 cache.clear_account(account_id);
                 previews.clear_account(account_id);
+                mutations.clear_account(account_id);
             }));
         }
         self.settings = Some(SettingsSource::new(config_dir.clone(), secrets, config));
@@ -2785,17 +2794,17 @@ impl CoreEngine {
                 intent,
             } => {
                 pull_requests::handle_prepare_pull_mutation(
-                    caller_id, request_id, session_id, account_id, intent,
+                    self, caller_id, request_id, session_id, account_id, intent,
                 )
                 .await
             }
 
             ClientCommand::CancelPullMutation { preview_id } => {
-                pull_requests::handle_cancel_pull_mutation(caller_id, preview_id).await
+                pull_requests::handle_cancel_pull_mutation(self, caller_id, preview_id).await
             }
 
             ClientCommand::ConfirmPullMutation { preview_id } => {
-                pull_requests::handle_confirm_pull_mutation(caller_id, preview_id).await
+                pull_requests::handle_confirm_pull_mutation(self, caller_id, preview_id).await
             }
 
             ClientCommand::ReconcilePullMutation {
@@ -2810,6 +2819,7 @@ impl CoreEngine {
                 head_branch,
             } => {
                 pull_requests::handle_reconcile_pull_mutation(
+                    self,
                     caller_id,
                     request_id,
                     session_id,
@@ -4285,6 +4295,7 @@ impl CoreEngine {
         self.checkout_states.lock().await.remove(&session_id);
         self.review_cache.clear_session(&session_id);
         self.feedback_previews.clear_session(&session_id);
+        self.pull_mutations.clear_session(&session_id);
 
         let store = Arc::clone(&self.store);
         let uses = Arc::clone(&self.worktree_uses);
