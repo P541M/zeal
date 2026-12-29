@@ -611,6 +611,9 @@ pub fn commands_for_right_tab(
         }
         RightPaneTab::Checkpoints => vec![ClientCommand::ListCheckpoints { session_id }],
         RightPaneTab::Terminal => {
+            if !state.has_workspace() {
+                return Vec::new();
+            }
             let term_key = state.right_pane.active_terminal_key(&session_id);
             if state.right_pane.terminal_for_session(&term_key).is_none() {
                 let rows = term_rows.max(2);
@@ -648,11 +651,13 @@ pub fn commands_for_session(
                 session_id: session_id.clone(),
             },
         },
-        ClientCommand::GetWorkspaceInfo {
-            workspace_root: state.workspace_root.clone(),
-        },
         ClientCommand::ListWorktrees { session_id },
     ];
+    if state.has_workspace() {
+        commands.push(ClientCommand::GetWorkspaceInfo {
+            workspace_root: state.workspace_root.clone(),
+        });
+    }
     // The diff follows once the worktrees are known.
     if state.right_pane_open
         && let Some(tab) = state.right_pane.visible_tab()
@@ -683,6 +688,9 @@ pub fn apply_palette_action(
     let mut dispatch = PaletteDispatch::default();
     match action {
         PaletteAction::NewSession => {
+            if !state.has_workspace() {
+                return dispatch;
+            }
             let backend = Some(state.active_backend);
             let model = state.model.clone();
             let autonomy_mode = Some(state.autonomy_mode);

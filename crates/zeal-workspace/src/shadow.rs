@@ -127,12 +127,14 @@ impl ShadowRepo {
         let shadow_dir = options.shadow_dir;
         if root.parent().is_none() {
             return Err(WorkspaceError::Unsupported(
-                "it is the root of a drive".to_string(),
+                "Checkpoints are disabled for a filesystem root. Open a dedicated project folder instead."
+                    .to_string(),
             ));
         }
         if shadow_dir.starts_with(&root) {
             return Err(WorkspaceError::Unsupported(
-                "it contains the zeal state directory".to_string(),
+                "Checkpoints are disabled because this folder contains Zeal's state directory. Open a dedicated project folder instead."
+                    .to_string(),
             ));
         }
 

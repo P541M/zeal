@@ -44,6 +44,7 @@ pub use bridge::{
     AgentCapability, BridgeDispatcher, BridgeToken, BridgeToolOutput, CapabilityRegistry,
     InternalMcpBridge,
 };
+pub use checkpoints::{UnsafeDefaultWorkspace, check_default_workspace};
 pub use config::{
     AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
     CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig, KeybindingsConfig, LiveConfig,

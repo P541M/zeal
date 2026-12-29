@@ -353,15 +353,21 @@ fn unsupported_locations_are_refused() {
             max_file_bytes: 1,
         })
     };
-    assert!(matches!(
-        open(root.clone(), root.join("state")),
-        Err(WorkspaceError::Unsupported(_))
-    ));
+    let state_err = open(root.clone(), root.join("state"))
+        .err()
+        .expect("state dir inside workspace must be refused");
+    assert!(
+        matches!(state_err, WorkspaceError::Unsupported(ref msg) if msg.contains("state directory") && msg.contains("project folder")),
+        "unexpected error: {state_err:?}"
+    );
     let drive = root.ancestors().last().expect("root").to_path_buf();
-    assert!(matches!(
-        open(drive, root.join("state")),
-        Err(WorkspaceError::Unsupported(_))
-    ));
+    let root_err = open(drive, root.join("state"))
+        .err()
+        .expect("filesystem root must be refused");
+    assert!(
+        matches!(root_err, WorkspaceError::Unsupported(ref msg) if msg.contains("filesystem root") && msg.contains("project folder")),
+        "unexpected error: {root_err:?}"
+    );
 }
 
 #[test]

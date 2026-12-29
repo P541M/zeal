@@ -667,3 +667,145 @@ fn the_channel_is_saved_as_off_or_stable() {
         );
     }
 }
+
+fn summary(
+    id: &str,
+    workspace_root: &str,
+    archived: bool,
+    last_message_at: i64,
+) -> zeal_protocol::SessionSummary {
+    zeal_protocol::SessionSummary {
+        session_id: id.to_string(),
+        title: format!("Session {id}"),
+        workspace_root: workspace_root.to_string(),
+        autonomy_mode: zeal_protocol::AutonomyMode::Supervised,
+        active_backend: zeal_protocol::BackendKind::Claude,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: None,
+        pinned: false,
+        archived,
+        last_message_at,
+        created_at: last_message_at,
+    }
+}
+
+#[test]
+fn fresh_launch_without_workspace_stays_on_project_picker() {
+    let mut state = GuiState::new_without_workspace();
+    assert!(!state.has_workspace());
+    assert!(state.awaiting_initial_workspace);
+
+    state.apply_event(env("", 0, ServerEvent::SessionList { sessions: vec![] }));
+    assert!(!state.awaiting_initial_workspace);
+    assert!(!state.has_workspace());
+    assert_eq!(state.active_session_id, None);
+    assert!(state.is_launchpad());
+
+    // Palette NewSession and commands_for_session avoid issuing empty workspace requests.
+    let dispatch = zeal_gui::actions::apply_palette_action(
+        &mut state,
+        zeal_gui::palette::PaletteAction::NewSession,
+        24,
+        80,
+    );
+    assert!(dispatch.commands.is_empty());
+    let cmds = zeal_gui::actions::commands_for_session(&mut state, "s-attach", 24, 80);
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetWorkspaceInfo { .. }))
+    );
+}
+
+#[test]
+fn subsequent_launch_skips_legacy_home_and_root_sessions() {
+    let base = tempfile::TempDir::new().expect("tempdir");
+    let valid_dir = base.path().join("demo-app");
+    std::fs::create_dir_all(&valid_dir).expect("create valid project dir");
+    let valid_str = valid_dir.to_string_lossy().into_owned();
+    let root_str = valid_dir
+        .ancestors()
+        .last()
+        .expect("root")
+        .to_string_lossy()
+        .into_owned();
+    let home_str = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| std::path::PathBuf::from(h).to_string_lossy().into_owned())
+        .unwrap_or_else(|| root_str.clone());
+
+    let sessions = vec![
+        summary("s-home", &home_str, false, 300),
+        summary("s-root", &root_str, false, 250),
+        summary("s-archived", &valid_str, true, 240),
+        summary(
+            "s-missing",
+            &base.path().join("gone").to_string_lossy(),
+            false,
+            230,
+        ),
+        summary("s-valid", &valid_str, false, 100),
+    ];
+
+    let mut state = GuiState::new_without_workspace();
+    state.apply_event(env("", 0, ServerEvent::SessionList { sessions }));
+    assert!(!state.awaiting_initial_workspace);
+    assert_eq!(state.active_session_id.as_deref(), Some("s-valid"));
+    assert_eq!(state.workspace_root, valid_str);
+    assert!(state.has_workspace());
+}
+
+#[test]
+fn checkpoint_failed_shows_explanation_and_deduplicates_identical_reasons() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    let reason = "Checkpoints are disabled for your home directory because snapshotting all personal files is unsafe. Open a dedicated project folder instead.";
+
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::CheckpointFailed {
+            kind: zeal_protocol::CheckpointKind::Turn,
+            reason: reason.to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::CheckpointFailed {
+            kind: zeal_protocol::CheckpointKind::PreShell,
+            reason: reason.to_string(),
+        },
+    ));
+
+    let notices: Vec<&str> = state
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            ChatBlock::SystemNotice(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("home directory"), "{notices:?}");
+    assert_eq!(state.status_message.as_deref(), Some(notices[0]));
+
+    // A different failure reason still surfaces.
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::CheckpointFailed {
+            kind: zeal_protocol::CheckpointKind::Turn,
+            reason: "git binary not found".to_string(),
+        },
+    ));
+    assert_eq!(
+        state
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, ChatBlock::SystemNotice(_)))
+            .count(),
+        2
+    );
+}
