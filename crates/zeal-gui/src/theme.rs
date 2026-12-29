@@ -420,24 +420,24 @@ pub mod font_size {
 /// Semantic RGBA palette for the Zeal GPUI frontend.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeTokens {
-    // --- Core Surface Hierarchy (soft tonal charcoal scale) ---
-    /// Outer window frame, titlebar, left sidebar, Settings left rail (`#101012` dark).
+    // --- Core Surface Hierarchy (neutral near-black tonal scale) ---
+    /// Outer window frame, titlebar, left sidebar, Settings left rail (`#0B0B0C` dark).
     pub surface_chrome: u32,
-    /// Softly rounded inset center chat, right utility pane, terminal, Settings content (`#151518` dark).
+    /// Softly rounded inset center chat, right utility pane, terminal, Settings content (`#101011` dark).
     pub surface_canvas: u32,
-    /// Settings grouped cards, popovers/menus, KPI cards (`#1B1B1F` dark).
+    /// Settings grouped cards, popovers/menus, KPI cards (`#181819` dark).
     pub surface_raised: u32,
-    /// Main composer surface (`#1C1C20` dark).
+    /// Main composer surface (`#19191B` dark).
     pub surface_composer: u32,
-    /// Hover backgrounds, active tab fill, keycap badges, provider tiles, segmented track (`#232328` dark).
+    /// Hover backgrounds, active tab fill, keycap badges, provider tiles, segmented track (`#1F1F22` dark).
     pub surface_subtle: u32,
-    /// Active sidebar/settings nav pill, active segmented control segment (`#2A2A30` dark).
+    /// Active sidebar/settings nav pill, active segmented control segment (`#26262A` dark).
     pub surface_active_item: u32,
-    /// Secondary action buttons at rest (`#26262C` dark).
+    /// Secondary action buttons at rest (`#222226` dark).
     pub surface_button_secondary: u32,
-    /// Secondary action buttons on hover (`#303038` dark).
+    /// Secondary action buttons on hover (`#2C2C31` dark).
     pub surface_button_secondary_hover: u32,
-    /// Soft recessed search/input fill (`#1A1A1E` dark solid, translucent in frosted).
+    /// Soft recessed search/input fill (`#151517` dark solid, translucent in frosted).
     pub surface_input_subtle: u32,
     /// Subtle row hover tint inside borderless settings cards (`rgba(255,255,255,0.03)` dark).
     pub surface_row_hover: u32,
@@ -455,17 +455,17 @@ pub struct ThemeTokens {
     // --- Border Hierarchy ---
     /// Ultra-subtle whisper edge (`rgba(255,255,255,0.04)` dark).
     pub border_hairline: u32,
-    /// Delicate card/composer/popover/modal outline (`rgba(255,255,255,0.065)` dark).
+    /// Delicate card/composer/popover/modal outline (`rgba(255,255,255,0.08)` dark).
     pub border_subtle: u32,
-    /// Focused input outline (`rgba(255,255,255,0.16)` dark).
+    /// Focused input outline (`rgba(255,255,255,0.18)` dark).
     pub border_focus: u32,
 
     // --- Text Hierarchy ---
     /// Titles, nav labels, primary values (`#ECECEF` dark — never stark `#FFFFFF`).
     pub text_primary: u32,
-    /// Subtitles, descriptions, placeholders, metadata triggers (`#8E8E95` dark).
+    /// Subtitles, descriptions, placeholders, metadata triggers (`#A6A6AE` dark).
     pub text_secondary: u32,
-    /// Section headers, keyboard shortcuts, timestamps, context counts, muted icons (`#5E5E66` dark).
+    /// Section headers, keyboard shortcuts, timestamps, context counts (`#8C8C94` dark).
     pub text_muted: u32,
 
     // --- Semantic Accent & Status ---
@@ -492,7 +492,7 @@ pub struct ThemeTokens {
     pub terminal_fg: u32,
     /// Muted neutral send button background when composer is empty (`#4A4A50` dark).
     pub send_disabled_bg: u32,
-    /// Muted neutral send button arrow foreground when composer is empty (`#151518` dark).
+    /// Muted neutral send button arrow foreground when composer is empty (`#101011` dark).
     pub send_disabled_fg: u32,
 }
 
@@ -605,7 +605,7 @@ impl ThemeTokens {
                 border_focus: 0x00000033,
                 text_primary: 0x18181BFF,
                 text_secondary: 0x52525BFF,
-                text_muted: 0x71717AFF,
+                text_muted: 0x63636CFF,
                 accent: 0x7C69E6FF,
                 accent_soft: 0x7C69E624,
                 accent_text: 0x624FD1FF,
@@ -621,29 +621,29 @@ impl ThemeTokens {
                 send_disabled_fg: 0xFAFAFAFF,
             },
             (ThemePreset::Default, ThemeMode::Dark) => Self {
-                surface_chrome: 0x101012FF,
-                surface_canvas: 0x151518FF,
-                surface_raised: 0x1B1B1FFF,
-                surface_composer: 0x1C1C20FF,
-                surface_subtle: 0x232328FF,
-                surface_active_item: 0x2A2A30FF,
-                surface_button_secondary: 0x26262CFF,
-                surface_button_secondary_hover: 0x303038FF,
-                surface_input_subtle: 0x1A1A1EFF,
+                surface_chrome: 0x0B0B0CFF,
+                surface_canvas: 0x101011FF,
+                surface_raised: 0x181819FF,
+                surface_composer: 0x19191BFF,
+                surface_subtle: 0x1F1F22FF,
+                surface_active_item: 0x26262AFF,
+                surface_button_secondary: 0x222226FF,
+                surface_button_secondary_hover: 0x2C2C31FF,
+                surface_input_subtle: 0x151517FF,
                 surface_row_hover: 0xFFFFFF08,
                 modal_backdrop: 0x0000007A,
-                bg_canvas: 0x151518FF,
-                bg_surface: 0x101012FF,
-                bg_surface_elevated: 0x1B1B1FFF,
-                bg_user_bubble: 0x1F1F24FF,
-                bg_pill: 0x232328FF,
-                bg_code: 0x151518FF,
+                bg_canvas: 0x101011FF,
+                bg_surface: 0x0B0B0CFF,
+                bg_surface_elevated: 0x181819FF,
+                bg_user_bubble: 0x1B1B1EFF,
+                bg_pill: 0x1F1F22FF,
+                bg_code: 0x101011FF,
                 border_hairline: 0xFFFFFF0A,
-                border_subtle: 0xFFFFFF12,
-                border_focus: 0xFFFFFF29,
+                border_subtle: 0xFFFFFF14,
+                border_focus: 0xFFFFFF2E,
                 text_primary: 0xECECEFFF,
-                text_secondary: 0x8E8E95FF,
-                text_muted: 0x5E5E66FF,
+                text_secondary: 0xA6A6AEFF,
+                text_muted: 0x8C8C94FF,
                 accent: 0x9482F0FF,
                 accent_soft: 0x9482F029,
                 accent_text: 0xB4A7F7FF,
@@ -656,7 +656,7 @@ impl ThemeTokens {
                 danger: 0xE86A60FF,
                 terminal_fg: 0xDCDCE0FF,
                 send_disabled_bg: 0x4A4A50FF,
-                send_disabled_fg: 0x151518FF,
+                send_disabled_fg: 0x101011FF,
             },
             (ThemePreset::Catppuccin, ThemeMode::Dark) => Self {
                 surface_chrome: 0x11111BFF,
@@ -1334,6 +1334,13 @@ impl ThemeTokens {
         }
     }
 
+    /// Quieter tint for purely decorative icons (chevrons, archive/pin/folder glyphs)
+    /// so raising `text_muted` for readable small text does not make icons overly bright.
+    #[must_use]
+    pub const fn icon_muted(self) -> u32 {
+        with_alpha(self.text_muted, 0xB8)
+    }
+
     /// Returns a 100% opaque, raised background for floating popovers so
     /// underlying chat text never bleeds through (even in Frosted mode).
     #[must_use]
@@ -1361,28 +1368,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dark_tokens_use_elevated_charcoal_without_pure_black_voids() {
+    fn dark_tokens_use_neutral_near_black_scale() {
         let t = ThemeTokens::for_mode(ThemeMode::Dark, SurfaceStyle::Solid);
-        assert_eq!(t.surface_chrome, 0x101012FF);
-        assert_eq!(t.surface_canvas, 0x151518FF);
-        assert_eq!(t.surface_raised, 0x1B1B1FFF);
-        assert_eq!(t.surface_composer, 0x1C1C20FF);
-        assert_eq!(t.surface_subtle, 0x232328FF);
-        assert_eq!(t.surface_active_item, 0x2A2A30FF);
-        assert_eq!(t.surface_button_secondary, 0x26262CFF);
-        assert_eq!(t.surface_button_secondary_hover, 0x303038FF);
+        assert_eq!(t.surface_chrome, 0x0B0B0CFF);
+        assert_eq!(t.surface_canvas, 0x101011FF);
+        assert_eq!(t.surface_raised, 0x181819FF);
+        assert_eq!(t.surface_composer, 0x19191BFF);
+        assert_eq!(t.surface_subtle, 0x1F1F22FF);
+        assert_eq!(t.surface_active_item, 0x26262AFF);
+        assert_eq!(t.surface_button_secondary, 0x222226FF);
+        assert_eq!(t.surface_button_secondary_hover, 0x2C2C31FF);
+        assert_eq!(t.surface_input_subtle, 0x151517FF);
+        assert_eq!(t.bg_canvas, 0x101011FF);
+        assert_eq!(t.bg_surface, 0x0B0B0CFF);
+        assert_eq!(t.bg_surface_elevated, 0x181819FF);
+        assert_eq!(t.bg_user_bubble, 0x1B1B1EFF);
+        assert_eq!(t.bg_pill, 0x1F1F22FF);
+        assert_eq!(t.bg_code, 0x101011FF);
         assert_eq!(t.border_hairline, 0xFFFFFF0A);
-        assert_eq!(t.border_subtle, 0xFFFFFF12);
-        assert_eq!(t.border_focus, 0xFFFFFF29);
+        assert_eq!(t.border_subtle, 0xFFFFFF14);
+        assert_eq!(t.border_focus, 0xFFFFFF2E);
         assert_eq!(t.text_primary, 0xECECEFFF);
-        assert_eq!(t.text_secondary, 0x8E8E95FF);
-        assert_eq!(t.text_muted, 0x5E5E66FF);
+        assert_eq!(t.text_secondary, 0xA6A6AEFF);
+        assert_eq!(t.text_muted, 0x8C8C94FF);
         assert_eq!(t.accent, 0x9482F0FF);
         assert_eq!(t.accent_soft, 0x9482F029);
         assert_eq!(t.accent_text, 0xB4A7F7FF);
         assert_eq!(t.status_ready_bg, 0x34D3991F);
         assert_eq!(t.status_ready_text, 0x5ED0A5FF);
-        assert_eq!(t.popover_bg(), 0x1B1B1FFF);
+        assert_eq!(t.send_disabled_fg, 0x101011FF);
+        assert_eq!(t.popover_bg(), 0x181819FF);
+        assert_eq!(t.icon_muted(), 0x8C8C94B8);
+        assert_eq!(
+            ThemePreset::Default.preview_swatches(ThemeMode::Dark),
+            [0x0B0B0CFF, 0x101011FF, 0x9482F0FF]
+        );
     }
 
     #[test]

@@ -9,7 +9,9 @@ use crate::activity_model::{
 use crate::icons::{Icon, lucide_icon};
 use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
 use crate::settings_model::SettingsSection;
-use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines};
+use crate::state::{
+    ChatBlock, MessageActionKind, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines,
+};
 use crate::theme::{ThemeTokens, font_size, radius, space};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
 use gpui::{
@@ -26,17 +28,33 @@ use zeal_protocol::{
     TaskIsolation, TaskStatus, TaskSummary, TurnFailureKind, WorkspaceRef,
 };
 
+const CHAT_COLUMN_MAX_WIDTH: f32 = 720.0;
+const USER_BUBBLE_MAX_WIDTH: f32 = 560.0;
+// chat-scroll uses px_6() (24px * 2 = 48px) + center pane border_1() (2px).
+const CHAT_HORIZONTAL_INSET: f32 = 50.0;
+
+pub(crate) fn user_bubble_max_width(conversation_w: f32) -> f32 {
+    if !conversation_w.is_finite() || conversation_w <= 0.0 {
+        return USER_BUBBLE_MAX_WIDTH;
+    }
+    let transcript_w = (conversation_w - CHAT_HORIZONTAL_INSET).clamp(0.0, CHAT_COLUMN_MAX_WIDTH);
+    transcript_w.min(USER_BUBBLE_MAX_WIDTH)
+}
+
 pub(crate) fn render_chat_canvas(
     app: &ZealGuiApp,
+    conversation_w: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let compact = app.state.appearance.density.is_compact();
     let mono_family = app.state.appearance.mono_font_family();
+    let bubble_max_w = user_bubble_max_width(conversation_w);
 
     let mut column = div()
         .w_full()
-        .max_w(px(720.0))
+        .min_w_0()
+        .max_w(px(CHAT_COLUMN_MAX_WIDTH))
         .flex()
         .flex_col()
         .gap(px(if compact { 8.0 } else { 16.0 }))
@@ -75,15 +93,26 @@ pub(crate) fn render_chat_canvas(
             .message_menu
             .as_ref()
             .is_some_and(|(s, _)| *s == this_seq);
+        let is_copied = app.state.is_message_copied(idx, this_seq);
+        let focused_action = app
+            .state
+            .focused_message_action
+            .filter(|f| f.block_idx == idx)
+            .map(|f| f.action);
+        let copy_focused = focused_action == Some(MessageActionKind::Copy);
+        let side_focused = focused_action == Some(MessageActionKind::OpenInSideChat);
+        let row_visible = menu_open || is_copied || focused_action.is_some();
         column = column.child(match block {
             ChatBlock::User(text) => {
                 let msg_text = text.clone();
                 let menu_text = text.clone();
+                let show_actions = !text.is_empty();
                 div()
                     .id(("chat-msg-user", idx))
                     .relative()
                     .group(format!("msg-grp-{idx}"))
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -95,7 +124,7 @@ pub(crate) fn render_chat_canvas(
                             cx.notify();
                         }),
                     )
-                    .child(render_user_bubble(text, tokens))
+                    .child(render_user_bubble(text, bubble_max_w, tokens))
                     .when(app.state.queued_messages.contains(this_seq), |el| {
                         el.child(
                             div()
@@ -110,30 +139,24 @@ pub(crate) fn render_chat_canvas(
                                 .child("Waits for the current turn"),
                         )
                     })
-                    .child(
-                        div().w_full().flex().justify_end().child(
-                            div()
-                                .id(("msg-actions-btn", idx))
-                                .cursor_pointer()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(crate::theme::radius::TRIGGER))
-                                .opacity(if menu_open { 1.0 } else { 0.0 })
-                                .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child("Open in Side Chat")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    app.state
-                                        .open_side_from_message(this_seq, Some(menu_text.clone()));
-                                    cx.notify();
-                                })),
-                        ),
-                    )
+                    .when(show_actions, |el| {
+                        el.child(div().w_full().flex().justify_end().child(
+                            render_message_action_row(
+                                idx,
+                                this_seq,
+                                menu_text,
+                                row_visible,
+                                is_copied,
+                                copy_focused,
+                                side_focused,
+                                tokens,
+                                cx,
+                            ),
+                        ))
+                    })
                     .when(menu_open, |el| {
                         el.child(render_message_actions_popover(
+                            idx,
                             this_seq,
                             text.clone(),
                             tokens,
@@ -154,6 +177,7 @@ pub(crate) fn render_chat_canvas(
                     .relative()
                     .group(format!("msg-grp-{idx}"))
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -174,33 +198,21 @@ pub(crate) fn render_chat_canvas(
                         tokens,
                     ))
                     .when(!*streaming && !markdown.trim().is_empty(), |el| {
-                        el.child(
-                            div().flex().items_center().child(
-                                div()
-                                    .id(("msg-actions-btn", idx))
-                                    .cursor_pointer()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(crate::theme::radius::TRIGGER))
-                                    .opacity(if menu_open { 1.0 } else { 0.0 })
-                                    .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
-                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("Open in Side Chat")
-                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        cx.stop_propagation();
-                                        app.state.open_side_from_message(
-                                            this_seq,
-                                            Some(menu_text.clone()),
-                                        );
-                                        cx.notify();
-                                    })),
-                            ),
-                        )
+                        el.child(render_message_action_row(
+                            idx,
+                            this_seq,
+                            menu_text,
+                            row_visible,
+                            is_copied,
+                            copy_focused,
+                            side_focused,
+                            tokens,
+                            cx,
+                        ))
                     })
                     .when(menu_open, |el| {
                         el.child(render_message_actions_popover(
+                            idx,
                             this_seq,
                             markdown.clone(),
                             tokens,
@@ -309,6 +321,7 @@ pub(crate) fn render_chat_canvas(
             div()
                 .relative()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .flex()
                 .flex_col()
@@ -316,6 +329,7 @@ pub(crate) fn render_chat_canvas(
                     div()
                         .id("chat-scroll")
                         .flex_1()
+                        .min_w_0()
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&app.chat_scroll)
@@ -1023,19 +1037,113 @@ fn render_structured_plan_strip(
     container
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_message_action_row(
+    idx: usize,
+    source_seq: u64,
+    menu_text: String,
+    row_visible: bool,
+    is_copied: bool,
+    copy_focused: bool,
+    side_focused: bool,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let copy_fg = if is_copied {
+        tokens.status_ready_text
+    } else if copy_focused {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+    let copy_icon = if is_copied { Icon::Check } else { Icon::Copy };
+    let copy_label = if is_copied { "Copied" } else { "Copy" };
+    let side_fg = if side_focused {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .opacity(if row_visible { 1.0 } else { 0.0 })
+        .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
+        .child(
+            div()
+                .id(("msg-copy-btn", idx))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(radius::TRIGGER))
+                .border_1()
+                .border_color(if copy_focused {
+                    ThemeTokens::color(tokens.border_focus)
+                } else {
+                    gpui::rgba(0x0000_0000)
+                })
+                .when(copy_focused, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_subtle))
+                })
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .text_xs()
+                .text_color(ThemeTokens::color(copy_fg))
+                .tooltip(text_tooltip("Copy message as Markdown", tokens))
+                .child(lucide_icon(copy_icon, 12.0, copy_fg))
+                .child(copy_label)
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.copy_message_at(idx, cx);
+                })),
+        )
+        .child(
+            div()
+                .id(("msg-actions-btn", idx))
+                .cursor_pointer()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(radius::TRIGGER))
+                .border_1()
+                .border_color(if side_focused {
+                    ThemeTokens::color(tokens.border_focus)
+                } else {
+                    gpui::rgba(0x0000_0000)
+                })
+                .when(side_focused, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_subtle))
+                })
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .text_xs()
+                .text_color(ThemeTokens::color(side_fg))
+                .child("Open in Side Chat")
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.state
+                        .open_side_from_message(source_seq, Some(menu_text.clone()));
+                    cx.notify();
+                })),
+        )
+}
+
 fn render_message_actions_popover(
+    block_idx: usize,
     source_seq: u64,
     text: String,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let show_copy = !text.is_empty();
     div()
         .id(("msg-actions-popover", source_seq))
         .absolute()
         .top(px(4.0))
         .right(px(4.0))
         .p_1()
-        .rounded(px(crate::theme::radius::POPOVER))
+        .rounded(px(radius::POPOVER))
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(tokens.surface_raised))
@@ -1043,13 +1151,35 @@ fn render_message_actions_popover(
         .flex()
         .flex_col()
         .gap_0p5()
+        .when(show_copy, |el| {
+            el.child(
+                div()
+                    .id(("msg-popover-copy", source_seq))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(radius::ROW))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(lucide_icon(Icon::Copy, 12.0, tokens.text_secondary))
+                    .child("Copy")
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.copy_message_at(block_idx, cx);
+                    })),
+            )
+        })
         .child(
             div()
                 .id(("msg-open-side-chat", source_seq))
                 .cursor_pointer()
                 .px_2p5()
                 .py_1()
-                .rounded(px(crate::theme::radius::ROW))
+                .rounded(px(radius::ROW))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_primary))
@@ -1063,10 +1193,12 @@ fn render_message_actions_popover(
         )
 }
 
-fn render_user_bubble(text: &str, tokens: &ThemeTokens) -> impl IntoElement {
-    div().w_full().flex().justify_end().child(
+fn render_user_bubble(text: &str, max_width: f32, tokens: &ThemeTokens) -> impl IntoElement {
+    div().w_full().min_w_0().flex().justify_end().child(
         div()
-            .max_w(px(560.0))
+            .min_w_0()
+            .max_w(px(max_width))
+            .overflow_hidden()
             .px_4()
             .py_2p5()
             .rounded_xl()
@@ -3689,4 +3821,21 @@ fn render_pull_suggestion(
                     cx.notify();
                 })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{USER_BUBBLE_MAX_WIDTH, user_bubble_max_width};
+
+    #[test]
+    fn user_bubble_max_width_scales_and_clamps() {
+        assert!((user_bubble_max_width(457.0) - 407.0).abs() < 0.01);
+        assert_eq!(user_bubble_max_width(1200.0), USER_BUBBLE_MAX_WIDTH);
+        assert!((user_bubble_max_width(80.0) - 30.0).abs() < 0.01);
+        assert_eq!(user_bubble_max_width(30.0), 0.0);
+        assert_eq!(user_bubble_max_width(0.0), USER_BUBBLE_MAX_WIDTH);
+        assert_eq!(user_bubble_max_width(-10.0), USER_BUBBLE_MAX_WIDTH);
+        assert_eq!(user_bubble_max_width(f32::NAN), USER_BUBBLE_MAX_WIDTH);
+        assert_eq!(user_bubble_max_width(f32::INFINITY), USER_BUBBLE_MAX_WIDTH);
+    }
 }
