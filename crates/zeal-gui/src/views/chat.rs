@@ -1427,6 +1427,32 @@ fn format_thinking_detail(thinking: &str) -> String {
     sanitize_untrusted_text(thinking)
 }
 
+pub(crate) fn parse_sanitized_markdown(input: &str) -> Vec<MarkdownBlock> {
+    parse_streaming_markdown(&sanitize_untrusted_text(input))
+}
+
+pub(crate) fn render_sanitized_markdown_content(
+    markdown: &str,
+    appearance: &crate::theme::GuiAppearance,
+    tokens: &ThemeTokens,
+    id_prefix: (&'static str, u64),
+) -> impl IntoElement {
+    let mono_px = appearance.mono_px();
+    let mono_family = appearance.mono_font_family();
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
+    for (block_idx, block) in parse_sanitized_markdown(markdown).iter().enumerate() {
+        container = container.child(render_markdown_block(
+            block,
+            mono_px,
+            mono_family,
+            tokens,
+            id_prefix,
+            block_idx,
+        ));
+    }
+    container
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_block(
     block_idx: usize,
@@ -1439,7 +1465,6 @@ fn render_assistant_block(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let mono_px = appearance.mono_px();
     let mono_family = appearance.mono_font_family();
     let reduced_motion = appearance.reduced_motion;
     let elapsed_secs = thinking_started_at.map(|t| t.elapsed().as_secs());
@@ -1543,10 +1568,12 @@ fn render_assistant_block(
         );
     }
 
-    for block in parse_streaming_markdown(markdown) {
-        container = container.child(render_markdown_block(&block, mono_px, mono_family, tokens));
-    }
-    container
+    container.child(render_sanitized_markdown_content(
+        markdown,
+        appearance,
+        tokens,
+        ("chat-md-code", block_idx as u64),
+    ))
 }
 
 fn render_markdown_block(
@@ -1554,10 +1581,14 @@ fn render_markdown_block(
     mono_px: f32,
     mono_family: &'static str,
     tokens: &ThemeTokens,
+    id_prefix: (&'static str, u64),
+    block_idx: usize,
 ) -> impl IntoElement {
     match block {
         MarkdownBlock::Heading { level, spans } => {
             let el = div()
+                .w_full()
+                .min_w_0()
                 .font_weight(FontWeight::BOLD)
                 .text_color(ThemeTokens::color(tokens.text_primary))
                 .child(styled_inline_text(spans, tokens));
@@ -1568,11 +1599,15 @@ fn render_markdown_block(
             }
         }
         MarkdownBlock::Paragraph(spans) => div()
+            .w_full()
+            .min_w_0()
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child(styled_inline_text(spans, tokens))
             .into_any_element(),
         MarkdownBlock::BulletItem(spans) => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .gap_2()
             .pl_2()
@@ -1587,6 +1622,8 @@ fn render_markdown_block(
             )
             .into_any_element(),
         MarkdownBlock::NumberedItem { number, spans } => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .gap_2()
             .pl_2()
@@ -1601,6 +1638,8 @@ fn render_markdown_block(
             )
             .into_any_element(),
         MarkdownBlock::Blockquote(spans) => div()
+            .w_full()
+            .min_w_0()
             .pl_3()
             .py_1()
             .border_l_2()
@@ -1611,6 +1650,8 @@ fn render_markdown_block(
             .into_any_element(),
         MarkdownBlock::HorizontalRule => div().w_full().h(px(12.0)).into_any_element(),
         MarkdownBlock::CodeBlock { lang, code, closed } => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .rounded_md()
@@ -1634,6 +1675,16 @@ fn render_markdown_block(
             )
             .child(
                 div()
+                    .id((
+                        id_prefix.0,
+                        id_prefix
+                            .1
+                            .saturating_mul(1_000)
+                            .saturating_add(block_idx as u64),
+                    ))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
                     .p_3()
                     .font_family(mono_family)
                     .text_size(px(mono_px))
