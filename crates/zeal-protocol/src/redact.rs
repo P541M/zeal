@@ -1,14 +1,34 @@
 //! Secret redaction shared across protocol-speaking crates.
 
-/// Redacts common secret formats (API keys, bearer tokens, private key blocks,
-/// and 64-character hex tokens) with `[REDACTED]`.
+/// Redacts common secret formats (API keys, bearer/basic/header tokens, URL userinfo
+/// passwords, private key blocks, and 64-character hex tokens) with `[REDACTED]`.
 #[must_use]
 pub fn redact_secrets(input: &str) -> String {
     let mut out = redact_private_key_blocks(input);
     out = redact_bearer_tokens(&out);
-    for prefix in ["sk-ant-", "sk-", "ghp_", "AIza"] {
+    out = redact_auth_headers(&out);
+    out = redact_url_userinfo(&out);
+    for prefix in [
+        "sk-ant-",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxs-",
+        "npm_",
+        "pypi-",
+        "AIza",
+    ] {
         out = redact_prefixed_tokens(&out, prefix, 12);
     }
+    out = redact_aws_access_keys(&out);
     out = redact_hex64_tokens(&out);
     out
 }
@@ -47,16 +67,35 @@ fn redact_private_key_blocks(input: &str) -> String {
 }
 
 fn redact_bearer_tokens(input: &str) -> String {
+    redact_keyword_token(input, "bearer ", 8)
+}
+
+fn redact_auth_headers(input: &str) -> String {
+    let mut out = redact_keyword_token(input, "basic ", 8);
+    out = redact_keyword_token(&out, "x-api-key:", 8);
+    out = redact_keyword_token(&out, "x-goog-api-key:", 8);
+    out
+}
+
+fn redact_keyword_token(input: &str, needle_lower: &str, min_token_len: usize) -> String {
     let lower = input.to_ascii_lowercase();
-    let needle = "bearer ";
     let mut out = String::with_capacity(input.len());
     let mut idx = 0;
 
     while idx < input.len() {
-        if let Some(rel) = lower[idx..].find(needle) {
+        if let Some(rel) = lower[idx..].find(needle_lower) {
             let pos = idx + rel;
-            out.push_str(&input[idx..pos + needle.len()]);
-            let mut token_start = pos + needle.len();
+            let prev_is_ident = input[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+            if prev_is_ident {
+                out.push_str(&input[idx..pos + needle_lower.len()]);
+                idx = pos + needle_lower.len();
+                continue;
+            }
+            out.push_str(&input[idx..pos + needle_lower.len()]);
+            let mut token_start = pos + needle_lower.len();
             while let Some(ch) = input[token_start..].chars().next() {
                 if ch == ' ' || ch == '\t' {
                     out.push(ch);
@@ -73,7 +112,7 @@ fn redact_bearer_tokens(input: &str) -> String {
                     break;
                 }
             }
-            if token_end.saturating_sub(token_start) >= 8 {
+            if token_end.saturating_sub(token_start) >= min_token_len {
                 out.push_str("[REDACTED]");
             } else {
                 out.push_str(&input[token_start..token_end]);
@@ -85,6 +124,84 @@ fn redact_bearer_tokens(input: &str) -> String {
         }
     }
 
+    out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+
+    while idx < input.len() {
+        let Some(rel) = input[idx..].find("://") else {
+            out.push_str(&input[idx..]);
+            break;
+        };
+        let scheme_end = idx + rel;
+        let auth_start = scheme_end + 3;
+        // Scan authority up to the first whitespace, path delimiter, or quote.
+        let auth_end = input[auth_start..]
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')')
+            })
+            .map_or(input.len(), |off| auth_start + off);
+        let authority = &input[auth_start..auth_end];
+        if let Some(at_rel) = authority.rfind('@') {
+            let userinfo = &authority[..at_rel];
+            if let Some(colon_rel) = userinfo.find(':') {
+                let pass = &userinfo[colon_rel + 1..];
+                if !pass.is_empty() {
+                    out.push_str(&input[idx..auth_start + colon_rel + 1]);
+                    out.push_str("[REDACTED]");
+                    out.push_str(&input[auth_start + at_rel..auth_end]);
+                    idx = auth_end;
+                    continue;
+                }
+            }
+        }
+        out.push_str(&input[idx..auth_end]);
+        idx = auth_end;
+    }
+
+    out
+}
+
+fn redact_aws_access_keys(input: &str) -> String {
+    let mut out = input.to_string();
+    for prefix in ["AKIA", "ASIA"] {
+        let mut next = String::with_capacity(out.len());
+        let mut idx = 0;
+        while idx < out.len() {
+            let Some(rel) = out[idx..].find(prefix) else {
+                next.push_str(&out[idx..]);
+                break;
+            };
+            let pos = idx + rel;
+            let prev_is_token = out[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+            let candidate_end = pos + 20;
+            if !prev_is_token
+                && candidate_end <= out.len()
+                && out.is_char_boundary(candidate_end)
+                && out[pos + 4..candidate_end]
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && !out[candidate_end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                next.push_str(&out[idx..pos]);
+                next.push_str("[REDACTED]");
+                idx = candidate_end;
+            } else {
+                next.push_str(&out[idx..pos + prefix.len()]);
+                idx = pos + prefix.len();
+            }
+        }
+        out = next;
+    }
     out
 }
 
@@ -404,12 +521,92 @@ fn token_hold_start(s: &str) -> usize {
             break;
         }
     }
-    if ws_start < tok_start
-        && ws_start >= 6
-        && s.is_char_boundary(ws_start - 6)
-        && s[ws_start - 6..ws_start].eq_ignore_ascii_case("bearer")
-    {
-        return ws_start - 6;
+    let mut hold = tok_start;
+    // Hold back auth header keywords ("bearer", "basic", "x-api-key:", "x-goog-api-key:")
+    // when followed by whitespace or directly by a token.
+    for kw in ["bearer", "basic", "x-api-key:", "x-goog-api-key:"] {
+        let len = kw.len();
+        let needs_ws = !kw.ends_with(':');
+        if (!needs_ws || ws_start < tok_start)
+            && ws_start >= len
+            && s.is_char_boundary(ws_start - len)
+            && s[ws_start - len..ws_start].eq_ignore_ascii_case(kw)
+        {
+            hold = hold.min(ws_start - len);
+            break;
+        }
     }
-    tok_start
+    // Hold back an in-progress URL authority (after `://` with no terminating whitespace or `/`)
+    // so `https://user:pass@host` split across chunks is redacted cleanly.
+    if let Some(scheme_pos) = s.rfind("://") {
+        let after_scheme = &s[scheme_pos + 3..];
+        let terminated = after_scheme.contains(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')')
+        });
+        if !terminated && s.len() - scheme_pos <= MAX_HELD_TOKEN_BYTES {
+            hold = hold.min(scheme_pos);
+        }
+    }
+    hold
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_extended_token_prefixes_and_aws_keys() {
+        let sample = "gho_1234567890abcdef github_pat_11ABCDEF1234567890 glpat-abcdefghijkl \
+                      xoxb-1234567890-abcdef npm_1234567890abcdef pypi-AgEIcHlwaS5vcmc12345 \
+                      AKIAIOSFODNN7EXAMPLE";
+        let redacted = redact_secrets(sample);
+        assert!(!redacted.contains("gho_"));
+        assert!(!redacted.contains("github_pat_"));
+        assert!(!redacted.contains("glpat-"));
+        assert!(!redacted.contains("xoxb-"));
+        assert!(!redacted.contains("npm_"));
+        assert!(!redacted.contains("pypi-"));
+        assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert_eq!(redacted.matches("[REDACTED]").count(), 7);
+    }
+
+    #[test]
+    fn redacts_url_userinfo_and_auth_headers_without_false_positives() {
+        let sample = "curl -H 'Authorization: Basic dXNlcjpwYXNzMTIzNA==' \
+                      -H 'x-api-key: secret-key-987654' \
+                      -H 'x-goog-api-key: goog-secret-123456' \
+                      https://alice:s3cr3tPass@example.com/repo.git";
+        let redacted = redact_secrets(sample);
+        assert!(!redacted.contains("dXNlcjpwYXNzMTIzNA=="));
+        assert!(!redacted.contains("secret-key-987654"));
+        assert!(!redacted.contains("goog-secret-123456"));
+        assert!(!redacted.contains("s3cr3tPass"));
+        assert!(redacted.contains("https://alice:[REDACTED]@example.com/repo.git"));
+
+        // Normal Rust code must not be mangled.
+        let rust_code = "fn basic_auth(x: &str) -> Result<(), Error> { Ok(()) }";
+        assert_eq!(redact_secrets(rust_code), rust_code);
+    }
+
+    #[test]
+    fn stream_redactor_catches_split_tokens_headers_and_urls() {
+        let mut r = StreamRedactor::new();
+        let mut out = String::new();
+        for chunk in [
+            b"Authorization: Basic dXNl".as_slice(),
+            b"cjpwYXNzMTIzNA==\n".as_slice(),
+            b"https://bob:top".as_slice(),
+            b"secret@git.example.com/a\n".as_slice(),
+            b"token=github_pat_".as_slice(),
+            b"11ABCDEF1234567890 done".as_slice(),
+        ] {
+            out.push_str(&r.push(chunk));
+        }
+        out.push_str(&r.finish());
+        assert!(!out.contains("dXNlcjpwYXNzMTIzNA=="));
+        assert!(!out.contains("topsecret"));
+        assert!(!out.contains("github_pat_"));
+        assert!(out.contains("https://bob:[REDACTED]@git.example.com/a"));
+        assert!(out.contains("done"));
+    }
 }

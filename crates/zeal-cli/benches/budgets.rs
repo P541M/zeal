@@ -210,11 +210,19 @@ fn history(session_id: &str, title: &str, count: usize) -> Vec<ServerEvent> {
                 call_id: call_id.clone(),
                 tool_name: "read_file".to_string(),
                 input_summary: "src/parser.rs".to_string(),
+                target: Some("src/parser.rs".to_string()),
+                detail: None,
             },
             ServerEvent::ToolCallCompleted {
                 call_id,
                 is_error: false,
                 summary: "240 lines".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Completed),
+                duration_ms: Some(12),
+                output_preview: None,
+                total_output_bytes: None,
+                truncated: false,
+                has_more_output: false,
             },
         ];
         events.extend((0..40).map(|word| ServerEvent::TokenDelta {

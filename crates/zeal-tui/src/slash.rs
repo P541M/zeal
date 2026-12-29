@@ -18,6 +18,7 @@ pub(crate) enum SlashInput {
     ToggleSidePanel,
     OpenSettings(SettingsTab),
     OpenHelp,
+    OpenToolInspector,
     OpenModelMode,
     ShowTheme,
     SetTheme(String),
@@ -247,6 +248,13 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                 SlashInput::OpenHelp
             } else {
                 SlashInput::Usage("usage: /help")
+            }
+        }
+        "/tools" => {
+            if rest.is_empty() {
+                SlashInput::OpenToolInspector
+            } else {
+                SlashInput::Usage("usage: /tools")
             }
         }
         "/settings" => {

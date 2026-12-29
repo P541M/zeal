@@ -22,7 +22,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use zeal_protocol::BackendKind;
+use zeal_protocol::{BackendKind, ToolCallStatus};
 
 /// Errors returned by [`AgentBackend`] implementations.
 #[derive(Debug, Error)]
@@ -277,6 +277,8 @@ pub enum BackendEvent {
         call_id: String,
         tool_name: String,
         input_summary: String,
+        target: Option<String>,
+        detail: Option<String>,
     },
     ToolCallOutput {
         call_id: String,
@@ -287,6 +289,10 @@ pub enum BackendEvent {
         call_id: String,
         is_error: bool,
         summary: String,
+        status: ToolCallStatus,
+        output: Option<String>,
+        total_output_bytes: Option<u64>,
+        truncated: bool,
     },
     UsageUpdated {
         input_tokens: Option<u64>,
@@ -403,6 +409,147 @@ pub(crate) fn with_redacted_stderr(err: AgentError, stderr: &str) -> AgentError 
     } else {
         err
     }
+}
+
+/// Truncates a string to `max_chars` on a single sanitized, secret-redacted line.
+pub(crate) fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    let redacted = zeal_protocol::redact_secrets(s);
+    let cleaned = zeal_protocol::sanitize_single_line_text(&redacted);
+    let mut iter = cleaned.chars();
+    let collected: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+/// Sanitizes and bounds multiline detail text (e.g. full command or JSON args)
+/// to at most `max_bytes` on a UTF-8 char boundary.
+pub(crate) fn truncate_multiline_detail(s: &str, max_bytes: usize) -> String {
+    let redacted = zeal_protocol::redact_secrets(s);
+    let cleaned = zeal_protocol::sanitize_terminal_text(&redacted);
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+/// Extracts `(input_summary, target, detail)` from a structured JSON tool input.
+pub(crate) fn summarize_json_tool_input(
+    _tool_name: &str,
+    input: &serde_json::Value,
+) -> (String, Option<String>, Option<String>) {
+    use serde_json::Value;
+
+    // `Skill`: its other arguments would hide the skill name.
+    if let Some(skill) = input.get("skill").and_then(Value::as_str) {
+        let s = truncate_single_line(skill, 120);
+        return (s.clone(), (!s.is_empty()).then_some(s), None);
+    }
+
+    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+        let summary = truncate_single_line(cmd, 120);
+        let cwd = input
+            .get("cwd")
+            .or_else(|| input.get("workdir"))
+            .and_then(Value::as_str)
+            .map(|c| truncate_single_line(c, 200))
+            .filter(|c| !c.is_empty());
+        let detail = if cmd.contains('\n') || cmd.len() > 120 || cwd.is_some() {
+            let mut body = truncate_multiline_detail(cmd, 4096);
+            if let Some(dir) = cwd {
+                body = format!("cwd: {dir}\n{body}");
+            }
+            Some(body)
+        } else {
+            None
+        };
+        return (
+            summary.clone(),
+            (!summary.is_empty()).then_some(summary),
+            detail,
+        );
+    }
+
+    if let Some(pattern) = input
+        .get("pattern")
+        .or_else(|| input.get("query"))
+        .and_then(Value::as_str)
+    {
+        let pat = truncate_single_line(pattern, 100);
+        let scope = input
+            .get("path")
+            .or_else(|| input.get("file_path"))
+            .and_then(Value::as_str)
+            .map(|p| truncate_single_line(p, 80))
+            .filter(|p| !p.is_empty());
+        let target = match scope {
+            Some(dir) if !pat.is_empty() => format!("{pat} in {dir}"),
+            _ => pat,
+        };
+        let summary = truncate_single_line(&target, 120);
+        return (
+            summary.clone(),
+            (!summary.is_empty()).then_some(summary),
+            None,
+        );
+    }
+
+    if let Some(path) = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)
+    {
+        let clean_path = truncate_single_line(path, 160);
+        let start = input
+            .get("start_line")
+            .or_else(|| input.get("offset"))
+            .and_then(Value::as_u64);
+        let end = input
+            .get("end_line")
+            .or_else(|| input.get("limit"))
+            .and_then(Value::as_u64);
+        let with_range = match (start, end) {
+            (Some(s), Some(e)) => format!("{clean_path}:{s}-{e}"),
+            (Some(s), None) => format!("{clean_path}:{s}"),
+            _ => clean_path,
+        };
+        let summary = truncate_single_line(&with_range, 120);
+        let detail = (with_range != summary).then_some(with_range.clone());
+        return (
+            summary,
+            (!with_range.is_empty()).then_some(with_range),
+            detail,
+        );
+    }
+
+    if let Some(url) = input.get("url").and_then(Value::as_str) {
+        let s = truncate_single_line(url, 120);
+        return (s.clone(), (!s.is_empty()).then_some(s), None);
+    }
+
+    if let Some(desc) = input.get("description").and_then(Value::as_str) {
+        let s = truncate_single_line(desc, 120);
+        return (s.clone(), (!s.is_empty()).then_some(s), None);
+    }
+
+    if input.is_null() || input.as_object().is_some_and(|o| o.is_empty()) {
+        return (String::new(), None, None);
+    }
+    let raw = input.to_string();
+    let summary = truncate_single_line(&raw, 120);
+    let detail = (raw.len() > 120).then(|| truncate_multiline_detail(&raw, 2048));
+    (
+        summary.clone(),
+        (!summary.is_empty()).then_some(summary),
+        detail,
+    )
 }
 
 #[cfg(test)]

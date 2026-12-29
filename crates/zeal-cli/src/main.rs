@@ -1207,7 +1207,12 @@ impl AcpServerHandler for ZealAcpHandler {
                                 saw_activity = true;
                                 let _ = update_tx.send(AcpServerUpdate::AgentThoughtChunk(text)).await;
                             }
-                            ServerEvent::ToolCallStarted { call_id, tool_name, input_summary } => {
+                            ServerEvent::ToolCallStarted {
+                                call_id,
+                                tool_name,
+                                input_summary,
+                                ..
+                            } => {
                                 saw_activity = true;
                                 let _ = update_tx.send(AcpServerUpdate::ToolCall {
                                     call_id,
@@ -1215,11 +1220,27 @@ impl AcpServerHandler for ZealAcpHandler {
                                     kind: tool_name.to_ascii_lowercase(),
                                 }).await;
                             }
-                            ServerEvent::ToolCallCompleted { call_id, is_error, summary } => {
+                            ServerEvent::ToolCallCompleted {
+                                call_id,
+                                is_error,
+                                summary,
+                                status,
+                                ..
+                            } => {
                                 saw_activity = true;
+                                let acp_status = match status {
+                                    Some(zeal_protocol::ToolCallStatus::Cancelled) => "cancelled",
+                                    Some(
+                                        zeal_protocol::ToolCallStatus::Failed
+                                        | zeal_protocol::ToolCallStatus::Denied,
+                                    ) => "failed",
+                                    Some(zeal_protocol::ToolCallStatus::Completed) => "completed",
+                                    _ if is_error => "failed",
+                                    _ => "completed",
+                                };
                                 let _ = update_tx.send(AcpServerUpdate::ToolCallUpdate {
                                     call_id,
-                                    status: if is_error { "failed" } else { "completed" }.to_string(),
+                                    status: acp_status.to_string(),
                                     text: Some(summary),
                                 }).await;
                             }

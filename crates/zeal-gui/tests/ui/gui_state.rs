@@ -45,6 +45,8 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
                 call_id: "c1".to_string(),
                 tool_name: "read_file".to_string(),
                 input_summary: "src/composer.rs".to_string(),
+                target: Some("src/composer.rs".to_string()),
+                detail: None,
             },
         ),
         env(
@@ -63,6 +65,12 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
                 call_id: "c1".to_string(),
                 is_error: false,
                 summary: "ok".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Completed),
+                duration_ms: Some(25),
+                output_preview: None,
+                total_output_bytes: Some(14),
+                truncated: false,
+                has_more_output: false,
             },
         ),
         env(
@@ -72,6 +80,8 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
                 call_id: "c2".to_string(),
                 tool_name: "read_file".to_string(),
                 input_summary: "src/chat.rs".to_string(),
+                target: Some("src/chat.rs".to_string()),
+                detail: None,
             },
         ),
         env(
@@ -81,6 +91,12 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
                 call_id: "c2".to_string(),
                 is_error: false,
                 summary: "ok".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Completed),
+                duration_ms: Some(15),
+                output_preview: None,
+                total_output_bytes: None,
+                truncated: false,
+                has_more_output: false,
             },
         ),
         env(
@@ -90,6 +106,8 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
                 call_id: "c3".to_string(),
                 tool_name: "Bash".to_string(),
                 input_summary: "cargo test".to_string(),
+                target: Some("cargo test".to_string()),
+                detail: None,
             },
         ),
         env(
@@ -99,6 +117,12 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
                 call_id: "c3".to_string(),
                 is_error: false,
                 summary: "pass".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Completed),
+                duration_ms: Some(100),
+                output_preview: None,
+                total_output_bytes: None,
+                truncated: false,
+                has_more_output: false,
             },
         ),
         env(
@@ -114,7 +138,7 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
     let mut live = GuiState::new("C:\\repo".to_string());
     assert!(live.is_launchpad());
 
-    // Feed through tool completions and verify tool group is expanded while tools run.
+    // Feed through tool completions and verify calm single-line summary without layout jumps.
     for e in &stream[..10] {
         live.apply_event(e.clone());
     }
@@ -126,13 +150,15 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
         .expect("tool group exists");
     if let ChatBlock::ToolGroup(group) = &live.blocks[tool_idx] {
         assert!(
-            group.expanded,
-            "tool group must stay expanded during tool activity"
+            !group.expanded,
+            "tool group starts collapsed to avoid vertical layout jumps while streaming"
         );
         assert_eq!(group.items.len(), 3);
         assert_eq!(group.items[0].kind, ToolRowKind::Read);
+        assert_eq!(group.items[0].target, "src/composer.rs");
         assert_eq!(group.items[2].kind, ToolRowKind::Run);
-        assert_eq!(group.summary_label(), "Ran 1 command · read 2 files");
+        assert_eq!(group.summary_label(), "Read 2 files · ran 1 command");
+        assert_eq!(group.total_duration_ms(), Some(140));
     }
 
     // Once assistant TokenDelta resumes, tool group auto-folds.
@@ -144,13 +170,6 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
             "tool group must auto-fold once assistant text streams"
         );
     }
-
-    // Manual toggle re-expands.
-    live.toggle_tool_group(tool_idx);
-    if let ChatBlock::ToolGroup(group) = &live.blocks[tool_idx] {
-        assert!(group.expanded);
-    }
-    live.toggle_tool_group(tool_idx);
 
     // Late-attaching client replaying from seq 0 must match live identically.
     let mut replayed = GuiState::new("C:\\repo".to_string());
@@ -169,6 +188,16 @@ fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
     assert_eq!(live.blocks, replayed.blocks);
     assert_eq!(live.active_session_id, replayed.active_session_id);
     assert_eq!(live.streaming, replayed.streaming);
+
+    // Manual toggle re-expands and collapses cleanly.
+    live.toggle_tool_group(tool_idx);
+    if let ChatBlock::ToolGroup(group) = &live.blocks[tool_idx] {
+        assert!(group.expanded);
+    }
+    live.toggle_tool_group(tool_idx);
+    if let ChatBlock::ToolGroup(group) = &live.blocks[tool_idx] {
+        assert!(!group.expanded);
+    }
 }
 
 #[test]
@@ -331,6 +360,8 @@ fn review_fixes_autofold_once_concurrent_approvals_stale_search_and_tool_kinds()
             call_id: "c1".to_string(),
             tool_name: "read_file".to_string(),
             input_summary: "a.rs".to_string(),
+            target: Some("a.rs".to_string()),
+            detail: None,
         },
     ));
     state.apply_event(env(
@@ -340,6 +371,12 @@ fn review_fixes_autofold_once_concurrent_approvals_stale_search_and_tool_kinds()
             call_id: "c1".to_string(),
             is_error: false,
             summary: "ok".to_string(),
+            status: Some(zeal_protocol::ToolCallStatus::Completed),
+            duration_ms: Some(10),
+            output_preview: None,
+            total_output_bytes: None,
+            truncated: false,
+            has_more_output: false,
         },
     ));
     state.apply_event(env(
@@ -1379,4 +1416,281 @@ fn setup_keyboard_and_motion() {
             );
         }
     }
+}
+
+#[test]
+fn tool_activity_clustering_inspector_paging_and_scroll_stability() {
+    use zeal_gui::state::{ChatScrollState, ToolDisplayEntry};
+    use zeal_protocol::{ClientCommand, ToolCallStatus};
+
+    assert_eq!(ToolRowKind::from_tool_name("edit_file"), ToolRowKind::Edit);
+    assert_eq!(ToolRowKind::from_tool_name("write_file"), ToolRowKind::Edit);
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+
+    // 3 routine exploration calls (2 reads + 1 search) -> clustered when expanded.
+    for (idx, (id, tool, target)) in [
+        ("r1", "read_file", "src/a.rs"),
+        ("r2", "read_file", "src/b.rs"),
+        ("s1_q", "search_files", "ToolCallStatus"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = (idx as u64) * 2 + 1;
+        state.apply_event(env(
+            "s1",
+            seq,
+            ServerEvent::ToolCallStarted {
+                call_id: id.to_string(),
+                tool_name: tool.to_string(),
+                input_summary: target.to_string(),
+                target: Some(target.to_string()),
+                detail: None,
+            },
+        ));
+        state.apply_event(env(
+            "s1",
+            seq + 1,
+            ServerEvent::ToolCallCompleted {
+                call_id: id.to_string(),
+                is_error: false,
+                summary: "Read lines 1–10 of 10".to_string(),
+                status: Some(ToolCallStatus::Completed),
+                duration_ms: Some(20),
+                output_preview: Some("fn a() {}".to_string()),
+                total_output_bytes: Some(9),
+                truncated: false,
+                has_more_output: false,
+            },
+        ));
+    }
+
+    // Add a failed command with multi-line output + more retained bytes on daemon.
+    let initial_lines = (0..12)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.apply_event(env(
+        "s1",
+        10,
+        ServerEvent::ToolCallStarted {
+            call_id: "cmd1".to_string(),
+            tool_name: "run_shell".to_string(),
+            input_summary: "cargo test".to_string(),
+            target: Some("cargo test".to_string()),
+            detail: None,
+        },
+    ));
+    // While running, summary leads with live operation.
+    let ChatBlock::ToolGroup(group) = &state.blocks[0] else {
+        panic!("expected ToolGroup");
+    };
+    assert!(group.summary_label().starts_with("Running cargo test"));
+
+    state.apply_event(env(
+        "s1",
+        11,
+        ServerEvent::ToolCallCompleted {
+            call_id: "cmd1".to_string(),
+            is_error: true,
+            summary: "Exit 1".to_string(),
+            status: Some(ToolCallStatus::Failed),
+            duration_ms: Some(350),
+            output_preview: Some(initial_lines.clone()),
+            total_output_bytes: Some(initial_lines.len() as u64 + 64),
+            truncated: true,
+            has_more_output: true,
+        },
+    ));
+
+    let ChatBlock::ToolGroup(group) = &state.blocks[0] else {
+        panic!("expected ToolGroup");
+    };
+    // Target preserved after completion; failed call surfaced as actionable even when collapsed.
+    assert_eq!(group.items[3].target, "cargo test");
+    assert_eq!(group.items[3].result_summary.as_deref(), Some("Exit 1"));
+    assert_eq!(group.actionable_items(), vec![3]);
+    assert!(group.summary_label().contains("1 failed"));
+
+    // Exploration cluster groups indices 0..3; index 3 is single.
+    let entries = group.display_entries();
+    assert!(matches!(
+        &entries[0],
+        ToolDisplayEntry::ExplorationCluster {
+            start_idx: 0,
+            read_count: 2,
+            search_count: 1,
+            ..
+        }
+    ));
+    assert_eq!(entries[1], ToolDisplayEntry::Single(3));
+
+    // First show_more reveals remaining local lines (12 > 8) without hitting daemon.
+    assert!(state.show_more_tool_output(0, 3).is_none());
+    // Second show_more requests daemon page via GetToolCallOutput.
+    let cmd = state
+        .show_more_tool_output(0, 3)
+        .expect("expected GetToolCallOutput");
+    assert_eq!(
+        cmd,
+        ClientCommand::GetToolCallOutput {
+            session_id: "s1".to_string(),
+            call_id: "cmd1".to_string(),
+            offset_bytes: initial_lines.len() as u64,
+            max_bytes: 0,
+        }
+    );
+
+    // Ignore page for another session.
+    state.apply_event(env(
+        "other",
+        0,
+        ServerEvent::ToolCallOutputPage {
+            session_id: "other".to_string(),
+            call_id: "cmd1".to_string(),
+            content: "WRONG".to_string(),
+            offset_bytes: initial_lines.len() as u64,
+            next_offset_bytes: initial_lines.len() as u64 + 5,
+            retained_bytes: 200,
+            total_bytes: 200,
+            truncated_at_capture: false,
+            has_more: false,
+        },
+    ));
+    // Apply page for active session.
+    state.apply_event(env(
+        "s1",
+        0,
+        ServerEvent::ToolCallOutputPage {
+            session_id: "s1".to_string(),
+            call_id: "cmd1".to_string(),
+            content: "\nmore output".to_string(),
+            offset_bytes: initial_lines.len() as u64,
+            next_offset_bytes: initial_lines.len() as u64 + 12,
+            retained_bytes: initial_lines.len() as u64 + 12,
+            total_bytes: initial_lines.len() as u64 + 12,
+            truncated_at_capture: false,
+            has_more: false,
+        },
+    ));
+    let ChatBlock::ToolGroup(group) = &state.blocks[0] else {
+        panic!("expected ToolGroup");
+    };
+    assert!(group.items[3].output.ends_with("\nmore output"));
+    assert!(!group.items[3].output.contains("WRONG"));
+    assert!(!group.items[3].has_more_output);
+
+    // Scroll stability: scrolled up stays unpinned on streaming deltas until re-pinned.
+    let mut scroll = ChatScrollState::default();
+    assert!(scroll.pinned_to_bottom);
+    scroll.update_from_scroll(-100.0, 500.0); // 400px above bottom
+    assert!(!scroll.pinned_to_bottom);
+    scroll.mark_streaming_content();
+    assert!(scroll.unseen_while_scrolled);
+    scroll.pin_to_bottom();
+    assert!(scroll.pinned_to_bottom);
+    assert!(!scroll.unseen_while_scrolled);
+
+    // Finding 1: streaming stderr chunk (is_error: true) keeps tool Running until ToolCallCompleted.
+    state.apply_event(env(
+        "s1",
+        20,
+        ServerEvent::ToolCallStarted {
+            call_id: "stderr-ok".to_string(),
+            tool_name: "run_shell".to_string(),
+            input_summary: "git status".to_string(),
+            target: Some("git status".to_string()),
+            detail: None,
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        21,
+        ServerEvent::ToolCallOutput {
+            call_id: "stderr-ok".to_string(),
+            chunk: "warning: detached HEAD\n".to_string(),
+            is_error: true,
+        },
+    ));
+    let ChatBlock::ToolGroup(group) = &state.blocks[0] else {
+        panic!("expected ToolGroup");
+    };
+    let stderr_item = group
+        .items
+        .iter()
+        .find(|i| i.call_id == "stderr-ok")
+        .expect("stderr-ok");
+    assert_eq!(stderr_item.status, ToolCallStatus::Running);
+    // Finding 3: tool-level truncation (truncated: true, has_more_output: false) is preserved.
+    state.apply_event(env(
+        "s1",
+        22,
+        ServerEvent::ToolCallCompleted {
+            call_id: "stderr-ok".to_string(),
+            is_error: false,
+            summary: "Exit 0".to_string(),
+            status: Some(ToolCallStatus::Completed),
+            duration_ms: Some(12),
+            output_preview: None,
+            total_output_bytes: Some(23),
+            truncated: true,
+            has_more_output: false,
+        },
+    ));
+    let ChatBlock::ToolGroup(group) = &state.blocks[0] else {
+        panic!("expected ToolGroup");
+    };
+    let stderr_item = group
+        .items
+        .iter()
+        .find(|i| i.call_id == "stderr-ok")
+        .expect("stderr-ok");
+    assert_eq!(stderr_item.status, ToolCallStatus::Completed);
+    assert!(stderr_item.truncated_at_capture);
+
+    // Finding 4: CommandRejected clears loading_more so retries are not stuck.
+    state.apply_event(env(
+        "s1",
+        23,
+        ServerEvent::ToolCallStarted {
+            call_id: "rej-page".to_string(),
+            tool_name: "run_shell".to_string(),
+            input_summary: "cat big".to_string(),
+            target: Some("cat big".to_string()),
+            detail: None,
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        24,
+        ServerEvent::ToolCallCompleted {
+            call_id: "rej-page".to_string(),
+            is_error: false,
+            summary: "Exit 0".to_string(),
+            status: Some(ToolCallStatus::Completed),
+            duration_ms: Some(5),
+            output_preview: Some("part".to_string()),
+            total_output_bytes: Some(100),
+            truncated: true,
+            has_more_output: true,
+        },
+    ));
+    let rej_idx = match &state.blocks[0] {
+        ChatBlock::ToolGroup(g) => g.items.len() - 1,
+        _ => panic!("expected ToolGroup"),
+    };
+    assert!(state.show_more_tool_output(0, rej_idx).is_some());
+    state.apply_event(env(
+        "s1",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "not found".to_string(),
+        },
+    ));
+    let ChatBlock::ToolGroup(group) = &state.blocks[0] else {
+        panic!("expected ToolGroup");
+    };
+    assert!(!group.items[rej_idx].loading_more);
 }

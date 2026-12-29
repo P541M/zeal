@@ -823,6 +823,60 @@ impl EngineShared {
             warn!(session_id, error = %err, "failed to persist event");
         }
     }
+
+    /// Persists `ToolCallCompleted` and its optional `tool_call_details` row before
+    /// broadcasting the event so clients immediately requesting `GetToolCallOutput`
+    /// never race against detail persistence.
+    async fn emit_tool_completed_with_detail(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        event: ServerEvent,
+        detail: Option<PendingToolDetail>,
+    ) {
+        let _guard = self.write_lock.lock().await;
+        let store = Arc::clone(&self.store);
+        let sid = session_id.to_string();
+        let cid = call_id.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            let env = store.append_event(&sid, None, &event)?;
+            if let Some(d) = detail {
+                let retained_bytes = d.output_text.len() as u64;
+                let _ = store.upsert_tool_call_detail(&crate::store::NewToolCallDetail {
+                    session_id: &sid,
+                    call_id: &cid,
+                    seq: env.seq,
+                    target: d.target.as_deref(),
+                    detail: d.detail_text.as_deref(),
+                    output_text: &d.output_text,
+                    retained_bytes,
+                    total_bytes: d.total_bytes.max(retained_bytes),
+                    truncated_at_capture: d.truncated_at_capture,
+                });
+            }
+            Ok::<EventEnvelope, CoreError>(env)
+        })
+        .await;
+        match res {
+            Ok(Ok(env)) => {
+                let _ = self.tx.send(env);
+            }
+            Ok(Err(err)) => {
+                warn!(session_id, error = %err, "failed to persist tool completion");
+            }
+            Err(err) => {
+                warn!(session_id, error = %err, "tool completion blocking task failed");
+            }
+        }
+    }
+}
+
+struct PendingToolDetail {
+    target: Option<String>,
+    detail_text: Option<String>,
+    output_text: String,
+    total_bytes: u64,
+    truncated_at_capture: bool,
 }
 
 /// Globs of the user and of the project. A restricted project keeps those it had before.
@@ -970,6 +1024,9 @@ struct TurnScope {
     prompted_commands: Mutex<HashSet<String>>,
     /// Aggregated token/cost usage across all backend steps and gate retries in this turn.
     usage: std::sync::Mutex<TurnUsage>,
+    /// Tool names recently denied by the permission broker during this turn (used to
+    /// upgrade external CLI `is_error` completions to `ToolCallStatus::Denied`).
+    denied_tools: std::sync::Mutex<Vec<String>>,
 }
 
 impl TurnScope {
@@ -2439,6 +2496,51 @@ impl CoreEngine {
                 session_id,
                 enabled,
             } => pull_requests::handle_set_pull_discovery(self, session_id, enabled).await,
+
+            ClientCommand::GetToolCallOutput {
+                session_id,
+                call_id,
+                offset_bytes,
+                max_bytes,
+            } => {
+                let store = Arc::clone(&self.store);
+                let default_page = self.config().tool_output.page_bytes;
+                let max_cap = default_page.min(65_536);
+                let budget = if max_bytes == 0 {
+                    max_cap
+                } else {
+                    (max_bytes as usize).clamp(1, max_cap)
+                };
+                blocking(move || {
+                    match store.read_tool_call_output_page(
+                        &session_id,
+                        &call_id,
+                        offset_bytes,
+                        budget,
+                    ) {
+                        Ok(Some(page)) => {
+                            Ok(CommandOutcome::Direct(ServerEvent::ToolCallOutputPage {
+                                session_id,
+                                call_id,
+                                content: page.content,
+                                offset_bytes: page.offset_bytes,
+                                next_offset_bytes: page.next_offset_bytes,
+                                retained_bytes: page.retained_bytes,
+                                total_bytes: page.total_bytes,
+                                truncated_at_capture: page.truncated_at_capture,
+                                has_more: page.has_more,
+                            }))
+                        }
+                        Ok(None) => Ok(CommandOutcome::Rejected {
+                            reason: format!("tool call output not found for '{call_id}'"),
+                        }),
+                        Err(err) => Ok(CommandOutcome::Rejected {
+                            reason: err.to_string(),
+                        }),
+                    }
+                })
+                .await
+            }
 
             ClientCommand::ListWorktrees { session_id } => {
                 let store = Arc::clone(&self.store);
@@ -4414,6 +4516,7 @@ async fn run_single_turn(
         turn_seq: queued.user_seq,
         prompted_commands: Mutex::new(HashSet::new()),
         usage: std::sync::Mutex::new(TurnUsage::default()),
+        denied_tools: std::sync::Mutex::new(Vec::new()),
     });
 
     changes::capture_checkout_baseline_if_absent(shared, &scope, has_work_dir_override).await;
@@ -4931,8 +5034,65 @@ async fn run_backend(
     let forward_backend = backend.kind();
     let forward_scope = Arc::clone(scope);
     let forward_task = tokio::spawn(async move {
+        struct InFlightTool {
+            tool_name: String,
+            target: Option<String>,
+            detail: Option<String>,
+            started_at: std::time::Instant,
+            redactor: zeal_protocol::StreamRedactor,
+            sanitizer: zeal_protocol::StreamTerminalSanitizer,
+            emitted_inline_bytes: usize,
+            retained: String,
+            total_bytes: u64,
+            truncated_at_capture: bool,
+            streamed_any: bool,
+            is_browser_bridge: bool,
+        }
+
+        fn append_bounded(
+            retained: &mut String,
+            total_bytes: &mut u64,
+            truncated: &mut bool,
+            max_retained: usize,
+            text: &str,
+        ) {
+            if text.is_empty() {
+                return;
+            }
+            *total_bytes = total_bytes.saturating_add(text.len() as u64);
+            let remaining = max_retained.saturating_sub(retained.len());
+            if remaining == 0 {
+                *truncated = true;
+                return;
+            }
+            if text.len() <= remaining {
+                retained.push_str(text);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                retained.push_str(&text[..end]);
+                *truncated = true;
+            }
+        }
+
+        fn slice_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+            if s.len() <= max_bytes {
+                return s;
+            }
+            let mut end = max_bytes;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            &s[..end]
+        }
+
+        let tool_cfg = forward.config.tool_output.clone();
         // Edits in progress, by call ID. The native agent runs its hooks itself.
         let mut edits: HashMap<String, (String, String)> = HashMap::new();
+        let mut in_flight: HashMap<String, InFlightTool> = HashMap::new();
+
         while let Some(ev) = ev_rx.recv().await {
             activity::record_event(&forward.store, &forward_sid, forward_backend, &ev).await;
             let emit = async |ev| {
@@ -4953,6 +5113,8 @@ async fn run_backend(
                     call_id,
                     tool_name,
                     input_summary,
+                    target,
+                    detail,
                 } => {
                     let (action, _, _) =
                         forward_scope.classify(&tool_name, &serde_json::Value::Null);
@@ -4972,27 +5134,273 @@ async fn run_backend(
                                 .await;
                         }
                     }
-                    emit(BackendEvent::ToolCallStarted {
-                        call_id,
-                        tool_name,
-                        input_summary,
-                    })
-                    .await;
+                    let is_browser_bridge = browser::bridge_tool(&tool_name).is_some()
+                        || crate::permissions::BROWSER_TOOLS.contains(&tool_name.as_str());
+                    let clean_summary = if browser::bridge_tool(&tool_name).is_some() {
+                        String::new()
+                    } else {
+                        zeal_protocol::sanitize_single_line_text(&redact_secrets(&input_summary))
+                    };
+                    let clean_target = if browser::bridge_tool(&tool_name).is_some() {
+                        None
+                    } else {
+                        target
+                            .map(|t| zeal_protocol::sanitize_single_line_text(&redact_secrets(&t)))
+                            .filter(|t| !t.is_empty())
+                    };
+                    let clean_detail = if is_browser_bridge {
+                        None
+                    } else {
+                        detail
+                            .map(|d| zeal_protocol::sanitize_terminal_text(&redact_secrets(&d)))
+                            .filter(|d| !d.is_empty())
+                    };
+                    in_flight.insert(
+                        call_id.clone(),
+                        InFlightTool {
+                            tool_name: tool_name.clone(),
+                            target: clean_target.clone(),
+                            detail: clean_detail.clone(),
+                            started_at: std::time::Instant::now(),
+                            redactor: zeal_protocol::StreamRedactor::new(),
+                            sanitizer: zeal_protocol::StreamTerminalSanitizer::new(),
+                            emitted_inline_bytes: 0,
+                            retained: String::new(),
+                            total_bytes: 0,
+                            truncated_at_capture: false,
+                            streamed_any: false,
+                            is_browser_bridge,
+                        },
+                    );
+                    forward
+                        .emit(
+                            &forward_sid,
+                            ServerEvent::ToolCallStarted {
+                                call_id,
+                                tool_name,
+                                input_summary: clean_summary,
+                                target: clean_target,
+                                detail: clean_detail,
+                            },
+                        )
+                        .await;
+                }
+                BackendEvent::ToolCallOutput {
+                    call_id,
+                    chunk,
+                    is_error,
+                } => {
+                    if let Some(state) = in_flight.get_mut(&call_id) {
+                        if state.is_browser_bridge {
+                            continue;
+                        }
+                        let redacted = state.redactor.push(chunk.as_bytes());
+                        let clean = state.sanitizer.push(&redacted);
+                        if !clean.is_empty() {
+                            state.streamed_any = true;
+                            append_bounded(
+                                &mut state.retained,
+                                &mut state.total_bytes,
+                                &mut state.truncated_at_capture,
+                                tool_cfg.max_retained_bytes,
+                                &clean,
+                            );
+                            let inline_left = tool_cfg
+                                .inline_event_bytes
+                                .saturating_sub(state.emitted_inline_bytes);
+                            if inline_left > 0 {
+                                let emit_slice = slice_utf8_prefix(&clean, inline_left);
+                                if !emit_slice.is_empty() {
+                                    state.emitted_inline_bytes += emit_slice.len();
+                                    forward
+                                        .emit(
+                                            &forward_sid,
+                                            ServerEvent::ToolCallOutput {
+                                                call_id,
+                                                chunk: emit_slice.to_string(),
+                                                is_error,
+                                            },
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    } else {
+                        let clean = zeal_protocol::sanitize_terminal_text(&redact_secrets(&chunk));
+                        if !clean.is_empty() {
+                            let emit_slice = slice_utf8_prefix(&clean, tool_cfg.inline_event_bytes);
+                            forward
+                                .emit(
+                                    &forward_sid,
+                                    ServerEvent::ToolCallOutput {
+                                        call_id,
+                                        chunk: emit_slice.to_string(),
+                                        is_error,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
                 }
                 BackendEvent::ToolCallCompleted {
                     call_id,
                     is_error,
                     summary,
+                    mut status,
+                    output,
+                    total_output_bytes,
+                    truncated: event_truncated,
                 } => {
                     let finished_edit = edits.remove(&call_id);
-                    emit(BackendEvent::ToolCallCompleted {
-                        call_id,
-                        is_error,
-                        summary,
-                    })
-                    .await;
+                    let state = in_flight.remove(&call_id);
+                    let clean_summary =
+                        zeal_protocol::sanitize_single_line_text(&redact_secrets(&summary));
+
+                    let (
+                        duration_ms,
+                        output_preview,
+                        total_bytes_opt,
+                        truncated,
+                        has_more_output,
+                        persist_detail,
+                    ) = if let Some(mut st) = state {
+                        let duration_ms = st.started_at.elapsed().as_millis() as u64;
+                        if matches!(
+                            status,
+                            zeal_protocol::ToolCallStatus::Failed
+                                | zeal_protocol::ToolCallStatus::Denied
+                        ) && let Ok(mut denied) = forward_scope.denied_tools.lock()
+                            && let Some(pos) = denied.iter().position(|t| t == &st.tool_name)
+                        {
+                            denied.remove(pos);
+                            status = zeal_protocol::ToolCallStatus::Denied;
+                        }
+                        if !st.is_browser_bridge {
+                            let tail_redacted = st.redactor.finish();
+                            let mut tail = st.sanitizer.push(&tail_redacted);
+                            tail.push_str(&st.sanitizer.finish());
+                            if !tail.is_empty() {
+                                st.streamed_any = true;
+                                append_bounded(
+                                    &mut st.retained,
+                                    &mut st.total_bytes,
+                                    &mut st.truncated_at_capture,
+                                    tool_cfg.max_retained_bytes,
+                                    &tail,
+                                );
+                                let inline_left = tool_cfg
+                                    .inline_event_bytes
+                                    .saturating_sub(st.emitted_inline_bytes);
+                                if inline_left > 0 {
+                                    let emit_slice = slice_utf8_prefix(&tail, inline_left);
+                                    if !emit_slice.is_empty() {
+                                        st.emitted_inline_bytes += emit_slice.len();
+                                        forward
+                                            .emit(
+                                                &forward_sid,
+                                                ServerEvent::ToolCallOutput {
+                                                    call_id: call_id.clone(),
+                                                    chunk: emit_slice.to_string(),
+                                                    is_error,
+                                                },
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            if !st.streamed_any
+                                && let Some(raw_out) = output
+                            {
+                                let clean = zeal_protocol::sanitize_terminal_text(&redact_secrets(
+                                    &raw_out,
+                                ));
+                                append_bounded(
+                                    &mut st.retained,
+                                    &mut st.total_bytes,
+                                    &mut st.truncated_at_capture,
+                                    tool_cfg.max_retained_bytes,
+                                    &clean,
+                                );
+                            }
+                        }
+                        let total_bytes =
+                            total_output_bytes.map_or(st.total_bytes, |n| n.max(st.total_bytes));
+                        let (output_preview, delivered_bytes) = if st.streamed_any {
+                            (None, st.emitted_inline_bytes)
+                        } else if st.retained.is_empty() {
+                            (None, 0)
+                        } else {
+                            let slice =
+                                slice_utf8_prefix(&st.retained, tool_cfg.inline_event_bytes);
+                            (Some(slice.to_string()), slice.len())
+                        };
+                        let has_more = st.retained.len() > delivered_bytes;
+                        let truncated = st.truncated_at_capture || has_more || event_truncated;
+                        let persist = if !st.is_browser_bridge
+                            && (has_more || st.detail.is_some() || st.truncated_at_capture)
+                        {
+                            Some(PendingToolDetail {
+                                target: st.target,
+                                detail_text: st.detail,
+                                output_text: st.retained,
+                                total_bytes,
+                                truncated_at_capture: st.truncated_at_capture,
+                            })
+                        } else {
+                            None
+                        };
+                        (
+                            Some(duration_ms),
+                            output_preview,
+                            (total_bytes > 0).then_some(total_bytes),
+                            truncated,
+                            has_more,
+                            persist,
+                        )
+                    } else {
+                        let clean_out = output
+                            .map(|o| zeal_protocol::sanitize_terminal_text(&redact_secrets(&o)))
+                            .filter(|o| !o.is_empty());
+                        let total = clean_out
+                            .as_ref()
+                            .map(|o| o.len() as u64)
+                            .or(total_output_bytes);
+                        let preview = clean_out
+                            .as_deref()
+                            .map(|o| slice_utf8_prefix(o, tool_cfg.inline_event_bytes).to_string());
+                        let truncated = event_truncated
+                            || clean_out
+                                .as_ref()
+                                .is_some_and(|o| o.len() > tool_cfg.inline_event_bytes);
+                        (None, preview, total, truncated, false, None)
+                    };
+
+                    let completed_is_error = is_error
+                        || matches!(
+                            status,
+                            zeal_protocol::ToolCallStatus::Failed
+                                | zeal_protocol::ToolCallStatus::Denied
+                        );
+                    forward
+                        .emit_tool_completed_with_detail(
+                            &forward_sid,
+                            &call_id,
+                            ServerEvent::ToolCallCompleted {
+                                call_id: call_id.clone(),
+                                is_error: completed_is_error,
+                                summary: clean_summary,
+                                status: Some(status),
+                                duration_ms,
+                                output_preview,
+                                total_output_bytes: total_bytes_opt,
+                                truncated,
+                                has_more_output,
+                            },
+                            persist_detail,
+                        )
+                        .await;
                     if let Some((tool_name, input_summary)) = finished_edit
-                        && !is_error
+                        && !completed_is_error
                     {
                         // The CLI already has the tool result, so the failure is only
                         // recorded here.
@@ -5025,6 +5433,95 @@ async fn run_backend(
                 // passed.
                 other => emit(other).await,
             }
+        }
+
+        // Drain any in-flight tool calls that never emitted ToolCallCompleted (e.g.
+        // turn cancellation or abrupt backend exit) so neither live UI nor replay leaves
+        // zombie Running entries.
+        let cancelled = forward_scope.cancel.is_cancelled();
+        let (drain_status, drain_is_error, drain_summary) = if cancelled {
+            (
+                zeal_protocol::ToolCallStatus::Cancelled,
+                false,
+                "Cancelled".to_string(),
+            )
+        } else {
+            (
+                zeal_protocol::ToolCallStatus::Failed,
+                true,
+                "Interrupted".to_string(),
+            )
+        };
+        for (call_id, mut st) in in_flight {
+            let duration_ms = st.started_at.elapsed().as_millis() as u64;
+            if !st.is_browser_bridge {
+                let tail_redacted = st.redactor.finish();
+                let mut tail = st.sanitizer.push(&tail_redacted);
+                tail.push_str(&st.sanitizer.finish());
+                if !tail.is_empty() {
+                    st.streamed_any = true;
+                    append_bounded(
+                        &mut st.retained,
+                        &mut st.total_bytes,
+                        &mut st.truncated_at_capture,
+                        tool_cfg.max_retained_bytes,
+                        &tail,
+                    );
+                    let inline_left = tool_cfg
+                        .inline_event_bytes
+                        .saturating_sub(st.emitted_inline_bytes);
+                    if inline_left > 0 {
+                        let emit_slice = slice_utf8_prefix(&tail, inline_left);
+                        if !emit_slice.is_empty() {
+                            st.emitted_inline_bytes += emit_slice.len();
+                            forward
+                                .emit(
+                                    &forward_sid,
+                                    ServerEvent::ToolCallOutput {
+                                        call_id: call_id.clone(),
+                                        chunk: emit_slice.to_string(),
+                                        is_error: false,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            let delivered_bytes = st.emitted_inline_bytes;
+            let has_more = st.retained.len() > delivered_bytes;
+            let truncated = st.truncated_at_capture || has_more;
+            let persist_detail = if !st.is_browser_bridge
+                && (has_more || st.detail.is_some() || st.truncated_at_capture)
+            {
+                Some(PendingToolDetail {
+                    target: st.target,
+                    detail_text: st.detail,
+                    output_text: st.retained,
+                    total_bytes: st.total_bytes,
+                    truncated_at_capture: st.truncated_at_capture,
+                })
+            } else {
+                None
+            };
+            forward
+                .emit_tool_completed_with_detail(
+                    &forward_sid,
+                    &call_id,
+                    ServerEvent::ToolCallCompleted {
+                        call_id: call_id.clone(),
+                        is_error: drain_is_error,
+                        summary: drain_summary.clone(),
+                        status: Some(drain_status),
+                        duration_ms: Some(duration_ms),
+                        output_preview: None,
+                        total_output_bytes: (st.total_bytes > 0).then_some(st.total_bytes),
+                        truncated,
+                        has_more_output: has_more,
+                    },
+                    persist_detail,
+                )
+                .await;
         }
     });
 
@@ -5212,7 +5709,8 @@ async fn evaluate_and_await_permission(
         }
     }
 
-    resolve_permission(
+    let tool_name_for_deny = query.tool_name.clone();
+    let reply = resolve_permission(
         &shared.store,
         perm_req,
         query,
@@ -5225,7 +5723,14 @@ async fn evaluate_and_await_permission(
             cleanup_tasks,
         },
     )
-    .await
+    .await;
+    if !scope.is_native()
+        && matches!(reply, BackendPermissionReply::Deny { .. })
+        && let Ok(mut denied) = scope.denied_tools.lock()
+    {
+        denied.push(tool_name_for_deny);
+    }
+    reply
 }
 
 enum PermissionTarget<'a> {

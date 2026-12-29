@@ -99,6 +99,8 @@ impl AgentBackend for FakeAgent {
                                 call_id: format!("call-{idx}"),
                                 tool_name: "Bash".to_string(),
                                 input_summary: command.to_string(),
+                                target: Some(command.to_string()),
+                                detail: None,
                             })
                             .await;
                     }
@@ -113,6 +115,8 @@ impl AgentBackend for FakeAgent {
                                 call_id: call_id.clone(),
                                 tool_name: name.to_string(),
                                 input_summary,
+                                target: None,
+                                detail: None,
                             })
                             .await;
                         let reply = on_permission(BackendPermissionQuery {
@@ -133,6 +137,14 @@ impl AgentBackend for FakeAgent {
                                 call_id,
                                 is_error,
                                 summary,
+                                status: if is_error {
+                                    zeal_protocol::ToolCallStatus::Failed
+                                } else {
+                                    zeal_protocol::ToolCallStatus::Completed
+                                },
+                                output: None,
+                                total_output_bytes: None,
+                                truncated: false,
                             })
                             .await;
                     }

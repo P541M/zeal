@@ -161,16 +161,28 @@ async fn parses_recorded_codex_streaming_turn_and_ignores_unknown_notifications(
     assert!(events.iter().any(|e| matches!(e, BackendEvent::ToolCallStarted { call_id, tool_name, .. } if call_id == "cmd_1" && tool_name == "Bash")));
     assert!(events.iter().any(|e| matches!(e, BackendEvent::ToolCallOutput { call_id, chunk, .. } if call_id == "cmd_1" && chunk.contains("running 4 tests"))));
     assert!(events.iter().any(|e| matches!(e, BackendEvent::ToolCallCompleted { call_id, is_error: false, .. } if call_id == "cmd_1")));
-    assert!(events.contains(&BackendEvent::ToolCallStarted {
-        call_id: "mcp_1".into(),
-        tool_name: "mcp__github__list_issues".into(),
-        input_summary: "{\"state\":\"open\"}".into(),
-    }));
-    assert!(events.contains(&BackendEvent::ToolCallCompleted {
-        call_id: "mcp_1".into(),
-        is_error: true,
-        summary: "not found".into(),
-    }));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BackendEvent::ToolCallStarted {
+            call_id,
+            tool_name,
+            input_summary,
+            ..
+        } if call_id == "mcp_1"
+            && tool_name == "mcp__github__list_issues"
+            && input_summary == "{\"state\":\"open\"}"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BackendEvent::ToolCallCompleted {
+            call_id,
+            is_error: true,
+            status: zeal_protocol::ToolCallStatus::Failed,
+            summary,
+            output: Some(out),
+            ..
+        } if call_id == "mcp_1" && summary == "not found" && out == "not found"
+    )));
     assert!(events.contains(&BackendEvent::TokenDelta("All tests ".into())));
     assert!(events.contains(&BackendEvent::TokenDelta("passed.".into())));
     assert!(events.iter().any(|e| matches!(
@@ -1026,4 +1038,101 @@ async fn codex_injects_bridge_mcp_server_on_thread_start_and_resume() {
             "Bearer codex-bridge-tok"
         );
     }
+}
+
+#[tokio::test]
+async fn codex_normalizes_declined_cancelled_failed_and_output() {
+    use zeal_protocol::ToolCallStatus;
+
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .expect("init");
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}\n")
+            .await
+            .expect("thread");
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u1\"}}}\n")
+            .await
+            .expect("turn");
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"c1","type":"commandExecution","command":"rm -rf /tmp/x","cwd":"/repo"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"c1","type":"commandExecution","status":"declined"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"c2","type":"commandExecution","command":"sleep 60"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"c2","type":"commandExecution","status":"cancelled"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"c3","type":"commandExecution","command":"cargo test"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"c3","type":"commandExecution","status":"completed","exitCode":1,"aggregatedOutput":"test failed\ndetails"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"u1","status":"completed"}}}"#,
+        ] {
+            server_write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("write");
+        }
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(32);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    run_jsonrpc_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("codex ok");
+    mock.await.expect("mock");
+
+    let mut events = Vec::new();
+    while let Some(ev) = ev_rx.recv().await {
+        events.push(ev);
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BackendEvent::ToolCallCompleted {
+            call_id,
+            is_error: true,
+            status: ToolCallStatus::Denied,
+            ..
+        } if call_id == "c1"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BackendEvent::ToolCallCompleted {
+            call_id,
+            is_error: false,
+            status: ToolCallStatus::Cancelled,
+            ..
+        } if call_id == "c2"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BackendEvent::ToolCallCompleted {
+            call_id,
+            is_error: true,
+            status: ToolCallStatus::Failed,
+            output: Some(out),
+            ..
+        } if call_id == "c3" && out == "test failed\ndetails"
+    )));
 }

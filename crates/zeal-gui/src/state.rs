@@ -31,14 +31,21 @@ use zeal_protocol::{
 /// per-model metadata arrives from the daemon.
 const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
 
-/// Maximum buffered tool output retained per activity row in memory.
-const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+/// Default number of output lines shown inline when a tool call is expanded.
+const DEFAULT_INLINE_TOOL_LINES: usize = 8;
+
+/// Local line-expansion step when clicking "Show more".
+const SHOW_MORE_TOOL_LINES_STEP: usize = 24;
+
+/// Maximum buffered tool output retained per activity row in memory (matches core hard cap).
+const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Visual category badge for a tool activity row inside a collapsible group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolRowKind {
     Read,
     Search,
+    Edit,
     Run,
     Plugin,
     Subagent,
@@ -62,6 +69,16 @@ impl ToolRowKind {
             || has_word(&lower, "task")
         {
             return Self::Subagent;
+        }
+        if has_word(&lower, "edit")
+            || has_word(&lower, "write")
+            || has_word(&lower, "patch")
+            || lower == "apply_patch"
+            || lower == "filechange"
+            || lower == "create_file"
+            || lower == "delete_file"
+        {
+            return Self::Edit;
         }
         if has_word(&lower, "read")
             || has_word(&lower, "view")
@@ -97,10 +114,31 @@ impl ToolRowKind {
         match self {
             Self::Read => "Read",
             Self::Search => "Search",
+            Self::Edit => "Edit",
             Self::Run => "Run",
             Self::Plugin => "Plugin",
             Self::Subagent => "Subagent",
             Self::Other => "Tool",
+        }
+    }
+
+    /// Returns `true` for routine read-only exploration calls eligible for clustering.
+    #[must_use]
+    pub const fn is_exploration(self) -> bool {
+        matches!(self, Self::Read | Self::Search)
+    }
+
+    /// Present-participle verb used in live running summaries.
+    #[must_use]
+    pub const fn running_verb(self) -> &'static str {
+        match self {
+            Self::Read => "Reading",
+            Self::Search => "Searching",
+            Self::Edit => "Editing",
+            Self::Run => "Running",
+            Self::Plugin => "Calling",
+            Self::Subagent => "Running",
+            Self::Other => "Running",
         }
     }
 }
@@ -119,63 +157,209 @@ fn has_word(lower: &str, needle: &str) -> bool {
         .any(|word| word == needle)
 }
 
+/// Formats a millisecond duration compactly (`"42ms"`, `"1.8s"`, `"1m 12s"`).
+#[must_use]
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", (ms as f64) / 1000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+/// Formats a byte count compactly (`"512 B"`, `"4.0 KiB"`, `"1.2 MiB"`).
+#[must_use]
+pub fn format_bytes_compact(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{:.1} MiB", (bytes as f64) / (1024.0 * 1024.0))
+    }
+}
+
+fn elide_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 6 {
+        return s.to_string();
+    }
+    let head = (max_chars - 1) / 2;
+    let tail = max_chars - 1 - head;
+    let mut out = String::with_capacity(s.len());
+    for ch in &chars[..head] {
+        out.push(*ch);
+    }
+    out.push('…');
+    for ch in &chars[chars.len() - tail..] {
+        out.push(*ch);
+    }
+    out
+}
+
 /// One tool execution row grouped inside a [`ToolActivityGroup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolActivityItem {
     pub call_id: String,
     pub kind: ToolRowKind,
     pub tool_name: String,
-    pub summary: String,
+    /// Immutable primary target (path, command, or search query) from `ToolCallStarted`.
+    pub target: String,
+    /// Optional expanded detail (e.g. multiline command, cwd, or full path range).
+    pub detail: Option<String>,
+    /// Concise outcome summary from `ToolCallCompleted` (never clobbers `target`).
+    pub result_summary: Option<String>,
+    pub status: zeal_protocol::ToolCallStatus,
+    pub duration_ms: Option<u64>,
     pub output: String,
-    pub completed: bool,
-    pub is_error: bool,
+    pub total_output_bytes: u64,
+    pub truncated_at_capture: bool,
+    pub has_more_output: bool,
+    pub loading_more: bool,
+    pub expanded: bool,
+    pub inline_lines_shown: usize,
 }
 
-/// Contiguous run of tool calls that stays expanded during execution and
-/// auto-folds once assistant text streams cleanly.
+impl ToolActivityItem {
+    #[must_use]
+    pub const fn is_error(&self) -> bool {
+        matches!(
+            self.status,
+            zeal_protocol::ToolCallStatus::Failed | zeal_protocol::ToolCallStatus::Denied
+        )
+    }
+
+    #[must_use]
+    pub const fn is_completed(&self) -> bool {
+        !matches!(self.status, zeal_protocol::ToolCallStatus::Running)
+    }
+
+    #[must_use]
+    pub const fn status_label(&self) -> &'static str {
+        match self.status {
+            zeal_protocol::ToolCallStatus::Running => "Running",
+            zeal_protocol::ToolCallStatus::Completed => "Completed",
+            zeal_protocol::ToolCallStatus::Cancelled => "Cancelled",
+            zeal_protocol::ToolCallStatus::Denied => "Denied",
+            zeal_protocol::ToolCallStatus::Failed => "Failed",
+        }
+    }
+
+    #[must_use]
+    pub fn formatted_duration(&self) -> Option<String> {
+        self.duration_ms.map(format_duration_ms)
+    }
+
+    #[must_use]
+    pub fn output_line_count(&self) -> usize {
+        if self.output.is_empty() {
+            0
+        } else {
+            self.output.lines().count()
+        }
+    }
+
+    #[must_use]
+    pub fn is_output_truncated(&self) -> bool {
+        self.truncated_at_capture
+            || self.has_more_output
+            || self.output_line_count() > self.inline_lines_shown
+    }
+}
+
+/// Display entry inside an expanded [`ToolActivityGroup`], clustering consecutive
+/// routine exploration calls (`>= 3` completed `Read`/`Search` calls with no errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolDisplayEntry {
+    Single(usize),
+    ExplorationCluster {
+        start_idx: usize,
+        indices: Vec<usize>,
+        read_count: usize,
+        search_count: usize,
+    },
+}
+
+/// Contiguous run of tool calls rendered as a calm single-line live summary by default,
+/// with two-level disclosure (group -> individual calls) and inline actionable errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolActivityGroup {
     pub items: Vec<ToolActivityItem>,
     pub expanded: bool,
-    /// Prevents auto-fold from slamming shut a group the user manually re-opened.
-    pub auto_folded: bool,
+    /// Explicit user toggle preserved across subsequent streaming deltas.
+    pub user_expanded: Option<bool>,
+    /// Start indices of exploration clusters the user expanded inside this group.
+    pub expanded_exploration_clusters: std::collections::HashSet<usize>,
 }
 
 impl ToolActivityGroup {
-    /// Human-readable summary shown in the collapsed disclosure header, e.g.
-    /// `"Ran 1 command · read 2 files"`.
+    /// Human-readable summary shown in the disclosure header, leading with the live
+    /// operation while running and concise counts + error/denial/cancel cues when settled.
     #[must_use]
     pub fn summary_label(&self) -> String {
         let mut ran = 0usize;
         let mut read = 0usize;
         let mut searched = 0usize;
+        let mut edited = 0usize;
         let mut plugins = 0usize;
         let mut subagents = 0usize;
         let mut other = 0usize;
+        let mut failed = 0usize;
+        let mut denied = 0usize;
+        let mut cancelled = 0usize;
+        let mut running_item: Option<&ToolActivityItem> = None;
 
         for item in &self.items {
-            match item.kind {
-                ToolRowKind::Run => ran += 1,
-                ToolRowKind::Read => read += 1,
-                ToolRowKind::Search => searched += 1,
-                ToolRowKind::Plugin => plugins += 1,
-                ToolRowKind::Subagent => subagents += 1,
-                ToolRowKind::Other => other += 1,
+            match item.status {
+                zeal_protocol::ToolCallStatus::Running => running_item = Some(item),
+                zeal_protocol::ToolCallStatus::Failed => failed += 1,
+                zeal_protocol::ToolCallStatus::Denied => denied += 1,
+                zeal_protocol::ToolCallStatus::Cancelled => cancelled += 1,
+                zeal_protocol::ToolCallStatus::Completed => {}
+            }
+            if item.status != zeal_protocol::ToolCallStatus::Running {
+                match item.kind {
+                    ToolRowKind::Run => ran += 1,
+                    ToolRowKind::Read => read += 1,
+                    ToolRowKind::Search => searched += 1,
+                    ToolRowKind::Edit => edited += 1,
+                    ToolRowKind::Plugin => plugins += 1,
+                    ToolRowKind::Subagent => subagents += 1,
+                    ToolRowKind::Other => other += 1,
+                }
             }
         }
 
         let mut parts = Vec::new();
-        if ran > 0 {
-            let noun = if ran == 1 { "command" } else { "commands" };
-            parts.push(format!("Ran {ran} {noun}"));
+        if let Some(active) = running_item {
+            let verb = active.kind.running_verb();
+            let target = if active.target.is_empty() {
+                active.tool_name.clone()
+            } else {
+                elide_middle(&active.target, 48)
+            };
+            parts.push(format!("{verb} {target}…"));
         }
         if read > 0 {
             let noun = if read == 1 { "file" } else { "files" };
-            parts.push(format!("read {read} {noun}"));
+            parts.push(format!("Read {read} {noun}"));
         }
         if searched > 0 {
             let noun = if searched == 1 { "search" } else { "searches" };
             parts.push(format!("{searched} {noun}"));
+        }
+        if edited > 0 {
+            let noun = if edited == 1 { "file" } else { "files" };
+            let prefix = if parts.is_empty() { "Edited" } else { "edited" };
+            parts.push(format!("{prefix} {edited} {noun}"));
+        }
+        if ran > 0 {
+            let noun = if ran == 1 { "command" } else { "commands" };
+            let prefix = if parts.is_empty() { "Ran" } else { "ran" };
+            parts.push(format!("{prefix} {ran} {noun}"));
         }
         if plugins > 0 {
             let noun = if plugins == 1 {
@@ -197,6 +381,15 @@ impl ToolActivityGroup {
             let noun = if other == 1 { "tool" } else { "tools" };
             parts.push(format!("{other} {noun}"));
         }
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        if denied > 0 {
+            parts.push(format!("{denied} denied"));
+        }
+        if cancelled > 0 {
+            parts.push(format!("{cancelled} cancelled"));
+        }
 
         if parts.is_empty() {
             "Tool activity".to_string()
@@ -205,10 +398,146 @@ impl ToolActivityGroup {
         }
     }
 
-    /// Returns `true` if any item inside this group ended in error.
+    /// Returns `true` if any item inside this group is currently running.
+    #[must_use]
+    pub fn has_running(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.status == zeal_protocol::ToolCallStatus::Running)
+    }
+
+    /// Returns `true` if any item inside this group failed or was denied.
     #[must_use]
     pub fn has_error(&self) -> bool {
-        self.items.iter().any(|item| item.is_error)
+        self.items.iter().any(ToolActivityItem::is_error)
+    }
+
+    /// Returns `true` if any item inside this group was denied.
+    #[must_use]
+    pub fn has_denied(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.status == zeal_protocol::ToolCallStatus::Denied)
+    }
+
+    /// Returns `true` if any item inside this group was cancelled.
+    #[must_use]
+    pub fn has_cancelled(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.status == zeal_protocol::ToolCallStatus::Cancelled)
+    }
+
+    /// Returns indices of `Failed` / `Denied` items that should stay visible even when collapsed.
+    #[must_use]
+    pub fn actionable_items(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| item.is_error().then_some(idx))
+            .collect()
+    }
+
+    /// Sum of known item durations in milliseconds, if at least one item reported a duration.
+    #[must_use]
+    pub fn total_duration_ms(&self) -> Option<u64> {
+        let mut any = false;
+        let mut total = 0u64;
+        for item in &self.items {
+            if let Some(ms) = item.duration_ms {
+                any = true;
+                total = total.saturating_add(ms);
+            }
+        }
+        any.then_some(total)
+    }
+
+    /// Groups consecutive routine completed `Read`/`Search` runs (`>= 3` items, no errors)
+    /// into collapsible exploration clusters when the group is expanded.
+    #[must_use]
+    pub fn display_entries(&self) -> Vec<ToolDisplayEntry> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            let is_routine_explore = |item: &ToolActivityItem| {
+                item.kind.is_exploration()
+                    && item.status == zeal_protocol::ToolCallStatus::Completed
+                    && !item.expanded
+            };
+            if is_routine_explore(&self.items[i]) {
+                let start = i;
+                let mut read_count = 0usize;
+                let mut search_count = 0usize;
+                while i < self.items.len() && is_routine_explore(&self.items[i]) {
+                    if self.items[i].kind == ToolRowKind::Read {
+                        read_count += 1;
+                    } else {
+                        search_count += 1;
+                    }
+                    i += 1;
+                }
+                if i - start >= 3 {
+                    out.push(ToolDisplayEntry::ExplorationCluster {
+                        start_idx: start,
+                        indices: (start..i).collect(),
+                        read_count,
+                        search_count,
+                    });
+                } else {
+                    for idx in start..i {
+                        out.push(ToolDisplayEntry::Single(idx));
+                    }
+                }
+            } else {
+                out.push(ToolDisplayEntry::Single(i));
+                i += 1;
+            }
+        }
+        out
+    }
+}
+
+/// Sticky-bottom scroll discipline for the chat transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatScrollState {
+    pub pinned_to_bottom: bool,
+    pub unseen_while_scrolled: bool,
+}
+
+impl Default for ChatScrollState {
+    fn default() -> Self {
+        Self {
+            pinned_to_bottom: true,
+            unseen_while_scrolled: false,
+        }
+    }
+}
+
+impl ChatScrollState {
+    /// GPUI `ScrollHandle` uses `0.0` at the top and `-max_offset_height` at the bottom.
+    #[must_use]
+    pub fn is_near_bottom(offset_y: f32, max_offset_height: f32, threshold: f32) -> bool {
+        let max = max_offset_height.max(0.0);
+        (offset_y + max) <= threshold.max(0.0)
+    }
+
+    pub fn update_from_scroll(&mut self, offset_y: f32, max_offset_height: f32) {
+        let near = Self::is_near_bottom(offset_y, max_offset_height, 24.0);
+        self.pinned_to_bottom = near;
+        if near {
+            self.unseen_while_scrolled = false;
+        }
+    }
+
+    pub fn mark_streaming_content(&mut self) {
+        if !self.pinned_to_bottom {
+            self.unseen_while_scrolled = true;
+        }
+    }
+
+    pub fn pin_to_bottom(&mut self) {
+        self.pinned_to_bottom = true;
+        self.unseen_while_scrolled = false;
     }
 }
 
@@ -1042,6 +1371,7 @@ pub struct GuiState {
     pub worktree_pending: bool,
     pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
+    pub chat_scroll_state: ChatScrollState,
     pub streaming: bool,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
@@ -1152,6 +1482,7 @@ impl GuiState {
             worktree_pending: false,
             pending_worktree_prompt: None,
             blocks: Vec::new(),
+            chat_scroll_state: ChatScrollState::default(),
             streaming: false,
             turn_started_at: None,
             thinking_started_at: None,
@@ -2214,6 +2545,7 @@ impl GuiState {
         self.replaying = true;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.chat_scroll_state.pin_to_bottom();
         self.invalidate_changes();
         self.invalidate_pulls();
     }
@@ -2613,7 +2945,67 @@ impl GuiState {
     pub fn toggle_tool_group(&mut self, block_index: usize) {
         if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index) {
             group.expanded = !group.expanded;
+            group.user_expanded = Some(group.expanded);
         }
+    }
+
+    /// Toggles the expanded detail state of an individual tool call.
+    pub fn toggle_tool_item(&mut self, block_index: usize, item_index: usize) {
+        if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index)
+            && let Some(item) = group.items.get_mut(item_index)
+        {
+            item.expanded = !item.expanded;
+        }
+    }
+
+    /// Opens the tool group and expands a specific call (e.g. from an inline error callout).
+    pub fn open_tool_item(&mut self, block_index: usize, item_index: usize) {
+        if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index) {
+            group.expanded = true;
+            group.user_expanded = Some(true);
+            if let Some(item) = group.items.get_mut(item_index) {
+                item.expanded = true;
+            }
+        }
+    }
+
+    /// Toggles an exploration sub-cluster inside an expanded tool group.
+    pub fn toggle_exploration_cluster(&mut self, block_index: usize, cluster_start: usize) {
+        if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index)
+            && !group.expanded_exploration_clusters.remove(&cluster_start)
+        {
+            group.expanded_exploration_clusters.insert(cluster_start);
+        }
+    }
+
+    /// Reveals additional buffered output lines locally, or requests the next retained
+    /// page from the daemon via `ClientCommand::GetToolCallOutput`.
+    pub fn show_more_tool_output(
+        &mut self,
+        block_index: usize,
+        item_index: usize,
+    ) -> Option<ClientCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let ChatBlock::ToolGroup(group) = self.blocks.get_mut(block_index)? else {
+            return None;
+        };
+        let item = group.items.get_mut(item_index)?;
+        if item.output_line_count() > item.inline_lines_shown {
+            item.inline_lines_shown = item
+                .inline_lines_shown
+                .saturating_add(SHOW_MORE_TOOL_LINES_STEP);
+            return None;
+        }
+        if item.has_more_output && !item.loading_more {
+            item.loading_more = true;
+            return Some(ClientCommand::GetToolCallOutput {
+                session_id,
+                call_id: item.call_id.clone(),
+                offset_bytes: item.output.len() as u64,
+                max_bytes: 0,
+            });
+        }
+        None
     }
 
     /// Toggles the left sidebar pane state.
@@ -3419,9 +3811,11 @@ impl GuiState {
             }
             ServerEvent::UserMessage { content } => {
                 self.finish_streaming_assistant();
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
                 self.streaming = true;
                 self.turn_started_at = Some(Instant::now());
                 self.thinking_started_at = None;
+                self.chat_scroll_state.pin_to_bottom();
                 self.blocks.push(ChatBlock::User(content));
             }
             ServerEvent::AgentStateChanged { state } => {
@@ -3430,6 +3824,7 @@ impl GuiState {
                     self.turn_started_at = None;
                     self.thinking_started_at = None;
                     self.finish_streaming_assistant();
+                    self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
                 }
             }
             ServerEvent::ThinkingDelta { text } => {
@@ -3437,6 +3832,7 @@ impl GuiState {
                 if self.turn_started_at.is_none() {
                     self.turn_started_at = Some(Instant::now());
                 }
+                self.chat_scroll_state.mark_streaming_content();
                 if self.thinking_started_at.is_none() {
                     self.thinking_started_at = Some(Instant::now());
                 }
@@ -3458,8 +3854,7 @@ impl GuiState {
             ServerEvent::TokenDelta { text } => {
                 self.streaming = true;
                 self.thinking_started_at = None;
-                // Auto-fold contiguous tool groups once when assistant text resumes cleanly.
-                self.auto_fold_trailing_tool_groups();
+                self.chat_scroll_state.mark_streaming_content();
                 if let Some(ChatBlock::Assistant {
                     markdown,
                     streaming: true,
@@ -3479,52 +3874,129 @@ impl GuiState {
                 call_id,
                 tool_name,
                 input_summary,
+                target,
+                detail,
             } => {
                 self.finish_streaming_assistant();
+                self.chat_scroll_state.mark_streaming_content();
+                let clean_name = zeal_protocol::sanitize_single_line_text(&tool_name);
+                let clean_target = zeal_protocol::sanitize_single_line_text(
+                    target.as_deref().unwrap_or(&input_summary),
+                );
+                let clean_detail = detail
+                    .map(|d| zeal_protocol::sanitize_terminal_text(&d))
+                    .filter(|d| !d.trim().is_empty());
                 let item = ToolActivityItem {
                     call_id,
-                    kind: ToolRowKind::from_tool_name(&tool_name),
-                    tool_name,
-                    summary: input_summary,
+                    kind: ToolRowKind::from_tool_name(&clean_name),
+                    tool_name: clean_name,
+                    target: clean_target,
+                    detail: clean_detail,
+                    result_summary: None,
+                    status: zeal_protocol::ToolCallStatus::Running,
+                    duration_ms: None,
                     output: String::new(),
-                    completed: false,
-                    is_error: false,
+                    total_output_bytes: 0,
+                    truncated_at_capture: false,
+                    has_more_output: false,
+                    loading_more: false,
+                    expanded: false,
+                    inline_lines_shown: DEFAULT_INLINE_TOOL_LINES,
                 };
                 if let Some(ChatBlock::ToolGroup(group)) = self.blocks.last_mut() {
                     group.items.push(item);
-                    group.expanded = true;
-                    group.auto_folded = false;
+                    if let Some(user_pref) = group.user_expanded {
+                        group.expanded = user_pref;
+                    }
                 } else {
                     self.blocks.push(ChatBlock::ToolGroup(ToolActivityGroup {
                         items: vec![item],
-                        expanded: true,
-                        auto_folded: false,
+                        expanded: false,
+                        user_expanded: None,
+                        expanded_exploration_clusters: std::collections::HashSet::new(),
                     }));
                 }
             }
             ServerEvent::ToolCallOutput {
                 call_id,
                 chunk,
-                is_error,
+                is_error: _,
             } => {
+                self.chat_scroll_state.mark_streaming_content();
                 if let Some(item) = self.find_tool_item_mut(&call_id) {
-                    append_bounded(&mut item.output, &chunk, MAX_TOOL_OUTPUT_BYTES);
-                    if is_error {
-                        item.is_error = true;
-                    }
+                    let clean = zeal_protocol::sanitize_terminal_text(&chunk);
+                    append_bounded(&mut item.output, &clean, MAX_TOOL_OUTPUT_BYTES);
+                    item.total_output_bytes = item.total_output_bytes.max(item.output.len() as u64);
                 }
             }
             ServerEvent::ToolCallCompleted {
                 call_id,
                 is_error,
                 summary,
+                status,
+                duration_ms,
+                output_preview,
+                total_output_bytes,
+                truncated,
+                has_more_output,
             } => {
+                self.chat_scroll_state.mark_streaming_content();
                 if let Some(item) = self.find_tool_item_mut(&call_id) {
-                    item.completed = true;
-                    item.is_error = item.is_error || is_error;
-                    if !summary.is_empty() {
-                        item.summary = summary;
+                    let resolved = status.unwrap_or(if is_error || item.is_error() {
+                        zeal_protocol::ToolCallStatus::Failed
+                    } else {
+                        zeal_protocol::ToolCallStatus::Completed
+                    });
+                    item.status = resolved;
+                    if duration_ms.is_some() {
+                        item.duration_ms = duration_ms;
                     }
+                    let clean_summary = zeal_protocol::sanitize_single_line_text(&summary);
+                    if !clean_summary.is_empty() {
+                        item.result_summary = Some(clean_summary);
+                    }
+                    if item.output.is_empty()
+                        && let Some(preview) = output_preview
+                    {
+                        let clean_preview = zeal_protocol::sanitize_terminal_text(&preview);
+                        append_bounded(&mut item.output, &clean_preview, MAX_TOOL_OUTPUT_BYTES);
+                    }
+                    if let Some(total) = total_output_bytes {
+                        item.total_output_bytes = total.max(item.output.len() as u64);
+                    } else {
+                        item.total_output_bytes =
+                            item.total_output_bytes.max(item.output.len() as u64);
+                    }
+                    item.has_more_output = has_more_output;
+                    item.truncated_at_capture = truncated && !has_more_output;
+                }
+            }
+            ServerEvent::ToolCallOutputPage {
+                session_id,
+                call_id,
+                content,
+                offset_bytes,
+                retained_bytes: _,
+                total_bytes,
+                truncated_at_capture,
+                has_more,
+                ..
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                if let Some(item) = self.find_tool_item_mut(&call_id) {
+                    item.loading_more = false;
+                    let clean = zeal_protocol::sanitize_terminal_text(&content);
+                    if offset_bytes as usize == item.output.len()
+                        || (offset_bytes == 0 && item.output.is_empty())
+                    {
+                        append_bounded(&mut item.output, &clean, MAX_TOOL_OUTPUT_BYTES);
+                    }
+                    item.total_output_bytes = total_bytes.max(item.output.len() as u64);
+                    item.truncated_at_capture = truncated_at_capture;
+                    item.has_more_output = has_more;
+                    item.inline_lines_shown = item.inline_lines_shown.max(item.output_line_count());
                 }
             }
             ServerEvent::PermissionRequested {
@@ -3594,7 +4066,7 @@ impl GuiState {
                 self.turn_started_at = None;
                 self.thinking_started_at = None;
                 self.finish_streaming_assistant();
-                self.auto_fold_trailing_tool_groups();
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
             }
             ServerEvent::Error { message } => {
                 self.in_flight = None;
@@ -3602,10 +4074,12 @@ impl GuiState {
                 self.turn_started_at = None;
                 self.thinking_started_at = None;
                 self.finish_streaming_assistant();
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Failed);
                 self.blocks.push(ChatBlock::SystemNotice(message));
             }
             ServerEvent::CommandRejected { reason } => {
                 self.in_flight = None;
+                self.clear_tool_loading_flags();
                 let failed_worktree = std::mem::take(&mut self.worktree_pending);
                 let was_saving_api_key = self.settings.saving_api_key;
                 self.settings.apply_rejection(&reason);
@@ -4404,18 +4878,24 @@ impl GuiState {
         }
     }
 
-    fn auto_fold_trailing_tool_groups(&mut self) {
-        for block in self.blocks.iter_mut().rev() {
-            match block {
-                ChatBlock::ToolGroup(group) => {
-                    if !group.auto_folded && !group.has_error() {
-                        group.expanded = false;
-                        group.auto_folded = true;
+    fn finalize_orphan_running_tools(&mut self, fallback_status: zeal_protocol::ToolCallStatus) {
+        for block in &mut self.blocks {
+            if let ChatBlock::ToolGroup(group) = block {
+                for item in &mut group.items {
+                    if item.status == zeal_protocol::ToolCallStatus::Running {
+                        item.status = fallback_status;
                     }
-                    break;
                 }
-                ChatBlock::Assistant { .. } => continue,
-                _ => break,
+            }
+        }
+    }
+
+    fn clear_tool_loading_flags(&mut self) {
+        for block in &mut self.blocks {
+            if let ChatBlock::ToolGroup(group) = block {
+                for item in &mut group.items {
+                    item.loading_more = false;
+                }
             }
         }
     }

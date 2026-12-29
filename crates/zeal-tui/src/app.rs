@@ -84,6 +84,11 @@ pub enum ActiveModal {
     Help {
         scroll: usize,
     },
+    /// Individual tool call inspector with scrollable output and paging.
+    ToolInspector {
+        selected: usize,
+        detail_scroll: usize,
+    },
 }
 
 /// Target option shown in the `Ctrl+H` backend handoff modal.
@@ -235,14 +240,248 @@ impl PendingApproval {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuiToolKind {
+    Read,
+    Search,
+    Edit,
+    Run,
+    Plugin,
+    Subagent,
+    Other,
+}
+
+impl TuiToolKind {
+    fn from_name(name: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        let has_word = |needle: &str| {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == needle)
+        };
+        if lower.starts_with("mcp__") || has_word("plugin") {
+            Self::Plugin
+        } else if has_word("subagent") || has_word("agent") || has_word("spawn") || has_word("task")
+        {
+            Self::Subagent
+        } else if has_word("edit")
+            || has_word("write")
+            || has_word("patch")
+            || lower == "apply_patch"
+            || lower == "filechange"
+            || lower == "create_file"
+            || lower == "delete_file"
+        {
+            Self::Edit
+        } else if has_word("read") || has_word("view") || has_word("outline") || has_word("cat") {
+            Self::Read
+        } else if has_word("search")
+            || has_word("grep")
+            || has_word("glob")
+            || lower == "list_files"
+            || has_word("find")
+            || has_word("symbol")
+        {
+            Self::Search
+        } else if has_word("bash")
+            || has_word("shell")
+            || has_word("exec")
+            || has_word("command")
+            || has_word("run")
+            || has_word("terminal")
+        {
+            Self::Run
+        } else {
+            Self::Other
+        }
+    }
+
+    const fn is_exploration(self) -> bool {
+        matches!(self, Self::Read | Self::Search)
+    }
+
+    const fn running_verb(self) -> &'static str {
+        match self {
+            Self::Read => "Reading",
+            Self::Search => "Searching",
+            Self::Edit => "Editing",
+            Self::Run => "Running",
+            Self::Plugin => "Calling",
+            Self::Subagent | Self::Other => "Running",
+        }
+    }
+}
+
+fn format_tui_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", (ms as f64) / 1000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+fn format_tui_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{:.1} MiB", (bytes as f64) / (1024.0 * 1024.0))
+    }
+}
+
+const MAX_TUI_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ToolActivity {
     call_id: String,
+    kind: TuiToolKind,
     tool_name: String,
-    input_summary: String,
-    output_preview: Option<String>,
-    completed: bool,
-    is_error: bool,
+    target: String,
+    detail: Option<String>,
+    result_summary: Option<String>,
+    status: zeal_protocol::ToolCallStatus,
+    duration_ms: Option<u64>,
+    output: String,
+    total_output_bytes: u64,
+    truncated_at_capture: bool,
+    has_more_output: bool,
+    loading_more: bool,
+}
+
+impl ToolActivity {
+    const fn is_error(&self) -> bool {
+        matches!(
+            self.status,
+            zeal_protocol::ToolCallStatus::Failed | zeal_protocol::ToolCallStatus::Denied
+        )
+    }
+
+    const fn status_token(&self) -> &'static str {
+        match self.status {
+            zeal_protocol::ToolCallStatus::Running => "… [RUN]",
+            zeal_protocol::ToolCallStatus::Completed => "✓ [OK]",
+            zeal_protocol::ToolCallStatus::Cancelled => "× [CANCELLED]",
+            zeal_protocol::ToolCallStatus::Denied => "! [DENIED]",
+            zeal_protocol::ToolCallStatus::Failed => "✗ [ERR]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolGroupItem {
+    items: Vec<ToolActivity>,
+    expanded: bool,
+    user_toggled: bool,
+}
+
+impl ToolGroupItem {
+    fn summary_label(&self) -> String {
+        let mut read = 0usize;
+        let mut searched = 0usize;
+        let mut edited = 0usize;
+        let mut ran = 0usize;
+        let mut other = 0usize;
+        let mut failed = 0usize;
+        let mut denied = 0usize;
+        let mut cancelled = 0usize;
+        let mut running: Option<&ToolActivity> = None;
+
+        for t in &self.items {
+            match t.status {
+                zeal_protocol::ToolCallStatus::Running => running = Some(t),
+                zeal_protocol::ToolCallStatus::Failed => failed += 1,
+                zeal_protocol::ToolCallStatus::Denied => denied += 1,
+                zeal_protocol::ToolCallStatus::Cancelled => cancelled += 1,
+                zeal_protocol::ToolCallStatus::Completed => {}
+            }
+            if t.status != zeal_protocol::ToolCallStatus::Running {
+                match t.kind {
+                    TuiToolKind::Read => read += 1,
+                    TuiToolKind::Search => searched += 1,
+                    TuiToolKind::Edit => edited += 1,
+                    TuiToolKind::Run => ran += 1,
+                    TuiToolKind::Plugin | TuiToolKind::Subagent | TuiToolKind::Other => other += 1,
+                }
+            }
+        }
+
+        let mut parts = Vec::new();
+        if let Some(active) = running {
+            let target = if active.target.is_empty() {
+                active.tool_name.as_str()
+            } else {
+                active.target.as_str()
+            };
+            let short = truncate_single_line(target, 40);
+            parts.push(format!("{} {short}…", active.kind.running_verb()));
+        }
+        if read > 0 {
+            parts.push(format!(
+                "Read {read} {}",
+                if read == 1 { "file" } else { "files" }
+            ));
+        }
+        if searched > 0 {
+            parts.push(format!(
+                "{searched} {}",
+                if searched == 1 { "search" } else { "searches" }
+            ));
+        }
+        if edited > 0 {
+            let prefix = if parts.is_empty() { "Edited" } else { "edited" };
+            parts.push(format!(
+                "{prefix} {edited} {}",
+                if edited == 1 { "file" } else { "files" }
+            ));
+        }
+        if ran > 0 {
+            let prefix = if parts.is_empty() { "Ran" } else { "ran" };
+            parts.push(format!(
+                "{prefix} {ran} {}",
+                if ran == 1 { "command" } else { "commands" }
+            ));
+        }
+        if other > 0 {
+            parts.push(format!(
+                "{other} {}",
+                if other == 1 { "tool" } else { "tools" }
+            ));
+        }
+        if failed > 0 {
+            parts.push(format!("[ERR] {failed} failed"));
+        }
+        if denied > 0 {
+            parts.push(format!("[DENIED] {denied} denied"));
+        }
+        if cancelled > 0 {
+            parts.push(format!("[CANCELLED] {cancelled} cancelled"));
+        }
+        if parts.is_empty() {
+            "Tool activity".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    fn total_duration_ms(&self) -> Option<u64> {
+        let mut any = false;
+        let mut sum = 0u64;
+        for t in &self.items {
+            if let Some(ms) = t.duration_ms {
+                any = true;
+                sum = sum.saturating_add(ms);
+            }
+        }
+        any.then_some(sum)
+    }
+
+    fn has_error(&self) -> bool {
+        self.items.iter().any(ToolActivity::is_error)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,7 +490,7 @@ enum TranscriptItem {
     Assistant(String),
     Thinking(String),
     System(String),
-    ToolGroup(Vec<ToolActivity>),
+    ToolGroup(ToolGroupItem),
 }
 
 /// Pure UI state for the interactive Zeal terminal shell.
@@ -325,6 +564,11 @@ pub struct TuiApp {
     /// Stored in a [`Cell`] so `render(&self, frame)` clamps it cleanly against
     /// the rendered wrapped line count.
     scroll_from_bottom: Cell<u16>,
+    /// Whether the transcript follows new streaming output at the bottom.
+    transcript_follow_bottom: Cell<bool>,
+    /// Last rendered total wrapped transcript line count, used to anchor the
+    /// viewport when the user is scrolled up while streaming.
+    last_wrapped_total: Cell<u16>,
     /// Active terminal color palette (`NO_COLOR` / `TERM=dumb` aware).
     theme: Theme,
 }
@@ -364,7 +608,7 @@ impl TuiApp {
             items: Vec::new(),
             streaming_assistant: false,
             streaming_thinking: false,
-            tool_tree_expanded: true,
+            tool_tree_expanded: false,
             pending_approvals: Vec::new(),
             selected_approval: 0,
             sessions: Vec::new(),
@@ -392,6 +636,8 @@ impl TuiApp {
             input_cursor: 0,
             composer_scroll: Cell::new(0),
             scroll_from_bottom: Cell::new(0),
+            transcript_follow_bottom: Cell::new(true),
+            last_wrapped_total: Cell::new(0),
             theme,
         }
     }
@@ -623,13 +869,15 @@ impl TuiApp {
         self.side_chat.clear();
         self.streaming_assistant = false;
         self.streaming_thinking = false;
-        self.tool_tree_expanded = true;
+        self.tool_tree_expanded = false;
         self.pending_approvals.clear();
         self.selected_approval = 0;
         self.approval_fully_shown.set(false);
         self.input_tokens = 0;
         self.output_tokens = 0;
         self.scroll_from_bottom.set(0);
+        self.transcript_follow_bottom.set(true);
+        self.last_wrapped_total.set(0);
     }
 
     /// Takes the commands that received events made necessary.
@@ -1129,6 +1377,68 @@ impl TuiApp {
         self.active_modal = ActiveModal::Help { scroll: 0 };
     }
 
+    /// Opens the `/tools` / `Alt+O` individual tool call inspector modal.
+    pub fn open_tool_inspector(&mut self) {
+        let count = self.all_tool_calls().len();
+        self.active_modal = ActiveModal::ToolInspector {
+            selected: count.saturating_sub(1),
+            detail_scroll: 0,
+        };
+    }
+
+    /// Scrolls the detail output pane inside `ActiveModal::ToolInspector`.
+    pub fn tool_inspector_scroll_detail(&mut self, delta: isize) {
+        if let ActiveModal::ToolInspector { detail_scroll, .. } = &mut self.active_modal {
+            if delta < 0 {
+                *detail_scroll = detail_scroll.saturating_sub(delta.unsigned_abs());
+            } else {
+                *detail_scroll = detail_scroll.saturating_add(delta as usize);
+            }
+        }
+    }
+
+    /// Requests the next retained output page for the currently selected tool call
+    /// inside `ActiveModal::ToolInspector`.
+    pub fn request_more_selected_tool_output(&mut self) -> Option<ClientCommand> {
+        let ActiveModal::ToolInspector { selected, .. } = self.active_modal else {
+            return None;
+        };
+        let session_id = self.session_id.clone()?;
+        let mut idx = 0usize;
+        for item in &mut self.items {
+            if let TranscriptItem::ToolGroup(group) = item {
+                for tool in &mut group.items {
+                    if idx == selected {
+                        if tool.has_more_output && !tool.loading_more {
+                            tool.loading_more = true;
+                            return Some(ClientCommand::GetToolCallOutput {
+                                session_id,
+                                call_id: tool.call_id.clone(),
+                                offset_bytes: tool.output.len() as u64,
+                                max_bytes: 0,
+                            });
+                        }
+                        return None;
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        None
+    }
+
+    fn all_tool_calls(&self) -> Vec<&ToolActivity> {
+        let mut out = Vec::new();
+        for item in &self.items {
+            if let TranscriptItem::ToolGroup(group) = item {
+                for tool in &group.items {
+                    out.push(tool);
+                }
+            }
+        }
+        out
+    }
+
     /// Opens the `Ctrl+R` Rewind overlay modal and asks for the checkpoint list.
     pub fn open_rewind_modal(&mut self) {
         let Some(session_id) = self.session_id.clone() else {
@@ -1410,6 +1720,13 @@ impl TuiApp {
             ActiveModal::Trust { scroll } | ActiveModal::Help { scroll } => {
                 *scroll = scroll.saturating_sub(1);
             }
+            ActiveModal::ToolInspector {
+                selected,
+                detail_scroll,
+            } => {
+                *selected = selected.saturating_sub(1);
+                *detail_scroll = 0;
+            }
             ActiveModal::Rewind { selected, confirm } => {
                 *selected = selected.saturating_sub(1);
                 *confirm = false;
@@ -1446,6 +1763,21 @@ impl TuiApp {
             ActiveModal::Help { scroll } => {
                 *scroll = (*scroll + 1).min(self.help_max_scroll.get());
             }
+            ActiveModal::ToolInspector {
+                selected,
+                detail_scroll,
+            } => {
+                let count = self
+                    .items
+                    .iter()
+                    .map(|it| match it {
+                        TranscriptItem::ToolGroup(g) => g.items.len(),
+                        _ => 0,
+                    })
+                    .sum::<usize>();
+                *selected = (*selected + 1).min(count.saturating_sub(1));
+                *detail_scroll = 0;
+            }
             ActiveModal::Rewind { selected, confirm } => {
                 let count = self.checkpoints.as_ref().map_or(0, Vec::len);
                 *selected = (*selected + 1).min(count.saturating_sub(1));
@@ -1460,6 +1792,12 @@ impl TuiApp {
     /// Toggles whether tool activity groups are expanded or collapsed.
     pub fn toggle_tool_tree(&mut self) {
         self.tool_tree_expanded = !self.tool_tree_expanded;
+        for item in &mut self.items {
+            if let TranscriptItem::ToolGroup(group) = item {
+                group.expanded = self.tool_tree_expanded;
+                group.user_toggled = true;
+            }
+        }
     }
 
     /// Applies an incoming [`EventEnvelope`] to the UI state.
@@ -1541,10 +1879,14 @@ impl TuiApp {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
                 self.rate_limit_notice = None;
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
                 self.items.push(TranscriptItem::User(content));
-                self.scroll_from_bottom.set(0);
+                self.jump_to_bottom();
             }
             ServerEvent::AgentStateChanged { state } => {
+                if state == "idle" {
+                    self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
+                }
                 self.agent_state = state;
             }
             ServerEvent::ThinkingDelta { text } => {
@@ -1557,13 +1899,8 @@ impl TuiApp {
                     self.streaming_thinking = true;
                     self.items.push(TranscriptItem::Thinking(text));
                 }
-                self.scroll_from_bottom.set(0);
             }
             ServerEvent::TokenDelta { text } => {
-                // Auto-fold tool activity groups once assistant text resumes after tools.
-                if matches!(self.items.last(), Some(TranscriptItem::ToolGroup(_))) {
-                    self.tool_tree_expanded = false;
-                }
                 self.streaming_thinking = false;
                 if self.streaming_assistant
                     && let Some(TranscriptItem::Assistant(buf)) = self.items.last_mut()
@@ -1573,52 +1910,127 @@ impl TuiApp {
                     self.streaming_assistant = true;
                     self.items.push(TranscriptItem::Assistant(text));
                 }
-                self.scroll_from_bottom.set(0);
             }
             ServerEvent::ToolCallStarted {
                 call_id,
                 tool_name,
                 input_summary,
+                target,
+                detail,
             } => {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
-                self.tool_tree_expanded = true;
+                let clean_name = zeal_protocol::sanitize_single_line_text(&tool_name);
+                let clean_target = zeal_protocol::sanitize_single_line_text(
+                    target.as_deref().unwrap_or(&input_summary),
+                );
+                let clean_detail = detail
+                    .map(|d| zeal_protocol::sanitize_terminal_text(&d))
+                    .filter(|d| !d.trim().is_empty());
                 let activity = ToolActivity {
                     call_id,
-                    tool_name,
-                    input_summary,
-                    output_preview: None,
-                    completed: false,
-                    is_error: false,
+                    kind: TuiToolKind::from_name(&clean_name),
+                    tool_name: clean_name,
+                    target: clean_target,
+                    detail: clean_detail,
+                    result_summary: None,
+                    status: zeal_protocol::ToolCallStatus::Running,
+                    duration_ms: None,
+                    output: String::new(),
+                    total_output_bytes: 0,
+                    truncated_at_capture: false,
+                    has_more_output: false,
+                    loading_more: false,
                 };
                 if let Some(TranscriptItem::ToolGroup(group)) = self.items.last_mut() {
-                    group.push(activity);
+                    group.items.push(activity);
                 } else {
-                    self.items.push(TranscriptItem::ToolGroup(vec![activity]));
+                    self.items.push(TranscriptItem::ToolGroup(ToolGroupItem {
+                        items: vec![activity],
+                        expanded: self.tool_tree_expanded,
+                        user_toggled: false,
+                    }));
                 }
-                self.scroll_from_bottom.set(0);
             }
             ServerEvent::ToolCallOutput {
                 call_id,
                 chunk,
-                is_error,
+                is_error: _,
             } => {
                 if let Some(tool) = self.find_tool_mut(&call_id) {
-                    tool.output_preview = Some(chunk);
-                    tool.is_error |= is_error;
+                    let clean = zeal_protocol::sanitize_terminal_text(&chunk);
+                    append_bounded_tui(&mut tool.output, &clean, MAX_TUI_TOOL_OUTPUT_BYTES);
+                    tool.total_output_bytes = tool.total_output_bytes.max(tool.output.len() as u64);
                 }
             }
             ServerEvent::ToolCallCompleted {
                 call_id,
                 is_error,
                 summary,
+                status,
+                duration_ms,
+                output_preview,
+                total_output_bytes,
+                truncated,
+                has_more_output,
             } => {
                 if let Some(tool) = self.find_tool_mut(&call_id) {
-                    tool.completed = true;
-                    tool.is_error = is_error;
-                    if !summary.is_empty() {
-                        tool.output_preview = Some(summary);
+                    tool.status = status.unwrap_or(if is_error || tool.is_error() {
+                        zeal_protocol::ToolCallStatus::Failed
+                    } else {
+                        zeal_protocol::ToolCallStatus::Completed
+                    });
+                    if duration_ms.is_some() {
+                        tool.duration_ms = duration_ms;
                     }
+                    let clean_summary = zeal_protocol::sanitize_single_line_text(&summary);
+                    if !clean_summary.is_empty() {
+                        tool.result_summary = Some(clean_summary);
+                    }
+                    if tool.output.is_empty()
+                        && let Some(preview) = output_preview
+                    {
+                        let clean_preview = zeal_protocol::sanitize_terminal_text(&preview);
+                        append_bounded_tui(
+                            &mut tool.output,
+                            &clean_preview,
+                            MAX_TUI_TOOL_OUTPUT_BYTES,
+                        );
+                    }
+                    if let Some(total) = total_output_bytes {
+                        tool.total_output_bytes = total.max(tool.output.len() as u64);
+                    } else {
+                        tool.total_output_bytes =
+                            tool.total_output_bytes.max(tool.output.len() as u64);
+                    }
+                    tool.has_more_output = has_more_output;
+                    tool.truncated_at_capture = truncated && !has_more_output;
+                }
+            }
+            ServerEvent::ToolCallOutputPage {
+                session_id,
+                call_id,
+                content,
+                offset_bytes,
+                total_bytes,
+                truncated_at_capture,
+                has_more,
+                ..
+            } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                if let Some(tool) = self.find_tool_mut(&call_id) {
+                    tool.loading_more = false;
+                    let clean = zeal_protocol::sanitize_terminal_text(&content);
+                    if offset_bytes as usize == tool.output.len()
+                        || (offset_bytes == 0 && tool.output.is_empty())
+                    {
+                        append_bounded_tui(&mut tool.output, &clean, MAX_TUI_TOOL_OUTPUT_BYTES);
+                    }
+                    tool.total_output_bytes = total_bytes.max(tool.output.len() as u64);
+                    tool.truncated_at_capture = truncated_at_capture;
+                    tool.has_more_output = has_more;
                 }
             }
             ServerEvent::PermissionRequested {
@@ -1701,21 +2113,22 @@ impl TuiApp {
                     "rate limit ({}): {message}{reset_suffix}",
                     backend.as_str()
                 )));
-                self.scroll_from_bottom.set(0);
             }
             ServerEvent::TurnCompleted => {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
                 self.rate_limit_notice = None;
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
             }
             ServerEvent::Error { message } => {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Failed);
                 self.items
                     .push(TranscriptItem::System(format!("error: {message}")));
-                self.scroll_from_bottom.set(0);
             }
             ServerEvent::CommandRejected { reason } => {
+                self.clear_tool_loading_flags();
                 if matches!(self.active_modal, ActiveModal::Settings) {
                     // The modal sent it. The transcript and a running answer stay as they are.
                     self.settings.set_rejected(&reason);
@@ -1726,7 +2139,6 @@ impl TuiApp {
                 self.items.push(TranscriptItem::System(format!(
                     "command rejected: {reason}"
                 )));
-                self.scroll_from_bottom.set(0);
             }
             ServerEvent::WorkspaceTrustStatus {
                 workspace_root,
@@ -2071,13 +2483,34 @@ impl TuiApp {
         self.streaming_assistant = false;
         self.streaming_thinking = false;
         self.items.push(TranscriptItem::System(text));
-        self.scroll_from_bottom.set(0);
+    }
+
+    fn finalize_orphan_running_tools(&mut self, fallback: zeal_protocol::ToolCallStatus) {
+        for item in &mut self.items {
+            if let TranscriptItem::ToolGroup(group) = item {
+                for tool in &mut group.items {
+                    if tool.status == zeal_protocol::ToolCallStatus::Running {
+                        tool.status = fallback;
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_tool_loading_flags(&mut self) {
+        for item in &mut self.items {
+            if let TranscriptItem::ToolGroup(group) = item {
+                for tool in &mut group.items {
+                    tool.loading_more = false;
+                }
+            }
+        }
     }
 
     fn find_tool_mut(&mut self, call_id: &str) -> Option<&mut ToolActivity> {
         for item in self.items.iter_mut().rev() {
             if let TranscriptItem::ToolGroup(group) = item
-                && let Some(found) = group.iter_mut().find(|t| t.call_id == call_id)
+                && let Some(found) = group.items.iter_mut().find(|t| t.call_id == call_id)
             {
                 return Some(found);
             }
@@ -2175,6 +2608,9 @@ impl TuiApp {
 
     /// Scrolls the transcript upward by `lines` wrapped display lines.
     pub fn scroll_up_by(&mut self, lines: u16) {
+        if lines > 0 {
+            self.transcript_follow_bottom.set(false);
+        }
         let cur = self.scroll_from_bottom.get();
         self.scroll_from_bottom.set(cur.saturating_add(lines));
     }
@@ -2182,7 +2618,17 @@ impl TuiApp {
     /// Scrolls the transcript downward by `lines` wrapped display lines.
     pub fn scroll_down_by(&mut self, lines: u16) {
         let cur = self.scroll_from_bottom.get();
-        self.scroll_from_bottom.set(cur.saturating_sub(lines));
+        let next = cur.saturating_sub(lines);
+        self.scroll_from_bottom.set(next);
+        if next == 0 {
+            self.transcript_follow_bottom.set(true);
+        }
+    }
+
+    /// Jumps the transcript back to the latest line and re-enables auto-follow.
+    pub fn jump_to_bottom(&mut self) {
+        self.scroll_from_bottom.set(0);
+        self.transcript_follow_bottom.set(true);
     }
 
     /// Renders the Option A single-column TUI layout into `frame`.
@@ -2333,14 +2779,29 @@ impl TuiApp {
             let inner_width = area.width.saturating_sub(2);
 
             let wrapped_total = wrapped_line_count(&lines, inner_width);
-            let transcript = Paragraph::new(lines)
-                .block(Block::default().borders(Borders::ALL).title("Transcript"))
-                .wrap(Wrap { trim: false });
+            let prev_total = self.last_wrapped_total.replace(wrapped_total);
+            if !self.transcript_follow_bottom.get() && wrapped_total > prev_total && prev_total > 0
+            {
+                let delta = wrapped_total.saturating_sub(prev_total);
+                self.scroll_from_bottom
+                    .set(self.scroll_from_bottom.get().saturating_add(delta));
+            }
 
             let max_scroll = wrapped_total.saturating_sub(inner_height);
             let clamped_from_bottom = self.scroll_from_bottom.get().min(max_scroll);
             self.scroll_from_bottom.set(clamped_from_bottom);
+            if clamped_from_bottom == 0 {
+                self.transcript_follow_bottom.set(true);
+            }
             let effective_scroll = max_scroll.saturating_sub(clamped_from_bottom);
+            let title = if self.transcript_follow_bottom.get() {
+                "Transcript"
+            } else {
+                "Transcript [scrolled · End for latest]"
+            };
+            let transcript = Paragraph::new(lines)
+                .block(Block::default().borders(Borders::ALL).title(title))
+                .wrap(Wrap { trim: false });
 
             frame.render_widget(transcript.scroll((effective_scroll, 0)), area);
         }
@@ -2630,6 +3091,12 @@ impl TuiApp {
             ActiveModal::Help { scroll } => {
                 self.render_help_modal(frame, modal_bounds, scroll);
             }
+            ActiveModal::ToolInspector {
+                selected,
+                detail_scroll,
+            } => {
+                self.render_tool_inspector_modal(frame, modal_bounds, selected, detail_scroll);
+            }
         }
     }
 
@@ -2744,6 +3211,13 @@ impl TuiApp {
                     format!("Up/Down/PgUp/PgDn: scroll | Esc/{help_key}/q: close | Ctrl+C: detach")
                 } else {
                     "Up/Dn:scroll | Esc:close | ^C:detach".to_string()
+                }
+            }
+            ActiveModal::ToolInspector { .. } => {
+                if width >= 64 {
+                    "Up/Down: select | [/]: scroll output | m: load more | Esc/q: close".to_string()
+                } else {
+                    "Up/Dn:sel | m:more | Esc:close".to_string()
                 }
             }
             ActiveModal::Sessions { .. } => {
@@ -2868,46 +3342,156 @@ impl TuiApp {
                     }
                 }
                 TranscriptItem::ToolGroup(group) => {
-                    if self.tool_tree_expanded {
-                        for tool in group {
-                            let (status, status_style) = if !tool.completed {
-                                ("… [RUN]", self.theme.warning())
-                            } else if tool.is_error {
-                                ("✗ [ERR]", self.theme.error())
-                            } else {
-                                ("✓ [OK]", self.theme.success())
+                    let dur_suffix = group
+                        .total_duration_ms()
+                        .map(|ms| format!(" ({})", format_tui_duration_ms(ms)))
+                        .unwrap_or_default();
+                    let header_style = if group.has_error() {
+                        self.theme.error()
+                    } else {
+                        self.theme.muted()
+                    };
+                    if group.expanded {
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "v {}{dur_suffix} [Ctrl+O collapse | /tools inspect]",
+                                group.summary_label()
+                            ),
+                            header_style,
+                        )));
+                        let mut i = 0;
+                        while i < group.items.len() {
+                            let is_routine = |t: &ToolActivity| {
+                                t.kind.is_exploration()
+                                    && t.status == zeal_protocol::ToolCallStatus::Completed
                             };
-                            lines.push(Line::from(vec![
-                                Span::styled(format!("  {status} "), status_style),
-                                Span::styled(escape_untrusted(&tool.tool_name), self.theme.bold()),
-                                Span::raw(format!(" {}", escape_untrusted(&tool.input_summary))),
-                            ]));
-                            if let Some(preview) = &tool.output_preview {
-                                lines.push(Line::from(Span::styled(
-                                    format!("      {}", escape_untrusted(preview)),
-                                    self.theme.muted(),
-                                )));
+                            if is_routine(&group.items[i]) {
+                                let start = i;
+                                let mut reads = 0usize;
+                                let mut searches = 0usize;
+                                while i < group.items.len() && is_routine(&group.items[i]) {
+                                    if group.items[i].kind == TuiToolKind::Read {
+                                        reads += 1;
+                                    } else {
+                                        searches += 1;
+                                    }
+                                    i += 1;
+                                }
+                                if i - start >= 3 {
+                                    let mut parts = Vec::new();
+                                    if reads > 0 {
+                                        parts.push(format!(
+                                            "{reads} {}",
+                                            if reads == 1 {
+                                                "file read"
+                                            } else {
+                                                "files read"
+                                            }
+                                        ));
+                                    }
+                                    if searches > 0 {
+                                        parts.push(format!(
+                                            "{searches} {}",
+                                            if searches == 1 { "search" } else { "searches" }
+                                        ));
+                                    }
+                                    lines.push(Line::from(Span::styled(
+                                        format!(
+                                            "  · Explored {} items ({}) [/tools to inspect]",
+                                            i - start,
+                                            parts.join(" · ")
+                                        ),
+                                        self.theme.muted(),
+                                    )));
+                                    continue;
+                                }
+                                i = start;
                             }
+                            let tool = &group.items[i];
+                            let status_style = match tool.status {
+                                zeal_protocol::ToolCallStatus::Running => self.theme.warning(),
+                                zeal_protocol::ToolCallStatus::Completed => self.theme.success(),
+                                zeal_protocol::ToolCallStatus::Cancelled => self.theme.muted(),
+                                zeal_protocol::ToolCallStatus::Denied => self.theme.warning_bold(),
+                                zeal_protocol::ToolCallStatus::Failed => self.theme.error(),
+                            };
+                            let dur = tool
+                                .duration_ms
+                                .map(|ms| format!(" ({})", format_tui_duration_ms(ms)))
+                                .unwrap_or_default();
+                            let target_part = if tool.target.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", tool.target)
+                            };
+                            let summary_part = tool
+                                .result_summary
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!(" — {s}"))
+                                .unwrap_or_default();
+                            lines.push(Line::from(vec![
+                                Span::styled(format!("  {} ", tool.status_token()), status_style),
+                                Span::styled(tool.tool_name.clone(), self.theme.bold()),
+                                Span::raw(format!("{target_part}{summary_part}{dur}")),
+                            ]));
+                            if !tool.output.is_empty() {
+                                let preview_lines: Vec<&str> =
+                                    tool.output.lines().take(3).collect();
+                                for pl in &preview_lines {
+                                    lines.push(Line::from(Span::styled(
+                                        format!("      {pl}"),
+                                        self.theme.muted(),
+                                    )));
+                                }
+                                if tool.output.lines().count() > 3
+                                    || tool.has_more_output
+                                    || tool.truncated_at_capture
+                                {
+                                    lines.push(Line::from(Span::styled(
+                                        "      ... [truncated: /tools to inspect]",
+                                        self.theme.muted(),
+                                    )));
+                                }
+                            }
+                            i += 1;
                         }
                     } else {
-                        let count = group.len();
-                        let noun = if count == 1 { "tool" } else { "tools" };
-                        let has_err = group.iter().any(|t| t.is_error);
                         let tool_key = self.shortcuts.label(TuiShortcutAction::ToolTree);
-                        let (label, style) = if has_err {
-                            (
-                                format!(
-                                    "> Ran {count} {noun} [ERR] (with errors) [{tool_key} to expand]"
-                                ),
-                                self.theme.error(),
-                            )
-                        } else {
-                            (
-                                format!("> Ran {count} {noun} [{tool_key} to expand]"),
-                                self.theme.muted(),
-                            )
-                        };
-                        lines.push(Line::from(Span::styled(label, style)));
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "> {}{dur_suffix} [{tool_key} | /tools]",
+                                group.summary_label()
+                            ),
+                            header_style,
+                        )));
+                        // Keep actionable errors and denials visible even when collapsed.
+                        for tool in group.items.iter().filter(|t| t.is_error()) {
+                            let dur = tool
+                                .duration_ms
+                                .map(|ms| format!(" ({})", format_tui_duration_ms(ms)))
+                                .unwrap_or_default();
+                            let msg = tool
+                                .result_summary
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(tool.status_token());
+                            let target = if tool.target.is_empty() {
+                                tool.tool_name.clone()
+                            } else {
+                                format!("{} {}", tool.tool_name, tool.target)
+                            };
+                            let err_style = if tool.status == zeal_protocol::ToolCallStatus::Denied
+                            {
+                                self.theme.warning_bold()
+                            } else {
+                                self.theme.error()
+                            };
+                            lines.push(Line::from(Span::styled(
+                                format!("  ! {} {target} — {msg}{dur}", tool.status_token()),
+                                err_style,
+                            )));
+                        }
                     }
                 }
             }
@@ -3150,6 +3734,161 @@ impl TuiApp {
             )
             .wrap(Wrap { trim: false });
         frame.render_widget(modal, area);
+    }
+
+    fn render_tool_inspector_modal(
+        &self,
+        frame: &mut Frame,
+        bounds: Rect,
+        selected: usize,
+        detail_scroll: usize,
+    ) {
+        let area = modal_rect(86, 84, bounds);
+        frame.render_widget(Clear, area);
+
+        let tools = self.all_tool_calls();
+        if tools.is_empty() {
+            let empty = Paragraph::new(vec![Line::from(Span::styled(
+                "No tool calls in this session yet.",
+                self.theme.muted(),
+            ))])
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(self.theme.border_focus())
+                    .title("Tool Inspector (Esc: close)"),
+            );
+            frame.render_widget(empty, area);
+            return;
+        }
+
+        let selected = selected.min(tools.len().saturating_sub(1));
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .split(area);
+
+        // Top list of calls.
+        let list_height = usize::from(split[0].height.saturating_sub(2)).max(1);
+        let list_width = split[0].width.saturating_sub(2);
+        let list_lines: Vec<Line<'_>> = visible_window(tools.len(), selected, list_height)
+            .map(|idx| {
+                let t = tools[idx];
+                let marker = if idx == selected { "▶ " } else { "  " };
+                let dur = t
+                    .duration_ms
+                    .map(|ms| format!(" ({})", format_tui_duration_ms(ms)))
+                    .unwrap_or_default();
+                let target = if t.target.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", t.target)
+                };
+                let row = format!("{marker}{} {}{target}{dur}", t.status_token(), t.tool_name);
+                let style = if idx == selected {
+                    self.theme.selected()
+                } else if t.is_error() {
+                    self.theme.error()
+                } else {
+                    self.theme.text()
+                };
+                Line::from(Span::styled(truncate_single_line(&row, list_width), style))
+            })
+            .collect();
+        let list_widget = Paragraph::new(list_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(self.theme.border_focus())
+                .title(format!(
+                    "Tool Calls ({}/{}) — Up/Down select, Esc close",
+                    selected + 1,
+                    tools.len()
+                )),
+        );
+        frame.render_widget(list_widget, split[0]);
+
+        // Bottom detail pane for the selected call.
+        let t = tools[selected];
+        let mut detail_lines: Vec<Line<'static>> = Vec::new();
+        let dur = t
+            .duration_ms
+            .map(format_tui_duration_ms)
+            .unwrap_or_else(|| "—".to_string());
+        detail_lines.push(Line::from(vec![
+            Span::styled(format!("{} ", t.status_token()), self.theme.bold()),
+            Span::styled(t.tool_name.clone(), self.theme.bold()),
+            Span::styled(format!("  duration: {dur}"), self.theme.muted()),
+        ]));
+        if let Some(detail) = &t.detail {
+            for line in detail.lines() {
+                detail_lines.push(Line::from(Span::raw(line.to_string())));
+            }
+        } else if !t.target.is_empty() {
+            detail_lines.push(Line::from(Span::raw(format!("target: {}", t.target))));
+        }
+        if let Some(summary) = &t.result_summary {
+            detail_lines.push(Line::from(Span::styled(
+                format!("result: {summary}"),
+                if t.is_error() {
+                    self.theme.error()
+                } else {
+                    self.theme.detail()
+                },
+            )));
+        }
+        if !t.output.is_empty() {
+            detail_lines.push(Line::from(Span::styled(
+                "─── output ───".to_string(),
+                self.theme.muted(),
+            )));
+            for line in t.output.lines() {
+                detail_lines.push(Line::from(Span::raw(line.to_string())));
+            }
+        }
+        if t.loading_more {
+            detail_lines.push(Line::from(Span::styled(
+                "[loading more output…]",
+                self.theme.warning(),
+            )));
+        } else if t.has_more_output {
+            detail_lines.push(Line::from(Span::styled(
+                format!(
+                    "[loaded {} of {} — press 'm' to load more]",
+                    format_tui_bytes(t.output.len() as u64),
+                    format_tui_bytes(t.total_output_bytes)
+                ),
+                self.theme.warning(),
+            )));
+        } else if t.truncated_at_capture {
+            let note = if t.total_output_bytes > t.output.len() as u64 {
+                format!(
+                    "[truncated at {} of {} (configured limit)]",
+                    format_tui_bytes(t.output.len() as u64),
+                    format_tui_bytes(t.total_output_bytes)
+                )
+            } else {
+                "[output truncated (configured limit)]".to_string()
+            };
+            detail_lines.push(Line::from(Span::styled(note, self.theme.muted())));
+        }
+
+        let detail_height = usize::from(split[1].height.saturating_sub(2)).max(1);
+        let max_scroll = detail_lines.len().saturating_sub(detail_height);
+        let eff_scroll = detail_scroll.min(max_scroll);
+        let visible_detail: Vec<Line<'static>> = detail_lines
+            .into_iter()
+            .skip(eff_scroll)
+            .take(detail_height)
+            .collect();
+        let detail_title = if t.has_more_output {
+            "Detail ([/] scroll · m load more)"
+        } else {
+            "Detail ([/] scroll)"
+        };
+        let detail_widget = Paragraph::new(visible_detail)
+            .block(Block::default().borders(Borders::ALL).title(detail_title))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(detail_widget, split[1]);
     }
 
     fn help_lines(&self, inner_width: usize) -> Vec<Line<'static>> {
@@ -3472,6 +4211,22 @@ fn format_session_row(marker: &str, sess: &SessionSummary, max_width: u16) -> St
         return format!("{marker}{trimmed_title}{suffix}");
     }
     truncate_single_line(&full, max_width)
+}
+
+fn append_bounded_tui(buf: &mut String, chunk: &str, max_bytes: usize) {
+    if buf.len().saturating_add(chunk.len()) <= max_bytes {
+        buf.push_str(chunk);
+        return;
+    }
+    let remaining = max_bytes.saturating_sub(buf.len());
+    if remaining == 0 {
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !chunk.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.push_str(&chunk[..end]);
 }
 
 fn truncate_single_line(s: &str, max_width: u16) -> String {
@@ -4011,8 +4766,15 @@ mod tests {
                 call_id: "c1".to_string(),
                 tool_name: "Bash".to_string(),
                 input_summary: "cargo test".to_string(),
+                target: Some("cargo test".to_string()),
+                detail: None,
             },
         });
+        let running = render_to_string(&app, 80, 24);
+        assert!(
+            running.contains("Running cargo test"),
+            "expected live operation summary while running:\n{running}"
+        );
         app.apply_event(EventEnvelope {
             session_id: "s1".to_string(),
             seq: 2,
@@ -4020,15 +4782,29 @@ mod tests {
                 call_id: "c1".to_string(),
                 is_error: false,
                 summary: "ok".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Completed),
+                duration_ms: Some(120),
+                output_preview: None,
+                total_output_bytes: None,
+                truncated: false,
+                has_more_output: false,
             },
         });
 
+        let collapsed = render_to_string(&app, 80, 24);
+        assert!(
+            collapsed.contains("Ran 1 command") && collapsed.contains("120ms"),
+            "expected calm collapsed summary with duration:\n{collapsed}"
+        );
+
+        app.toggle_tool_tree();
         let expanded = render_to_string(&app, 80, 24);
         assert!(
             expanded.contains("Bash") && expanded.contains("cargo test"),
-            "expected expanded tool row while running:\n{expanded}"
+            "expected expanded tool row after toggle:\n{expanded}"
         );
 
+        app.toggle_tool_tree();
         app.apply_event(EventEnvelope {
             session_id: "s1".to_string(),
             seq: 3,
@@ -4038,7 +4814,7 @@ mod tests {
         });
         let folded = render_to_string(&app, 80, 24);
         assert!(
-            folded.contains("Ran 1 tool"),
+            folded.contains("Ran 1 command"),
             "expected collapsed summary row after assistant text:\n{folded}"
         );
         assert!(
@@ -5100,6 +5876,8 @@ mod tests {
             call_id: "c1".to_string(),
             tool_name: format!("mcp__srv__{nasty}"),
             input_summary: nasty.to_string(),
+            target: None,
+            detail: None,
         }));
         app.apply_event(live(ServerEvent::PermissionRequested {
             request_id: "req-esc".to_string(),
@@ -5338,6 +6116,8 @@ mod tests {
                 call_id: "ok-1".to_string(),
                 tool_name: "Read".to_string(),
                 input_summary: "src/lib.rs".to_string(),
+                target: Some("src/lib.rs".to_string()),
+                detail: None,
             },
         ));
         app.apply_event(env(
@@ -5346,6 +6126,12 @@ mod tests {
                 call_id: "ok-1".to_string(),
                 is_error: false,
                 summary: "42 lines".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Completed),
+                duration_ms: Some(15),
+                output_preview: None,
+                total_output_bytes: None,
+                truncated: false,
+                has_more_output: false,
             },
         ));
         app.apply_event(env(
@@ -5354,6 +6140,8 @@ mod tests {
                 call_id: "err-1".to_string(),
                 tool_name: "Bash".to_string(),
                 input_summary: "cargo test".to_string(),
+                target: Some("cargo test".to_string()),
+                detail: None,
             },
         ));
         app.apply_event(env(
@@ -5362,6 +6150,12 @@ mod tests {
                 call_id: "err-1".to_string(),
                 is_error: true,
                 summary: "exit 1".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Failed),
+                duration_ms: Some(250),
+                output_preview: None,
+                total_output_bytes: None,
+                truncated: false,
+                has_more_output: false,
             },
         ));
         app.apply_event(env(
@@ -5370,6 +6164,8 @@ mod tests {
                 call_id: "run-1".to_string(),
                 tool_name: "Grep".to_string(),
                 input_summary: "Theme".to_string(),
+                target: Some("Theme".to_string()),
+                detail: None,
             },
         ));
         app.apply_event(env(

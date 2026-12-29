@@ -266,22 +266,65 @@ pub(crate) fn render_chat_canvas(
         .flex_col()
         .child(
             div()
-                .id("chat-scroll")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&app.chat_scroll)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|app, _ev, _w, cx| {
-                        app.state.focus_conversation();
-                        cx.notify();
-                    }),
-                )
                 .flex()
-                .justify_center()
-                .px_6()
-                .child(column),
+                .flex_col()
+                .child(
+                    div()
+                        .id("chat-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&app.chat_scroll)
+                        .on_scroll_wheel(cx.listener(|app, _ev, _w, cx| {
+                            let off = app.chat_scroll.offset();
+                            let max = app.chat_scroll.max_offset();
+                            app.state
+                                .chat_scroll_state
+                                .update_from_scroll(f32::from(off.y), f32::from(max.height));
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, _ev, _w, cx| {
+                                app.state.focus_conversation();
+                                cx.notify();
+                            }),
+                        )
+                        .flex()
+                        .justify_center()
+                        .px_6()
+                        .child(column),
+                )
+                .when(app.state.chat_scroll_state.unseen_while_scrolled, |el| {
+                    el.child(
+                        div()
+                            .id("jump-to-latest")
+                            .cursor_pointer()
+                            .absolute()
+                            .bottom_3()
+                            .right_6()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_hairline))
+                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.state.chat_scroll_state.pin_to_bottom();
+                                let max = f32::from(app.chat_scroll.max_offset().height).max(0.0);
+                                let off = app.chat_scroll.offset();
+                                app.chat_scroll.set_offset(gpui::point(off.x, px(-max)));
+                                cx.notify();
+                            }))
+                            .child("Jump to latest"),
+                    )
+                }),
         )
         .child(
             div()
@@ -560,6 +603,270 @@ fn styled_inline_text(spans: &[InlineSpan], tokens: &ThemeTokens) -> StyledText 
     StyledText::new(text).with_highlights(highlights)
 }
 
+fn tool_status_visual(
+    status: zeal_protocol::ToolCallStatus,
+    tokens: &ThemeTokens,
+) -> (Icon, u32, &'static str) {
+    match status {
+        zeal_protocol::ToolCallStatus::Running => (Icon::Activity, tokens.accent, "Running"),
+        zeal_protocol::ToolCallStatus::Completed => (Icon::Check, tokens.success, "Completed"),
+        zeal_protocol::ToolCallStatus::Cancelled => (Icon::X, tokens.text_secondary, "Cancelled"),
+        zeal_protocol::ToolCallStatus::Denied => {
+            (Icon::ShieldExclamationPoint, tokens.warning, "Denied")
+        }
+        zeal_protocol::ToolCallStatus::Failed => {
+            (Icon::TriangleExclamationPoint, tokens.danger, "Failed")
+        }
+    }
+}
+
+fn render_tool_call_row(
+    block_idx: usize,
+    item_idx: usize,
+    item: &crate::state::ToolActivityItem,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let (status_icon, status_color, status_text) = tool_status_visual(item.status, tokens);
+    let item_chevron = if item.expanded {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let row_title = if item.target.is_empty() {
+        item.tool_name.clone()
+    } else {
+        format!("{} · {}", item.tool_name, item.target)
+    };
+    let duration_label = item.formatted_duration();
+    let row_id = ("tool-call-row", block_idx * 10_000 + item_idx);
+
+    let mut container = div().flex().flex_col().gap_1().child(
+        div()
+            .id(row_id)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_xs()
+            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                app.state.toggle_tool_item(block_idx, item_idx);
+                cx.notify();
+            }))
+            .child(lucide_icon(item_chevron, 12.0, tokens.text_secondary))
+            .child(lucide_icon(status_icon, 12.0, status_color))
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(ThemeTokens::color(tokens.bg_pill))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(item.kind.badge_label()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(ThemeTokens::color(if item.is_error() {
+                        status_color
+                    } else {
+                        tokens.text_primary
+                    }))
+                    .child(row_title),
+            )
+            .when_some(item.result_summary.clone(), |el, summary| {
+                el.child(
+                    div()
+                        .max_w(px(220.0))
+                        .truncate()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(summary),
+                )
+            })
+            .when_some(duration_label, |el, dur| {
+                el.child(
+                    div()
+                        .font_family(mono_family)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(dur),
+                )
+            }),
+    );
+
+    if item.expanded {
+        let total_lines = item.output_line_count();
+        let shown_lines = item.inline_lines_shown.min(total_lines);
+        let visible_output = if item.output.is_empty() {
+            None
+        } else {
+            Some(
+                item.output
+                    .lines()
+                    .take(item.inline_lines_shown)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        let has_local_more = total_lines > shown_lines;
+        let show_truncation_bar =
+            has_local_more || item.has_more_output || item.truncated_at_capture;
+        let trunc_note = if has_local_more {
+            format!("Showing {shown_lines} of {total_lines} lines")
+        } else if item.has_more_output {
+            format!(
+                "Loaded {} of {}",
+                crate::state::format_bytes_compact(item.output.len() as u64),
+                crate::state::format_bytes_compact(item.total_output_bytes)
+            )
+        } else if item.truncated_at_capture {
+            if item.total_output_bytes > item.output.len() as u64 {
+                format!(
+                    "Output truncated at {} of {} (configured limit)",
+                    crate::state::format_bytes_compact(item.output.len() as u64),
+                    crate::state::format_bytes_compact(item.total_output_bytes)
+                )
+            } else {
+                "Output truncated (configured limit)".to_string()
+            }
+        } else {
+            String::new()
+        };
+
+        let mut detail_box = div()
+            .ml_4()
+            .p_2()
+            .rounded_md()
+            .bg(ThemeTokens::color(tokens.bg_code))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_color(ThemeTokens::color(status_color))
+                            .child(lucide_icon(status_icon, 12.0, status_color))
+                            .child(status_text),
+                    )
+                    .when_some(item.formatted_duration(), |el, dur| {
+                        el.child(
+                            div()
+                                .font_family(mono_family)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(dur),
+                        )
+                    }),
+            );
+
+        if !item.target.is_empty() {
+            detail_box = detail_box.child(
+                div()
+                    .font_family(mono_family)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(item.detail.clone().unwrap_or_else(|| item.target.clone())),
+            );
+        } else if let Some(detail) = &item.detail {
+            detail_box = detail_box.child(
+                div()
+                    .font_family(mono_family)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(detail.clone()),
+            );
+        }
+
+        if let Some(summary) = &item.result_summary {
+            detail_box = detail_box.child(
+                div()
+                    .text_color(ThemeTokens::color(if item.is_error() {
+                        status_color
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .child(summary.clone()),
+            );
+        }
+
+        if let Some(out) = visible_output {
+            detail_box = detail_box.child(
+                div()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .font_family(mono_family)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(out),
+            );
+        }
+
+        if show_truncation_bar {
+            let can_request_more = has_local_more || (item.has_more_output && !item.loading_more);
+            let btn_label = if item.loading_more {
+                "Loading…"
+            } else if has_local_more {
+                "Show more"
+            } else {
+                "Load more output"
+            };
+            detail_box = detail_box.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .child(
+                        div()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(trunc_note),
+                    )
+                    .when(can_request_more || item.loading_more, |el| {
+                        el.child(
+                            div()
+                                .id(("tool-more-btn", block_idx * 10_000 + item_idx))
+                                .cursor_pointer()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(ThemeTokens::color(tokens.bg_pill))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if let Some(cmd) =
+                                        app.state.show_more_tool_output(block_idx, item_idx)
+                                    {
+                                        app.send_commands(vec![cmd]);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(btn_label),
+                        )
+                    }),
+            );
+        }
+
+        container = container.child(detail_box);
+    }
+
+    container
+}
+
 fn render_tool_group(
     block_idx: usize,
     group: &ToolActivityGroup,
@@ -572,11 +879,32 @@ fn render_tool_group(
     } else {
         Icon::ChevronRight
     };
-    let header_color = if group.has_error() {
-        tokens.danger
+    let (group_icon, icon_color) = if group.has_running() {
+        (Icon::Activity, tokens.accent)
+    } else if group.has_error() {
+        if group.has_denied()
+            && !group
+                .items
+                .iter()
+                .any(|i| i.status == zeal_protocol::ToolCallStatus::Failed)
+        {
+            (Icon::ShieldExclamationPoint, tokens.warning)
+        } else {
+            (Icon::TriangleExclamationPoint, tokens.danger)
+        }
+    } else if group.has_cancelled() {
+        (Icon::X, tokens.text_secondary)
+    } else {
+        (Icon::Check, tokens.success)
+    };
+    let header_text_color = if group.has_error() {
+        tokens.text_primary
     } else {
         tokens.text_secondary
     };
+    let total_dur = group
+        .total_duration_ms()
+        .map(crate::state::format_duration_ms);
 
     let mut card = div()
         .w_full()
@@ -594,73 +922,174 @@ fn render_tool_group(
                 .px_3()
                 .py_1p5()
                 .text_xs()
-                .text_color(ThemeTokens::color(header_color))
+                .text_color(ThemeTokens::color(header_text_color))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.toggle_tool_group(block_idx);
                     cx.notify();
                 }))
-                .child(lucide_icon(chevron_icon, 13.0, header_color))
-                .child(group.summary_label()),
+                .child(lucide_icon(chevron_icon, 13.0, tokens.text_secondary))
+                .child(lucide_icon(group_icon, 13.0, icon_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(group.summary_label()),
+                )
+                .when_some(total_dur, |el, dur| {
+                    el.child(
+                        div()
+                            .font_family(mono_family)
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(dur),
+                    )
+                }),
         );
 
+    // Keep actionable errors and denials visible directly under a collapsed group header.
+    if !group.expanded {
+        let actionable = group.actionable_items();
+        if !actionable.is_empty() {
+            let mut callouts = div().flex().flex_col().gap_1().px_3().pb_2().pt_0p5();
+            for item_idx in actionable {
+                let item = &group.items[item_idx];
+                let (s_icon, s_color, s_label) = tool_status_visual(item.status, tokens);
+                let msg = item
+                    .result_summary
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(s_label);
+                let target = if item.target.is_empty() {
+                    item.tool_name.clone()
+                } else {
+                    format!("{} · {}", item.tool_name, item.target)
+                };
+                callouts = callouts.child(
+                    div()
+                        .id(("tool-error-callout", block_idx * 10_000 + item_idx))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                        .text_xs()
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.open_tool_item(block_idx, item_idx);
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(s_icon, 12.0, s_color))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(s_color))
+                                .child(s_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(format!("{target} — {msg}")),
+                        ),
+                );
+            }
+            card = card.child(callouts);
+        }
+    }
+
     if group.expanded {
-        let mut rows = div().flex().flex_col().gap_1().px_3().pt_1().pb_2();
-        for item in &group.items {
-            let output_preview = if item.output.trim().is_empty() {
-                None
-            } else {
-                let preview: String = item.output.lines().take(6).collect::<Vec<_>>().join("\n");
-                Some(preview)
-            };
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .pt_1p5()
-                    .child(
+        let mut rows = div().flex().flex_col().gap_1().px_2().pt_1().pb_2();
+        for entry in group.display_entries() {
+            match entry {
+                crate::state::ToolDisplayEntry::Single(item_idx) => {
+                    rows = rows.child(render_tool_call_row(
+                        block_idx,
+                        item_idx,
+                        &group.items[item_idx],
+                        mono_family,
+                        tokens,
+                        cx,
+                    ));
+                }
+                crate::state::ToolDisplayEntry::ExplorationCluster {
+                    start_idx,
+                    indices,
+                    read_count,
+                    search_count,
+                } => {
+                    let cluster_open = group.expanded_exploration_clusters.contains(&start_idx);
+                    let mut parts = Vec::new();
+                    if read_count > 0 {
+                        parts.push(format!(
+                            "{read_count} {}",
+                            if read_count == 1 {
+                                "file read"
+                            } else {
+                                "files read"
+                            }
+                        ));
+                    }
+                    if search_count > 0 {
+                        parts.push(format!(
+                            "{search_count} {}",
+                            if search_count == 1 {
+                                "search"
+                            } else {
+                                "searches"
+                            }
+                        ));
+                    }
+                    let label = format!("Explored {} items ({})", indices.len(), parts.join(" · "));
+                    rows = rows.child(
                         div()
+                            .id(("tool-explore-cluster", block_idx * 10_000 + start_idx))
+                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
                             .text_xs()
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(ThemeTokens::color(tokens.bg_pill))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(item.kind.badge_label()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(ThemeTokens::color(if item.is_error {
-                                        tokens.danger
-                                    } else {
-                                        tokens.text_primary
-                                    }))
-                                    .child(format!("{} · {}", item.tool_name, item.summary)),
-                            ),
-                    )
-                    .when_some(output_preview, |el, preview| {
-                        el.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(ThemeTokens::color(tokens.bg_code))
-                                .font_family(mono_family)
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(preview),
-                        )
-                    }),
-            );
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.state.toggle_exploration_cluster(block_idx, start_idx);
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(
+                                if cluster_open {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                12.0,
+                                tokens.text_secondary,
+                            ))
+                            .child(label),
+                    );
+                    if cluster_open {
+                        let mut nested = div().pl_4().flex().flex_col().gap_1();
+                        for idx in indices {
+                            nested = nested.child(render_tool_call_row(
+                                block_idx,
+                                idx,
+                                &group.items[idx],
+                                mono_family,
+                                tokens,
+                                cx,
+                            ));
+                        }
+                        rows = rows.child(nested);
+                    }
+                }
+            }
         }
         card = card.child(rows);
     }

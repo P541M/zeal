@@ -161,11 +161,17 @@ impl AgentBackend for ParkFirstThenRunSecondBackend {
                         call_id: "call-1".to_string(),
                         tool_name: "Bash".to_string(),
                         input_summary: "cargo check".to_string(),
+                        target: Some("cargo check".to_string()),
+                        detail: None,
                     },
                     BackendEvent::ToolCallCompleted {
                         call_id: "call-1".to_string(),
                         is_error: false,
                         summary: "ok".to_string(),
+                        status: zeal_protocol::ToolCallStatus::Completed,
+                        output: None,
+                        total_output_bytes: None,
+                        truncated: false,
                     },
                     BackendEvent::UsageUpdated {
                         input_tokens: Some(200_000),

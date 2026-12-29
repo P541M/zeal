@@ -609,3 +609,357 @@ async fn dropped_permission_future_cleans_up_pending_and_emits_resolved() {
     assert_eq!(audit[0].decision, PermissionDecision::Deny);
     assert_ne!(audit[0].decided_by, "user");
 }
+
+#[tokio::test]
+async fn tool_output_streaming_redaction_paging_and_cancel_drain() {
+    use zeal_protocol::ToolCallStatus;
+
+    struct ToolPipelineBackend;
+
+    impl AgentBackend for ToolPipelineBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Claude
+        }
+
+        fn run_turn<'a>(
+            &'a self,
+            req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                if req.prompt == "deny-then-fail" {
+                    let _ = event_tx
+                        .send(BackendEvent::ToolCallStarted {
+                            call_id: "call-denied".to_string(),
+                            tool_name: "Bash".to_string(),
+                            input_summary: "rm -rf /".to_string(),
+                            target: Some("rm -rf /".to_string()),
+                            detail: None,
+                        })
+                        .await;
+                    let _ = on_permission(BackendPermissionQuery {
+                        request_id: "req-deny".to_string(),
+                        tool_name: "Bash".to_string(),
+                        input: json!({ "command": "rm -rf /" }),
+                    })
+                    .await;
+                    let _ = event_tx
+                        .send(BackendEvent::ToolCallCompleted {
+                            call_id: "call-denied".to_string(),
+                            is_error: true,
+                            summary: "Declined".to_string(),
+                            status: ToolCallStatus::Denied,
+                            output: None,
+                            total_output_bytes: None,
+                            truncated: false,
+                        })
+                        .await;
+                    let _ = event_tx
+                        .send(BackendEvent::ToolCallStarted {
+                            call_id: "call-failed".to_string(),
+                            tool_name: "Bash".to_string(),
+                            input_summary: "false".to_string(),
+                            target: Some("false".to_string()),
+                            detail: None,
+                        })
+                        .await;
+                    let _ = event_tx
+                        .send(BackendEvent::ToolCallCompleted {
+                            call_id: "call-failed".to_string(),
+                            is_error: true,
+                            summary: "Exit 1".to_string(),
+                            status: ToolCallStatus::Failed,
+                            output: None,
+                            total_output_bytes: None,
+                            truncated: false,
+                        })
+                        .await;
+                    let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                    return Ok(());
+                }
+                if req.prompt == "cancel-me" {
+                    let _ = event_tx
+                        .send(BackendEvent::ToolCallStarted {
+                            call_id: "call-hang".to_string(),
+                            tool_name: "Bash".to_string(),
+                            input_summary: "sleep 60".to_string(),
+                            target: Some("sleep 60".to_string()),
+                            detail: None,
+                        })
+                        .await;
+                    cancel.cancelled().await;
+                    return Err(AgentError::Cancelled);
+                }
+
+                // Emit a call with split secret, ANSI escapes, and >4 KiB output for paging.
+                let _ = event_tx
+                    .send(BackendEvent::ToolCallStarted {
+                        call_id: "call-big".to_string(),
+                        tool_name: "Bash".to_string(),
+                        input_summary: "cargo test".to_string(),
+                        target: Some("cargo test".to_string()),
+                        detail: Some("cwd: /repo\ncargo test".to_string()),
+                    })
+                    .await;
+                let _ = event_tx
+                    .send(BackendEvent::ToolCallOutput {
+                        call_id: "call-big".to_string(),
+                        chunk: "\x1b[32mtoken=github_pat_".to_string(),
+                        is_error: false,
+                    })
+                    .await;
+                let _ = event_tx
+                    .send(BackendEvent::ToolCallOutput {
+                        call_id: "call-big".to_string(),
+                        chunk: "11ABCDEF1234567890\x1b[0m\n".to_string(),
+                        is_error: false,
+                    })
+                    .await;
+                let big_line = "x".repeat(200) + "\n";
+                for _ in 0..35 {
+                    let _ = event_tx
+                        .send(BackendEvent::ToolCallOutput {
+                            call_id: "call-big".to_string(),
+                            chunk: big_line.clone(),
+                            is_error: false,
+                        })
+                        .await;
+                }
+                let _ = event_tx
+                    .send(BackendEvent::ToolCallCompleted {
+                        call_id: "call-big".to_string(),
+                        is_error: false,
+                        summary: "Exit 0".to_string(),
+                        status: ToolCallStatus::Completed,
+                        output: None,
+                        total_output_bytes: None,
+                        truncated: false,
+                    })
+                    .await;
+                let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                Ok(())
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&tmp.path().join("state.db")).expect("open");
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(ToolPipelineBackend));
+    let engine = CoreEngine::with_backends(
+        store,
+        ZealConfig::default(),
+        tmp.path().to_path_buf(),
+        registry,
+        BackendKind::Claude,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    let session_id = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: tmp.path().to_string_lossy().to_string(),
+                title: Some("tool-pipeline".to_string()),
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "run".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+
+    let mut streamed = String::new();
+    let mut saw_completed = false;
+    let mut has_more = false;
+    let mut saw_duration = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("recv").event {
+                ServerEvent::ToolCallOutput { call_id, chunk, .. } if call_id == "call-big" => {
+                    streamed.push_str(&chunk);
+                }
+                ServerEvent::ToolCallCompleted {
+                    call_id,
+                    status,
+                    duration_ms,
+                    truncated,
+                    has_more_output,
+                    ..
+                } if call_id == "call-big" => {
+                    assert_eq!(status, Some(ToolCallStatus::Completed));
+                    saw_duration = duration_ms.is_some();
+                    assert!(truncated);
+                    has_more = has_more_output;
+                    saw_completed = true;
+                    // Finding 5: tool_call_details must already be persisted before
+                    // ToolCallCompleted is broadcast, so an immediate page query succeeds.
+                    let immediate = engine
+                        .handle_command(
+                            ClientCommand::GetToolCallOutput {
+                                session_id: session_id.clone(),
+                                call_id: "call-big".to_string(),
+                                offset_bytes: streamed.len() as u64,
+                                max_bytes: 512,
+                            },
+                            true,
+                        )
+                        .await
+                        .expect("immediate page");
+                    assert!(
+                        matches!(
+                            immediate,
+                            CommandOutcome::Direct(ServerEvent::ToolCallOutputPage { .. })
+                        ),
+                        "expected immediate ToolCallOutputPage without race, got {immediate:?}"
+                    );
+                }
+                ServerEvent::AgentStateChanged { state } if state == "idle" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("wait idle");
+
+    assert!(saw_completed);
+    assert!(saw_duration);
+    assert!(has_more);
+    assert!(!streamed.contains("github_pat_"));
+    assert!(!streamed.contains("11ABCDEF1234567890"));
+    assert!(streamed.contains("[REDACTED]"));
+    assert!(!streamed.contains("\x1b["));
+
+    // Page remaining output via GetToolCallOutput.
+    let page = engine
+        .handle_command(
+            ClientCommand::GetToolCallOutput {
+                session_id: session_id.clone(),
+                call_id: "call-big".to_string(),
+                offset_bytes: streamed.len() as u64,
+                max_bytes: 4096,
+            },
+            true,
+        )
+        .await
+        .expect("page");
+    match page {
+        CommandOutcome::Direct(ServerEvent::ToolCallOutputPage {
+            content,
+            next_offset_bytes,
+            total_bytes,
+            ..
+        }) => {
+            assert!(!content.is_empty());
+            assert!(next_offset_bytes > streamed.len() as u64);
+            assert!(total_bytes > streamed.len() as u64);
+        }
+        other => panic!("expected ToolCallOutputPage, got {other:?}"),
+    }
+
+    // Cancel an in-flight tool call and verify it drains as Cancelled (never stuck Running).
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "cancel-me".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send cancel-me");
+
+    let mut saw_cancelled_drain = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("recv").event {
+                ServerEvent::ToolCallStarted { call_id, .. } if call_id == "call-hang" => {
+                    engine
+                        .handle_command(
+                            ClientCommand::CancelTurn {
+                                session_id: session_id.clone(),
+                            },
+                            true,
+                        )
+                        .await
+                        .expect("cancel");
+                }
+                ServerEvent::ToolCallCompleted {
+                    call_id,
+                    status,
+                    is_error,
+                    ..
+                } if call_id == "call-hang" => {
+                    assert_eq!(status, Some(ToolCallStatus::Cancelled));
+                    assert!(!is_error);
+                    saw_cancelled_drain = true;
+                }
+                ServerEvent::AgentStateChanged { state } if state == "idle" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("wait cancel idle");
+    assert!(saw_cancelled_drain);
+
+    // Finding 2: a directly-reported Denied call pops its denied_tools entry so a
+    // subsequent Failed call for the same tool is not misclassified as Denied.
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "deny-then-fail".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send deny-then-fail");
+
+    let mut denied_status = None;
+    let mut failed_status = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("recv").event {
+                ServerEvent::ToolCallCompleted {
+                    call_id, status, ..
+                } if call_id == "call-denied" => {
+                    denied_status = status;
+                }
+                ServerEvent::ToolCallCompleted {
+                    call_id, status, ..
+                } if call_id == "call-failed" => {
+                    failed_status = status;
+                }
+                ServerEvent::AgentStateChanged { state } if state == "idle" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("wait deny-then-fail idle");
+    assert_eq!(denied_status, Some(ToolCallStatus::Denied));
+    assert_eq!(failed_status, Some(ToolCallStatus::Failed));
+}
