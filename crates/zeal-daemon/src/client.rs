@@ -321,6 +321,8 @@ fn should_spawn_on_error(err: &DaemonError) -> bool {
                 | std::io::ErrorKind::ConnectionRefused
                 | std::io::ErrorKind::ConnectionReset
         ),
+        // The daemon ended during the handshake.
+        DaemonError::Closed => true,
         _ => false,
     }
 }
@@ -400,5 +402,7 @@ mod tests {
         assert!(should_spawn_on_error(&DaemonError::Io(
             std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused")
         )));
+        assert!(should_spawn_on_error(&DaemonError::Closed));
+        assert!(!should_spawn_on_error(&DaemonError::Updated));
     }
 }

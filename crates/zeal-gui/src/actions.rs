@@ -139,6 +139,12 @@ pub enum PendingConfirmation {
         question_seq: u64,
     },
     DiscardSettingsChanges,
+    RetryTurnWithSideEffects {
+        session_id: String,
+        turn_seq: u64,
+        affected_tools: Vec<String>,
+        ambiguous_tools: bool,
+    },
 }
 
 impl PendingConfirmation {
@@ -159,6 +165,7 @@ impl PendingConfirmation {
             Self::DeleteProject { .. } => "Delete Project",
             Self::CloseRunningSideChat { .. } => "Close Running Side Chat?",
             Self::DiscardSettingsChanges => "Discard Unsaved Changes",
+            Self::RetryTurnWithSideEffects { .. } => "Retry May Repeat Changes",
         }
     }
 
@@ -169,6 +176,7 @@ impl PendingConfirmation {
             Self::EnableAutoMode { .. } => "I Understand, Enable Auto",
             Self::DeleteProject { .. } => "Delete Project",
             Self::CloseRunningSideChat { .. } => "Cancel & Close",
+            Self::RetryTurnWithSideEffects { .. } => "Retry Anyway",
             _ => "Confirm",
         }
     }
@@ -236,6 +244,19 @@ impl PendingConfirmation {
             Self::DiscardSettingsChanges => {
                 "You have unsaved edits in Settings. Close and discard them?".to_string()
             }
+            Self::RetryTurnWithSideEffects {
+                affected_tools,
+                ambiguous_tools,
+                ..
+            } => format!(
+                "This turn already used tools that can change something: {}.{} A retry runs the whole message again, so these changes can happen twice. Continue goes on from where it stopped.",
+                sanitize_single_line(&affected_tools.join(", ")),
+                if *ambiguous_tools {
+                    " Some may not have finished, so their result is unknown."
+                } else {
+                    ""
+                }
+            ),
         }
     }
 
@@ -298,6 +319,14 @@ impl PendingConfirmation {
             } => ClientCommand::CancelAgent {
                 session_id,
                 agent_id,
+            },
+            Self::RetryTurnWithSideEffects {
+                session_id,
+                turn_seq,
+                ..
+            } => ClientCommand::RetryTurn {
+                session_id,
+                turn_seq,
             },
             Self::DeleteProviderApiKey { provider } => {
                 ClientCommand::DeleteProviderApiKey { provider }
@@ -847,6 +876,9 @@ pub fn apply_palette_action(
                     .extend(commands_for_right_tab(state, tab, term_rows, term_cols));
             }
         }
+        PaletteAction::StopTurn => dispatch.commands.extend(state.stop_turn()),
+        // The view owns the connection.
+        PaletteAction::ReconnectDaemon => {}
         PaletteAction::SwitchBackendHandoff => {
             if let Some(session_id) = state.active_session_id.clone() {
                 let target_backend = match state.active_backend {

@@ -91,8 +91,20 @@ pub(crate) fn render_composer(
     let ring_fill = app.context_ring_fill;
     let has_content = !state.composer_text.trim().is_empty() || !state.attached_files.is_empty();
 
+    let running = state.streaming;
+    let waiting = state.queued_messages.len();
+    let queue_note = running.then(|| match waiting {
+        0 => "Zeal is responding. New messages wait for this turn.".to_string(),
+        1 => "1 message waits for this turn.".to_string(),
+        n => format!("{n} messages wait for this turn."),
+    });
+
     let text_display = if state.composer_text.is_empty() {
-        "Ask Zeal anything, @ to mention…".to_string()
+        if running {
+            "Add a follow-up for after this turn…".to_string()
+        } else {
+            "Ask Zeal anything, @ to mention…".to_string()
+        }
     } else {
         state.composer_text.clone()
     };
@@ -309,34 +321,104 @@ pub(crate) fn render_composer(
                                     app.open_attach_file_picker(cx);
                                 })),
                         )
+                        .when_some(queue_note, |row, note| {
+                            row.child(
+                                div()
+                                    .id("queue-note")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(note),
+                            )
+                        })
                         .child(
                             div()
-                                .id("send-btn")
-                                .when(has_content, |el| el.cursor_pointer())
-                                .flex_shrink_0()
-                                .size(px(28.0))
-                                .rounded_full()
-                                .bg(ThemeTokens::color(if has_content {
-                                    tokens.accent
-                                } else {
-                                    tokens.send_disabled_bg
-                                }))
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
-                                .justify_center()
-                                .child(lucide_icon(
-                                    Icon::ArrowUp,
-                                    14.0,
-                                    if has_content {
-                                        tokens.surface_canvas
-                                    } else {
-                                        tokens.send_disabled_fg
-                                    },
-                                ))
-                                .tooltip(text_tooltip("Send message (Enter)", tokens))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.submit_composer(cx);
-                                })),
+                                .gap_1p5()
+                                .when(!running || has_content, |row| {
+                                    row.child(
+                                        div()
+                                            .id("send-btn")
+                                            .when(has_content, |el| el.cursor_pointer())
+                                            .flex_shrink_0()
+                                            .size(px(28.0))
+                                            .rounded_full()
+                                            .bg(ThemeTokens::color(if has_content {
+                                                tokens.accent
+                                            } else {
+                                                tokens.send_disabled_bg
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(lucide_icon(
+                                                Icon::ArrowUp,
+                                                14.0,
+                                                if has_content {
+                                                    tokens.surface_canvas
+                                                } else {
+                                                    tokens.send_disabled_fg
+                                                },
+                                            ))
+                                            .tooltip(text_tooltip(
+                                                if running {
+                                                    "Queue message for after this turn (Enter)"
+                                                } else {
+                                                    "Send message (Enter)"
+                                                },
+                                                tokens,
+                                            ))
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                app.submit_composer(cx);
+                                            })),
+                                    )
+                                })
+                                .when(running, |row| {
+                                    row.child(
+                                        div()
+                                            .id("stop-turn-btn")
+                                            .when(!state.cancelling, |el| el.cursor_pointer())
+                                            .flex_shrink_0()
+                                            .size(px(28.0))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .hover(|s| {
+                                                s.bg(ThemeTokens::color(tokens.surface_active_item))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(lucide_icon(
+                                                Icon::Square,
+                                                12.0,
+                                                if state.cancelling {
+                                                    tokens.text_muted
+                                                } else {
+                                                    tokens.text_primary
+                                                },
+                                            ))
+                                            .tooltip(text_tooltip(
+                                                if state.cancelling {
+                                                    "Stopping…"
+                                                } else if waiting > 0 {
+                                                    "Stop this turn and the waiting messages (Esc)"
+                                                } else {
+                                                    "Stop this turn (Esc)"
+                                                },
+                                                tokens,
+                                            ))
+                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                app.stop_turn(cx);
+                                            })),
+                                    )
+                                }),
                         ),
                 ),
         )

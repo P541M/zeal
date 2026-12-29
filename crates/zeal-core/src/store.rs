@@ -4209,6 +4209,8 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SubagentUpdated { .. } => "subagent_updated",
         ServerEvent::SubagentList { .. } => "subagent_list",
         ServerEvent::TurnCancelled => "turn_cancelled",
+        ServerEvent::TurnInterrupted { .. } => "turn_interrupted",
+        ServerEvent::TurnQueued { .. } => "turn_queued",
         ServerEvent::PlanUpdated { .. } => "plan_updated",
         ServerEvent::TaskQueueUpdated { .. } => "task_queue_updated",
         ServerEvent::CrossReviewCompleted { .. } => "cross_review_completed",

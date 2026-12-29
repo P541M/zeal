@@ -745,34 +745,96 @@ impl ZealGuiApp {
         }
     }
 
+    pub(crate) fn stop_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(command) = self.state.stop_turn()
+            && !self.send(command)
+        {
+            self.state.cancelling = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn retry_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(command) = self.state.retry_turn()
+            && !self.send(command)
+        {
+            self.state.recovery_sent = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn continue_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(command) = self.state.continue_turn()
+            && !self.send(command)
+        {
+            self.state.recovery_sent = false;
+        }
+        cx.notify();
+    }
+
+    /// Opens the model menu. A choice of another provider hands the conversation over.
+    pub(crate) fn open_provider_menu(&mut self, cx: &mut Context<Self>) {
+        self.model_selected_provider = Some(self.state.active_model_spec().provider);
+        self.state.model_menu_open = true;
+        self.state.autonomy_menu_open = false;
+        self.state.slash_open = false;
+        self.state.mention_suggestions.clear();
+        cx.notify();
+    }
+
+    /// Connects again without blocking the window. Starting a daemon takes seconds.
     pub(crate) fn reconnect_daemon(&mut self, cx: &mut Context<Self>) {
-        if self.no_daemon {
+        if self.no_daemon || self.state.reconnecting || self.state.disconnected.is_none() {
             return;
         }
-        match GuiBridge::connect_daemon(
-            self.reconnect_paths.clone(),
-            self.reconnect_exe_path.clone(),
-        ) {
+        self.state.reconnecting = true;
+        cx.notify();
+        let paths = self.reconnect_paths.clone();
+        let exe_path = self.reconnect_exe_path.clone();
+        cx.spawn(async move |this, cx| {
+            let connected = cx
+                .background_executor()
+                .spawn(async move { GuiBridge::connect_daemon(paths, exe_path) })
+                .await;
+            let _ = this.update(cx, |app, cx| app.finish_reconnect(connected, cx));
+        })
+        .detach();
+    }
+
+    fn finish_reconnect(
+        &mut self,
+        connected: Result<GuiBridge, crate::GuiError>,
+        cx: &mut Context<Self>,
+    ) {
+        match connected {
             Ok(new_bridge) => {
                 let wake = new_bridge.wake_handle();
                 self.bridge = new_bridge;
-                self.state.disconnected = None;
-                self.state.status_message = Some("Reconnected to daemon".to_string());
                 self._poller = Self::spawn_event_loop(wake, cx);
+                self.state.connection_restored();
                 self.state.right_pane.forget_terminals();
                 self.state.forget_browser();
                 for diffs in self.state.right_pane.iter_diffs_mut() {
                     diffs.mark_outdated();
                 }
+                self.send(ClientCommand::GetSettings);
+                self.send(ClientCommand::CheckProviderHealth);
                 self.send(ClientCommand::ListSessions);
                 if let Some(session_id) = self.state.active_session_id.clone() {
                     self.load_session(&session_id);
                 } else if self.state.has_workspace() {
+                    // The draft belongs to the session that is created now.
+                    let draft = std::mem::take(&mut self.state.composer_text);
+                    let files = std::mem::take(&mut self.state.attached_files);
                     self.create_new_session(cx);
+                    self.state.composer_text = draft;
+                    self.state.attached_files = files;
                 }
             }
             Err(err) => {
-                self.state.disconnected = Some(err.to_string());
+                self.state.reconnecting = false;
+                self.state.can_reconnect = err.can_reconnect();
+                self.state.disconnected = Some(err.recovery_guidance());
             }
         }
         cx.notify();
@@ -1172,6 +1234,7 @@ impl ZealGuiApp {
         }
 
         let prev_backend = self.state.active_backend;
+        self.state.snapshot_backend();
         let clamped = clamp_reasoning_for_switch(spec, self.state.active_reasoning_level());
         let wire_effort = clamped.map(|lvl| lvl.as_wire_str().to_string());
         let wire_model = if spec.id.is_empty() {
@@ -1228,6 +1291,7 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
+        self.state.snapshot_backend();
         self.state.reasoning_effort = wire_effort.clone();
         if let Some(session_id) = self.state.active_session_id.clone() {
             self.send(ClientCommand::SetSessionBackend {
@@ -2007,13 +2071,15 @@ impl ZealGuiApp {
             return;
         }
         if !self.send(ClientCommand::SendPrompt {
-            session_id,
-            content,
+            session_id: session_id.clone(),
+            content: content.clone(),
         }) {
             // The text and attachments stay, so that they can be sent again.
             cx.notify();
             return;
         }
+        self.state
+            .track_submission(session_id, content, raw_content);
         self.state.composer_text.clear();
         self.state.attached_files.clear();
         self.composer_selection = None;
@@ -3131,6 +3197,10 @@ impl ZealGuiApp {
             self.create_new_session(cx);
             return;
         }
+        if action == PaletteAction::ReconnectDaemon {
+            self.reconnect_daemon(cx);
+            return;
+        }
         let (rows, cols) = self.terminal_grid();
         let dispatch = apply_palette_action(&mut self.state, action, rows, cols);
         if dispatch.focus_terminal {
@@ -3699,6 +3769,18 @@ impl ZealGuiApp {
             self.state.focus_composer();
             target = KeyTarget::Composer;
             cx.notify();
+        }
+
+        if key == "escape"
+            && target == KeyTarget::Composer
+            && !event.is_held
+            && !menu_was_open
+            && !self.state.slash_open
+            && self.state.mention_suggestions.is_empty()
+            && self.state.streaming
+        {
+            self.stop_turn(cx);
+            return;
         }
 
         if target == KeyTarget::Composer && primary_mod {
@@ -4475,7 +4557,8 @@ impl Render for ZealGuiApp {
                     .flex()
                     .flex_col()
                     .when_some(self.state.disconnected.clone(), |el, reason| {
-                        let can_reconnect = !self.no_daemon;
+                        let can_reconnect = !self.no_daemon && self.state.can_reconnect;
+                        let reconnecting = self.state.reconnecting;
                         el.child(
                             div()
                                 .mx_2()
@@ -4490,20 +4573,26 @@ impl Render for ZealGuiApp {
                                 .border_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .text_xs()
-                                .child(div().text_color(ThemeTokens::color(tokens.danger)).child(
-                                    format!("Disconnected: {}", sanitize_single_line(&reason)),
-                                ))
+                                .child(
+                                    div()
+                                        .text_color(ThemeTokens::color(tokens.danger))
+                                        .child(sanitize_single_line(&reason).to_string()),
+                                )
                                 .when(can_reconnect, |row| {
                                     row.child(
                                         div()
                                             .id("reconnect-btn")
-                                            .cursor_pointer()
+                                            .when(!reconnecting, |el| el.cursor_pointer())
                                             .px_2p5()
                                             .py_0p5()
                                             .rounded(px(radius::TRIGGER))
                                             .bg(ThemeTokens::color(tokens.accent))
                                             .text_color(ThemeTokens::color(tokens.surface_canvas))
-                                            .child("Reconnect")
+                                            .child(if reconnecting {
+                                                "Reconnecting…"
+                                            } else {
+                                                "Reconnect"
+                                            })
                                             .on_click(cx.listener(|app, _ev, _w, cx| {
                                                 app.reconnect_daemon(cx);
                                             })),

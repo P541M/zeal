@@ -2,6 +2,7 @@
 
 pub mod frame;
 pub mod permission;
+pub mod recovery;
 pub mod redact;
 pub mod sanitize;
 
@@ -13,7 +14,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +144,17 @@ pub enum ToolCallStatus {
     Cancelled,
     Denied,
     Failed,
+}
+
+/// Category of an interrupted or failed turn surfaced for recovery UX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnFailureKind {
+    Auth,
+    RateLimit,
+    Interrupted,
+    DaemonRestarted,
+    Other,
 }
 
 /// Summary metadata for a persisted session returned by `ListSessions`.
@@ -2356,6 +2368,12 @@ pub enum ClientCommand {
     CancelTurn {
         session_id: String,
     },
+    /// Re-runs the latest failed or interrupted turn at `turn_seq` without
+    /// appending a duplicate `UserMessage` event.
+    RetryTurn {
+        session_id: String,
+        turn_seq: u64,
+    },
     ApprovePermission {
         request_id: String,
         #[serde(default)]
@@ -2929,6 +2947,7 @@ impl ClientCommand {
                 | Self::ApproveMemory { .. }
                 | Self::DeleteMemory { .. }
                 | Self::SendPrompt { .. }
+                | Self::RetryTurn { .. }
                 | Self::SendSideChatMessage { .. }
                 | Self::PromoteSideChatToMain { .. }
                 | Self::GetConnections { .. }
@@ -3079,6 +3098,34 @@ pub enum ServerEvent {
     },
     TurnCompleted,
     TurnCancelled,
+    /// A turn ended without completing. Follows its `TurnSummary`, or stands alone for a
+    /// prompt that never ran.
+    TurnInterrupted {
+        /// Sequence number of the user message that started the turn.
+        #[serde(default)]
+        turn_seq: u64,
+        kind: TurnFailureKind,
+        reason: String,
+        #[serde(default)]
+        hint: Option<String>,
+        #[serde(default)]
+        reset_at_unix: Option<i64>,
+        #[serde(default)]
+        has_partial_output: bool,
+        /// A tool that can change something ran, or may have run.
+        #[serde(default)]
+        had_side_effects: bool,
+        /// Such a tool was still running, so its result is unknown.
+        #[serde(default)]
+        ambiguous_tools: bool,
+        #[serde(default)]
+        affected_tools: Vec<String>,
+    },
+    /// The prompt at `user_seq` waits for `position` earlier pieces of work.
+    TurnQueued {
+        user_seq: u64,
+        position: u32,
+    },
     PlanUpdated {
         #[serde(default)]
         explanation: Option<String>,
@@ -3603,6 +3650,8 @@ impl ServerEvent {
             | Self::RateLimitHit { .. }
             | Self::TurnCompleted
             | Self::TurnCancelled
+            | Self::TurnInterrupted { .. }
+            | Self::TurnQueued { .. }
             | Self::PlanUpdated { .. }
             | Self::TurnSummary { .. }
             | Self::Error { .. }

@@ -23,6 +23,8 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use zeal_core::AppearanceConfig;
 use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
+use zeal_protocol::TurnFailureKind;
+use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
     ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode,
     CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage, LlmProviderKind,
@@ -545,6 +547,51 @@ impl ChatScrollState {
     }
 }
 
+/// A turn that did not complete, with what the user can do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryBlock {
+    pub turn_seq: u64,
+    pub kind: TurnFailureKind,
+    pub reason: String,
+    pub hint: Option<String>,
+    pub reset_at_unix: Option<i64>,
+    pub has_partial_output: bool,
+    pub had_side_effects: bool,
+    pub ambiguous_tools: bool,
+    pub affected_tools: Vec<String>,
+    pub details_expanded: bool,
+}
+
+impl RecoveryBlock {
+    /// Whether the turn got far enough to go on from there.
+    #[must_use]
+    pub const fn can_continue(&self) -> bool {
+        self.has_partial_output || self.had_side_effects
+    }
+}
+
+/// A prompt that was sent, until the session shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSubmission {
+    pub session_id: String,
+    pub content: String,
+    pub raw_input: String,
+    pub attached_files: Vec<AttachedFile>,
+    /// Only a later message can be this one.
+    pub baseline_seq: u64,
+    /// The composer shows it again. It can still turn out that it arrived.
+    pub restored: bool,
+}
+
+/// The backend settings of a session before a change that the daemon can refuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendSnapshot {
+    pub backend: BackendKind,
+    pub model: Option<String>,
+    pub acp_agent: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
 /// Collapsible end-of-turn summary rendered in the conversation transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnSummaryBlock {
@@ -567,6 +614,7 @@ pub enum ChatBlock {
         expanded: bool,
     },
     TurnSummary(Box<TurnSummaryBlock>),
+    Recovery(Box<RecoveryBlock>),
     SystemNotice(String),
     HandoffDivider {
         from: BackendKind,
@@ -1835,6 +1883,20 @@ pub struct GuiState {
     pub last_seq: u64,
     pub replaying: bool,
     pub disconnected: Option<String>,
+    /// Whether to offer the user to connect again.
+    pub can_reconnect: bool,
+    pub reconnecting: bool,
+    /// Why the daemon said that it stops.
+    pub daemon_stopping: Option<String>,
+    /// The user stopped the turn, and it has not ended yet.
+    pub cancelling: bool,
+    /// A retry or continuation was sent and has not started yet.
+    pub recovery_sent: bool,
+    pub queued_messages: QueuedMessages,
+    pub pending_submission: Option<PendingSubmission>,
+    pub backend_before_change: Option<BackendSnapshot>,
+    /// Index of the block with the error of the turn that is ending.
+    last_turn_error: Option<usize>,
     pub status_message: Option<String>,
     /// The notice about a newer version, until it is dismissed.
     pub update: Option<UpdateNotice>,
@@ -1962,6 +2024,15 @@ impl GuiState {
             last_seq: 0,
             replaying: false,
             disconnected: None,
+            can_reconnect: true,
+            reconnecting: false,
+            daemon_stopping: None,
+            cancelling: false,
+            recovery_sent: false,
+            queued_messages: QueuedMessages::default(),
+            pending_submission: None,
+            backend_before_change: None,
+            last_turn_error: None,
             status_message: None,
             update: None,
             update_result: None,
@@ -2233,6 +2304,7 @@ impl GuiState {
         self.session_title = "New chat".to_string();
         self.blocks.clear();
         self.block_seqs.clear();
+        self.reset_turn_progress();
         self.streaming = false;
         self.turn_started_at = None;
         self.thinking_started_at = None;
@@ -2859,9 +2931,168 @@ impl GuiState {
         }
     }
 
+    fn reset_turn_progress(&mut self) {
+        self.cancelling = false;
+        self.recovery_sent = false;
+        self.last_turn_error = None;
+        self.queued_messages.clear();
+    }
+
+    /// Records a prompt that was just sent, so that it is not lost if it does not arrive.
+    pub fn track_submission(&mut self, session_id: String, content: String, raw_input: String) {
+        self.pending_submission = Some(PendingSubmission {
+            session_id,
+            content,
+            raw_input,
+            attached_files: self.attached_files.clone(),
+            baseline_seq: self.last_seq,
+            restored: false,
+        });
+    }
+
+    /// Puts a prompt that may not have arrived back into the composer, before any text that
+    /// was typed since.
+    fn restore_submission(&mut self) {
+        let Some(pending) = self.pending_submission.as_mut().filter(|p| !p.restored) else {
+            return;
+        };
+        if self.active_session_id.as_deref() != Some(pending.session_id.as_str()) {
+            return;
+        }
+        pending.restored = true;
+        if self.composer_text.trim().is_empty() {
+            self.composer_text.clone_from(&pending.raw_input);
+        } else if !pending.raw_input.is_empty() {
+            self.composer_text = format!("{}\n\n{}", pending.raw_input, self.composer_text);
+        }
+        for file in &pending.attached_files {
+            if !self.attached_files.contains(file) {
+                self.attached_files.push(file.clone());
+            }
+        }
+    }
+
+    /// The session shows a prompt. If it is the one that was sent, it needs no copy.
+    fn confirm_submission(&mut self, seq: u64, content: &str) {
+        let Some(pending) = self.pending_submission.take_if(|pending| {
+            seq > pending.baseline_seq
+                && pending.content == content
+                && self.active_session_id.as_deref() == Some(pending.session_id.as_str())
+        }) else {
+            return;
+        };
+        if pending.restored
+            && self.composer_text == pending.raw_input
+            && self.attached_files == pending.attached_files
+        {
+            self.composer_text.clear();
+            self.attached_files.clear();
+        }
+    }
+
+    /// Remembers the backend settings, to show them again if the daemon refuses a change.
+    pub fn snapshot_backend(&mut self) {
+        self.backend_before_change = Some(BackendSnapshot {
+            backend: self.active_backend,
+            model: self.model.clone(),
+            acp_agent: self.acp_agent.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+        });
+    }
+
+    /// The command that stops the running turn and what waits behind it.
+    pub fn stop_turn(&mut self) -> Option<ClientCommand> {
+        if !self.streaming || self.cancelling || self.disconnected.is_some() {
+            return None;
+        }
+        let session_id = self.active_session_id.clone()?;
+        self.cancelling = true;
+        Some(ClientCommand::CancelTurn { session_id })
+    }
+
+    /// The failure at the end of the conversation, while the user can act on it.
+    #[must_use]
+    pub fn actionable_recovery(&self) -> Option<&RecoveryBlock> {
+        if self.streaming || self.replaying || self.recovery_sent || self.disconnected.is_some() {
+            return None;
+        }
+        self.blocks
+            .iter()
+            .rev()
+            .find(|block| {
+                !matches!(
+                    block,
+                    ChatBlock::HandoffDivider { .. } | ChatBlock::SystemNotice(_)
+                )
+            })
+            .and_then(|block| match block {
+                ChatBlock::Recovery(recovery) => Some(recovery.as_ref()),
+                _ => None,
+            })
+    }
+
+    /// Retries the failed turn, or asks first if that can repeat what its tools did.
+    pub fn retry_turn(&mut self) -> Option<ClientCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let recovery = self.actionable_recovery()?;
+        let turn_seq = recovery.turn_seq;
+        if recovery.had_side_effects {
+            let confirmation = PendingConfirmation::RetryTurnWithSideEffects {
+                session_id,
+                turn_seq,
+                affected_tools: recovery.affected_tools.clone(),
+                ambiguous_tools: recovery.ambiguous_tools,
+            };
+            self.request_confirmation(confirmation);
+            return None;
+        }
+        self.recovery_sent = true;
+        Some(ClientCommand::RetryTurn {
+            session_id,
+            turn_seq,
+        })
+    }
+
+    /// Asks the agent to go on from where the failed turn ended.
+    pub fn continue_turn(&mut self) -> Option<ClientCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let recovery = self.actionable_recovery()?;
+        let content = continue_prompt(recovery.ambiguous_tools, &recovery.affected_tools);
+        self.pending_confirmation = None;
+        self.recovery_sent = true;
+        Some(ClientCommand::SendPrompt {
+            session_id,
+            content,
+        })
+    }
+
+    pub fn toggle_recovery_details(&mut self, block_index: usize) {
+        if let Some(ChatBlock::Recovery(block)) = self.blocks.get_mut(block_index) {
+            block.details_expanded = !block.details_expanded;
+        }
+    }
+
+    /// Forgets what only the old connection knew. The conversation comes again.
+    pub fn connection_restored(&mut self) {
+        self.disconnected = None;
+        self.reconnecting = false;
+        self.can_reconnect = true;
+        self.daemon_stopping = None;
+        self.replaying = self.active_session_id.is_some();
+        self.status_message = Some("Reconnected to the Zeal daemon".to_string());
+    }
+
     /// Records the end of the connection. No result arrives for anything that was sent.
     pub fn disconnect(&mut self, reason: String) {
-        self.disconnected = Some(reason);
+        self.disconnected = Some(match self.daemon_stopping.take() {
+            Some(stopping) => format!("The Zeal daemon stopped: {stopping}"),
+            None => reason,
+        });
+        self.reconnecting = false;
+        self.reset_turn_progress();
+        self.restore_submission();
+        self.pending_approvals.clear();
+        self.permission_review_open = false;
         self.streaming = false;
         self.turn_started_at = None;
         self.thinking_started_at = None;
@@ -4635,6 +4866,7 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.blocks.clear();
         self.block_seqs.clear();
+        self.reset_turn_progress();
         self.streaming = false;
         self.turn_started_at = None;
         self.thinking_started_at = None;
@@ -6131,6 +6363,7 @@ impl GuiState {
                 | ServerEvent::MentionSuggestions { .. }
                 | ServerEvent::WorkspaceInfo { .. }
                 | ServerEvent::CommandRejected { .. }
+                | ServerEvent::DaemonStopping { .. }
                 | ServerEvent::ProviderHealthUpdated { .. }
                 | ServerEvent::TaskQueueUpdated { .. }
                 | ServerEvent::SubagentUpdated { .. }
@@ -6179,6 +6412,7 @@ impl GuiState {
             self.last_seq = envelope.seq;
         }
 
+        self.queued_messages.apply(&envelope.event);
         let event_seq = envelope.seq;
         let blocks_before = self.blocks.len();
         match envelope.event {
@@ -6203,6 +6437,7 @@ impl GuiState {
                     self.awaiting_session_create = false;
                     self.blocks.clear();
                     self.streaming = false;
+                    self.reset_turn_progress();
                     self.turn_started_at = None;
                     self.thinking_started_at = None;
                     self.pending_approvals.clear();
@@ -6243,6 +6478,7 @@ impl GuiState {
                 self.model = model;
                 self.acp_agent = acp_agent;
                 self.reasoning_effort = reasoning_effort;
+                self.backend_before_change = None;
                 self.sync_context_window_for_active_model();
                 self.finish_streaming_assistant();
             }
@@ -6276,19 +6512,42 @@ impl GuiState {
                 if last_seq > self.last_seq {
                     self.last_seq = last_seq;
                 }
+                // The history is complete, so a prompt that it does not show never arrived.
+                let active = self.active_session_id.as_deref();
+                if let Some(pending) = &self.pending_submission
+                    && active == Some(pending.session_id.as_str())
+                {
+                    self.restore_submission();
+                    self.pending_submission = None;
+                    self.status_message =
+                        Some("Your last message was not sent. It is back in the composer.".into());
+                }
             }
             ServerEvent::UserMessage { content } => {
+                self.confirm_submission(event_seq, &content);
+                self.recovery_sent = false;
                 self.finish_streaming_assistant();
-                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
-                self.streaming = true;
-                self.turn_outcome = SessionTurnOutcome::Working;
-                self.turn_started_at = Some(Instant::now());
-                self.thinking_started_at = None;
+                // A message can arrive during a turn, which goes on.
+                if !self.streaming {
+                    self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
+                    self.streaming = true;
+                    self.turn_outcome = SessionTurnOutcome::Working;
+                    self.turn_started_at = Some(Instant::now());
+                    self.thinking_started_at = None;
+                }
                 self.chat_scroll_state.pin_to_bottom();
                 self.blocks.push(ChatBlock::User(content));
             }
             ServerEvent::AgentStateChanged { state } => {
-                if state == "idle" {
+                if state == "streaming" {
+                    self.recovery_sent = false;
+                    if !self.streaming {
+                        self.streaming = true;
+                        self.turn_outcome = SessionTurnOutcome::Working;
+                        self.turn_started_at = Some(Instant::now());
+                    }
+                } else if state == "idle" {
+                    self.cancelling = false;
                     self.streaming = false;
                     self.turn_started_at = None;
                     self.thinking_started_at = None;
@@ -6647,6 +6906,43 @@ impl GuiState {
                         expanded,
                     })));
             }
+            ServerEvent::TurnQueued { .. } => {}
+            ServerEvent::TurnInterrupted {
+                turn_seq,
+                kind,
+                reason,
+                hint,
+                reset_at_unix,
+                has_partial_output,
+                had_side_effects,
+                ambiguous_tools,
+                affected_tools,
+            } => {
+                self.cancelling = false;
+                self.recovery_sent = false;
+                // The card says the same as the error before it.
+                if let Some(idx) = self.last_turn_error.take()
+                    && matches!(self.blocks.get(idx), Some(ChatBlock::SystemNotice(_)))
+                {
+                    self.blocks.remove(idx);
+                    if idx < self.block_seqs.len() {
+                        self.block_seqs.remove(idx);
+                    }
+                }
+                self.blocks
+                    .push(ChatBlock::Recovery(Box::new(RecoveryBlock {
+                        turn_seq,
+                        kind,
+                        reason,
+                        hint,
+                        reset_at_unix,
+                        has_partial_output,
+                        had_side_effects,
+                        ambiguous_tools,
+                        affected_tools,
+                        details_expanded: false,
+                    })));
+            }
             ServerEvent::Error { message } => {
                 self.in_flight = None;
                 self.streaming = false;
@@ -6657,10 +6953,21 @@ impl GuiState {
                 };
                 self.finish_streaming_assistant();
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Failed);
+                self.last_turn_error = Some(self.blocks.len());
                 self.blocks.push(ChatBlock::SystemNotice(message));
             }
             ServerEvent::CommandRejected { reason } => {
                 self.in_flight = None;
+                self.cancelling = false;
+                self.recovery_sent = false;
+                self.restore_submission();
+                if let Some(before) = self.backend_before_change.take() {
+                    self.active_backend = before.backend;
+                    self.model = before.model;
+                    self.acp_agent = before.acp_agent;
+                    self.reasoning_effort = before.reasoning_effort;
+                    self.sync_context_window_for_active_model();
+                }
                 self.clear_tool_loading_flags();
                 let failed_worktree = std::mem::take(&mut self.worktree_pending);
                 let was_saving_api_key = self.settings.saving_api_key;
@@ -7619,7 +7926,8 @@ impl GuiState {
             } => {
                 self.apply_pull_mutation_result(preview_id, request_id, outcome);
             }
-            ServerEvent::BrowserInfo { .. } | ServerEvent::DaemonStopping { .. } => {}
+            ServerEvent::DaemonStopping { reason } => self.daemon_stopping = Some(reason),
+            ServerEvent::BrowserInfo { .. } => {}
         }
         if self.blocks.len() < self.block_seqs.len() {
             self.block_seqs.truncate(self.blocks.len());

@@ -19,6 +19,8 @@ pub enum PaletteAction {
     SwitchBackendHandoff,
     SetAutonomyMode(AutonomyMode),
     CompactSession,
+    StopTurn,
+    ReconnectDaemon,
     OpenSettings,
     OpenSettingsSection(SettingsSection),
     OpenRawConfig,
@@ -475,7 +477,7 @@ fn file_item(path: String) -> PaletteItem {
 #[must_use]
 pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec<PaletteItem> {
     let mut items =
-        Vec::with_capacity(18 + SettingsSection::ALL.len() + sessions.len() + files.len());
+        Vec::with_capacity(19 + SettingsSection::ALL.len() + sessions.len() + files.len());
     items.extend([
         // Session
         item(
@@ -491,6 +493,20 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
             None,
             "claude codex native provider model",
             PaletteAction::SwitchBackendHandoff,
+        ),
+        item(
+            "Stop Response",
+            "Session",
+            Some("Esc"),
+            "cancel turn interrupt halt",
+            PaletteAction::StopTurn,
+        ),
+        item(
+            "Reconnect to Daemon",
+            "Session",
+            None,
+            "connection lost offline restart",
+            PaletteAction::ReconnectDaemon,
         ),
         item(
             "Compact Session",

@@ -38,6 +38,10 @@ use crate::permissions::{
 use crate::pins;
 use crate::questions::{self, LiveQuestion, LiveQuestions, Question};
 use crate::queue::{EnqueueTaskRequest, NoopNotifier, Notifier, QueueDeps, TaskQueueScheduler};
+use crate::recovery::{
+    ClassifiedFailure, ToolEffects, classify_turn_failure, inspect_orphaned_turn,
+};
+use crate::review::is_address_findings_prompt;
 use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
 use crate::sandbox::{
     SANDBOX_TEMP_MAX_AGE, SandboxNetwork, build_terminal_sandbox_policy, build_turn_sandbox_policy,
@@ -80,8 +84,8 @@ use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
     EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange, MemoryProvenance,
     PermissionDecision, PermissionScope, ServerEvent, SessionSummary, TurnChangesSummary,
-    TurnOutcome, TurnPullRequestRef, TurnPullRequestSource, TurnSummary, TurnUsageSummary,
-    WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
+    TurnFailureKind, TurnOutcome, TurnPullRequestRef, TurnPullRequestSource, TurnSummary,
+    TurnUsageSummary, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
@@ -1047,6 +1051,11 @@ struct TurnScope {
     denied_tools: std::sync::Mutex<Vec<String>>,
     /// Execution-evidence-only recorder for the end-of-turn summary.
     recorder: std::sync::Mutex<TurnRecorder>,
+    /// Set once the agent wrote a part of its reply.
+    has_partial_output: AtomicBool,
+    /// Limit that the provider reported, with its reset time if known. Cleared when the
+    /// provider sends output again.
+    rate_limit: std::sync::Mutex<Option<Option<i64>>>,
 }
 
 impl TurnScope {
@@ -1102,7 +1111,16 @@ struct QueuedTurn {
     /// Optional active worktree directory to run the turn inside while keeping
     /// `session.workspace_root` at the primary checkout (e.g., `AddressReviewFindings`).
     work_dir_override: Option<PathBuf>,
+    /// Cancelled when the user stops the session, also while this turn still waits.
+    user_stop: CancellationToken,
     work_guard: WorkGuard,
+}
+
+/// Where the prompt of a turn comes from.
+pub(super) enum TurnPrompt {
+    New(String),
+    /// Runs the prompt that is already stored at this sequence number again.
+    Retry(u64),
 }
 
 type PidCallback = Arc<dyn Fn(u32) + Send + Sync>;
@@ -1123,6 +1141,7 @@ enum QueuedWork {
     Compact {
         backend: Arc<dyn AgentBackend>,
         bound_seq: u64,
+        user_stop: CancellationToken,
         work_guard: WorkGuard,
     },
 }
@@ -1143,7 +1162,9 @@ struct WorkGuard {
 struct SessionTurnState {
     queue_tx: mpsc::UnboundedSender<QueuedWork>,
     active_cancel: Option<CancellationToken>,
-    user_cancelled: Option<Arc<AtomicBool>>,
+    /// Given to all work of the session. Stopping cancels it and puts a new one here, so
+    /// that later work is not affected.
+    user_stop: CancellationToken,
     /// Cloned into every queued or running piece of work, so it is shared while there is any.
     busy: Arc<()>,
 }
@@ -1153,6 +1174,31 @@ pub(crate) struct PendingPermission {
     pub(crate) tool_name: String,
     pub(crate) action: ToolActionKind,
     pub(crate) responder: oneshot::Sender<(PermissionDecision, Option<String>, &'static str)>,
+}
+
+impl SessionTurnState {
+    /// Stops the running work and everything that waits behind it.
+    fn stop(&mut self) {
+        std::mem::take(&mut self.user_stop).cancel();
+        if let Some(cancel) = &self.active_cancel {
+            cancel.cancel();
+        }
+    }
+}
+
+/// The queue of a session, and what new work for it needs.
+struct SessionQueue {
+    queue_tx: mpsc::UnboundedSender<QueuedWork>,
+    /// Held by a [`WorkGuard`].
+    busy: Arc<()>,
+    user_stop: CancellationToken,
+}
+
+impl SessionQueue {
+    /// The number of pieces of work that run or wait. The state and `self` hold one each.
+    fn work_ahead(&self) -> u32 {
+        u32::try_from(Arc::strong_count(&self.busy).saturating_sub(2)).unwrap_or(u32::MAX)
+    }
 }
 
 /// Ensures that if `evaluate_and_await_permission` is dropped early (e.g., by
@@ -2053,14 +2099,14 @@ impl CoreEngine {
     pub(super) async fn enqueue_user_turn(
         &self,
         session_id: String,
-        content: String,
+        prompt: TurnPrompt,
         resolve_mentions: bool,
         allow_privileged: bool,
         worktree: Option<(PathBuf, WorktreeUse)>,
     ) -> Result<CommandOutcome, CoreError> {
         self.enqueue_user_turn_checked(
             session_id,
-            content,
+            prompt,
             resolve_mentions,
             allow_privileged,
             worktree,
@@ -2072,8 +2118,8 @@ impl CoreEngine {
     pub(super) async fn enqueue_user_turn_checked(
         &self,
         session_id: String,
-        content: String,
-        resolve_mentions: bool,
+        prompt: TurnPrompt,
+        mut resolve_mentions: bool,
         allow_privileged: bool,
         worktree: Option<(PathBuf, WorktreeUse)>,
         reject_if_busy: bool,
@@ -2161,18 +2207,62 @@ impl CoreEngine {
                     .to_string(),
             });
         }
-        let user_event = persist_and_broadcast(
-            &self.store,
-            &self.write_lock,
-            &self.tx,
-            &session_id,
-            ServerEvent::UserMessage {
-                content: content.clone(),
-            },
-        )
-        .await?;
+        let queue = self.ensure_session_worker(&session_id).await;
+        let work_ahead = queue.work_ahead();
+        let (content, user_seq) = match prompt {
+            TurnPrompt::New(content) => {
+                let user_event = persist_and_broadcast(
+                    &self.store,
+                    &self.write_lock,
+                    &self.tx,
+                    &session_id,
+                    ServerEvent::UserMessage {
+                        content: content.clone(),
+                    },
+                )
+                .await?;
+                (content, user_event.seq)
+            }
+            TurnPrompt::Retry(turn_seq) => {
+                if work_ahead > 0 {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "a turn is already running; wait for it or stop it first"
+                            .to_string(),
+                    });
+                }
+                let store = Arc::clone(&self.store);
+                let sid = session_id.clone();
+                let events = blocking(move || store.events_since(&sid, 0)).await?;
+                match retryable_prompt(&events, turn_seq) {
+                    Ok(content) => {
+                        // Written by others, so its mentions stay plain text.
+                        resolve_mentions &= !pull_requests::is_quoted_feedback(&content);
+                        (content, turn_seq)
+                    }
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+        };
+        if work_ahead > 0 {
+            // Stored before the turn can start, so clients see it wait first.
+            persist_and_broadcast(
+                &self.store,
+                &self.write_lock,
+                &self.tx,
+                &session_id,
+                ServerEvent::TurnQueued {
+                    user_seq,
+                    position: work_ahead,
+                },
+            )
+            .await?;
+        }
 
-        let (queue_tx, busy) = self.ensure_session_worker(&session_id).await;
+        let SessionQueue {
+            queue_tx,
+            busy,
+            user_stop,
+        } = queue;
         let (work_dir_override, worktree_use) = worktree.unzip();
         let work_guard = WorkGuard {
             _workspace: workspace_guard,
@@ -2184,10 +2274,11 @@ impl CoreEngine {
             .send(QueuedWork::Turn(QueuedTurn {
                 content,
                 backend,
-                user_seq: user_event.seq,
+                user_seq,
                 resolve_mentions,
                 allow_privileged,
                 work_dir_override,
+                user_stop,
                 work_guard,
             }))
             .map_err(|_| {
@@ -2400,7 +2491,7 @@ impl CoreEngine {
                 };
                 self.enqueue_user_turn(
                     session_id,
-                    content,
+                    TurnPrompt::New(content),
                     resolve_mentions,
                     allow_privileged,
                     worktree,
@@ -2408,19 +2499,31 @@ impl CoreEngine {
                 .await
             }
 
-            ClientCommand::CancelTurn { session_id } => {
-                let (maybe_cancel, maybe_user_cancelled) = {
-                    let turns = self.session_turns.lock().await;
-                    match turns.get(&session_id) {
-                        Some(s) => (s.active_cancel.clone(), s.user_cancelled.clone()),
-                        None => (None, None),
-                    }
+            ClientCommand::RetryTurn {
+                session_id,
+                turn_seq,
+            } => {
+                let store = Arc::clone(&self.store);
+                let sid_lookup = session_id.clone();
+                let session = blocking(move || store.get_session(&sid_lookup)).await?;
+                let worktree = match self.resolve_session_worktree(&session).await {
+                    Ok(wt) => wt,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
                 };
-                if let Some(flag) = maybe_user_cancelled {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                if let Some(cancel) = maybe_cancel {
-                    cancel.cancel();
+                // The user asked for this prompt, so its mentions count as typed.
+                self.enqueue_user_turn(
+                    session_id,
+                    TurnPrompt::Retry(turn_seq),
+                    true,
+                    allow_privileged,
+                    worktree,
+                )
+                .await
+            }
+
+            ClientCommand::CancelTurn { session_id } => {
+                if let Some(state) = self.session_turns.lock().await.get_mut(&session_id) {
+                    state.stop();
                 }
                 // Propagate parent cancel to all active delegated child subagents and
                 // revoke their Internal MCP Bridge tokens immediately (D18).
@@ -3383,7 +3486,11 @@ impl CoreEngine {
                     }
                 };
 
-                let (queue_tx, busy) = self.ensure_session_worker(&session_id).await;
+                let SessionQueue {
+                    queue_tx,
+                    busy,
+                    user_stop,
+                } = self.ensure_session_worker(&session_id).await;
                 let work_guard = WorkGuard {
                     _workspace: workspace_guard,
                     _busy: busy,
@@ -3394,6 +3501,7 @@ impl CoreEngine {
                     .send(QueuedWork::Compact {
                         backend,
                         bound_seq,
+                        user_stop,
                         work_guard,
                     })
                     .map_err(|_| {
@@ -4399,17 +4507,8 @@ impl CoreEngine {
 
     /// Cancels the running turn, subagents, and background task of a session.
     async fn stop_session_work(&self, session_id: &str) {
-        let (running, user_cancelled) = {
-            let turns = self.session_turns.lock().await;
-            turns.get(session_id).map_or((None, None), |s| {
-                (s.active_cancel.clone(), s.user_cancelled.clone())
-            })
-        };
-        if let Some(flag) = user_cancelled {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(cancel) = running {
-            cancel.cancel();
+        if let Some(state) = self.session_turns.lock().await.get_mut(session_id) {
+            state.stop();
         }
         self.orchestrator.cancel_children(session_id);
         self.queue.cancel_by_session(session_id).await;
@@ -4459,18 +4558,55 @@ impl CoreEngine {
         let Some(summary) = reconcile_interrupted_summary(&events) else {
             return;
         };
-        let summary_ev = ServerEvent::TurnSummary {
+        let mut closing = Vec::new();
+        let mut interrupted = Vec::new();
+        if let Some(orphan) = inspect_orphaned_turn(&events) {
+            // Nothing waits for these answers any more.
+            closing.extend(
+                orphan
+                    .unresolved_permission_ids
+                    .into_iter()
+                    .map(|request_id| ServerEvent::PermissionResolved {
+                        request_id,
+                        decision: PermissionDecision::Deny,
+                        decided_by: "daemon_restarted".to_string(),
+                    }),
+            );
+            interrupted.push(
+                ClassifiedFailure::stopped(
+                    TurnFailureKind::DaemonRestarted,
+                    "Zeal stopped while this response was in progress.",
+                    "Review any changes, then continue from where it stopped or retry.",
+                )
+                .into_event(
+                    orphan.turn_seq,
+                    orphan.has_partial_output,
+                    orphan.effects,
+                ),
+            );
+            interrupted.extend(orphan.never_run.into_iter().map(|user_seq| {
+                ClassifiedFailure::stopped(
+                    TurnFailureKind::DaemonRestarted,
+                    "Zeal stopped before this message was sent to the agent.",
+                    "Retry when you are ready.",
+                )
+                .into_event(user_seq, false, ToolEffects::default())
+            }));
+        }
+        closing.push(ServerEvent::TurnSummary {
             summary: Box::new(summary),
-        };
-        let idle_ev = ServerEvent::AgentStateChanged {
+        });
+        closing.extend(interrupted);
+        closing.push(ServerEvent::AgentStateChanged {
             state: "idle".to_string(),
-        };
+        });
         let store_append = Arc::clone(&self.store);
         let sid_append = session_id.to_string();
         if let Ok(envelopes) = blocking(move || {
-            let e1 = store_append.append_event(&sid_append, None, &summary_ev)?;
-            let e2 = store_append.append_event(&sid_append, None, &idle_ev)?;
-            Ok(vec![e1, e2])
+            closing
+                .iter()
+                .map(|event| store_append.append_event(&sid_append, None, event))
+                .collect::<Result<Vec<_>, _>>()
         })
         .await
         {
@@ -4480,24 +4616,26 @@ impl CoreEngine {
         }
     }
 
-    /// Returns the queue of the session, and the marker that a [`WorkGuard`] holds.
-    async fn ensure_session_worker(
-        &self,
-        session_id: &str,
-    ) -> (mpsc::UnboundedSender<QueuedWork>, Arc<()>) {
+    /// Returns the queue of the session, and starts its worker if there is none.
+    async fn ensure_session_worker(&self, session_id: &str) -> SessionQueue {
         let mut turns = self.session_turns.lock().await;
         if let Some(existing) = turns.get(session_id) {
-            return (existing.queue_tx.clone(), Arc::clone(&existing.busy));
+            return SessionQueue {
+                queue_tx: existing.queue_tx.clone(),
+                busy: Arc::clone(&existing.busy),
+                user_stop: existing.user_stop.clone(),
+            };
         }
 
         let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueuedWork>();
         let busy = Arc::new(());
+        let user_stop = CancellationToken::new();
         turns.insert(
             session_id.to_string(),
             SessionTurnState {
                 queue_tx: queue_tx.clone(),
                 active_cancel: None,
-                user_cancelled: None,
+                user_stop: user_stop.clone(),
                 busy: Arc::clone(&busy),
             },
         );
@@ -4511,29 +4649,51 @@ impl CoreEngine {
         tokio::spawn(async move {
             while let Some(queued) = queue_rx.recv().await {
                 if turns_stop.is_cancelled() {
-                    // Dropping the work releases its guards.
+                    if let QueuedWork::Turn(turn) = queued {
+                        report_never_run(
+                            &shared,
+                            &sid_worker,
+                            turn,
+                            TurnFailureKind::DaemonRestarted,
+                            "Zeal stopped before this message was sent to the agent.",
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 let shared = shared.for_next_turn();
                 let cancel = turns_stop.child_token();
-                let user_cancelled = Arc::new(AtomicBool::new(false));
                 if let Some(turns_arc) = session_turns.upgrade() {
                     let mut turns = turns_arc.lock().await;
                     if let Some(state) = turns.get_mut(&sid_worker) {
                         state.active_cancel = Some(cancel.clone());
-                        state.user_cancelled = Some(Arc::clone(&user_cancelled));
                     }
                 }
 
+                // A stop from here on cancels `cancel` too, so none is missed.
                 match queued {
+                    QueuedWork::Turn(turn) if turn.user_stop.is_cancelled() => {
+                        report_never_run(
+                            &shared,
+                            &sid_worker,
+                            turn,
+                            TurnFailureKind::Interrupted,
+                            "Stopped before this message was sent to the agent.",
+                        )
+                        .await;
+                    }
                     QueuedWork::Turn(turn) => {
-                        run_single_turn(&shared, &sid_worker, turn, cancel, user_cancelled).await;
+                        run_single_turn(&shared, &sid_worker, turn, cancel).await;
                     }
                     QueuedWork::Compact {
                         backend,
                         bound_seq,
+                        user_stop,
                         work_guard,
                     } => {
+                        if user_stop.is_cancelled() {
+                            cancel.cancel();
+                        }
                         run_compaction(
                             &shared,
                             &sid_worker,
@@ -4550,14 +4710,72 @@ impl CoreEngine {
                     let mut turns = turns_arc.lock().await;
                     if let Some(state) = turns.get_mut(&sid_worker) {
                         state.active_cancel = None;
-                        state.user_cancelled = None;
                     }
                 }
             }
         });
 
-        (queue_tx, busy)
+        SessionQueue {
+            queue_tx,
+            busy,
+            user_stop,
+        }
     }
+}
+
+/// The prompt at `turn_seq`, if it is the latest one of the session and its turn ended
+/// without completing.
+fn retryable_prompt(events: &[EventEnvelope], turn_seq: u64) -> Result<String, String> {
+    let latest = events.iter().rev().find_map(|env| match &env.event {
+        ServerEvent::UserMessage { content } => Some((env.seq, content)),
+        _ => None,
+    });
+    let Some((_, content)) = latest.filter(|(seq, _)| *seq == turn_seq) else {
+        return Err("only the latest message can be retried".to_string());
+    };
+    let interrupted = events
+        .iter()
+        .rev()
+        .find_map(|env| match &env.event {
+            ServerEvent::TurnInterrupted { turn_seq: seq, .. } if *seq == turn_seq => Some(true),
+            ServerEvent::TurnSummary { summary } if summary.turn_seq == turn_seq => {
+                Some(summary.outcome != TurnOutcome::Completed)
+            }
+            _ => None,
+        })
+        .unwrap_or(false);
+    if !interrupted {
+        return Err("this message was already answered".to_string());
+    }
+    if is_address_findings_prompt(content) {
+        return Err("send the findings to the agent again from the review".to_string());
+    }
+    Ok(content.clone())
+}
+
+/// Closes a turn that waited and will not run.
+async fn report_never_run(
+    shared: &EngineShared,
+    session_id: &str,
+    turn: QueuedTurn,
+    kind: TurnFailureKind,
+    reason: &str,
+) {
+    let event = ClassifiedFailure::stopped(kind, reason, "Retry when you are ready.").into_event(
+        turn.user_seq,
+        false,
+        ToolEffects::default(),
+    );
+    shared.emit(session_id, event).await;
+    drop(turn.work_guard);
+    shared
+        .emit(
+            session_id,
+            ServerEvent::AgentStateChanged {
+                state: "idle".to_string(),
+            },
+        )
+        .await;
 }
 
 fn resolve_ledger_model(
@@ -4822,7 +5040,6 @@ async fn run_single_turn(
     sid_task: &str,
     queued: QueuedTurn,
     cancel: CancellationToken,
-    user_cancelled: Arc<AtomicBool>,
 ) {
     let store = Arc::clone(&shared.store);
     let sid = sid_task.to_string();
@@ -4901,6 +5118,13 @@ async fn run_single_turn(
                     },
                 )
                 .await;
+            let failure = classify_turn_failure(backend_kind, &err.to_string(), None, false);
+            shared
+                .emit(
+                    sid_task,
+                    failure.into_event(queued.user_seq, false, ToolEffects::default()),
+                )
+                .await;
             drop(queued.work_guard);
             shared
                 .emit(
@@ -4957,6 +5181,13 @@ async fn run_single_turn(
                             pull_requests: Vec::new(),
                         }),
                     },
+                )
+                .await;
+            let failure = classify_turn_failure(backend_kind, &err.to_string(), None, false);
+            shared
+                .emit(
+                    sid_task,
+                    failure.into_event(queued.user_seq, false, ToolEffects::default()),
                 )
                 .await;
             drop(queued.work_guard);
@@ -5057,6 +5288,8 @@ async fn run_single_turn(
         usage: std::sync::Mutex::new(TurnUsage::default()),
         denied_tools: std::sync::Mutex::new(Vec::new()),
         recorder: std::sync::Mutex::new(TurnRecorder::new(queued.user_seq)),
+        has_partial_output: AtomicBool::new(false),
+        rate_limit: std::sync::Mutex::new(None),
     });
 
     changes::capture_checkout_baseline_if_absent(shared, &scope, has_work_dir_override).await;
@@ -5410,7 +5643,7 @@ async fn run_single_turn(
         TurnEnd::Completed => (TurnOutcome::Completed, None),
         TurnEnd::Failed(message) => (TurnOutcome::Failed, Some(redact_secrets(message))),
         TurnEnd::Cancelled => {
-            if user_cancelled.load(Ordering::SeqCst) {
+            if queued.user_stop.is_cancelled() {
                 (TurnOutcome::Cancelled, None)
             } else {
                 (
@@ -5479,6 +5712,46 @@ async fn run_single_turn(
         Vec::new()
     };
 
+    let effects = scope
+        .recorder
+        .lock()
+        .map(|r| r.tool_effects())
+        .unwrap_or_default();
+    let has_partial_output = scope.has_partial_output.load(Ordering::Relaxed);
+    let interrupted = match &end {
+        TurnEnd::Completed => None,
+        TurnEnd::Cancelled => {
+            let hint = if has_partial_output || effects.had_side_effects {
+                "Continue from where it stopped, or retry."
+            } else {
+                "Retry when you are ready."
+            };
+            Some(if outcome == TurnOutcome::Cancelled {
+                ClassifiedFailure::stopped(
+                    TurnFailureKind::Interrupted,
+                    "You stopped this response.",
+                    hint,
+                )
+            } else {
+                ClassifiedFailure::stopped(
+                    TurnFailureKind::DaemonRestarted,
+                    "Zeal stopped while this response was in progress.",
+                    hint,
+                )
+            })
+        }
+        TurnEnd::Failed(message) => {
+            let rate_limit = scope.rate_limit.lock().map(|limit| *limit).unwrap_or(None);
+            Some(classify_turn_failure(
+                backend_kind,
+                message,
+                rate_limit,
+                has_partial_output,
+            ))
+        }
+    }
+    .map(|failure| failure.into_event(scope.turn_seq, has_partial_output, effects));
+
     let recorder = scope
         .recorder
         .lock()
@@ -5541,6 +5814,10 @@ async fn run_single_turn(
                 )
                 .await;
         }
+    }
+
+    if let Some(event) = interrupted {
+        shared.emit(sid_task, event).await;
     }
 
     drop(lsp_pause);
@@ -5774,6 +6051,24 @@ async fn run_backend(
                     forward.emit(&forward_sid, event).await;
                 }
             };
+            match &ev {
+                BackendEvent::TokenDelta(_) | BackendEvent::ThinkingDelta(_) => {
+                    if matches!(&ev, BackendEvent::TokenDelta(text) if !text.is_empty()) {
+                        forward_scope
+                            .has_partial_output
+                            .store(true, Ordering::Relaxed);
+                    }
+                    if let Ok(mut limit) = forward_scope.rate_limit.lock() {
+                        *limit = None;
+                    }
+                }
+                BackendEvent::RateLimitHit { reset_at_unix, .. } => {
+                    if let Ok(mut limit) = forward_scope.rate_limit.lock() {
+                        *limit = Some(*reset_at_unix);
+                    }
+                }
+                _ => {}
+            }
             match ev {
                 BackendEvent::ExternalSessionId(ext_id) => {
                     let s = Arc::clone(&forward.store);

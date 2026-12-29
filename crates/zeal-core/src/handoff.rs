@@ -64,6 +64,7 @@ pub fn build_handoff_bundle(
     let mut tools_touched: Vec<String> = Vec::new();
     let mut last_assistant = String::new();
     let mut reply_ended = false;
+    let mut interrupted = None;
 
     for env in active_events {
         match &env.event {
@@ -72,6 +73,13 @@ pub fn build_handoff_bundle(
                 // Kept until there is a new reply: a turn that hits a limit has none.
                 reply_ended = true;
             }
+            ServerEvent::TurnInterrupted {
+                reason,
+                ambiguous_tools,
+                affected_tools,
+                ..
+            } => interrupted = Some((reason, *ambiguous_tools, affected_tools)),
+            ServerEvent::TurnCompleted => interrupted = None,
             ServerEvent::ToolCallStarted {
                 tool_name,
                 input_summary,
@@ -126,6 +134,25 @@ pub fn build_handoff_bundle(
         }
     }
 
+    if let Some((reason, ambiguous, tools)) = interrupted {
+        md.push_str("\n### Last Turn Status\n\n");
+        md.push_str("The last turn did not complete: ");
+        md.push_str(&start_of(&part(reason), MAX_TURN_CHARS).replace('\n', " "));
+        md.push('\n');
+        if !tools.is_empty() {
+            let result = if ambiguous {
+                "Some may not have finished, so their result is unknown."
+            } else {
+                "They finished."
+            };
+            md.push_str(&format!(
+                "Tools that can change something ran: {}. {result} Check the current state \
+                 before you repeat any of them.\n",
+                part(&tools.join(", "))
+            ));
+        }
+    }
+
     if !tools_touched.is_empty() {
         let start = tools_touched.len().saturating_sub(MAX_TOOLS_TOUCHED);
         md.push_str("\n### Recent Tools & Files Touched\n\n");
@@ -169,7 +196,7 @@ pub fn build_handoff_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeal_protocol::AutonomyMode;
+    use zeal_protocol::{AutonomyMode, TurnFailureKind};
 
     fn bundle(events: Vec<ServerEvent>, stat: Option<&str>) -> String {
         let session = SessionRecord {
@@ -222,6 +249,31 @@ mod tests {
         let md = bundle([events, vec![reply("second answer")]].concat(), None);
         assert!(!md.contains("first answer"), "{md}");
         assert!(md.contains("second answer"), "{md}");
+    }
+
+    #[test]
+    fn an_unfinished_last_turn_is_described_until_a_turn_completes() {
+        let mut events = vec![
+            user("one"),
+            ServerEvent::TurnInterrupted {
+                turn_seq: 1,
+                kind: TurnFailureKind::RateLimit,
+                reason: "usage limit reached".to_string(),
+                hint: None,
+                reset_at_unix: None,
+                has_partial_output: false,
+                had_side_effects: true,
+                ambiguous_tools: true,
+                affected_tools: vec!["run_shell".to_string()],
+            },
+        ];
+        let md = bundle(events.clone(), None);
+        assert!(md.contains("### Last Turn Status"), "{md}");
+        assert!(md.contains("usage limit reached"), "{md}");
+        assert!(md.contains("run_shell") && md.contains("unknown"), "{md}");
+
+        events.push(ServerEvent::TurnCompleted);
+        assert!(!bundle(events, None).contains("### Last Turn Status"));
     }
 
     #[test]

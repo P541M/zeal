@@ -2643,3 +2643,196 @@ fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
     state.right_pane.checkpoints.reset();
     assert_eq!(state.right_pane.checkpoints.highlighted_checkpoint_id, None);
 }
+
+/// A session `s1` that has received `events` after a complete replay.
+fn recovery_state(events: impl IntoIterator<Item = ServerEvent>) -> GuiState {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    let start = [
+        ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "t".to_string(),
+        },
+        ServerEvent::ReplayComplete {
+            session_id: "s1".to_string(),
+            last_seq: 1,
+        },
+    ];
+    for (seq, event) in (1u64..).zip(start.into_iter().chain(events)) {
+        state.apply_event(env("s1", seq, event));
+    }
+    state
+}
+
+fn user(content: &str) -> ServerEvent {
+    ServerEvent::UserMessage {
+        content: content.to_string(),
+    }
+}
+
+fn agent_state(state: &str) -> ServerEvent {
+    ServerEvent::AgentStateChanged {
+        state: state.to_string(),
+    }
+}
+
+fn interrupted(turn_seq: u64, tools: &[&str]) -> ServerEvent {
+    ServerEvent::TurnInterrupted {
+        turn_seq,
+        kind: zeal_protocol::TurnFailureKind::Auth,
+        reason: "401 invalid token".to_string(),
+        hint: Some("Run `claude login`.".to_string()),
+        reset_at_unix: None,
+        has_partial_output: false,
+        had_side_effects: !tools.is_empty(),
+        ambiguous_tools: false,
+        affected_tools: tools.iter().map(ToString::to_string).collect(),
+    }
+}
+
+#[test]
+fn a_failed_turn_shows_one_card_and_a_retry_with_side_effects_asks_first() {
+    use zeal_gui::actions::PendingConfirmation;
+
+    let failed = |tools: &[&str]| {
+        recovery_state([
+            user("do it"),
+            agent_state("streaming"),
+            ServerEvent::Error {
+                message: "401 invalid token".to_string(),
+            },
+            interrupted(3, tools),
+            agent_state("idle"),
+        ])
+    };
+    let retry = ClientCommand::RetryTurn {
+        session_id: "s1".to_string(),
+        turn_seq: 3,
+    };
+
+    let mut state = failed(&[]);
+    assert!(
+        !state
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ChatBlock::SystemNotice(_))),
+        "{:?}",
+        state.blocks
+    );
+    assert_eq!(state.retry_turn(), Some(retry.clone()));
+    // A second click before the turn starts sends nothing.
+    assert_eq!(state.retry_turn(), None);
+
+    let mut state = failed(&["Bash"]);
+    assert_eq!(state.retry_turn(), None);
+    let confirmation = state.pending_confirmation.clone();
+    assert!(matches!(
+        &confirmation,
+        Some(PendingConfirmation::RetryTurnWithSideEffects { turn_seq: 3, .. })
+    ));
+    // The agent can go on instead, which repeats nothing.
+    assert!(matches!(
+        state.continue_turn(),
+        Some(ClientCommand::SendPrompt { .. })
+    ));
+    assert_eq!(state.pending_confirmation, None);
+}
+
+#[test]
+fn a_prompt_survives_a_lost_connection_and_is_never_doubled() {
+    let file = zeal_gui::state::AttachedFile::from_path("notes.txt".into());
+    let submit = |state: &mut GuiState, text: &str| {
+        state.attached_files = vec![file.clone()];
+        state.track_submission("s1".to_string(), text.to_string(), text.to_string());
+        state.composer_text.clear();
+        state.attached_files.clear();
+    };
+    let replay = |state: &mut GuiState, prompt: Option<&str>| {
+        state.connection_restored();
+        let created = ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "t".to_string(),
+        };
+        state.apply_event(env("s1", 1, created));
+        if let Some(prompt) = prompt {
+            state.apply_event(env("s1", 3, user(prompt)));
+        }
+        state.apply_event(env(
+            "s1",
+            0,
+            ServerEvent::ReplayComplete {
+                session_id: "s1".to_string(),
+                last_seq: 3,
+            },
+        ));
+    };
+
+    // The daemon had stored the prompt, so the copy goes away again.
+    let mut state = recovery_state([]);
+    submit(&mut state, "ship it");
+    state.disconnect("lost".to_string());
+    assert_eq!(state.composer_text, "ship it");
+    assert_eq!(state.attached_files, vec![file.clone()]);
+    replay(&mut state, Some("ship it"));
+    assert!(state.composer_text.is_empty() && state.attached_files.is_empty());
+
+    // It had not, so the draft and its files stay.
+    let mut state = recovery_state([]);
+    submit(&mut state, "ship it");
+    state.disconnect("lost".to_string());
+    replay(&mut state, None);
+    assert_eq!(state.composer_text, "ship it");
+    assert_eq!(state.attached_files, vec![file.clone()]);
+    assert_eq!(state.pending_submission, None);
+}
+
+#[test]
+fn a_refused_provider_change_shows_the_provider_that_still_runs() {
+    let mut state = recovery_state([]);
+    let before = state.active_backend;
+    state.snapshot_backend();
+    state.active_backend = zeal_protocol::BackendKind::Codex;
+    assert_ne!(before, state.active_backend);
+    state.apply_event(env(
+        "s1",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "a turn is running".to_string(),
+        },
+    ));
+    assert_eq!(state.active_backend, before);
+}
+
+#[test]
+fn a_message_during_a_turn_leaves_running_tools_alone_and_stop_is_sent_once() {
+    let mut state = recovery_state([
+        user("first"),
+        agent_state("streaming"),
+        ServerEvent::ToolCallStarted {
+            call_id: "c1".to_string(),
+            tool_name: "Bash".to_string(),
+            input_summary: "cargo test".to_string(),
+            target: None,
+            detail: None,
+        },
+        user("second"),
+        ServerEvent::TurnQueued {
+            user_seq: 6,
+            position: 1,
+        },
+    ]);
+    assert!(state.queued_messages.contains(6));
+    let running = state.blocks.iter().any(|block| match block {
+        ChatBlock::ToolGroup(group) => group
+            .items
+            .iter()
+            .any(|tool| tool.status == zeal_protocol::ToolCallStatus::Running),
+        _ => false,
+    });
+    assert!(running, "{:?}", state.blocks);
+    assert!(matches!(
+        state.stop_turn(),
+        Some(ClientCommand::CancelTurn { .. })
+    ));
+    assert_eq!(state.stop_turn(), None);
+}

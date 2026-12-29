@@ -1,7 +1,7 @@
 //! Cross-agent review and `pre_merge` hook gate wiring on [`CoreEngine`].
 
 use super::background::{Ledger, add_usage};
-use super::{CommandOutcome, CoreEngine, blocking};
+use super::{CommandOutcome, CoreEngine, TurnPrompt, blocking};
 use crate::CoreError;
 use crate::activity;
 use crate::bridge::{AgentCapability, DEFAULT_MAX_DELEGATION_DEPTH};
@@ -441,7 +441,7 @@ impl CoreEngine {
         };
         let prompt = build_address_findings_prompt(&record.to_summary());
         // The command gate requires privilege for review follow-ups.
-        self.enqueue_user_turn(session_id, prompt, false, true, worktree)
+        self.enqueue_user_turn(session_id, TurnPrompt::New(prompt), false, true, worktree)
             .await
     }
 }

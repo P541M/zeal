@@ -1,13 +1,14 @@
 //! Centered ~720px streaming chat canvas with styled Markdown, auto-folding
 //! tool activity groups, inline permission queue, and Workspace Trust banner.
 
-use crate::actions::sanitize_single_line;
+use crate::actions::{sanitize_single_line, sanitize_untrusted_text};
 use crate::activity_model::{
     backend_display_label, first_line_preview, plan_status_label, subagent_status_label,
     task_status_label,
 };
 use crate::icons::{Icon, lucide_icon};
 use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
+use crate::settings_model::SettingsSection;
 use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines};
 use crate::theme::{ThemeTokens, font_size, radius, space};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
@@ -18,10 +19,11 @@ use gpui::{
 use std::ops::Range;
 use std::time::Instant;
 use zeal_protocol::permission::build_permission_view;
+use zeal_protocol::recovery::reset_text;
 use zeal_protocol::{
-    ClientCommand, PermissionScope, PlanEntryStatus, PullChecksState, PullLookupOutcome,
-    PullRecord, PullState, PullSuggestion, SubagentStatus, SubagentSummary, TaskIsolation,
-    TaskStatus, TaskSummary, WorkspaceRef,
+    BackendKind, ClientCommand, PermissionScope, PlanEntryStatus, PullChecksState,
+    PullLookupOutcome, PullRecord, PullState, PullSuggestion, SubagentStatus, SubagentSummary,
+    TaskIsolation, TaskStatus, TaskSummary, TurnFailureKind, WorkspaceRef,
 };
 
 pub(crate) fn render_chat_canvas(
@@ -94,6 +96,20 @@ pub(crate) fn render_chat_canvas(
                         }),
                     )
                     .child(render_user_bubble(text, tokens))
+                    .when(app.state.queued_messages.contains(this_seq), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_end()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(lucide_icon(Icon::Clock, 11.0, tokens.text_secondary))
+                                .child("Waits for the current turn"),
+                        )
+                    })
                     .child(
                         div().w_full().flex().justify_end().child(
                             div()
@@ -205,7 +221,18 @@ pub(crate) fn render_chat_canvas(
                 }
             }
             ChatBlock::TurnSummary(block) => {
-                render_turn_summary(idx, block, mono_family, tokens, cx).into_any_element()
+                let explained =
+                    matches!(app.state.blocks.get(idx + 1), Some(ChatBlock::Recovery(_)));
+                render_turn_summary(idx, block, explained, mono_family, tokens, cx)
+                    .into_any_element()
+            }
+            ChatBlock::Recovery(block) => {
+                let can_act = app
+                    .state
+                    .actionable_recovery()
+                    .is_some_and(|latest| std::ptr::eq(latest, block.as_ref()));
+                render_recovery(idx, block, can_act, app.state.active_backend, tokens, cx)
+                    .into_any_element()
             }
             ChatBlock::SystemNotice(notice) => div()
                 .px_3()
@@ -1616,9 +1643,200 @@ fn category_chip_text_and_color(
     }
 }
 
+/// Explains a turn that did not complete, and offers ways to go on while it is the latest.
+fn render_recovery(
+    block_idx: usize,
+    block: &crate::state::RecoveryBlock,
+    can_act: bool,
+    backend: BackendKind,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let color = match block.kind {
+        TurnFailureKind::Auth | TurnFailureKind::Other => tokens.danger,
+        TurnFailureKind::RateLimit | TurnFailureKind::DaemonRestarted => tokens.warning,
+        TurnFailureKind::Interrupted => tokens.text_secondary,
+    };
+    let icon = match block.kind {
+        TurnFailureKind::RateLimit => Icon::Clock,
+        TurnFailureKind::Interrupted => Icon::Square,
+        _ => Icon::TriangleExclamationPoint,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| i64::try_from(time.as_secs()).unwrap_or(i64::MAX));
+    let reset = block.reset_at_unix.map(|at| reset_text(at, now));
+    let reason = sanitize_untrusted_text(&block.reason);
+    let (body, details) = match block.kind.explanation() {
+        Some(text) => (text.to_string(), Some(reason)),
+        None => (reason, None),
+    };
+    let tools = block.had_side_effects.then(|| {
+        let names = sanitize_single_line(&block.affected_tools.join(", "));
+        if block.ambiguous_tools {
+            format!("Check before you retry. These tools may not have finished: {names}")
+        } else {
+            format!("Tools already made changes: {names}")
+        }
+    });
+    let continue_first = block.can_continue();
+    let button = |id: &'static str, label: &'static str, primary: bool| {
+        div()
+            .id((id, block_idx))
+            .cursor_pointer()
+            .px_2p5()
+            .py_1()
+            .rounded(px(crate::theme::radius::TRIGGER))
+            .bg(ThemeTokens::color(if primary {
+                tokens.accent
+            } else {
+                tokens.surface_subtle
+            }))
+            .text_color(ThemeTokens::color(if primary {
+                tokens.surface_canvas
+            } else {
+                tokens.text_primary
+            }))
+            .child(label)
+    };
+    let continue_button = continue_first.then(|| {
+        button("recovery-continue", "Continue", true).on_click(cx.listener(|app, _ev, _w, cx| {
+            app.continue_turn(cx);
+        }))
+    });
+    let retry_button = button("recovery-retry", "Retry", !continue_first).on_click(cx.listener(
+        |app, _ev, _w, cx| {
+            app.retry_turn(cx);
+        },
+    ));
+    let keys_button =
+        (block.kind == TurnFailureKind::Auth && backend == BackendKind::Native).then(|| {
+            button("recovery-keys", "API Keys", false).on_click(cx.listener(|app, _ev, _w, cx| {
+                app.open_settings(SettingsSection::Models, cx);
+            }))
+        });
+    let switch_button = (block.kind != TurnFailureKind::Interrupted).then(|| {
+        button("recovery-switch", "Switch Provider", false).on_click(cx.listener(
+            |app, _ev, _w, cx| {
+                cx.stop_propagation();
+                app.open_provider_menu(cx);
+            },
+        ))
+    });
+
+    div()
+        .id(("recovery", block_idx))
+        .w_full()
+        .rounded_lg()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.bg_surface))
+        .px_3()
+        .py_2()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .text_xs()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(lucide_icon(icon, 13.0, color))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(block.kind.title()),
+                )
+                .when_some(reset, |el, reset| {
+                    el.child(
+                        div()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(reset),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(body),
+        )
+        .when_some(tools, |el, tools| {
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(lucide_icon(
+                        Icon::TriangleExclamationPoint,
+                        12.0,
+                        tokens.warning,
+                    ))
+                    .child(div().flex_1().min_w_0().child(tools)),
+            )
+        })
+        .when_some(block.hint.clone(), |el, hint| {
+            el.child(
+                div()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(hint),
+            )
+        })
+        .when_some(details, |el, details| {
+            let expanded = block.details_expanded;
+            el.child(
+                div()
+                    .id(("recovery-details", block_idx))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(lucide_icon(
+                        if expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        12.0,
+                        tokens.text_secondary,
+                    ))
+                    .child("Provider message")
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.state.toggle_recovery_details(block_idx);
+                        cx.notify();
+                    })),
+            )
+            .when(expanded, |el| {
+                el.child(
+                    div()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(details),
+                )
+            })
+        })
+        .when(can_act, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .pt_0p5()
+                    .children(continue_button)
+                    .child(retry_button)
+                    .children(keys_button)
+                    .children(switch_button),
+            )
+        })
+}
+
 fn render_turn_summary(
     block_idx: usize,
     block: &crate::state::TurnSummaryBlock,
+    explained_below: bool,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -1681,16 +1899,19 @@ fn render_turn_summary(
                         .child(meta_text),
                 )
             })
-            .when_some(summary.reason.clone(), |el, reason| {
-                el.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(reason),
-                )
-            })
+            .when_some(
+                summary.reason.clone().filter(|_| !explained_below),
+                |el, reason| {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(reason),
+                    )
+                },
+            )
             .when_some(cp_id, |el, id| {
                 el.child(
                     div()

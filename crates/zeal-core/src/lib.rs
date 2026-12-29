@@ -24,6 +24,7 @@ pub mod pins;
 pub mod profile;
 mod questions;
 pub mod queue;
+pub(crate) mod recovery;
 pub mod review;
 pub mod routing;
 pub mod sandbox;

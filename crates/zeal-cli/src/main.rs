@@ -28,7 +28,9 @@ use zeal_protocol::{
     WorkspaceRef, WorkspaceTrustState,
 };
 use zeal_sandbox::{SandboxCapabilities, SandboxRunner};
-use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
+use zeal_tui::{
+    ClientConnection, TrustReview, TuiLaunchOptions, TuiReconnectConfig, escape_untrusted, run_tui,
+};
 
 /// CLI value enum selecting the agent backend for a session or queued task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2298,6 +2300,15 @@ async fn run_command(
             let explicit_backend = backend.is_some() || cli.session.is_some();
             let conn =
                 connect_client(&paths, config, cli.no_daemon, ClientKind::Tui, local).await?;
+            let reconnect = if cli.no_daemon {
+                None
+            } else {
+                Some(TuiReconnectConfig {
+                    paths: paths.clone(),
+                    exe_path: std::env::current_exe()
+                        .context("failed to determine current zeal executable path")?,
+                })
+            };
             run_tui(
                 conn,
                 TuiLaunchOptions {
@@ -2308,6 +2319,7 @@ async fn run_command(
                     acp_agent: cli.acp_agent,
                     autonomy_mode,
                     explicit_backend,
+                    reconnect,
                 },
             )
             .await?;

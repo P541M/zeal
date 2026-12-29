@@ -3,6 +3,7 @@
 
 use crate::hooks::Hook;
 use crate::permissions::{ToolActionKind, redact_secrets};
+use crate::recovery::ToolEffects;
 use crate::usage::TurnUsage;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -29,6 +30,10 @@ pub(crate) fn command_key(command: &str) -> String {
         .chars()
         .take(100)
         .collect()
+}
+
+const fn can_change_something(action: ToolActionKind) -> bool {
+    !matches!(action, ToolActionKind::Read | ToolActionKind::Search)
 }
 
 struct InFlightToolRecord {
@@ -58,6 +63,8 @@ pub struct TurnRecorder {
     in_flight_tools: HashMap<String, InFlightToolRecord>,
     checks: Vec<(u64, TurnCheckEntry)>,
     pull_requests: Vec<TurnPullRequestRef>,
+    /// Finished calls of tools that can change something, except denied ones.
+    side_effect_tools: Vec<String>,
 }
 
 impl TurnRecorder {
@@ -78,6 +85,7 @@ impl TurnRecorder {
             in_flight_tools: HashMap::new(),
             checks: Vec::new(),
             pull_requests: Vec::new(),
+            side_effect_tools: Vec::new(),
         }
     }
 
@@ -136,7 +144,7 @@ impl TurnRecorder {
         action: ToolActionKind,
     ) {
         self.had_any_tool_call = true;
-        if !matches!(action, ToolActionKind::Read | ToolActionKind::Search) {
+        if can_change_something(action) {
             self.mutating_tool_calls = self.mutating_tool_calls.saturating_add(1);
         }
 
@@ -159,6 +167,21 @@ impl TurnRecorder {
                 pr_output_tail: String::new(),
             },
         );
+    }
+
+    /// What the tools of this turn did so far, for a turn that did not complete.
+    pub(crate) fn tool_effects(&self) -> ToolEffects {
+        let mut unfinished: Vec<&str> = self
+            .in_flight_tools
+            .values()
+            .filter(|rec| can_change_something(rec.action) && !self.is_denied(rec))
+            .map(|rec| rec.tool_name.as_str())
+            .collect();
+        unfinished.sort_unstable();
+        ToolEffects::new(
+            self.side_effect_tools.iter().map(String::as_str),
+            unfinished,
+        )
     }
 
     /// The command as the permission broker saw it, or as the tool event described it.
@@ -209,6 +232,9 @@ impl TurnRecorder {
         // Never treat a denied tool call as an executed verification check or PR action.
         if status == ToolCallStatus::Denied || self.is_denied(&rec) {
             return;
+        }
+        if can_change_something(rec.action) {
+            self.side_effect_tools.push(rec.tool_name.clone());
         }
 
         if rec.action == ToolActionKind::Shell
@@ -408,6 +434,46 @@ fn shell_check_entries(command: &str, outcome: TurnCheckOutcome) -> Vec<TurnChec
     entries
 }
 
+/// The turn that started and never ended: the sequence number of its prompt, and the events
+/// since it started.
+pub(crate) fn find_unfinished_turn(events: &[EventEnvelope]) -> Option<(u64, &[EventEnvelope])> {
+    let is_user = |e: &&EventEnvelope| matches!(e.event, ServerEvent::UserMessage { .. });
+    let open_from = events
+        .iter()
+        .rposition(|e| match &e.event {
+            ServerEvent::TurnSummary { .. }
+            | ServerEvent::TurnCompleted
+            | ServerEvent::TurnCancelled => true,
+            ServerEvent::AgentStateChanged { state } => state == "idle",
+            _ => false,
+        })
+        .map_or(0, |idx| idx + 1);
+    let (closed, open) = events.split_at(open_from);
+    let started = open.iter().position(
+        |e| matches!(&e.event, ServerEvent::AgentStateChanged { state } if state == "streaming"),
+    )?;
+    let tail = &open[started..];
+    // Prompts run in order. One that arrived during an earlier turn is in `closed`, after
+    // the prompt of that turn.
+    let turn_seq = match open[..started].iter().find(is_user) {
+        Some(prompt) => prompt.seq,
+        None => {
+            let last_run = closed.iter().rev().find_map(|e| match &e.event {
+                ServerEvent::TurnSummary { summary } => Some(summary.turn_seq),
+                ServerEvent::TurnInterrupted { turn_seq, .. } => Some(*turn_seq),
+                _ => None,
+            });
+            closed
+                .iter()
+                .filter(is_user)
+                .find(|e| last_run.is_some_and(|seq| e.seq > seq))
+                .or_else(|| closed.iter().rev().find(is_user))?
+                .seq
+        }
+    };
+    Some((turn_seq, tail))
+}
+
 /// Rebuilds the command from a tool event. `detail` has the full text of commands that are
 /// long or span lines, optionally after a `cwd:` line. `summary` is cut to one line.
 fn full_command(summary: &str, detail: Option<&str>) -> String {
@@ -575,40 +641,7 @@ pub fn extract_validated_github_prs(
 /// ended. Prompts that were still queued never ran, so they have no summary.
 #[must_use]
 pub fn reconcile_interrupted_summary(events: &[EventEnvelope]) -> Option<TurnSummary> {
-    let is_user = |e: &&EventEnvelope| matches!(e.event, ServerEvent::UserMessage { .. });
-    let open_from = events
-        .iter()
-        .rposition(|e| match &e.event {
-            ServerEvent::TurnSummary { .. }
-            | ServerEvent::TurnCompleted
-            | ServerEvent::TurnCancelled => true,
-            ServerEvent::AgentStateChanged { state } => state == "idle",
-            _ => false,
-        })
-        .map_or(0, |idx| idx + 1);
-    let (closed, open) = events.split_at(open_from);
-    let started = open.iter().position(
-        |e| matches!(&e.event, ServerEvent::AgentStateChanged { state } if state == "streaming"),
-    )?;
-    let tail = &open[started..];
-    // Prompts run in order. One that arrived during an earlier turn is in `closed`, after
-    // the prompt of that turn.
-    let turn_seq = match open[..started].iter().find(is_user) {
-        Some(prompt) => prompt.seq,
-        None => {
-            let last_run = closed.iter().rev().find_map(|e| match &e.event {
-                ServerEvent::TurnSummary { summary } => Some(summary.turn_seq),
-                _ => None,
-            });
-            closed
-                .iter()
-                .filter(is_user)
-                .find(|e| last_run.is_some_and(|seq| e.seq > seq))
-                .or_else(|| closed.iter().rev().find(is_user))?
-                .seq
-        }
-    };
-
+    let (turn_seq, tail) = find_unfinished_turn(events)?;
     let mut usage = TurnUsage::default();
     let mut mutating_tool_calls: u32 = 0;
     let mut checkpoint_id: Option<String> = None;

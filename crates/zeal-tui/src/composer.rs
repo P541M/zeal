@@ -189,15 +189,22 @@ pub(crate) fn compute_scroll_top(
 
 /// Formats the composer border title concisely for the available `inner_width`.
 /// Shortcut hints live in the bottom controls bar, so the title stays minimal.
+/// `queues` says that a message sent now waits for the current turn.
 pub(crate) fn format_title(
-    _inner_width: usize,
+    inner_width: usize,
+    queues: bool,
     cursor_row: usize,
     total_rows: usize,
     viewport_rows: usize,
 ) -> String {
+    let title = match queues {
+        true if inner_width >= 48 => "Prompt (queued after the current turn)",
+        true => "Prompt (queued)",
+        false => "Prompt",
+    };
     if total_rows > viewport_rows {
-        format!("Prompt [{}/{}]", cursor_row.saturating_add(1), total_rows)
+        format!("{title} [{}/{}]", cursor_row.saturating_add(1), total_rows)
     } else {
-        "Prompt".to_string()
+        title.to_string()
     }
 }
