@@ -1,7 +1,7 @@
 //! Centered ~720px streaming chat canvas with styled Markdown, auto-folding
 //! tool activity groups, inline permission queue, and Workspace Trust banner.
 
-use crate::actions::{sanitize_single_line, sanitize_untrusted_text};
+use crate::actions::{KeyTarget, sanitize_single_line, sanitize_untrusted_text};
 use crate::activity_model::{
     backend_display_label, first_line_preview, plan_status_label, subagent_status_label,
     task_status_label,
@@ -16,7 +16,7 @@ use crate::theme::{ThemeTokens, font_size, radius, space};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
 use gpui::{
     ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
-    ParentElement, Styled, StyledText, div, prelude::*, px,
+    ParentElement, ScrollHandle, Styled, StyledText, canvas, div, prelude::*, px,
 };
 use std::ops::Range;
 use std::time::Instant;
@@ -86,6 +86,8 @@ pub(crate) fn render_chat_canvas(
         }
     }
 
+    let now = Instant::now();
+    let conversation_focused = app.state.key_target() == KeyTarget::Conversation;
     for (idx, block) in app.state.blocks.iter().enumerate() {
         let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
         let menu_open = app
@@ -102,6 +104,16 @@ pub(crate) fn render_chat_canvas(
         let copy_focused = focused_action == Some(MessageActionKind::Copy);
         let side_focused = focused_action == Some(MessageActionKind::OpenInSideChat);
         let row_visible = menu_open || is_copied || focused_action.is_some();
+        let needs_reveal = this_seq != 0 && app.state.pending_source_reveal_seq == Some(this_seq);
+        let highlight_alpha = if this_seq != 0 {
+            app.state.source_highlight_opacity(this_seq, now)
+        } else {
+            None
+        };
+        let is_focused_target = this_seq != 0
+            && conversation_focused
+            && app.state.focused_message_seq == Some(this_seq);
+        let reveal_scroll = needs_reveal.then(|| app.chat_scroll.clone());
         column = column.child(match block {
             ChatBlock::User(text) => {
                 let msg_text = text.clone();
@@ -116,6 +128,17 @@ pub(crate) fn render_chat_canvas(
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .when(highlight_alpha.is_some() || is_focused_target, |el| {
+                        el.child(render_source_highlight_overlay(
+                            highlight_alpha,
+                            is_focused_target,
+                            app.state.appearance.reduced_motion,
+                            tokens,
+                        ))
+                    })
+                    .when_some(reveal_scroll, |el, scroll| {
+                        el.child(render_source_reveal_canvas(this_seq, scroll, cx))
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |app, _ev, _w, cx| {
@@ -182,6 +205,17 @@ pub(crate) fn render_chat_canvas(
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .when(highlight_alpha.is_some() || is_focused_target, |el| {
+                        el.child(render_source_highlight_overlay(
+                            highlight_alpha,
+                            is_focused_target,
+                            app.state.appearance.reduced_motion,
+                            tokens,
+                        ))
+                    })
+                    .when_some(reveal_scroll, |el, scroll| {
+                        el.child(render_source_reveal_canvas(this_seq, scroll, cx))
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |app, _ev, _w, cx| {
@@ -443,6 +477,111 @@ pub(crate) fn render_chat_canvas(
                         .child(composer::render_composer(app, tokens, cx)),
                 ),
         )
+}
+
+/// Computes the new `ScrollHandle` vertical offset (`y <= 0.0`) that brings
+/// a target block into view inside the transcript viewport without jumping past
+/// either end.
+pub(crate) fn compute_reveal_scroll_offset(
+    current_y: f32,
+    max_offset_height: f32,
+    viewport_top: f32,
+    viewport_height: f32,
+    target_top: f32,
+    target_height: f32,
+) -> f32 {
+    let max_scroll = max_offset_height.max(0.0);
+    if max_scroll <= 0.0 || viewport_height <= 0.0 {
+        return 0.0;
+    }
+    let margin = (viewport_height * 0.18).clamp(16.0, 96.0);
+    // For tall messages, align the top edge near the top of the viewport so the
+    // start of the quoted message is always visible.
+    let desired_top = if target_height >= viewport_height * 0.6 {
+        viewport_top + margin.min(32.0)
+    } else {
+        let centered_top = viewport_top + (viewport_height - target_height) * 0.5;
+        centered_top.min(viewport_top + margin)
+    };
+    let delta = target_top - desired_top;
+    (current_y - delta).clamp(-max_scroll, 0.0)
+}
+
+fn render_source_highlight_overlay(
+    highlight_alpha: Option<f32>,
+    is_focused_target: bool,
+    reduced_motion: bool,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let (bg_alpha, border_alpha) = if let Some(alpha) = highlight_alpha {
+        if reduced_motion {
+            (0.06_f32, 0.30_f32)
+        } else {
+            (0.09 * alpha, 0.40 * alpha)
+        }
+    } else if is_focused_target {
+        (0.025, 0.22)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut bg_color = ThemeTokens::color(tokens.accent);
+    bg_color.a = bg_alpha;
+    let mut border_color = ThemeTokens::color(tokens.accent);
+    border_color.a = border_alpha;
+    div()
+        .absolute()
+        .top(px(-4.0))
+        .bottom(px(-4.0))
+        .left(px(-8.0))
+        .right(px(-8.0))
+        .rounded(px(radius::ROW))
+        .bg(bg_color)
+        .border_1()
+        .border_color(border_color)
+}
+
+fn render_source_reveal_canvas(
+    seq: u64,
+    scroll: ScrollHandle,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let entity = cx.entity();
+    canvas(
+        move |bounds, _window, cx| {
+            let vp_bounds = scroll.bounds();
+            let vp_height = f32::from(vp_bounds.size.height);
+            if vp_height <= 0.0 {
+                return;
+            }
+            let current_offset = scroll.offset();
+            let max_offset = scroll.max_offset();
+            let new_y = compute_reveal_scroll_offset(
+                f32::from(current_offset.y),
+                f32::from(max_offset.height),
+                f32::from(vp_bounds.origin.y),
+                vp_height,
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.height),
+            );
+            let entity = entity.clone();
+            let scroll = scroll.clone();
+            cx.defer(move |cx| {
+                entity.update(cx, |app, cx| {
+                    if app.state.pending_source_reveal_seq == Some(seq) {
+                        scroll.set_offset(gpui::point(current_offset.x, px(new_y)));
+                        app.state.pending_source_reveal_seq = None;
+                        app.state.chat_scroll_state.pinned_to_bottom = false;
+                        cx.notify();
+                    }
+                });
+            });
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 fn render_linked_task_strip(
@@ -3975,7 +4114,7 @@ fn render_pull_suggestion(
 mod tests {
     use super::{
         THINKING_PREVIEW_MAX_CHARS, USER_BUBBLE_MAX_WIDTH, build_thinking_row_presentation,
-        format_thinking_detail, user_bubble_max_width,
+        compute_reveal_scroll_offset, format_thinking_detail, user_bubble_max_width,
     };
 
     #[test]
@@ -4067,5 +4206,36 @@ mod tests {
         let preview = pres.preview.expect("preview present");
         assert!(preview.ends_with('…'));
         assert_eq!(preview.chars().count(), THINKING_PREVIEW_MAX_CHARS);
+    }
+
+    #[test]
+    fn reveal_scroll_offset_brings_target_into_view_and_clamps() {
+        // Target above viewport scrolls up (offset moves closer to 0.0).
+        let up = compute_reveal_scroll_offset(-1500.0, 2000.0, 100.0, 500.0, -300.0, 60.0);
+        assert_eq!(up, -1010.0);
+
+        // Target below viewport scrolls down (offset becomes more negative).
+        let down = compute_reveal_scroll_offset(-200.0, 2000.0, 100.0, 500.0, 800.0, 60.0);
+        assert_eq!(down, -810.0);
+
+        // Tall target aligns near top margin instead of centering past the start.
+        let tall = compute_reveal_scroll_offset(-500.0, 2000.0, 100.0, 500.0, 600.0, 450.0);
+        assert_eq!(tall, -968.0);
+
+        // Clamps to top (0.0) and bottom (-max_offset).
+        assert_eq!(
+            compute_reveal_scroll_offset(-10.0, 2000.0, 100.0, 500.0, 20.0, 60.0),
+            0.0
+        );
+        assert_eq!(
+            compute_reveal_scroll_offset(-1950.0, 2000.0, 100.0, 500.0, 600.0, 60.0),
+            -2000.0
+        );
+
+        // Non-scrollable transcript stays at 0.0.
+        assert_eq!(
+            compute_reveal_scroll_offset(0.0, 0.0, 100.0, 500.0, 250.0, 60.0),
+            0.0
+        );
     }
 }

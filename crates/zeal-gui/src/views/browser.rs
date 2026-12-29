@@ -2,9 +2,11 @@
 //! taking control of the page.
 
 use crate::actions::{InputFocus, KeyTarget};
-use crate::browser_model::{BrowserSubTab, MAX_PASTE_CHARS, from_page_point, to_page_point};
+use crate::browser_model::{
+    BrowserDisplayState, BrowserSubTab, MAX_PASTE_CHARS, from_page_point, to_page_point,
+};
 use crate::icons::{Icon, lucide_icon};
-use crate::theme::{ThemeTokens, radius};
+use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Bounds, Context, Corners, Edges, Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton,
@@ -253,32 +255,62 @@ impl ZealGuiApp {
     }
 }
 
-/// A small text button.
-fn pill(
+/// A compact icon button with visual-center alignment and tooltip.
+fn tool_icon_button(
     id: &'static str,
-    label: String,
+    icon: Icon,
+    label: &'static str,
     selected: bool,
+    enabled: bool,
+    count: Option<usize>,
     tokens: &ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
+    let icon_color = if !enabled {
+        tokens.text_muted
+    } else if selected {
+        tokens.accent_text
+    } else {
+        tokens.text_secondary
+    };
     div()
         .id(id)
-        .cursor_pointer()
         .flex_shrink_0()
-        .px_2()
-        .py_0p5()
-        .rounded(px(radius::TRIGGER))
-        .text_xs()
-        .bg(ThemeTokens::color(if selected {
-            tokens.accent_soft
-        } else {
-            tokens.bg_pill
-        }))
-        .text_color(ThemeTokens::color(if selected {
-            tokens.accent_text
-        } else {
-            tokens.text_secondary
-        }))
-        .child(label)
+        .h(px(26.0))
+        .min_w(px(26.0))
+        .px_1p5()
+        .rounded(px(radius::CONTROL))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .when(selected, |b| b.bg(ThemeTokens::color(tokens.accent_soft)))
+        .when(enabled, |b| {
+            b.cursor_pointer().hover(|s| {
+                s.bg(ThemeTokens::color(if selected {
+                    tokens.accent_soft
+                } else {
+                    tokens.surface_subtle
+                }))
+            })
+        })
+        .tooltip(text_tooltip(label, tokens))
+        .child(lucide_icon(icon, 13.0, icon_color))
+        .when_some(count.filter(|n| *n > 0), |b, n| {
+            b.child(
+                div()
+                    .text_size(px(font_size::MICRO))
+                    .text_color(ThemeTokens::color(if selected {
+                        tokens.accent_text
+                    } else {
+                        tokens.text_muted
+                    }))
+                    .child(if n > 99 {
+                        "99+".to_string()
+                    } else {
+                        n.to_string()
+                    }),
+            )
+        })
 }
 
 fn nav_button(
@@ -290,28 +322,56 @@ fn nav_button(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    tool_icon_button(id, icon, label, false, enabled, None, tokens).when(enabled, |button| {
+        button.on_click(cx.listener(move |app, _ev, _w, _cx| {
+            app.send_page_input(input.clone());
+        }))
+    })
+}
+
+fn overflow_menu_row(
+    id: &'static str,
+    icon: Icon,
+    label: String,
+    active: bool,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .flex_shrink_0()
-        .p_1()
-        .rounded(px(radius::TRIGGER))
-        .tooltip(text_tooltip(label, tokens))
+        .cursor_pointer()
+        .w_full()
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(radius::ROW))
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .when(active, |row| row.bg(ThemeTokens::color(tokens.accent_soft)))
+        .text_color(ThemeTokens::color(if active {
+            tokens.accent_text
+        } else {
+            tokens.text_primary
+        }))
+        .hover(|s| {
+            s.bg(ThemeTokens::color(if active {
+                tokens.accent_soft
+            } else {
+                tokens.surface_row_hover
+            }))
+        })
         .child(lucide_icon(
             icon,
             13.0,
-            if enabled {
-                tokens.text_primary
+            if active {
+                tokens.accent_text
             } else {
-                tokens.text_muted
+                tokens.text_secondary
             },
         ))
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                    app.send_page_input(input.clone());
-                }))
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .when(active, |row| {
+            row.child(lucide_icon(Icon::Check, 12.0, tokens.accent_text))
         })
 }
 
@@ -328,10 +388,10 @@ fn url_bar(
         .cursor_text()
         .flex_1()
         .min_w_0()
-        .px_2()
-        .py_0p5()
-        .rounded(px(radius::TRIGGER))
-        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+        .h(px(28.0))
+        .px_2p5()
+        .rounded_full()
+        .bg(ThemeTokens::color(tokens.surface_input_subtle))
         .border_1()
         .border_color(ThemeTokens::color(if focused {
             tokens.accent
@@ -352,7 +412,7 @@ fn url_bar(
                     tokens.text_primary
                 }))
                 .child(if empty && !focused {
-                    "Enter an address".to_string()
+                    "Search or enter address…".to_string()
                 } else {
                     text
                 }),
@@ -361,6 +421,7 @@ fn url_bar(
             bar.child(caret_bar(app.caret_visible, 13.0, tokens))
         })
         .on_click(cx.listener(|app, _ev, _w, cx| {
+            app.state.right_pane.browser.overflow_open = false;
             if app.state.key_target() != KeyTarget::BrowserAddress {
                 app.state.focus_address();
                 cx.notify();
@@ -376,7 +437,19 @@ pub(crate) fn render_browser_tab(
     let view = &app.state.right_pane.browser;
     let taken_over = view.taken_over;
     let has_page = matches!(view.phase, BrowserPhase::Ready | BrowserPhase::Loading);
+    let display = view.display_state();
+    let can_reload = taken_over
+        || has_page
+        || matches!(
+            display,
+            BrowserDisplayState::Blocked
+                | BrowserDisplayState::Offline
+                | BrowserDisplayState::Failed
+        );
     let sub_tab = view.sub_tab;
+    let overflow_open = view.overflow_open;
+    let console_count = view.console.len();
+    let network_count = view.requests.len();
 
     let mut toolbar = div()
         .flex()
@@ -402,66 +475,140 @@ pub(crate) fn render_browser_tab(
             tokens,
             cx,
         ))
-        .child(nav_button(
-            "browser-reload",
-            Icon::RotateCcw,
-            "Reload",
-            BrowserInput::Reload,
-            taken_over,
-            tokens,
-            cx,
-        ))
+        .child(
+            tool_icon_button(
+                "browser-reload",
+                Icon::RotateCcw,
+                "Reload",
+                false,
+                can_reload,
+                None,
+                tokens,
+            )
+            .when(can_reload, |button| {
+                button.on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.right_pane.browser.overflow_open = false;
+                    if taken_over {
+                        app.send_page_input(BrowserInput::Reload);
+                    } else if let Some(command) = app.state.retry_browser_command() {
+                        app.send(command);
+                    }
+                    cx.notify();
+                }))
+            }),
+        )
         .child(url_bar(app, tokens, cx));
+
     if taken_over || has_page {
         let label = if taken_over {
             "Give back"
         } else {
             "Take control"
         };
+        let tip = if taken_over {
+            "Give control back to the agent"
+        } else {
+            "Take control of this page"
+        };
         toolbar = toolbar.child(
-            pill("browser-control", label.to_string(), taken_over, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| {
+            div()
+                .id("browser-control")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .h(px(26.0))
+                .px_2p5()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .text_xs()
+                .bg(ThemeTokens::color(if taken_over {
+                    tokens.accent_soft
+                } else {
+                    tokens.surface_button_secondary
+                }))
+                .text_color(ThemeTokens::color(if taken_over {
+                    tokens.accent_text
+                } else {
+                    tokens.text_primary
+                }))
+                .hover(|s| {
+                    s.bg(ThemeTokens::color(if taken_over {
+                        tokens.accent_soft
+                    } else {
+                        tokens.surface_button_secondary_hover
+                    }))
+                })
+                .tooltip(text_tooltip(tip, tokens))
+                .child(label)
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.right_pane.browser.overflow_open = false;
                     if let Some(command) = app.state.take_control_command(!taken_over) {
                         app.send(command);
                         cx.notify();
                     }
-                },
-            )),
+                })),
         );
     }
 
-    let mut tabs = div().flex().items_center().gap_1().px_2().pb_1();
-    for (id, label, tab) in [
-        ("browser-tab-page", "Page".to_string(), BrowserSubTab::Page),
-        (
-            "browser-tab-console",
-            format!("Console ({})", view.console.len()),
-            BrowserSubTab::Console,
-        ),
-        (
-            "browser-tab-network",
-            format!("Network ({})", view.requests.len()),
-            BrowserSubTab::Network,
-        ),
-    ] {
-        tabs = tabs.child(
-            pill(id, label, sub_tab == tab, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| {
-                    app.state.right_pane.browser.sub_tab = tab;
-                    cx.notify();
-                },
-            )),
+    toolbar = toolbar
+        .child(
+            tool_icon_button(
+                "browser-tab-console",
+                Icon::SquareTerminal,
+                "Console",
+                sub_tab == BrowserSubTab::Console,
+                true,
+                Some(console_count),
+                tokens,
+            )
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                let browser = &mut app.state.right_pane.browser;
+                browser.overflow_open = false;
+                browser.sub_tab = if browser.sub_tab == BrowserSubTab::Console {
+                    BrowserSubTab::Page
+                } else {
+                    BrowserSubTab::Console
+                };
+                cx.notify();
+            })),
+        )
+        .child(
+            tool_icon_button(
+                "browser-tab-network",
+                Icon::Activity,
+                "Network",
+                sub_tab == BrowserSubTab::Network,
+                true,
+                Some(network_count),
+                tokens,
+            )
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                let browser = &mut app.state.right_pane.browser;
+                browser.overflow_open = false;
+                browser.sub_tab = if browser.sub_tab == BrowserSubTab::Network {
+                    BrowserSubTab::Page
+                } else {
+                    BrowserSubTab::Network
+                };
+                cx.notify();
+            })),
+        )
+        .child(
+            tool_icon_button(
+                "browser-overflow",
+                Icon::Ellipsis,
+                "More browser actions",
+                overflow_open,
+                true,
+                None,
+                tokens,
+            )
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.state.right_pane.browser.overflow_open =
+                    !app.state.right_pane.browser.overflow_open;
+                cx.notify();
+            })),
         );
-    }
-    tabs = tabs.child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_xs()
-            .text_color(ThemeTokens::color(tokens.text_muted))
-            .child(view.title.clone()),
-    );
 
     let mono_family = app.state.appearance.mono_font_family();
     let body = match sub_tab {
@@ -476,6 +623,7 @@ pub(crate) fn render_browser_tab(
 
     div()
         .id("browser-tab")
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
@@ -487,28 +635,238 @@ pub(crate) fn render_browser_tab(
                 div()
                     .mx_2()
                     .mb_1()
-                    .px_2()
+                    .px_2p5()
                     .py_1()
-                    .rounded(px(radius::TRIGGER))
+                    .rounded(px(radius::CONTROL))
                     .bg(ThemeTokens::color(tokens.accent_soft))
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.accent_text))
                     .child("You control the browser. Press Escape twice to give it back."),
             )
         })
-        .child(tabs)
         // A message about a page that is shown, such as a refused link.
         .when_some(view.message.clone().filter(|_| has_page), |tab, message| {
             tab.child(
                 div()
+                    .mx_2()
+                    .mb_1()
                     .px_2()
-                    .pb_1()
+                    .py_1()
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(message),
+                    .child(lucide_icon(
+                        Icon::ShieldExclamationPoint,
+                        12.0,
+                        tokens.warning,
+                    ))
+                    .child(div().min_w_0().truncate().child(message)),
             )
         })
         .child(body)
+        .when(overflow_open, |tab| {
+            let mut menu = div()
+                .id("browser-overflow-menu")
+                .absolute()
+                .top(px(38.0))
+                .right(px(8.0))
+                .w(px(196.0))
+                .p_1()
+                .rounded(px(radius::POPOVER))
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    overflow_menu_row(
+                        "browser-menu-page",
+                        Icon::FileText,
+                        "Page".to_string(),
+                        sub_tab == BrowserSubTab::Page,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.state.right_pane.browser.sub_tab = BrowserSubTab::Page;
+                        app.state.right_pane.browser.overflow_open = false;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    overflow_menu_row(
+                        "browser-menu-console",
+                        Icon::SquareTerminal,
+                        format!("Console ({console_count})"),
+                        sub_tab == BrowserSubTab::Console,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.state.right_pane.browser.sub_tab = BrowserSubTab::Console;
+                        app.state.right_pane.browser.overflow_open = false;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    overflow_menu_row(
+                        "browser-menu-network",
+                        Icon::Activity,
+                        format!("Network ({network_count})"),
+                        sub_tab == BrowserSubTab::Network,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.state.right_pane.browser.sub_tab = BrowserSubTab::Network;
+                        app.state.right_pane.browser.overflow_open = false;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    div()
+                        .my_0p5()
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(ThemeTokens::color(tokens.border_hairline)),
+                )
+                .child(
+                    overflow_menu_row(
+                        "browser-menu-home",
+                        Icon::Globe,
+                        "Home (google.com)".to_string(),
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        if let Some(command) = app.state.navigate_home_command() {
+                            app.send(command);
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    overflow_menu_row(
+                        "browser-menu-reload",
+                        Icon::RotateCcw,
+                        "Reload".to_string(),
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.state.right_pane.browser.overflow_open = false;
+                        if taken_over {
+                            app.send_page_input(BrowserInput::Reload);
+                        } else if let Some(command) = app.state.retry_browser_command() {
+                            app.send(command);
+                        }
+                        cx.notify();
+                    })),
+                );
+            if taken_over || has_page {
+                let control_label = if taken_over {
+                    "Give back control"
+                } else {
+                    "Take control"
+                };
+                menu = menu.child(
+                    overflow_menu_row(
+                        "browser-menu-control",
+                        Icon::Shield,
+                        control_label.to_string(),
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.state.right_pane.browser.overflow_open = false;
+                        if let Some(command) = app.state.take_control_command(!taken_over) {
+                            app.send(command);
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+            tab.child(menu)
+        })
+}
+
+fn state_panel(
+    icon: Icon,
+    icon_color: u32,
+    heading: &'static str,
+    detail: String,
+    action: Option<(&'static str, &'static str, bool)>,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p_6()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2p5()
+        .child(
+            div()
+                .w(px(36.0))
+                .h(px(36.0))
+                .rounded_full()
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(lucide_icon(icon, 16.0, icon_color)),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(heading),
+        )
+        .child(
+            div()
+                .max_w(px(340.0))
+                .text_center()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(detail),
+        )
+        .when_some(action, |panel, (id, label, go_home)| {
+            panel.child(
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .mt_1()
+                    .h(px(28.0))
+                    .px_3()
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(label)
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        let cmd = if go_home {
+                            app.state.navigate_home_command()
+                        } else {
+                            app.state.retry_browser_command()
+                        };
+                        if let Some(command) = cmd {
+                            app.send(command);
+                        }
+                        cx.notify();
+                    })),
+            )
+        })
 }
 
 fn render_page(
@@ -524,32 +882,82 @@ fn render_page(
         .filter(|_| view.frame.is_some());
     let Some(picture) = picture else {
         let message = view.message.clone();
-        let text = match view.phase {
-            BrowserPhase::Starting => "Starting the browser…".to_string(),
-            BrowserPhase::Loading => "Loading…".to_string(),
-            BrowserPhase::Ready => "Waiting for the picture of the page…".to_string(),
-            BrowserPhase::Failed => message.unwrap_or_else(|| "The browser failed.".to_string()),
-            BrowserPhase::Closed if view.no_browser => {
-                "No supported browser was found. Install Chrome, Edge, Brave or Chromium, or \
-                 set the path of one as `browser.executable` in the settings."
-                    .to_string()
+        return match view.display_state() {
+            BrowserDisplayState::Loading | BrowserDisplayState::Page => {
+                let heading = match view.phase {
+                    BrowserPhase::Starting => "Starting browser…",
+                    BrowserPhase::Loading => "Loading page…",
+                    _ => "Waiting for page preview…",
+                };
+                let detail = if !view.url.is_empty() {
+                    view.url.clone()
+                } else {
+                    "Preparing the isolated browser session.".to_string()
+                };
+                state_panel(
+                    Icon::Globe,
+                    tokens.text_secondary,
+                    heading,
+                    detail,
+                    None,
+                    tokens,
+                    cx,
+                )
+                .into_any_element()
             }
-            BrowserPhase::Closed => message.unwrap_or_else(|| {
-                "No page is open. Enter an address above, or ask the agent to open one.".to_string()
-            }),
+            BrowserDisplayState::Blocked => state_panel(
+                Icon::ShieldExclamationPoint,
+                tokens.warning,
+                "Page blocked",
+                message.unwrap_or_else(|| "This address is blocked by browser policy.".to_string()),
+                Some(("browser-retry", "Retry", false)),
+                tokens,
+                cx,
+            )
+            .into_any_element(),
+            BrowserDisplayState::Offline => state_panel(
+                Icon::TriangleExclamationPoint,
+                tokens.warning,
+                "You appear to be offline",
+                message.unwrap_or_else(|| "Check your connection and try again.".to_string()),
+                Some(("browser-retry", "Retry", false)),
+                tokens,
+                cx,
+            )
+            .into_any_element(),
+            BrowserDisplayState::Failed => state_panel(
+                Icon::TriangleExclamationPoint,
+                tokens.danger,
+                "Could not open page",
+                message.unwrap_or_else(|| "The browser encountered an error.".to_string()),
+                Some(("browser-retry", "Retry", false)),
+                tokens,
+                cx,
+            )
+            .into_any_element(),
+            BrowserDisplayState::NoBrowser => state_panel(
+                Icon::Globe,
+                tokens.text_secondary,
+                "No supported browser found",
+                "Install Chrome, Edge, Brave or Chromium, or set the path of one as \
+                 `browser.executable` in settings."
+                    .to_string(),
+                None,
+                tokens,
+                cx,
+            )
+            .into_any_element(),
+            BrowserDisplayState::Empty => state_panel(
+                Icon::Globe,
+                tokens.text_secondary,
+                "Browser ready",
+                "Enter an address above, or ask the agent to open a page.".to_string(),
+                Some(("browser-open-home", "Open Google", true)),
+                tokens,
+                cx,
+            )
+            .into_any_element(),
         };
-        return div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .p_6()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_xs()
-            .text_color(ThemeTokens::color(tokens.text_secondary))
-            .child(text)
-            .into_any_element();
     };
 
     let bounds = Rc::clone(&app.browser_surface.bounds);
