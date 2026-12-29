@@ -534,6 +534,7 @@ pub struct TuiApp {
     checkpoints: Option<Vec<CheckpointSummary>>,
     diff_review: DiffReviewState,
     queue_drawer: QueueDrawerState,
+    plan_entries: Vec<zeal_protocol::PlanEntry>,
     preset: Preset,
     shortcuts: TuiShortcuts,
     settings: SettingsModalState,
@@ -626,6 +627,7 @@ impl TuiApp {
             checkpoints: None,
             diff_review: DiffReviewState::default(),
             queue_drawer: QueueDrawerState::default(),
+            plan_entries: Vec::new(),
             preset: Preset::default(),
             shortcuts: TuiShortcuts::default(),
             settings: SettingsModalState::default(),
@@ -916,6 +918,7 @@ impl TuiApp {
         self.replaying = true;
         self.agent_state = "idle".to_string();
         self.rate_limit_notice = None;
+        self.plan_entries.clear();
         self.items.clear();
         self.side_chat.clear();
         self.streaming_assistant = false;
@@ -1551,6 +1554,8 @@ impl TuiApp {
     /// Opens the `Ctrl+Q` Task Queue & Subagents drawer.
     pub fn open_queue_modal(&mut self) {
         self.active_modal = ActiveModal::Queue;
+        self.outbox
+            .push(ClientCommand::ListSubagents { session_id: None });
     }
 
     /// Opens the settings on `tab` and asks the daemon for what it shows.
@@ -1893,6 +1898,8 @@ impl TuiApp {
                 | ServerEvent::CommandRejected { .. }
                 | ServerEvent::ProviderHealthUpdated { .. }
                 | ServerEvent::TaskQueueUpdated { .. }
+                | ServerEvent::SubagentUpdated { .. }
+                | ServerEvent::SubagentList { .. }
         );
         if !is_global
             && !envelope.session_id.is_empty()
@@ -2207,11 +2214,22 @@ impl TuiApp {
                     backend.as_str()
                 )));
             }
+            ServerEvent::PlanUpdated { entries, .. } => {
+                self.plan_entries = entries;
+            }
             ServerEvent::TurnCompleted => {
                 self.streaming_assistant = false;
                 self.streaming_thinking = false;
                 self.rate_limit_notice = None;
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
+            }
+            ServerEvent::TurnCancelled => {
+                self.streaming_assistant = false;
+                self.streaming_thinking = false;
+                self.rate_limit_notice = None;
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
+                self.items
+                    .push(TranscriptItem::System("turn cancelled".to_string()));
             }
             ServerEvent::Error { message } => {
                 self.streaming_assistant = false;
@@ -2455,6 +2473,11 @@ impl TuiApp {
             }
             ServerEvent::SubagentUpdated { agent } => {
                 self.queue_drawer.upsert_subagent(agent);
+            }
+            ServerEvent::SubagentList { agents, .. } => {
+                for agent in agents {
+                    self.queue_drawer.upsert_subagent(agent);
+                }
             }
             ServerEvent::TaskQueueUpdated { tasks } => {
                 self.queue_drawer.set_tasks(tasks);
@@ -2824,8 +2847,28 @@ impl TuiApp {
         } else {
             String::new()
         };
+        let plan_suffix = if self.plan_entries.is_empty() {
+            String::new()
+        } else {
+            let done = self
+                .plan_entries
+                .iter()
+                .filter(|e| e.status == zeal_protocol::PlanEntryStatus::Completed)
+                .count();
+            let total = self.plan_entries.len();
+            let active = self
+                .plan_entries
+                .iter()
+                .find(|e| e.status == zeal_protocol::PlanEntryStatus::InProgress)
+                .map(|e| {
+                    let s = e.active_form.as_deref().unwrap_or(e.content.as_str());
+                    format!(" · {}", escape_untrusted(s))
+                })
+                .unwrap_or_default();
+            format!(" | Plan: {done}/{total}{active}")
+        };
         let status_text = format!(
-            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{limit_suffix}{cooldown_suffix}{trust_suffix}",
+            "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{plan_suffix}{limit_suffix}{cooldown_suffix}{trust_suffix}",
             self.mode.as_str(),
             backend_label,
             self.autonomy_mode,

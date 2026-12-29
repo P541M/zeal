@@ -623,8 +623,19 @@ pub(crate) fn render_left_pane(
                 TaskStatus::Parked => tokens.warning,
                 TaskStatus::Done => tokens.success,
                 TaskStatus::Failed => tokens.danger,
-                TaskStatus::Queued | TaskStatus::Cancelled => tokens.text_muted,
+                TaskStatus::Queued | TaskStatus::Cancelled => tokens.text_secondary,
             };
+            let status_icon = match task.status {
+                TaskStatus::Parked => Icon::ShieldExclamationPoint,
+                TaskStatus::Failed => Icon::TriangleExclamationPoint,
+                TaskStatus::Done => Icon::Check,
+                TaskStatus::Cancelled => Icon::X,
+                TaskStatus::Running | TaskStatus::Queued => Icon::Activity,
+            };
+            let backend_label = task
+                .backend
+                .map(|b| crate::activity_model::backend_display_label(b, task.acp_agent.as_deref()))
+                .unwrap_or_else(|| "auto".to_string());
             let task_id = task.id.clone();
             let attach_sid = task.session_id.clone();
             let can_cancel = matches!(
@@ -632,6 +643,11 @@ pub(crate) fn render_left_pane(
                 TaskStatus::Queued | TaskStatus::Running | TaskStatus::Parked
             );
             let prompt = sanitize_single_line(task.prompt.lines().next().unwrap_or(""));
+            let error_preview = (task.status == TaskStatus::Failed)
+                .then_some(task.error.as_deref())
+                .flatten()
+                .map(sanitize_single_line)
+                .filter(|s| !s.is_empty());
             tasks_list = tasks_list.child(
                 div()
                     .id(("left-task", idx))
@@ -650,9 +666,23 @@ pub(crate) fn render_left_pane(
                             .gap_1()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(status_color))
-                                    .child(task.status.as_str().to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(lucide_icon(status_icon, 11.5, status_color))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(status_color))
+                                            .truncate()
+                                            .child(format!(
+                                                "{} · {backend_label}",
+                                                crate::activity_model::task_status_label(
+                                                    task.status
+                                                )
+                                            )),
+                                    ),
                             )
                             .child(
                                 div()
@@ -712,7 +742,16 @@ pub(crate) fn render_left_pane(
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .truncate()
                             .child(prompt),
-                    ),
+                    )
+                    .when_some(error_preview, |el, err| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.danger))
+                                .truncate()
+                                .child(err),
+                        )
+                    }),
             );
         }
 
@@ -724,73 +763,110 @@ pub(crate) fn render_left_pane(
             .enumerate()
         {
             let open_sid = agent.session_id.clone();
+            let open_aid = agent.agent_id.clone();
             let stop_sid = agent.session_id.clone();
+            let stop_aid = agent.agent_id.clone();
+            let agent_status_color = match agent.status {
+                zeal_protocol::SubagentStatus::Running => tokens.accent_text,
+                zeal_protocol::SubagentStatus::Completed => tokens.success,
+                zeal_protocol::SubagentStatus::Failed => tokens.danger,
+                zeal_protocol::SubagentStatus::Cancelled => tokens.text_secondary,
+            };
+            let backend_label = crate::activity_model::backend_display_label(
+                agent.backend,
+                agent.acp_agent.as_deref(),
+            );
+            let task_label = if !agent.prompt.trim().is_empty() {
+                crate::activity_model::first_line_preview(&agent.prompt, 44)
+            } else {
+                sanitize_single_line(&agent.agent_id)
+            };
             tasks_list = tasks_list.child(
                 div()
                     .id(("left-subagent", idx))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
+                    .flex_col()
+                    .gap_0p5()
                     .px_2()
-                    .py_0p5()
+                    .py_1()
                     .rounded_md()
                     .bg(ThemeTokens::color(tokens.bg_surface_elevated))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .truncate()
-                            .child(format!(
-                                "{} · {}",
-                                agent.backend.as_str(),
-                                sanitize_single_line(&agent.agent_id)
-                            )),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(agent_status_color))
+                                    .truncate()
+                                    .child(format!(
+                                        "{} · {backend_label}",
+                                        crate::activity_model::subagent_status_label(agent.status)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .id(("subagent-open", idx))
+                                            .cursor_pointer()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(ThemeTokens::color(tokens.bg_pill))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child("Open")
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                if app.state.active_session_id.as_deref()
+                                                    == Some(open_sid.as_str())
+                                                {
+                                                    app.state.open_agent_detail(&open_aid);
+                                                    cx.notify();
+                                                } else {
+                                                    app.switch_to_session(open_sid.clone(), cx);
+                                                    app.state.focused_agent_id =
+                                                        Some(open_aid.clone());
+                                                }
+                                            })),
+                                    )
+                                    .when(is_running(agent), |row| {
+                                        row.child(
+                                            div()
+                                                .id(("subagent-stop", idx))
+                                                .cursor_pointer()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(ThemeTokens::color(tokens.bg_pill))
+                                                .text_color(ThemeTokens::color(tokens.danger))
+                                                .child("Stop")
+                                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                    app.state.request_confirmation(
+                                                        PendingConfirmation::StopAgent {
+                                                            session_id: stop_sid.clone(),
+                                                            agent_id: stop_aid.clone(),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
                             .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(sanitize_single_line(&agent.status))
-                            .child(
-                                div()
-                                    .id(("subagent-open", idx))
-                                    .cursor_pointer()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(ThemeTokens::color(tokens.bg_pill))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("Open")
-                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        app.switch_to_session(open_sid.clone(), cx);
-                                    })),
-                            )
-                            .when(is_running(agent), |row| {
-                                row.child(
-                                    div()
-                                        .id(("subagent-stop", idx))
-                                        .cursor_pointer()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(ThemeTokens::color(tokens.bg_pill))
-                                        .text_color(ThemeTokens::color(tokens.danger))
-                                        .child("Stop")
-                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                            app.state.request_confirmation(
-                                                PendingConfirmation::StopAgents {
-                                                    session_id: stop_sid.clone(),
-                                                },
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .truncate()
+                            .child(task_label),
                     ),
             );
         }

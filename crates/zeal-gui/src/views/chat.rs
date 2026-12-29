@@ -1,11 +1,16 @@
 //! Centered ~720px streaming chat canvas with styled Markdown, auto-folding
 //! tool activity groups, inline permission queue, and Workspace Trust banner.
 
+use crate::actions::sanitize_single_line;
+use crate::activity_model::{
+    backend_display_label, first_line_preview, plan_status_label, subagent_status_label,
+    task_status_label,
+};
 use crate::icons::{Icon, lucide_icon};
 use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
 use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines};
-use crate::theme::{ThemeTokens, radius};
-use crate::views::{ZealGuiApp, composer};
+use crate::theme::{ThemeTokens, font_size, radius, space};
+use crate::views::{ZealGuiApp, composer, text_tooltip};
 use gpui::{
     ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
     ParentElement, Styled, StyledText, div, prelude::*, px,
@@ -14,8 +19,9 @@ use std::ops::Range;
 use std::time::Instant;
 use zeal_protocol::permission::build_permission_view;
 use zeal_protocol::{
-    ClientCommand, PermissionScope, PullChecksState, PullLookupOutcome, PullRecord, PullState,
-    PullSuggestion, WorkspaceRef,
+    ClientCommand, PermissionScope, PlanEntryStatus, PullChecksState, PullLookupOutcome,
+    PullRecord, PullState, PullSuggestion, SubagentStatus, SubagentSummary, TaskIsolation,
+    TaskStatus, TaskSummary, WorkspaceRef,
 };
 
 pub(crate) fn render_chat_canvas(
@@ -45,6 +51,10 @@ pub(crate) fn render_chat_canvas(
 
     if app.state.active_session_id.is_some() {
         column = column.child(render_pull_controls(app, tokens, cx));
+    }
+
+    if let Some(task) = app.state.linked_session_task() {
+        column = column.child(render_linked_task_strip(task, tokens, cx));
     }
 
     let mut placed = vec![false; app.state.pulls.len()];
@@ -185,6 +195,14 @@ pub(crate) fn render_chat_canvas(
             }
             ChatBlock::ToolGroup(group) => {
                 render_tool_group(idx, group, mono_family, tokens, cx).into_any_element()
+            }
+            ChatBlock::SubagentCard { agent_id, expanded } => {
+                if let Some(agent) = app.state.active_session_subagent(agent_id) {
+                    render_subagent_card(idx, agent, *expanded, mono_family, tokens, cx)
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
             }
             ChatBlock::SystemNotice(notice) => div()
                 .px_3()
@@ -344,10 +362,20 @@ pub(crate) fn render_chat_canvas(
             div()
                 .w_full()
                 .flex()
-                .justify_center()
+                .flex_col()
+                .items_center()
                 .px_6()
                 .pb_4()
                 .pt_2()
+                .gap_2()
+                .when(!app.state.session_plan.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .max_w(px(720.0))
+                            .child(render_structured_plan_strip(app, tokens, cx)),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
@@ -355,6 +383,614 @@ pub(crate) fn render_chat_canvas(
                         .child(composer::render_composer(app, tokens, cx)),
                 ),
         )
+}
+
+fn render_linked_task_strip(
+    task: &TaskSummary,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let fg = match task.status {
+        TaskStatus::Parked => tokens.warning,
+        TaskStatus::Failed => tokens.danger,
+        TaskStatus::Running => tokens.accent_text,
+        TaskStatus::Done => tokens.success,
+        TaskStatus::Queued | TaskStatus::Cancelled => tokens.text_secondary,
+    };
+    let icon = match task.status {
+        TaskStatus::Parked => Icon::ShieldExclamationPoint,
+        TaskStatus::Failed => Icon::TriangleExclamationPoint,
+        TaskStatus::Done => Icon::Check,
+        TaskStatus::Cancelled => Icon::X,
+        TaskStatus::Running | TaskStatus::Queued => Icon::Activity,
+    };
+    let backend = task
+        .backend
+        .map(|b| backend_display_label(b, task.acp_agent.as_deref()))
+        .unwrap_or_else(|| "auto".to_string());
+    let checkout = match task.isolation {
+        TaskIsolation::Worktree => "Worktree",
+        TaskIsolation::Local => "Local",
+    };
+    let can_cancel = matches!(
+        task.status,
+        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Parked
+    );
+    let task_id = task.id.clone();
+    let has_worktree = task.worktree_id.is_some();
+    let err_line = (task.status == TaskStatus::Failed)
+        .then_some(task.error.as_deref())
+        .flatten()
+        .map(sanitize_single_line)
+        .filter(|s| !s.is_empty());
+
+    div()
+        .id("linked-task-strip")
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .child(lucide_icon(icon, 13.5, fg))
+                        .child(
+                            div()
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(fg))
+                                .child(task_status_label(task.status)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .truncate()
+                                .child(format!("Background task · {backend} · {checkout}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .flex_shrink_0()
+                        .when(has_worktree, |el| {
+                            el.child(
+                                div()
+                                    .id("linked-task-review")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.select_right_tab(
+                                            crate::right_pane::RightPaneTab::Diffs,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Review diff"),
+                            )
+                        })
+                        .when(can_cancel, |el| {
+                            el.child(
+                                div()
+                                    .id("linked-task-cancel")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        app.send(ClientCommand::CancelTask {
+                                            task_id: task_id.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                        }),
+                ),
+        )
+        .when_some(err_line, |el, err| {
+            el.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(err),
+            )
+        })
+}
+
+fn render_subagent_card(
+    idx: usize,
+    agent: &SubagentSummary,
+    expanded: bool,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let fg = match agent.status {
+        SubagentStatus::Running => tokens.accent_text,
+        SubagentStatus::Completed => tokens.success,
+        SubagentStatus::Failed => tokens.danger,
+        SubagentStatus::Cancelled => tokens.text_secondary,
+    };
+    let status_icon = match agent.status {
+        SubagentStatus::Running => Icon::Activity,
+        SubagentStatus::Completed => Icon::Check,
+        SubagentStatus::Failed => Icon::TriangleExclamationPoint,
+        SubagentStatus::Cancelled => Icon::X,
+    };
+    let is_grandchild = agent
+        .parent_agent_id
+        .as_deref()
+        .is_some_and(|pid| pid.starts_with("ag-"));
+    let backend_label = backend_display_label(agent.backend, agent.acp_agent.as_deref());
+    let prompt_preview = if !agent.prompt.trim().is_empty() {
+        first_line_preview(&agent.prompt, 72)
+    } else {
+        sanitize_single_line(&agent.agent_id)
+    };
+    let toggle_id = agent.agent_id.clone();
+    let stop_sid = agent.session_id.clone();
+    let stop_aid = agent.agent_id.clone();
+    let can_stop = agent.status.is_running();
+    let has_worktree = agent.worktree_id.is_some();
+
+    let mut card = div()
+        .id(("subagent-card", idx))
+        .when(is_grandchild, |el| el.ml(px(16.0)))
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(
+            if agent.status == SubagentStatus::Failed {
+                tokens.danger
+            } else {
+                tokens.border_hairline
+            },
+        ))
+        .child(
+            div()
+                .id(("subagent-card-header", idx))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.toggle_subagent_card(&toggle_id);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .min_w_0()
+                        .flex_1()
+                        .child(lucide_icon(
+                            if expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            12.0,
+                            tokens.text_secondary,
+                        ))
+                        .child(lucide_icon(status_icon, 13.0, fg))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(font_size::CAPTION))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(fg))
+                                .child(subagent_status_label(agent.status)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(radius::CONTROL))
+                                .bg(ThemeTokens::color(tokens.bg_pill))
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(backend_label),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(prompt_preview),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .flex_shrink_0()
+                        .when_some(agent.branch.as_deref(), |el, branch| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!(
+                                        "Worktree · {}",
+                                        first_line_preview(branch, 22)
+                                    )),
+                            )
+                        })
+                        .when(has_worktree, |el| {
+                            el.child(
+                                div()
+                                    .id(("subagent-card-review", idx))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .tooltip(text_tooltip("Open Review diff", tokens))
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.select_right_tab(
+                                            crate::right_pane::RightPaneTab::Diffs,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Review diff"),
+                            )
+                        })
+                        .when(can_stop, |el| {
+                            el.child(
+                                div()
+                                    .id(("subagent-card-stop", idx))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .tooltip(text_tooltip("Stop subagent", tokens))
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.send(ClientCommand::CancelAgent {
+                                            session_id: stop_sid.clone(),
+                                            agent_id: stop_aid.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Stop"),
+                            )
+                        }),
+                ),
+        );
+
+    if expanded {
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::SM))
+            .pt(px(space::XS))
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline));
+
+        if !agent.prompt.trim().is_empty() {
+            details = details.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(agent.prompt.clone()),
+            );
+        }
+
+        let mut meta_parts = Vec::new();
+        if let Some(ref model) = agent.model {
+            meta_parts.push(format!("Model: {}", sanitize_single_line(model)));
+        }
+        if let Some(finished) = agent.finished_at
+            && agent.created_at > 0
+            && finished >= agent.created_at
+        {
+            let secs = (finished - agent.created_at) as u64;
+            meta_parts.push(format!("Duration: {}", crate::state::format_elapsed(secs)));
+        }
+        if !meta_parts.is_empty() {
+            details = details.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(meta_parts.join(" · ")),
+            );
+        }
+
+        if !agent.plan.is_empty() {
+            let done = agent
+                .plan
+                .iter()
+                .filter(|e| e.status == PlanEntryStatus::Completed)
+                .count();
+            let total = agent.plan.len();
+            let mut plan_col = div().flex().flex_col().gap(px(2.0)).child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(format!("Plan · {done} of {total}")),
+            );
+            for entry in &agent.plan {
+                let (e_icon, e_fg) = plan_entry_icon_and_color(entry.status, tokens);
+                plan_col = plan_col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .text_size(px(font_size::CAPTION))
+                        .child(lucide_icon(e_icon, 11.5, e_fg))
+                        .child(
+                            div()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(sanitize_single_line(&entry.content)),
+                        )
+                        .child(
+                            div()
+                                .text_color(ThemeTokens::color(e_fg))
+                                .child(format!("({})", plan_status_label(entry.status))),
+                        ),
+                );
+            }
+            details = details.child(plan_col);
+        }
+
+        if !agent.recent_activity.is_empty() {
+            let mut act_col = div().flex().flex_col().gap(px(2.0)).child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Recent activity"),
+            );
+            for step in &agent.recent_activity {
+                let step_fg = if step.is_error {
+                    tokens.danger
+                } else if step.completed {
+                    tokens.text_secondary
+                } else {
+                    tokens.accent_text
+                };
+                act_col = act_col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .text_size(px(font_size::CAPTION))
+                        .child(
+                            div()
+                                .font_family(mono_family)
+                                .text_color(ThemeTokens::color(step_fg))
+                                .child(sanitize_single_line(&step.tool_name)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(sanitize_single_line(&step.summary)),
+                        ),
+                );
+            }
+            details = details.child(act_col);
+        }
+
+        if let Some(ref stat) = agent.diff_stat {
+            details = details.child(
+                div()
+                    .font_family(mono_family)
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(stat.clone()),
+            );
+        }
+
+        if let Some(ref err) = agent.error {
+            details = details.child(
+                div()
+                    .px(px(space::SM))
+                    .py(px(space::XS))
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.status_danger_bg))
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(err.clone()),
+            );
+        } else if let Some(ref summary) = agent.summary {
+            details = details.child(
+                div()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(summary.clone()),
+            );
+        }
+
+        card = card.child(details);
+    }
+
+    card
+}
+
+fn plan_entry_icon_and_color(status: PlanEntryStatus, tokens: &ThemeTokens) -> (Icon, u32) {
+    match status {
+        PlanEntryStatus::Completed => (Icon::Check, tokens.success),
+        PlanEntryStatus::InProgress => (Icon::Activity, tokens.accent_text),
+        PlanEntryStatus::Failed => (Icon::TriangleExclamationPoint, tokens.danger),
+        PlanEntryStatus::Cancelled => (Icon::X, tokens.text_secondary),
+        PlanEntryStatus::Pending => (Icon::Clock, tokens.text_secondary),
+    }
+}
+
+fn render_structured_plan_strip(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let plan = &app.state.session_plan;
+    let summary = plan.summary_label().unwrap_or_default();
+    let expanded = plan.expanded;
+
+    let mut container = div()
+        .id("structured-plan-strip")
+        .flex()
+        .flex_col()
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .child(
+            div()
+                .id("structured-plan-toggle")
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .px(px(space::MD))
+                .py(px(space::XS))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.toggle_session_plan();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .child(lucide_icon(Icon::FileText, 13.0, tokens.text_secondary))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Plan"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(summary),
+                        ),
+                )
+                .child(lucide_icon(
+                    if expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    13.0,
+                    tokens.text_secondary,
+                )),
+        );
+
+    if expanded {
+        let mut body = div()
+            .id("structured-plan-body")
+            .max_h(px(180.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .px(px(space::MD))
+            .py(px(space::SM))
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline));
+
+        if let Some(ref expl) = plan.explanation {
+            body = body.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(sanitize_single_line(expl)),
+            );
+        }
+
+        for entry in &plan.entries {
+            let (icon, fg) = plan_entry_icon_and_color(entry.status, tokens);
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::SM))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .min_w_0()
+                            .child(lucide_icon(icon, 12.0, fg))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(font_size::TRIGGER))
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(sanitize_single_line(&entry.content)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(fg))
+                            .child(plan_status_label(entry.status)),
+                    ),
+            );
+        }
+
+        container = container.child(body);
+    }
+
+    container
 }
 
 fn render_message_actions_popover(

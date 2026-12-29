@@ -892,6 +892,7 @@ async fn tool_output_streaming_redaction_paging_and_cancel_drain() {
         .expect("send cancel-me");
 
     let mut saw_cancelled_drain = false;
+    let mut saw_turn_cancelled = false;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match rx.recv().await.expect("recv").event {
@@ -916,6 +917,9 @@ async fn tool_output_streaming_redaction_paging_and_cancel_drain() {
                     assert!(!is_error);
                     saw_cancelled_drain = true;
                 }
+                ServerEvent::TurnCancelled => {
+                    saw_turn_cancelled = true;
+                }
                 ServerEvent::AgentStateChanged { state } if state == "idle" => break,
                 _ => {}
             }
@@ -924,6 +928,7 @@ async fn tool_output_streaming_redaction_paging_and_cancel_drain() {
     .await
     .expect("wait cancel idle");
     assert!(saw_cancelled_drain);
+    assert!(saw_turn_cancelled, "expected TurnCancelled before idle");
 
     // Finding 2: a directly-reported Denied call pops its denied_tools entry so a
     // subsequent Failed call for the same tool is not misclassified as Denied.

@@ -283,7 +283,7 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
         .expect("rw agent row");
     assert!(rw_row.worktree_path.is_some());
     assert_eq!(rw_row.branch_name, rw_result.branch);
-    assert_eq!(rw_row.status, "completed");
+    assert_eq!(rw_row.status, zeal_protocol::SubagentStatus::Completed);
 
     let mut saw_rw_event = false;
     while let Ok(env) = rx.try_recv() {
@@ -870,4 +870,285 @@ async fn bridge_repo_map_respects_protected_globs_and_lsp_rejects_traversal() {
 
     done.notify_one();
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn subagent_persists_progress_supports_targeted_cancel_and_recovers_on_restart() {
+    use tokio::sync::Notify;
+    use zeal_core::store::AgentRecord;
+    use zeal_core::{CommandOutcome, CoreEngine};
+    use zeal_protocol::{PlanEntry, PlanEntryStatus, SubagentStatus};
+
+    struct ProgressCancelBackend {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl AgentBackend for ProgressCancelBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Codex
+        }
+        fn run_turn<'a>(
+            &'a self,
+            req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                let _ = event_tx
+                    .send(BackendEvent::PlanUpdated {
+                        explanation: Some("Child checklist".to_string()),
+                        entries: vec![PlanEntry {
+                            content: "Inspect code".to_string(),
+                            status: PlanEntryStatus::InProgress,
+                            active_form: None,
+                        }],
+                    })
+                    .await;
+                let _ = event_tx
+                    .send(BackendEvent::ToolCallStarted {
+                        call_id: "c1".to_string(),
+                        tool_name: "read_file".to_string(),
+                        input_summary: "src/lib.rs".to_string(),
+                        target: Some("src/lib.rs".to_string()),
+                        detail: None,
+                    })
+                    .await;
+                let _ = event_tx
+                    .send(BackendEvent::ToolCallCompleted {
+                        call_id: "c1".to_string(),
+                        is_error: false,
+                        summary: "Read 20 lines".to_string(),
+                        status: zeal_protocol::ToolCallStatus::Completed,
+                        output: None,
+                        total_output_bytes: None,
+                        truncated: false,
+                    })
+                    .await;
+                if req.prompt.contains("hang-child") {
+                    started.notify_one();
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(AgentError::Cancelled),
+                        () = release.notified() => {}
+                    }
+                }
+                let _ = event_tx
+                    .send(BackendEvent::TokenDelta("Completed child work".to_string()))
+                    .await;
+                let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                Ok(())
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tmp");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    let db_path = tmp.path().join("zeal.db");
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(ProgressCancelBackend {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    }));
+
+    let store = Arc::new(EventStore::open(&db_path).expect("db"));
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        ZealConfig::default(),
+        tmp.path().join("state"),
+        reg,
+        BackendKind::Codex,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    let CommandOutcome::Accepted {
+        session_id: Some(sid),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                title: Some("delegation".to_string()),
+                backend: Some(BackendKind::Codex),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create")
+    else {
+        panic!("expected session");
+    };
+
+    // 1. Spawn a hanging child and a fast sibling child; cancel only the hanging one.
+    engine
+        .handle_command(
+            ClientCommand::SpawnAgent {
+                session_id: sid.clone(),
+                prompt: "hang-child with sk-ant-api03-secretvalue1234567890".to_string(),
+                backend: BackendKind::Codex,
+                model: Some("o4-mini".to_string()),
+                acp_agent: None,
+                read_only: true,
+            },
+            true,
+        )
+        .await
+        .expect("spawn hang");
+    started.notified().await;
+
+    let hang_id = store
+        .list_agents_for_session(&sid)
+        .expect("list")
+        .into_iter()
+        .find(|a| a.prompt.contains("hang-child"))
+        .expect("hang row")
+        .id;
+
+    engine
+        .handle_command(
+            ClientCommand::SpawnAgent {
+                session_id: sid.clone(),
+                prompt: "fast-child task".to_string(),
+                backend: BackendKind::Codex,
+                model: Some("o4-mini".to_string()),
+                acp_agent: None,
+                read_only: true,
+            },
+            true,
+        )
+        .await
+        .expect("spawn fast");
+
+    engine
+        .handle_command(
+            ClientCommand::CancelAgent {
+                session_id: sid.clone(),
+                agent_id: hang_id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("cancel target");
+
+    // Wait for both terminal SubagentUpdated events.
+    let mut saw_cancelled = false;
+    let mut saw_completed = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_cancelled && saw_completed) {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::SubagentUpdated { agent } = env.event
+            {
+                if agent.agent_id == hang_id && agent.status == SubagentStatus::Cancelled {
+                    saw_cancelled = true;
+                } else if agent.prompt.contains("fast-child")
+                    && agent.status == SubagentStatus::Completed
+                {
+                    saw_completed = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("terminal subagent events");
+
+    // 2. Query via ListSubagents and verify persisted redacted prompt, plan, activity, summary.
+    let CommandOutcome::Direct(ServerEvent::SubagentList { agents, .. }) = engine
+        .handle_command(
+            ClientCommand::ListSubagents {
+                session_id: Some(sid.clone()),
+            },
+            true,
+        )
+        .await
+        .expect("list subagents")
+    else {
+        panic!("expected SubagentList");
+    };
+    let hang = agents.iter().find(|a| a.agent_id == hang_id).expect("hang");
+    assert_eq!(hang.status, SubagentStatus::Cancelled);
+    assert!(!hang.prompt.contains("secretvalue1234567890"));
+    assert_eq!(hang.plan.len(), 1);
+    assert_eq!(hang.recent_activity.len(), 1);
+    assert!(hang.finished_at.is_some());
+
+    let fast = agents
+        .iter()
+        .find(|a| a.prompt.contains("fast-child"))
+        .expect("fast");
+    assert_eq!(fast.status, SubagentStatus::Completed);
+    assert_eq!(fast.summary.as_deref(), Some("Completed child work"));
+    assert_eq!(fast.plan.len(), 1);
+    assert_eq!(fast.recent_activity.len(), 1);
+
+    // 3. Seed a stuck running agent and verify restart recovery marks it Failed.
+    store
+        .insert_agent(&AgentRecord {
+            id: "ag-stuck".to_string(),
+            session_id: sid.clone(),
+            parent_agent_id: None,
+            backend: BackendKind::Codex,
+            model: None,
+            acp_agent: None,
+            external_session_id: None,
+            worktree_id: None,
+            worktree_path: None,
+            branch_name: None,
+            autonomy_mode: AutonomyMode::Plan,
+            status: SubagentStatus::Running,
+            prompt: "crashed mid-flight".to_string(),
+            summary: None,
+            error: None,
+            diff_stat: None,
+            plan: Vec::new(),
+            recent_activity: Vec::new(),
+            rate_limited_until: None,
+            created_at: 100,
+            finished_at: None,
+        })
+        .expect("seed stuck");
+
+    engine.shutdown().await;
+
+    let reopened_store = Arc::new(EventStore::open(&db_path).expect("reopen"));
+    let reopened = CoreEngine::with_shared_store(
+        reopened_store,
+        ZealConfig::default(),
+        tmp.path().join("state"),
+        BackendRegistry::new(),
+        BackendKind::Codex,
+    );
+    reopened.start_task_queue().await;
+
+    let CommandOutcome::Direct(ServerEvent::SubagentList { agents, .. }) = reopened
+        .handle_command(
+            ClientCommand::ListSubagents {
+                session_id: Some(sid.clone()),
+            },
+            true,
+        )
+        .await
+        .expect("list after restart")
+    else {
+        panic!("expected SubagentList");
+    };
+    let stuck = agents
+        .iter()
+        .find(|a| a.agent_id == "ag-stuck")
+        .expect("stuck");
+    assert_eq!(stuck.status, SubagentStatus::Failed);
+    assert_eq!(
+        stuck.error.as_deref(),
+        Some("interrupted by daemon restart")
+    );
+    assert!(stuck.finished_at.is_some());
+    reopened.shutdown().await;
 }

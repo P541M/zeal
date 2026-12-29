@@ -459,6 +459,40 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
                         let input_val = block.get("input").unwrap_or(&Value::Null);
                         let (input_summary, target, detail) =
                             crate::summarize_json_tool_input(&tool_name, input_val);
+                        let plan_event = if tool_name == "TodoWrite" {
+                            let raw_entries = input_val
+                                .get("todos")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|item| {
+                                            let content = item
+                                                .get("content")
+                                                .and_then(Value::as_str)?
+                                                .to_string();
+                                            let status = item
+                                                .get("status")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("pending")
+                                                .to_string();
+                                            let active = item
+                                                .get("activeForm")
+                                                .or_else(|| item.get("active_form"))
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string);
+                                            Some((content, status, active))
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            let entries = crate::normalize_plan_entries(raw_entries);
+                            (!entries.is_empty()).then_some(BackendEvent::PlanUpdated {
+                                explanation: None,
+                                entries,
+                            })
+                        } else {
+                            None
+                        };
                         events.push(BackendEvent::ToolCallStarted {
                             call_id,
                             tool_name,
@@ -466,6 +500,9 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
                             target,
                             detail,
                         });
+                        if let Some(plan_ev) = plan_event {
+                            events.push(plan_ev);
+                        }
                     }
                 }
             }

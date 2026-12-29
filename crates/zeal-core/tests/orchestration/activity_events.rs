@@ -128,7 +128,9 @@ async fn turns_tasks_and_subagents_count_each_call_once() {
     };
     run(child).await.expect("spawn");
     wait_for(&mut rx, |ev| match ev {
-        ServerEvent::SubagentUpdated { agent } => agent.status == "completed",
+        ServerEvent::SubagentUpdated { agent } => {
+            agent.status == zeal_protocol::SubagentStatus::Completed
+        }
         _ => false,
     })
     .await;
