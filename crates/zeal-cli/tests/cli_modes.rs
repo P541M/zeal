@@ -712,3 +712,201 @@ fn browser_host_without_arguments_exits_2_and_prints_nothing_to_stdout() {
         "helper subcommand must not appear in --help:\n{stdout}"
     );
 }
+
+#[test]
+fn daemon_stop_works_with_malformed_config_and_leaves_it_intact() {
+    let state_dir = TempDir::new().expect("create state temp dir");
+    let config_dir = TempDir::new().expect("create config temp dir");
+    let endpoint = unique_ipc_endpoint(state_dir.path());
+    let config_path = config_dir.path().join("config.toml");
+    let bad_toml = b"[appearance\nsecret = \"sk-ant-api03-supersecretconfigvalue123456\"\n";
+    std::fs::write(&config_path, bad_toml).expect("write malformed config");
+
+    // 1. Not running: still exits 0 and never overwrites config.toml.
+    let stopped = Command::new(zeal_bin())
+        .args(["daemon", "stop"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .env("ZEAL_IPC_ENDPOINT", &endpoint)
+        .output()
+        .expect("run zeal daemon stop with malformed config");
+    assert!(
+        stopped.status.success(),
+        "zeal daemon stop should succeed with malformed config: stderr={}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&stopped.stdout);
+    assert!(
+        stdout.contains("not running"),
+        "unexpected stdout: {stdout}"
+    );
+    assert_eq!(std::fs::read(&config_path).expect("read config"), bad_toml);
+
+    // 2. Running daemon: corrupt config.toml while running, then stop safely.
+    let live_config_dir = TempDir::new().expect("create live config temp dir");
+    let live_state_dir = TempDir::new().expect("create live state temp dir");
+    let live_endpoint = unique_ipc_endpoint(live_state_dir.path());
+    let live_config_path = live_config_dir.path().join("config.toml");
+
+    let daemon_child = Command::new(zeal_bin())
+        .arg("daemon")
+        .env("ZEAL_STATE_DIR", live_state_dir.path())
+        .env("ZEAL_CONFIG_DIR", live_config_dir.path())
+        .env("ZEAL_IPC_ENDPOINT", &live_endpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn zeal daemon");
+    let mut daemon = ChildGuard::new(daemon_child);
+
+    let token_path = live_state_dir.path().join("control.token");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !token_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(daemon.is_running(), "daemon exited prematurely");
+
+    std::fs::write(&live_config_path, bad_toml).expect("corrupt live config");
+
+    let stop_live = Command::new(zeal_bin())
+        .args(["daemon", "stop"])
+        .env("ZEAL_STATE_DIR", live_state_dir.path())
+        .env("ZEAL_CONFIG_DIR", live_config_dir.path())
+        .env("ZEAL_IPC_ENDPOINT", &live_endpoint)
+        .output()
+        .expect("run zeal daemon stop against running daemon");
+    assert!(
+        stop_live.status.success(),
+        "zeal daemon stop failed against running daemon: stderr={}",
+        String::from_utf8_lossy(&stop_live.stderr)
+    );
+    let stop_live_stdout = String::from_utf8_lossy(&stop_live.stdout);
+    assert!(
+        stop_live_stdout.contains("stopped"),
+        "expected daemon stop confirmation, got: {stop_live_stdout}"
+    );
+    assert_eq!(
+        std::fs::read(&live_config_path).expect("read live config"),
+        bad_toml
+    );
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    while daemon.is_running() && Instant::now() < stop_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !daemon.is_running(),
+        "daemon should have stopped after zeal daemon stop"
+    );
+}
+
+#[test]
+fn auth_status_and_sandbox_revoke_work_with_malformed_config() {
+    let state_dir = TempDir::new().expect("create state temp dir");
+    let config_dir = TempDir::new().expect("create config temp dir");
+    let config_path = config_dir.path().join("config.toml");
+    let bad_toml = b"not valid toml = = =";
+    std::fs::write(&config_path, bad_toml).expect("write malformed config");
+
+    let auth = Command::new(zeal_bin())
+        .args(["auth", "status"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .output()
+        .expect("run zeal auth status with malformed config");
+    assert!(
+        auth.status.success(),
+        "zeal auth status should succeed with malformed config: stderr={}",
+        String::from_utf8_lossy(&auth.stderr)
+    );
+    assert_eq!(std::fs::read(&config_path).expect("read config"), bad_toml);
+
+    let revoke = Command::new(zeal_bin())
+        .args(["sandbox", "revoke"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .output()
+        .expect("run zeal sandbox revoke with malformed config");
+    assert!(
+        revoke.status.success(),
+        "zeal sandbox revoke should succeed with malformed config: stderr={}",
+        String::from_utf8_lossy(&revoke.stderr)
+    );
+    assert_eq!(std::fs::read(&config_path).expect("read config"), bad_toml);
+}
+
+#[test]
+fn invalid_config_and_inaccessible_dirs_fail_with_sanitized_diagnostics() {
+    // 1. Malformed config.toml with embedded secret value.
+    let state_dir = TempDir::new().expect("create state temp dir");
+    let config_dir = TempDir::new().expect("create config temp dir");
+    let config_path = config_dir.path().join("config.toml");
+    let secret = "sk-ant-api03-supersecretconfigvalue123456";
+    let bad_toml = format!("[appearance\napi_key = \"{secret}\"\n");
+    std::fs::write(&config_path, &bad_toml).expect("write malformed config");
+
+    let invalid = Command::new(zeal_bin())
+        .args(["send", "--no-daemon", "hi"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .output()
+        .expect("run zeal send with malformed config");
+    assert!(!invalid.status.success());
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        stderr.contains("config.toml"),
+        "expected config.toml path in diagnostic:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("zeal daemon stop"),
+        "expected daemon stop recovery hint in diagnostic:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(secret),
+        "diagnostic must not disclose secret from config.toml:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read config"),
+        bad_toml
+    );
+
+    // 2. ZEAL_CONFIG_DIR pointing to an existing regular file.
+    let blocker_dir = TempDir::new().expect("create blocker temp dir");
+    let cfg_file = blocker_dir.path().join("not-a-dir-cfg");
+    std::fs::write(&cfg_file, b"blocker").expect("write cfg blocker file");
+
+    let bad_cfg_dir = Command::new(zeal_bin())
+        .args(["send", "--no-daemon", "hi"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", &cfg_file)
+        .output()
+        .expect("run zeal send with file as ZEAL_CONFIG_DIR");
+    assert!(!bad_cfg_dir.status.success());
+    let stderr = String::from_utf8_lossy(&bad_cfg_dir.stderr);
+    assert!(
+        stderr.contains(&cfg_file.display().to_string()),
+        "expected inaccessible config path in diagnostic:\n{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "must not panic:\n{stderr}");
+
+    // 3. ZEAL_STATE_DIR pointing to an existing regular file.
+    let state_file = blocker_dir.path().join("not-a-dir-state");
+    std::fs::write(&state_file, b"blocker").expect("write state blocker file");
+    let empty_cfg = TempDir::new().expect("create empty config temp dir");
+    let bad_state_dir = Command::new(zeal_bin())
+        .args(["send", "--no-daemon", "hi"])
+        .env("ZEAL_STATE_DIR", &state_file)
+        .env("ZEAL_CONFIG_DIR", empty_cfg.path())
+        .output()
+        .expect("run zeal send with file as ZEAL_STATE_DIR");
+    assert!(!bad_state_dir.status.success());
+    let state_stderr = String::from_utf8_lossy(&bad_state_dir.stderr);
+    assert!(
+        state_stderr.contains(&state_file.display().to_string()),
+        "expected inaccessible state path in diagnostic:\n{state_stderr}"
+    );
+    assert!(
+        !state_stderr.contains("panicked"),
+        "must not panic:\n{state_stderr}"
+    );
+}
