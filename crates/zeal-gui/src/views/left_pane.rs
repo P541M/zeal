@@ -266,7 +266,7 @@ pub(crate) fn render_left_pane(
                     .text_size(px(font_size::SECTION_HEADER))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(lucide_icon(Icon::Pin, 11.0, tokens.text_muted))
+                    .child(lucide_icon(Icon::Pin, 11.0, tokens.icon_muted()))
                     .child("Pinned"),
             );
             for s in pinned {
@@ -421,7 +421,7 @@ pub(crate) fn render_left_pane(
                                     Icon::ChevronDown
                                 },
                                 12.0,
-                                tokens.text_muted,
+                                tokens.icon_muted(),
                             ))
                             .child(lucide_icon(
                                 if is_collapsed {
@@ -575,9 +575,9 @@ pub(crate) fn render_left_pane(
                             Icon::ChevronRight
                         },
                         12.0,
-                        tokens.text_muted,
+                        tokens.icon_muted(),
                     ))
-                    .child(lucide_icon(Icon::Archive, 11.0, tokens.text_muted))
+                    .child(lucide_icon(Icon::Archive, 11.0, tokens.icon_muted()))
                     .child(format!("Archived ({})", archived.len()))
                     .on_click(cx.listener(|app, _ev, _w, cx| {
                         app.state.left_pane.show_archived = !app.state.left_pane.show_archived;
@@ -1319,7 +1319,7 @@ pub(crate) fn render_thread_menu_overlay(
                                         Icon::ChevronRight
                                     },
                                     11.0,
-                                    tokens.text_muted,
+                                    tokens.icon_muted(),
                                 ))
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.state.left_pane.thread_menu_assign_open =
@@ -1354,7 +1354,7 @@ pub(crate) fn render_thread_menu_overlay(
                                     .gap_1p5()
                                     .text_xs()
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(lucide_icon(Icon::Folder, 11.5, tokens.text_muted))
+                                    .child(lucide_icon(Icon::Folder, 11.5, tokens.icon_muted()))
                                     .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                                         app.assign_session_to_project(
