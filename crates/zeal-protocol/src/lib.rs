@@ -459,8 +459,17 @@ pub enum SandboxMode {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProviderHealthStatus {
     Ready,
-    RateLimited { reset_at_unix: Option<i64> },
-    Unavailable { reason: String },
+    /// CLI executable was located locally, but authentication was not verified
+    /// (health checks do not perform billable requests).
+    ExecutableFound {
+        detail: String,
+    },
+    RateLimited {
+        reset_at_unix: Option<i64>,
+    },
+    Unavailable {
+        reason: String,
+    },
 }
 
 /// Health snapshot for one agent backend (or ACP preset).
@@ -469,6 +478,11 @@ pub struct ProviderHealthEntry {
     pub backend: BackendKind,
     #[serde(default)]
     pub acp_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_provider: Option<LlmProviderKind>,
+    /// Optional non-sensitive context (e.g. credential source or executable path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub status: ProviderHealthStatus,
     pub last_checked_at: i64,
 }

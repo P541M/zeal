@@ -20,6 +20,7 @@ use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
 use crate::config::{AcpSettings, LiveConfig, SandboxSettings, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
+use crate::health::evaluate_provider_health;
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 use crate::instructions::{DisabledSkills, SkillSources, list_skills};
 use crate::memory::NewMemory;
@@ -2630,9 +2631,22 @@ impl CoreEngine {
             }
 
             ClientCommand::CheckProviderHealth => {
-                let providers = self
-                    .rate_limits
-                    .snapshot(TRACKED_PROVIDERS, now_unix_secs());
+                let config = self.config.current();
+                let default_backend = self.default_backend;
+                let secrets = self.settings.as_ref().map(SettingsSource::secrets);
+                let rate_limits = Arc::clone(&self.rate_limits);
+                let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let providers = blocking(move || {
+                    Ok(evaluate_provider_health(
+                        &config,
+                        default_backend,
+                        secrets.as_deref(),
+                        &rate_limits,
+                        &workspace_root,
+                        now_unix_secs(),
+                    ))
+                })
+                .await?;
                 Ok(CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated {
                     providers,
                 }))

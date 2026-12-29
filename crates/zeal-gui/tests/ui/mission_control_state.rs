@@ -404,6 +404,8 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
         providers: vec![ProviderHealthEntry {
             backend: BackendKind::Claude,
             acp_agent: None,
+            llm_provider: None,
+            detail: None,
             status: ProviderHealthStatus::Ready,
             last_checked_at: 1_760_000_000,
         }],

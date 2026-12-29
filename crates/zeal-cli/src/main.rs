@@ -9,12 +9,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zeal_agents::{
-    AcpServerHandler, AcpServerUpdate, ClaudeCodeConfig, CodexConfig, builtin_acp_presets,
-    process::resolve_cli, run_acp_server,
+    AcpServerHandler, AcpServerUpdate, ClaudeCodeConfig, CodexConfig, run_acp_server,
 };
 use zeal_core::{
     BackendRegistry, CoreEngine, CoreError, EventStore, InProcessClient, LiveConfig, OsNotifier,
-    ReleaseCheck, SandboxSettings, ZealConfig, ZealPaths,
+    RateLimitTracker, ReleaseCheck, SandboxSettings, ZealConfig, ZealPaths, evaluate_health_report,
+    overlay_rate_limits,
 };
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_gui::{
@@ -24,8 +24,8 @@ use zeal_gui::{
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
-    LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus, SandboxMode, ServerEvent,
-    TaskIsolation, UsageRow, WorkspaceRef, WorkspaceTrustState,
+    LlmProviderKind, ProviderHealthStatus, SandboxMode, ServerEvent, TaskIsolation, UsageRow,
+    WorkspaceRef, WorkspaceTrustState,
 };
 use zeal_sandbox::{SandboxCapabilities, SandboxRunner};
 use zeal_tui::{ClientConnection, TrustReview, TuiLaunchOptions, escape_untrusted, run_tui};
@@ -1517,6 +1517,7 @@ fn unenforceable_limits(
 async fn run_health(
     paths: &ZealPaths,
     config: ZealConfig,
+    default_backend: BackendKind,
     no_daemon: bool,
     json: bool,
     local: &LocalEngine,
@@ -1547,128 +1548,17 @@ async fn run_health(
         }
     };
 
-    let cooldown_for = |backend: BackendKind| -> Option<Option<i64>> {
-        runtime_health.iter().find_map(|entry| {
-            if entry.backend == backend
-                && let ProviderHealthStatus::RateLimited { reset_at_unix } = entry.status
-            {
-                Some(reset_at_unix)
-            } else {
-                None
-            }
-        })
-    };
-
-    let merge_status = |backend: BackendKind, local_status: ProviderHealthStatus| {
-        if let Some(reset_at_unix) = cooldown_for(backend) {
-            ProviderHealthStatus::RateLimited { reset_at_unix }
-        } else {
-            local_status
-        }
-    };
-
-    let mut providers: Vec<ProviderHealthEntry> = Vec::new();
-
-    // Native agent readiness (any configured LLM provider API key).
     let secrets = KeyringSecretStore::new();
-    let has_any_key = [
-        LlmProviderKind::Anthropic,
-        LlmProviderKind::OpenAi,
-        LlmProviderKind::Gemini,
-    ]
-    .iter()
-    .any(|p| matches!(secrets.key_source(*p), Ok(Some(_))));
-    let native_local = if has_any_key {
-        ProviderHealthStatus::Ready
-    } else {
-        ProviderHealthStatus::Unavailable {
-            reason: "no LLM provider API key configured".to_string(),
-        }
-    };
-    providers.push(ProviderHealthEntry {
-        backend: BackendKind::Native,
-        acp_agent: None,
-        status: merge_status(BackendKind::Native, native_local),
-        last_checked_at: now,
-    });
-
-    // Claude CLI readiness.
-    let claude_local = match resolve_cli(std::path::Path::new("claude"), &workspace_root) {
-        Ok(_) => ProviderHealthStatus::Ready,
-        Err(err) => ProviderHealthStatus::Unavailable {
-            reason: err.to_string(),
-        },
-    };
-    providers.push(ProviderHealthEntry {
-        backend: BackendKind::Claude,
-        acp_agent: None,
-        status: merge_status(BackendKind::Claude, claude_local),
-        last_checked_at: now,
-    });
-
-    // Codex CLI readiness.
-    let codex_bin = config
-        .codex
-        .binary
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("codex");
-    let codex_local = match resolve_cli(std::path::Path::new(codex_bin), &workspace_root) {
-        Ok(_) => ProviderHealthStatus::Ready,
-        Err(err) => ProviderHealthStatus::Unavailable {
-            reason: err.to_string(),
-        },
-    };
-    providers.push(ProviderHealthEntry {
-        backend: BackendKind::Codex,
-        acp_agent: None,
-        status: merge_status(BackendKind::Codex, codex_local),
-        last_checked_at: now,
-    });
-
-    // Built-in ACP presets.
-    let mut acp_names_seen = std::collections::HashSet::new();
-    for preset in builtin_acp_presets() {
-        acp_names_seen.insert(preset.name.clone());
-        let local = match resolve_cli(&preset.command, &workspace_root) {
-            Ok(_) => ProviderHealthStatus::Ready,
-            Err(err) => ProviderHealthStatus::Unavailable {
-                reason: err.to_string(),
-            },
-        };
-        providers.push(ProviderHealthEntry {
-            backend: BackendKind::Acp,
-            acp_agent: Some(preset.name),
-            status: merge_status(BackendKind::Acp, local),
-            last_checked_at: now,
-        });
-    }
-
-    // Custom configured ACP agents.
-    let mut custom_names: Vec<String> = config
-        .acp
-        .agents
-        .keys()
-        .filter(|k| !acp_names_seen.contains(*k))
-        .cloned()
-        .collect();
-    custom_names.sort();
-    for name in custom_names {
-        if let Some(entry) = config.acp.agents.get(&name) {
-            let local = match resolve_cli(std::path::Path::new(&entry.command), &workspace_root) {
-                Ok(_) => ProviderHealthStatus::Ready,
-                Err(err) => ProviderHealthStatus::Unavailable {
-                    reason: err.to_string(),
-                },
-            };
-            providers.push(ProviderHealthEntry {
-                backend: BackendKind::Acp,
-                acp_agent: Some(name),
-                status: merge_status(BackendKind::Acp, local),
-                last_checked_at: now,
-            });
-        }
-    }
+    let tracker = RateLimitTracker::new(config.routing.clone());
+    let mut report = evaluate_health_report(
+        &config,
+        default_backend,
+        Some(&secrets),
+        &tracker,
+        &workspace_root,
+        now,
+    );
+    overlay_rate_limits(&mut report, &runtime_health);
 
     if json {
         let mut enforced = serde_json::to_value(capabilities)?;
@@ -1676,18 +1566,87 @@ async fn run_health(
             enforced["nul_device"] = nul_device.into();
         }
         let payload = serde_json::json!({
+            "defaults": report.defaults,
+            "native_providers": report.native_providers,
+            "providers": report.providers,
+            "git": report.git,
             "sandbox": {
                 "mode": sandbox_mode,
                 "capabilities": enforced,
                 "not_enforceable": not_enforceable,
             },
-            "providers": providers,
+            "warnings": report.warnings,
+            "recommendations": report.recommendations,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
-    println!("Sandbox mode: {sandbox_mode:?}");
+    println!("Defaults:");
+    println!(
+        "  backend={} model={} (provider={}, ready={})",
+        report.defaults.default_backend.as_str(),
+        report.defaults.default_model,
+        report.defaults.default_model_provider.as_str(),
+        report.defaults.default_model_ready
+    );
+
+    println!("\nNative Providers:");
+    for p in &report.native_providers {
+        let state = if p.configured {
+            match p.source.as_deref() {
+                Some(src) => format!("configured ({src})"),
+                None => "configured".to_string(),
+            }
+        } else {
+            "not configured".to_string()
+        };
+        let marker = if p.selected_for_default_model {
+            " [default model]"
+        } else {
+            ""
+        };
+        println!("  {:<12} {state}{marker}", p.provider.as_str());
+    }
+
+    println!("\nBackends & CLIs:");
+    for entry in &report.providers {
+        let name = match (entry.acp_agent.as_deref(), entry.llm_provider) {
+            (Some(agent), _) => format!("{}:{agent}", entry.backend.as_str()),
+            (None, Some(provider)) => format!("{}:{}", entry.backend.as_str(), provider.as_str()),
+            (None, None) => entry.backend.as_str().to_string(),
+        };
+        let status = match &entry.status {
+            ProviderHealthStatus::Ready => match entry.detail.as_deref() {
+                Some(detail) => format!("ready ({detail})"),
+                None => "ready".to_string(),
+            },
+            ProviderHealthStatus::ExecutableFound { detail } => {
+                format!("executable found ({detail})")
+            }
+            ProviderHealthStatus::RateLimited {
+                reset_at_unix: Some(ts),
+            } => format!("rate_limited (reset_at={ts})"),
+            ProviderHealthStatus::RateLimited {
+                reset_at_unix: None,
+            } => "rate_limited".to_string(),
+            ProviderHealthStatus::Unavailable { reason } => format!("unavailable ({reason})"),
+        };
+        println!("  {name:<18} {status}");
+    }
+
+    println!("\nGit & Checkpoints:");
+    if !report.git.checkpoints_enabled {
+        println!("  checkpoints disabled");
+    } else if report.git.git_ready {
+        let path = report.git.git_path.as_deref().unwrap_or("git");
+        println!("  ready ({path})");
+    } else {
+        let reason = report.git.reason.as_deref().unwrap_or("Git not found");
+        println!("  unavailable ({reason})");
+    }
+
+    println!("\nSandbox mode: {sandbox_mode:?}");
     println!(
         "  process_tree_kill={} resource_quotas={} restricted_token={} fs_write_isolation={}",
         capabilities.process_tree_kill,
@@ -1717,23 +1676,18 @@ async fn run_health(
             "  The network list does not cover hooks, language servers, or requests of Zeal itself"
         );
     }
-    println!("\nProviders:");
-    for entry in &providers {
-        let name = match entry.acp_agent.as_deref() {
-            Some(agent) => format!("{}:{agent}", entry.backend.as_str()),
-            None => entry.backend.as_str().to_string(),
-        };
-        let status = match &entry.status {
-            ProviderHealthStatus::Ready => "ready".to_string(),
-            ProviderHealthStatus::RateLimited {
-                reset_at_unix: Some(ts),
-            } => format!("rate_limited (reset_at={ts})"),
-            ProviderHealthStatus::RateLimited {
-                reset_at_unix: None,
-            } => "rate_limited".to_string(),
-            ProviderHealthStatus::Unavailable { reason } => format!("unavailable ({reason})"),
-        };
-        println!("  {name:<16} {status}");
+
+    if !report.warnings.is_empty() {
+        println!("\nWarnings:");
+        for warning in &report.warnings {
+            println!("  - {warning}");
+        }
+    }
+    if !report.recommendations.is_empty() {
+        println!("\nRecommendations:");
+        for rec in &report.recommendations {
+            println!("  - {rec}");
+        }
     }
     Ok(())
 }
@@ -2211,7 +2165,15 @@ async fn run_command(
             run_worktree_cmd(conn, cli.session, action).await
         }
         Some(Commands::Health { json }) => {
-            run_health(&paths, config, cli.no_daemon, json, local).await
+            run_health(
+                &paths,
+                config,
+                backend.unwrap_or_default(),
+                cli.no_daemon,
+                json,
+                local,
+            )
+            .await
         }
         Some(Commands::Usage { days }) => {
             let conn =
