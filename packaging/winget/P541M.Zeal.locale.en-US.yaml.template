@@ -1,0 +1,35 @@
+# Created with packaging/winget/render-manifests.py
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: P541M.Zeal
+PackageVersion: {{VERSION}}
+PackageLocale: en-US
+Publisher: Zeal contributors
+PublisherUrl: https://github.com/P541M/zeal
+PublisherSupportUrl: https://github.com/P541M/zeal/issues
+PackageName: Zeal
+PackageUrl: https://github.com/P541M/zeal
+License: Apache-2.0 OR MIT
+LicenseUrl: https://github.com/P541M/zeal/blob/v{{VERSION}}/LICENSE-MIT
+ShortDescription: Local-first Rust coding assistant workspace with GUI, TUI, and CLI clients.
+Description: |-
+  Zeal is a fast, local-first coding assistant workspace written in pure Rust.
+  It provides a native desktop app (zeal gui), an interactive terminal UI (zeal),
+  and a scriptable CLI (zeal run) backed by one local session engine supporting
+  Zeal's built-in Rust coding agent as well as external CLI agents such as Claude
+  Code, Codex CLI, and ACP-compatible agents.
+Moniker: zeal
+Tags:
+- ai
+- cli
+- coding-assistant
+- developer-tools
+- rust
+- terminal
+ReleaseNotesUrl: https://github.com/P541M/zeal/releases/tag/v{{VERSION}}
+InstallationNotes: |-
+  Installs per user into %LOCALAPPDATA%\Programs\Zeal without admin rights.
+  Settings (~/.config/zeal), sessions (~/.local/state/zeal), and Windows Credential Manager keys are preserved across upgrades and uninstalls.
+  Upgrade with: winget upgrade P541M.Zeal
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0
