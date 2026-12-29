@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1446,6 +1446,10 @@ pub enum ClientCommand {
         content: String,
         #[serde(default)]
         fresh: bool,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        quote: Option<String>,
     },
     /// Promotes a side chat exchange into the next main turn as data.
     PromoteSideChatToMain {
@@ -1456,6 +1460,8 @@ pub enum ClientCommand {
     /// Cancels an in-flight side chat question for `session_id`.
     CancelSideChat {
         session_id: String,
+        #[serde(default)]
+        question_seq: Option<u64>,
     },
     /// Lists MCP servers, plugins, and skills visible to `session_id`.
     ListExtensions {
@@ -1536,6 +1542,8 @@ pub enum ClientCommand {
         session_id: String,
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        request_id: Option<u64>,
     },
     /// Reads a line range from a workspace file, enforcing protected-path checks.
     ReadWorkspaceFile {
@@ -1545,6 +1553,8 @@ pub enum ClientCommand {
         start_line: Option<usize>,
         #[serde(default)]
         end_line: Option<usize>,
+        #[serde(default)]
+        request_id: Option<u64>,
     },
     /// Starts an interactive daemon-managed PTY terminal for `session_id`.
     StartTerminal {
@@ -1951,6 +1961,10 @@ pub enum ServerEvent {
     SideChatQuestion {
         content: String,
         fresh: bool,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        quote: Option<String>,
     },
     SideChatAnswer {
         question_seq: u64,
@@ -1992,6 +2006,8 @@ pub enum ServerEvent {
         session_id: String,
         path: Option<String>,
         entries: Vec<WorkspaceFileEntry>,
+        #[serde(default)]
+        request_id: Option<u64>,
     },
     WorkspaceFileContent {
         session_id: String,
@@ -2000,6 +2016,8 @@ pub enum ServerEvent {
         total_lines: usize,
         truncated: bool,
         content: String,
+        #[serde(default)]
+        request_id: Option<u64>,
     },
     /// Answers `StartTerminal`, for a new terminal and for one that was already running.
     /// Also sent again when a client missed output.

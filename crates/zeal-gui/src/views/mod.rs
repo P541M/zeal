@@ -164,6 +164,7 @@ pub(crate) struct ProjectDragState {
 pub(crate) enum PaneResizeSide {
     Left,
     Right,
+    RightSplit,
     FileExplorer,
 }
 
@@ -184,7 +185,7 @@ pub struct ZealGuiApp {
     initial_list_requested: bool,
     pending_file_query: Option<(String, Instant)>,
     /// Space for the terminal, once it was laid out.
-    terminal_area: Option<Size<Pixels>>,
+    terminal_areas: HashMap<u64, Size<Pixels>>,
     /// Width of one column of code.
     pub(crate) code_cell_width: f32,
     /// Scroll position of the text editor in Settings.
@@ -344,7 +345,7 @@ impl ZealGuiApp {
             pending_search_query: None,
             initial_list_requested,
             pending_file_query: None,
-            terminal_area: None,
+            terminal_areas: HashMap::new(),
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
@@ -677,11 +678,11 @@ impl ZealGuiApp {
         if self.state.right_pane_open
             && self.state.right_pane.is_showing_tab(RightPaneTab::Diffs)
             && let Some(worktree_id) = self.state.active_worktree_id.clone()
-            && !self.state.right_pane.diffs.awaits(&worktree_id)
+            && !self.state.right_pane.active_diffs().awaits(&worktree_id)
         {
             self.state
                 .right_pane
-                .diffs
+                .active_diffs_mut()
                 .expect_worktree(Some(worktree_id.clone()));
             self.send(ClientCommand::GetWorktreeDiff { worktree_id });
         }
@@ -716,7 +717,9 @@ impl ZealGuiApp {
                 self._poller = Self::spawn_event_loop(wake, cx);
                 self.state.right_pane.forget_terminals();
                 self.state.forget_browser();
-                self.state.right_pane.diffs.mark_outdated();
+                for diffs in self.state.right_pane.iter_diffs_mut() {
+                    diffs.mark_outdated();
+                }
                 self.send(ClientCommand::ListSessions);
                 if let Some(session_id) = self.state.active_session_id.clone() {
                     self.load_session(&session_id);
@@ -1455,7 +1458,11 @@ impl ZealGuiApp {
         .detach();
     }
 
-    pub(crate) fn open_side_attach_file_picker(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_side_attach_file_picker_for_tab(
+        &mut self,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1465,7 +1472,7 @@ impl ZealGuiApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    app.state.attach_side_files(paths);
+                    app.state.attach_side_files_for_tab(tab_id, paths);
                     cx.notify();
                 });
             }
@@ -2099,11 +2106,8 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    /// Rows and columns that fit into the terminal tab.
-    fn terminal_grid(&self) -> (u16, u16) {
-        let Some(area) = self.terminal_area else {
-            return DEFAULT_TERMINAL_GRID;
-        };
+    /// Rows and columns that fit into a terminal cell of `area`.
+    fn terminal_grid_for_area(&self, area: Size<Pixels>) -> (u16, u16) {
         compute_terminal_grid(
             f32::from(area.width) - 2.0 * TERM_PADDING_PX,
             f32::from(area.height) - 2.0 * TERM_PADDING_PX,
@@ -2112,37 +2116,58 @@ impl ZealGuiApp {
         )
     }
 
-    /// Whether the terminal has another size than `area` has space for.
-    pub(crate) fn terminal_needs_resize(&self, area: Size<Pixels>) -> bool {
-        self.terminal_area != Some(area)
-            || self
-                .state
-                .active_terminal()
-                .is_some_and(|screen| screen.size() != self.terminal_grid())
+    /// Rows and columns that fit into the focused terminal tab.
+    fn terminal_grid(&self) -> (u16, u16) {
+        let Some(area) = self
+            .state
+            .right_pane
+            .active_tab_id
+            .and_then(|id| self.terminal_areas.get(&id).copied())
+            .or_else(|| self.terminal_areas.values().next().copied())
+        else {
+            return DEFAULT_TERMINAL_GRID;
+        };
+        self.terminal_grid_for_area(area)
     }
 
-    /// Fits the terminal into `area`.
-    pub(crate) fn resize_terminal(&mut self, area: Size<Pixels>, cx: &mut Context<Self>) {
-        self.terminal_area = Some(area);
-        let (rows, cols) = self.terminal_grid();
-        let Some(session_id) = self.state.active_terminal_session_key() else {
+    /// Whether terminal tab `tab_id` has another size than `area` has space for.
+    pub(crate) fn terminal_needs_resize(&self, tab_id: u64, area: Size<Pixels>) -> bool {
+        if self.terminal_areas.get(&tab_id).copied() != Some(area) {
+            return true;
+        }
+        let Some(base_sid) = self.state.active_session_id.as_deref() else {
+            return false;
+        };
+        let Some(term_key) = self.state.right_pane.terminal_key_for_tab(base_sid, tab_id) else {
+            return false;
+        };
+        let target = self.terminal_grid_for_area(area);
+        self.state
+            .right_pane
+            .terminal_for_session(&term_key)
+            .is_some_and(|screen| screen.size() != target)
+    }
+
+    /// Fits terminal tab `tab_id` into `area`, emitting `ResizeTerminal` only when changed.
+    pub(crate) fn resize_terminal(
+        &mut self,
+        tab_id: u64,
+        area: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_areas.insert(tab_id, area);
+        let (rows, cols) = self.terminal_grid_for_area(area);
+        let Some(base_sid) = self.state.active_session_id.clone() else {
             return;
         };
-        let Some(screen) = self.state.active_terminal_mut() else {
-            return;
-        };
-        if screen.size() == (rows, cols) {
-            return;
+        if let Some(cmd) = self
+            .state
+            .right_pane
+            .resize_terminal_cell(&base_sid, tab_id, rows, cols)
+        {
+            let _ = self.bridge.send(cmd);
+            cx.notify();
         }
-        screen.resize(rows, cols);
-        if !screen.is_exited() {
-            let _ = self.bridge.send(ClientCommand::ResizeTerminal {
-                session_id,
-                cols,
-                rows,
-            });
-        }
-        cx.notify();
     }
 
     pub(crate) fn toggle_left_pane(&mut self, cx: &mut Context<Self>) {
@@ -2261,17 +2286,33 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn close_right_tab_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(side) = self.state.right_pane.side(id)
+            && let Some(question_seq) = side.running_question_seq()
+            && let Some(session_id) = self.state.active_session_id.clone()
+        {
+            self.state
+                .request_confirmation(PendingConfirmation::CloseRunningSideChat {
+                    session_id,
+                    tab_id: id,
+                    question_seq,
+                });
+            cx.notify();
+            return;
+        }
         if let Some(removed) = self.state.right_pane.close_tab_id(id)
             && removed.kind == RightPaneTab::Terminal
-            && removed.instance > 1
-            && let Some(base_sid) = self.state.active_session_id.as_deref()
         {
-            let term_key =
-                crate::right_pane::RightPaneState::terminal_key_for_entry(base_sid, removed);
-            self.state.right_pane.terminals.remove(&term_key);
-            self.send(ClientCommand::CloseTerminal {
-                session_id: term_key,
-            });
+            self.terminal_areas.remove(&id);
+            if removed.instance > 1
+                && let Some(base_sid) = self.state.active_session_id.as_deref()
+            {
+                let term_key =
+                    crate::right_pane::RightPaneState::terminal_key_for_entry(base_sid, removed);
+                self.state.right_pane.terminals.remove(&term_key);
+                self.send(ClientCommand::CloseTerminal {
+                    session_id: term_key,
+                });
+            }
         }
         match self.state.right_pane.visible_tab() {
             Some(RightPaneTab::Terminal) => {
@@ -2431,26 +2472,65 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn submit_side_chat(&mut self, cx: &mut Context<Self>) {
-        let raw = self.state.side_chat_input.trim().to_string();
-        if raw.is_empty() && self.state.side_attached_files.is_empty() {
+        if let Some(tab_id) = self.state.right_pane.active_side_tab_id() {
+            self.submit_side_chat_tab(tab_id, cx);
+        }
+    }
+
+    pub(crate) fn submit_side_chat_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if self.state.right_pane.is_any_side_chat_busy() {
+            self.state.status_message = Some(
+                "Another Side Chat is waiting for an answer; keep editing or wait to send."
+                    .to_string(),
+            );
+            cx.notify();
             return;
         }
-        let content = format_prompt_with_attachments(
-            &raw,
-            &self.state.side_attached_files,
-            &self.state.workspace_root,
-        );
-        let Some(sid) = self.state.active_session_id.as_deref() else {
+        let Some((raw, attachments, quote)) = self.state.right_pane.side(tab_id).map(|s| {
+            (
+                s.draft.trim().to_string(),
+                s.attachments.clone(),
+                s.quote.clone(),
+            )
+        }) else {
             return;
         };
-        let cmd = self
+        if raw.is_empty() && attachments.is_empty() {
+            return;
+        }
+        let content =
+            format_prompt_with_attachments(&raw, &attachments, &self.state.workspace_root);
+        if let Some(q) = quote.as_deref() {
+            let q_chars = q.chars().count();
+            if q_chars > crate::right_pane::MAX_SIDE_QUOTE_CHARS
+                || q_chars.saturating_add(content.chars().count())
+                    > crate::right_pane::MAX_SIDE_COMBINED_CHARS
+            {
+                self.state.status_message = Some(format!(
+                    "Rejected: quoted excerpt is too long ({q_chars} chars); shorten it to {} chars or fewer.",
+                    crate::right_pane::MAX_SIDE_QUOTE_CHARS
+                ));
+                cx.notify();
+                return;
+            }
+        }
+        let Some(sid) = self.state.active_session_id.clone() else {
+            return;
+        };
+        let Some(cmd) = self
             .state
             .right_pane
-            .side_chat
-            .build_send_command(sid, content, false);
-        if self.send(cmd) {
-            self.state.side_chat_input.clear();
-            self.state.side_attached_files.clear();
+            .side(tab_id)
+            .map(|s| s.build_send_command(&sid, content, false))
+        else {
+            return;
+        };
+        if self.send(cmd)
+            && let Some(side) = self.state.right_pane.side_mut(tab_id)
+        {
+            side.pending_send = true;
+            side.draft.clear();
+            side.attachments.clear();
         }
         cx.notify();
     }
@@ -2478,7 +2558,7 @@ impl ZealGuiApp {
                 edit(&mut self.state.search_query);
                 self.schedule_search_refresh();
             }
-            KeyTarget::SideChat => edit(&mut self.state.side_chat_input),
+            KeyTarget::SideChat => edit(&mut self.state.right_pane.active_side_mut().draft),
             KeyTarget::ThreadFilter => edit(&mut self.state.left_pane.thread_filter),
             KeyTarget::ThreadRename => edit(&mut self.state.left_pane.rename_draft),
             KeyTarget::ProjectRename => edit(&mut self.state.left_pane.project_rename_draft),
@@ -2786,6 +2866,62 @@ impl ZealGuiApp {
         }
         if target == KeyTarget::Terminal {
             return;
+        }
+        if key == "escape" && self.state.close_message_menu() {
+            cx.notify();
+            return;
+        }
+        if self.state.right_pane.split_menu_open && key == "escape" {
+            self.state.right_pane.close_split_menu();
+            cx.notify();
+            return;
+        }
+        if ks.modifiers.alt
+            && matches!(key, "[" | "]")
+            && self.state.right_pane_open
+            && let (Some(l), Some(r)) = self.state.right_pane.current_visible_ids()
+        {
+            let delta = if key == "[" { -0.05 } else { 0.05 };
+            let next = self.state.right_pane.pair_divider_fraction(l, r) + delta;
+            let inner_w = self.right_pane_width_override.unwrap_or(720.0);
+            self.state
+                .right_pane
+                .set_pair_divider_fraction(l, r, next, inner_w);
+            cx.notify();
+            return;
+        }
+        if self.state.right_pane.tab_overflow_open {
+            match key {
+                "escape" => {
+                    self.state.right_pane.close_tab_overflow();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.state.right_pane.move_tab_overflow_selection(-1);
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.state.right_pane.move_tab_overflow_selection(1);
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if let Some(entry) = self
+                        .state
+                        .right_pane
+                        .tab_entries
+                        .get(self.state.right_pane.tab_overflow_selected)
+                        .copied()
+                    {
+                        self.state.right_pane.close_tab_overflow();
+                        self.activate_right_tab_id(entry.id, cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         if key == "escape" && self.state.handle_activity_escape() {
             cx.notify();
@@ -3358,6 +3494,15 @@ impl Render for ZealGuiApp {
                         app.reasoning_drag_preview_level = None;
                         changed = true;
                     }
+                    if app.state.close_message_menu() {
+                        changed = true;
+                    }
+                    if app.state.right_pane.close_split_menu() {
+                        changed = true;
+                    }
+                    if app.state.right_pane.close_tab_overflow() {
+                        changed = true;
+                    }
                     if app.state.dismiss_transient_activity() {
                         changed = true;
                     }
@@ -3426,6 +3571,16 @@ impl Render for ZealGuiApp {
                     PaneResizeSide::Right => {
                         app.right_pane_width_override =
                             Some(clamp_dragged_right_width(pointer_x, vp_w, cur_left));
+                    }
+                    PaneResizeSide::RightSplit => {
+                        if let (Some(l), Some(r)) = app.state.right_pane.current_visible_ids() {
+                            let right_pane_left = vp_w - cur_right - 8.0;
+                            let avail = (cur_right - crate::right_pane::SPLIT_GUTTER_PX).max(1.0);
+                            let frac = (pointer_x - right_pane_left) / avail;
+                            app.state
+                                .right_pane
+                                .set_pair_divider_fraction(l, r, frac, cur_right);
+                        }
                     }
                     PaneResizeSide::FileExplorer => {
                         let right_pane_left = vp_w - cur_right - 8.0;

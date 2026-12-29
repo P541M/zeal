@@ -3154,11 +3154,17 @@ impl CoreEngine {
                 session_id,
                 content,
                 fresh,
-            } => self.ask_side_question(session_id, content, fresh).await,
-
-            ClientCommand::CancelSideChat { session_id } => {
-                Ok(self.cancel_side_question(session_id))
+                thread_id,
+                quote,
+            } => {
+                self.ask_side_question(session_id, content, fresh, thread_id, quote)
+                    .await
             }
+
+            ClientCommand::CancelSideChat {
+                session_id,
+                question_seq,
+            } => Ok(self.cancel_side_question(session_id, question_seq)),
 
             ClientCommand::PromoteSideChatToMain {
                 session_id,
@@ -3318,7 +3324,11 @@ impl CoreEngine {
                 }))
             }
 
-            ClientCommand::ListWorkspaceFiles { session_id, path } => {
+            ClientCommand::ListWorkspaceFiles {
+                session_id,
+                path,
+                request_id,
+            } => {
                 let store = Arc::clone(&self.store);
                 let broker = Arc::clone(&self.broker);
                 let sid = session_id.clone();
@@ -3344,6 +3354,7 @@ impl CoreEngine {
                             session_id,
                             path: norm_path,
                             entries,
+                            request_id,
                         }))
                     }
                     Err(reason) => Ok(CommandOutcome::Rejected { reason }),
@@ -3355,6 +3366,7 @@ impl CoreEngine {
                 path,
                 start_line,
                 end_line,
+                request_id,
             } => {
                 let store = Arc::clone(&self.store);
                 let broker = Arc::clone(&self.broker);
@@ -3388,6 +3400,7 @@ impl CoreEngine {
                             total_lines: file_read.total_lines,
                             truncated: file_read.truncated,
                             content: file_read.content,
+                            request_id,
                         }))
                     }
                     Err(reason) => Ok(CommandOutcome::Rejected { reason }),

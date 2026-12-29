@@ -9,8 +9,10 @@ use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::ReasoningLevel;
 use crate::right_pane::{
-    ChangesViewState, DiffRow, FileRow, FileTreeRow, MAX_LISTED_ENTRIES, RightPaneTab,
-    RightPaneTabEntry,
+    ChangesViewState, DiffRow, FILES_DIVIDER_PX, FILES_MIN_TREE_PX, FILES_MIN_VIEWER_PX, FileRow,
+    FileTreeRow, MAX_LISTED_ENTRIES, MAX_SIDE_COMBINED_CHARS, MAX_SIDE_QUOTE_CHARS, RightPaneTab,
+    RightPaneTabEntry, SPLIT_GUTTER_PX, can_show_split, files_shows_tree_and_code,
+    split_cell_widths, tab_strip_viewport_width, tool_min_width,
 };
 use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::TerminalCell;
@@ -37,7 +39,6 @@ struct RightPaneOptionMeta {
     tab: RightPaneTab,
     icon: Icon,
     launcher_label: &'static str,
-    tab_label: &'static str,
     keycap: &'static str,
 }
 
@@ -46,42 +47,36 @@ const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
         tab: RightPaneTab::Diffs,
         icon: Icon::FileDiff,
         launcher_label: "Review",
-        tab_label: "Review",
         keycap: "1",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Files,
         icon: Icon::File,
         launcher_label: "Files",
-        tab_label: "Files",
         keycap: "2",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Terminal,
         icon: Icon::SquareTerminal,
         launcher_label: "Terminal",
-        tab_label: "Terminal",
         keycap: "3",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Browser,
         icon: Icon::Globe,
         launcher_label: "Browser",
-        tab_label: "Browser",
         keycap: "4",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::SideChat,
         icon: Icon::MessageSquarePlus,
-        launcher_label: "Side Question",
-        tab_label: "Side Chat",
+        launcher_label: "Side Chat",
         keycap: "5",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Checkpoints,
         icon: Icon::Clock,
         launcher_label: "History",
-        tab_label: "History",
         keycap: "6",
     },
 ];
@@ -94,23 +89,7 @@ fn tab_meta(tab: RightPaneTab) -> &'static RightPaneOptionMeta {
 }
 
 fn dynamic_tab_title(app: &ZealGuiApp, entry: RightPaneTabEntry) -> String {
-    if entry.kind == RightPaneTab::Files
-        && let Some(path) = app.state.right_pane.open_file_path_for_tab(entry)
-    {
-        let name = std::path::Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty());
-        if let Some(name) = name {
-            return sanitize_single_line(&name);
-        }
-    }
-    let base = tab_meta(entry.kind).tab_label;
-    if entry.instance > 1 {
-        format!("{base} {}", entry.instance)
-    } else {
-        base.to_string()
-    }
+    app.state.right_pane.tab_display_label(entry)
 }
 
 pub(crate) fn render_right_pane(
@@ -123,9 +102,10 @@ pub(crate) fn render_right_pane(
     let active_tab_id = app.state.right_pane.active_tab_id;
     let visible_tab = app.state.right_pane.visible_tab();
     let launcher_open = visible_tab.is_none();
+    let (vis_left, vis_right) = app.state.right_pane.visible_pair(width);
     let has_tabs = !tab_entries.is_empty();
-    let code_cols = |other: f32| ((width - other).max(0.0) / app.code_cell_width) as usize;
-    let diff_cols = code_cols(CODE_ROW_PADDING);
+    let split_menu_open = app.state.right_pane.split_menu_open;
+    let single_pref = app.state.right_pane.single_view_preference;
 
     let tab_bar = if has_tabs {
         let terminal_active = visible_tab == Some(RightPaneTab::Terminal);
@@ -135,10 +115,24 @@ pub(crate) fn render_right_pane(
             0
         };
         let term_running = terminal_active && app.is_shell_running();
+        let strip_viewport = tab_strip_viewport_width(width, terminal_active);
+        let estimated_widths: Vec<f32> = tab_entries
+            .iter()
+            .map(|e| {
+                let len = app.state.right_pane.tab_display_label(*e).chars().count() as f32;
+                (len * 7.2 + 52.0).clamp(100.0, 152.0)
+            })
+            .collect();
+        app.state
+            .right_pane
+            .reveal_active_tab(strip_viewport, &estimated_widths, 4.0);
+        let overflow_open = app.state.right_pane.tab_overflow_open;
+        let overflow_selected = app.state.right_pane.tab_overflow_selected;
 
         let mut tabs_row = div()
             .id("right-tab-strip")
-            .flex_1()
+            .w(px(strip_viewport))
+            .flex_shrink_0()
             .min_w_0()
             .overflow_x_scroll()
             .flex()
@@ -148,8 +142,12 @@ pub(crate) fn render_right_pane(
         for (idx, entry) in tab_entries.iter().copied().enumerate() {
             let meta = tab_meta(entry.kind);
             let title = dynamic_tab_title(app, entry);
+            let full_tip = app.state.right_pane.tab_full_tooltip(entry);
             let is_active = !launcher_open && active_tab_id == Some(entry.id);
-            let icon_color = if is_active {
+            let is_partner = !launcher_open
+                && !is_active
+                && (vis_left == Some(entry.id) || vis_right == Some(entry.id));
+            let icon_color = if is_active || is_partner {
                 tokens.text_primary
             } else {
                 tokens.text_muted
@@ -159,23 +157,31 @@ pub(crate) fn render_right_pane(
 
             tabs_row = tabs_row.child(
                 div()
-                    .id(("right-tab", idx))
+                    .id(("right-tab", tab_id))
                     .group(tab_grp.clone())
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .min_w(px(100.0))
+                    .min_w(px(if strip_viewport < 160.0 {
+                        strip_viewport.max(64.0)
+                    } else {
+                        100.0
+                    }))
                     .max_w(px(152.0))
                     .h(px(28.0))
                     .px_2p5()
                     .rounded(px(radius::ROW))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
+                    .tooltip(text_tooltip(full_tip, tokens))
                     .when(is_active, |el| {
                         el.bg(ThemeTokens::color(tokens.surface_subtle))
+                            .border_b_2()
+                            .border_color(ThemeTokens::color(tokens.accent))
                     })
-                    .when(!is_active, |el| {
+                    .when(is_partner, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_row_hover))
+                            .border_b_2()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                    })
+                    .when(!is_active && !is_partner, |el| {
                         el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                     })
                     .text_color(ThemeTokens::color(if is_active {
@@ -259,7 +265,282 @@ pub(crate) fn render_right_pane(
                 app.toggle_right_launcher(cx);
             }));
 
+        let overflow_btn = div()
+            .id("right-pane-overflow-btn")
+            .cursor_pointer()
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex_shrink_0()
+            .rounded(px(radius::ROW))
+            .when(overflow_open, |el| {
+                el.bg(ThemeTokens::color(tokens.surface_active_item))
+            })
+            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(lucide_icon(
+                Icon::ChevronDown,
+                13.5,
+                if overflow_open {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                },
+            ))
+            .tooltip(text_tooltip("All open tabs", tokens))
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                cx.stop_propagation();
+                app.state.right_pane.toggle_tab_overflow();
+                cx.notify();
+            }));
+
+        let overflow_menu = if overflow_open {
+            let mut menu = div()
+                .id("right-pane-overflow-menu")
+                .absolute()
+                .top(px(38.0))
+                .right(px(8.0))
+                .w(px(220.0))
+                .p_1p5()
+                .rounded(px(radius::POPOVER))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0040).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(0.0),
+                }])
+                .flex()
+                .flex_col()
+                .gap_0p5();
+            for (idx, entry) in tab_entries.iter().copied().enumerate() {
+                let tid = entry.id;
+                let label = app.state.right_pane.tab_display_label(entry);
+                let is_active = !launcher_open && active_tab_id == Some(tid);
+                let is_sel = idx == overflow_selected;
+                menu = menu.child(
+                    div()
+                        .id(("right-overflow-row", tid))
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded(px(radius::ROW))
+                        .when(is_sel || is_active, |el| {
+                            el.bg(ThemeTokens::color(if is_sel {
+                                tokens.surface_active_item
+                            } else {
+                                tokens.surface_subtle
+                            }))
+                        })
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .tooltip(text_tooltip(
+                            app.state.right_pane.tab_full_tooltip(entry),
+                            tokens,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(lucide_icon(
+                                    tab_meta(entry.kind).icon,
+                                    13.0,
+                                    if is_active {
+                                        tokens.text_primary
+                                    } else {
+                                        tokens.text_secondary
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(ThemeTokens::color(if is_active {
+                                            tokens.text_primary
+                                        } else {
+                                            tokens.text_secondary
+                                        }))
+                                        .child(label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("right-overflow-close", tid))
+                                .cursor_pointer()
+                                .p_0p5()
+                                .rounded_full()
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                                .tooltip(text_tooltip("Close tab", tokens))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    app.close_right_tab_id(tid, cx);
+                                })),
+                        )
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.right_pane.close_tab_overflow();
+                            app.activate_right_tab_id(tid, cx);
+                        })),
+                );
+            }
+            Some(menu)
+        } else {
+            None
+        };
+
+        let split_btn = div()
+            .id("right-pane-split-btn")
+            .cursor_pointer()
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex_shrink_0()
+            .rounded(px(radius::ROW))
+            .when(split_menu_open || vis_right.is_some(), |el| {
+                el.bg(ThemeTokens::color(if split_menu_open {
+                    tokens.surface_active_item
+                } else {
+                    tokens.surface_subtle
+                }))
+            })
+            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(lucide_icon(
+                Icon::Columns2,
+                13.0,
+                if split_menu_open || vis_right.is_some() {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                },
+            ))
+            .tooltip(text_tooltip("Split with…", tokens))
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                cx.stop_propagation();
+                app.state.right_pane.toggle_split_menu();
+                cx.notify();
+            }));
+
+        let split_menu = if split_menu_open {
+            let active_entry =
+                active_tab_id.and_then(|id| tab_entries.iter().copied().find(|e| e.id == id));
+            let mut menu = div()
+                .id("right-pane-split-menu")
+                .absolute()
+                .top(px(38.0))
+                .right(px(36.0))
+                .w(px(240.0))
+                .p_1p5()
+                .rounded(px(radius::POPOVER))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0040).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(0.0),
+                }])
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .id("split-mode-toggle")
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(if single_pref {
+                            "Enable automatic split"
+                        } else {
+                            "Single view"
+                        })
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.right_pane.set_single_view(!single_pref);
+                            cx.notify();
+                        })),
+                );
+            if let Some(active) = active_entry {
+                for entry in tab_entries.iter().copied().filter(|e| e.id != active.id) {
+                    let partner_id = entry.id;
+                    let label = app.state.right_pane.tab_display_label(entry);
+                    let needed =
+                        tool_min_width(active.kind) + tool_min_width(entry.kind) + SPLIT_GUTTER_PX;
+                    let fits = can_show_split(active.kind, entry.kind, width, vis_right.is_some());
+                    let row = div()
+                        .id(("split-partner-row", partner_id))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(radius::ROW))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .when(fits, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    app.state.right_pane.split_with(partner_id);
+                                    cx.notify();
+                                }))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(if fits {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_muted
+                                }))
+                                .child(format!("Split with {label}")),
+                        )
+                        .when(!fits, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!(
+                                        "Needs {:.0} px wide (currently {:.0} px)",
+                                        needed, width
+                                    )),
+                            )
+                        });
+                    menu = menu.child(row);
+                }
+            }
+            Some(menu)
+        } else {
+            None
+        };
+
         let bar = div()
+            .relative()
             .h(px(40.0))
             .flex_shrink_0()
             .flex()
@@ -274,6 +555,8 @@ pub(crate) fn render_right_pane(
                     .flex()
                     .items_center()
                     .gap_0p5()
+                    .child(split_btn)
+                    .child(overflow_btn)
                     .child(new_tab_btn)
                     .when(terminal_active, |row| {
                         row.when(term_scroll_offset > 0, |actions| {
@@ -333,24 +616,111 @@ pub(crate) fn render_right_pane(
                             )
                         })
                     }),
-            );
+            )
+            .when_some(split_menu, |bar, menu| bar.child(menu))
+            .when_some(overflow_menu, |bar, menu| bar.child(menu));
         Some(bar)
     } else {
         None
     };
 
-    let body = match visible_tab {
-        None => render_right_pane_launcher(app, tokens, cx).into_any_element(),
-        Some(RightPaneTab::SideChat) => render_side_chat_tab(app, tokens, cx).into_any_element(),
-        Some(RightPaneTab::Diffs) => {
-            render_diffs_tab(app, diff_cols, tokens, cx).into_any_element()
+    let body = match (vis_left, vis_right) {
+        (None, _) => render_right_pane_launcher(app, tokens, cx).into_any_element(),
+        (Some(only_id), None) => {
+            render_tool_cell(app, only_id, width, tokens, cx).into_any_element()
         }
-        Some(RightPaneTab::Files) => render_files_tab(app, width, tokens, cx).into_any_element(),
-        Some(RightPaneTab::Checkpoints) => {
-            render_checkpoints_tab(app, tokens, cx).into_any_element()
+        (Some(left_id), Some(right_id)) => {
+            let left_kind = tab_entries
+                .iter()
+                .find(|e| e.id == left_id)
+                .map_or(RightPaneTab::Files, |e| e.kind);
+            let right_kind = tab_entries
+                .iter()
+                .find(|e| e.id == right_id)
+                .map_or(RightPaneTab::Diffs, |e| e.kind);
+            let frac = app
+                .state
+                .right_pane
+                .pair_divider_fraction(left_id, right_id);
+            let (left_w, right_w) = split_cell_widths(left_kind, right_kind, width, frac);
+            let resizing_split = app.resizing_pane == Some(PaneResizeSide::RightSplit);
+            let left_el = render_tool_cell(app, left_id, left_w, tokens, cx);
+            let right_el = render_tool_cell(app, right_id, right_w, tokens, cx);
+            let gutter = div()
+                .id("right-split-gutter")
+                .w(px(SPLIT_GUTTER_PX))
+                .h_full()
+                .flex_shrink_0()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(text_tooltip("Drag to resize · Alt+[ / Alt+]", tokens))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _ev, _w, cx| {
+                        app.resizing_pane = Some(PaneResizeSide::RightSplit);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(if resizing_split { 2.0 } else { 1.0 }))
+                        .h_full()
+                        .bg(ThemeTokens::color(if resizing_split {
+                            tokens.accent
+                        } else {
+                            tokens.border_hairline
+                        })),
+                );
+            div()
+                .id("right-split-container")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .id(("right-cell", left_id))
+                        .w(px(left_w))
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _ev, _w, cx| {
+                                if app.state.right_pane.active_tab_id != Some(left_id) {
+                                    app.activate_right_tab_id(left_id, cx);
+                                }
+                            }),
+                        )
+                        .child(left_el),
+                )
+                .child(gutter)
+                .child(
+                    div()
+                        .id(("right-cell", right_id))
+                        .w(px(right_w))
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _ev, _w, cx| {
+                                if app.state.right_pane.active_tab_id != Some(right_id) {
+                                    app.activate_right_tab_id(right_id, cx);
+                                }
+                            }),
+                        )
+                        .child(right_el),
+                )
+                .into_any_element()
         }
-        Some(RightPaneTab::Terminal) => render_terminal_tab(app, tokens, cx).into_any_element(),
-        Some(RightPaneTab::Browser) => render_browser_tab(app, tokens, cx).into_any_element(),
     };
 
     div()
@@ -369,6 +739,38 @@ pub(crate) fn render_right_pane(
                 .flex_col()
                 .child(body),
         )
+}
+
+fn render_tool_cell(
+    app: &mut ZealGuiApp,
+    tab_id: u64,
+    cell_width: f32,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let Some(entry) = app
+        .state
+        .right_pane
+        .tab_entries
+        .iter()
+        .copied()
+        .find(|e| e.id == tab_id)
+    else {
+        return div().flex_1().into_any_element();
+    };
+    let diff_cols = ((cell_width - CODE_ROW_PADDING).max(0.0) / app.code_cell_width) as usize;
+    match entry.kind {
+        RightPaneTab::SideChat => render_side_chat_tab(app, tab_id, tokens, cx).into_any_element(),
+        RightPaneTab::Diffs => {
+            render_diffs_tab(app, tab_id, diff_cols, tokens, cx).into_any_element()
+        }
+        RightPaneTab::Files => {
+            render_files_tab(app, tab_id, cell_width, tokens, cx).into_any_element()
+        }
+        RightPaneTab::Checkpoints => render_checkpoints_tab(app, tokens, cx).into_any_element(),
+        RightPaneTab::Terminal => render_terminal_tab(app, tab_id, tokens, cx).into_any_element(),
+        RightPaneTab::Browser => render_browser_tab(app, tokens, cx).into_any_element(),
+    }
 }
 
 fn render_right_pane_launcher(
@@ -493,20 +895,30 @@ fn render_right_pane_launcher(
 
 fn render_side_chat_tab(
     app: &ZealGuiApp,
+    tab_id: u64,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let state = &app.state;
-    let side = &state.right_pane.side_chat;
+    let Some(side) = state.right_pane.side(tab_id) else {
+        return div().flex_1().into_any_element();
+    };
     let streaming = side.is_streaming();
-    let focused = state.key_target() == KeyTarget::SideChat;
+    let other_busy = !streaming && state.right_pane.is_any_side_chat_busy();
+    let focused =
+        state.key_target() == KeyTarget::SideChat && state.right_pane.active_tab_id == Some(tab_id);
     let is_empty_chat = side.entries.is_empty();
-    let has_side_input =
-        !state.side_chat_input.trim().is_empty() || !state.side_attached_files.is_empty();
-    let input_display = if state.side_chat_input.is_empty() {
+    let has_side_input = !side.draft.trim().is_empty() || !side.attachments.is_empty();
+    let quote_chars = side.quote.as_deref().map_or(0, |q| q.chars().count());
+    let quote_oversize = quote_chars > MAX_SIDE_QUOTE_CHARS
+        || quote_chars.saturating_add(side.draft.chars().count()) > MAX_SIDE_COMBINED_CHARS;
+    let can_send = has_side_input && !other_busy && !streaming && !quote_oversize;
+    let quote_preview = side.quote.clone();
+    let source_seq = side.source_seq;
+    let input_display = if side.draft.is_empty() {
         "Ask a side question…".to_string()
     } else {
-        state.side_chat_input.clone()
+        side.draft.clone()
     };
 
     let active_spec = state.active_model_spec();
@@ -522,7 +934,7 @@ fn render_side_chat_tab(
         .gap_2()
         .child(
             div()
-                .id("side-chat-input")
+                .id(("side-chat-input", tab_id))
                 .cursor_text()
                 .w_full()
                 .px_3p5()
@@ -544,13 +956,14 @@ fn render_side_chat_tab(
                 .flex()
                 .flex_col()
                 .gap_2p5()
-                .on_click(cx.listener(|app, _ev, _w, cx| {
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.right_pane.activate_tab_id(tab_id);
                     app.state.input_focus = InputFocus::SideChatInput;
                     cx.notify();
                 }))
-                .when(!state.side_attached_files.is_empty(), |box_el| {
+                .when(!side.attachments.is_empty(), |box_el| {
                     let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
-                    for (idx, file) in state.side_attached_files.iter().enumerate() {
+                    for (idx, file) in side.attachments.iter().enumerate() {
                         let icon = if file.is_image {
                             Icon::Image
                         } else {
@@ -558,7 +971,7 @@ fn render_side_chat_tab(
                         };
                         chips = chips.child(
                             div()
-                                .id(("side-attached-file-chip", idx))
+                                .id(("side-attached-file-chip", tab_id * 1000 + idx as u64))
                                 .px_2()
                                 .py_0p5()
                                 .rounded_xl()
@@ -579,7 +992,7 @@ fn render_side_chat_tab(
                                 )
                                 .child(
                                     div()
-                                        .id(("remove-side-attached-file", idx))
+                                        .id(("remove-side-attached-file", tab_id * 1000 + idx as u64))
                                         .cursor_pointer()
                                         .p_0p5()
                                         .rounded_full()
@@ -591,13 +1004,124 @@ fn render_side_chat_tab(
                                         .tooltip(text_tooltip("Remove attachment", tokens))
                                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                                             cx.stop_propagation();
-                                            app.state.remove_side_attached_file(idx);
+                                            app.state.remove_side_attached_file_for_tab(tab_id, idx);
                                             cx.notify();
                                         })),
                                 ),
                         );
                     }
                     box_el.child(chips)
+                })
+                .when_some(quote_preview, |box_el, quote| {
+                    let short = sanitize_single_line(&quote);
+                    box_el.child(
+                        div()
+                            .id(("side-quote-preview", tab_id))
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(radius::ROW))
+                            .border_l_2()
+                            .border_color(ThemeTokens::color(if quote_oversize {
+                                tokens.danger
+                            } else {
+                                tokens.accent
+                            }))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_size(px(font_size::CAPTION))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child("Quoted context (data only)"),
+                                            )
+                                            .when_some(source_seq, |row, seq| {
+                                                row.child(
+                                                    div()
+                                                        .id(("side-back-to-source", tab_id))
+                                                        .cursor_pointer()
+                                                        .text_size(px(font_size::CAPTION))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.accent_text,
+                                                        ))
+                                                        .child("Back to source")
+                                                        .on_click(cx.listener(
+                                                            move |app, _ev, _w, cx| {
+                                                                cx.stop_propagation();
+                                                                let _ = app
+                                                                    .state
+                                                                    .return_to_source_message(seq);
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("remove-side-quote", tab_id))
+                                            .cursor_pointer()
+                                            .p_0p5()
+                                            .rounded_full()
+                                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                            .tooltip(text_tooltip("Remove quoted excerpt", tokens))
+                                            .child(lucide_icon(Icon::X, 10.5, tokens.text_muted))
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(side) =
+                                                    app.state.right_pane.side_mut(tab_id)
+                                                {
+                                                    side.quote = None;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(short),
+                            )
+                            .when(quote_oversize, |card| {
+                                card.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.danger))
+                                        .child(format!(
+                                            "Quoted excerpt is too long ({quote_chars} chars). Remove or shorten it to {MAX_SIDE_QUOTE_CHARS} chars or fewer."
+                                        )),
+                                )
+                            }),
+                    )
+                })
+                .when(other_busy, |box_el| {
+                    box_el.child(
+                        div()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(
+                                "Another Side Chat is answering — you can keep editing this draft.",
+                            ),
+                    )
                 })
                 .child(
                     div()
@@ -607,16 +1131,16 @@ fn render_side_chat_tab(
                         .items_center()
                         .flex_wrap()
                         .text_size(px(font_size::COMPOSER))
-                        .text_color(ThemeTokens::color(if state.side_chat_input.is_empty() {
+                        .text_color(ThemeTokens::color(if side.draft.is_empty() {
                             tokens.text_secondary
                         } else {
                             tokens.text_primary
                         }))
-                        .when(focused && state.side_chat_input.is_empty(), |row| {
+                        .when(focused && side.draft.is_empty(), |row| {
                             row.child(caret_bar(app.caret_visible, 15.0, tokens))
                         })
                         .child(input_display)
-                        .when(focused && !state.side_chat_input.is_empty(), |row| {
+                        .when(focused && !side.draft.is_empty(), |row| {
                             row.child(caret_bar(app.caret_visible, 15.0, tokens))
                         }),
                 )
@@ -633,7 +1157,7 @@ fn render_side_chat_tab(
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .id("side-attach-files-btn")
+                                        .id(("side-attach-files-btn", tab_id))
                                         .cursor_pointer()
                                         .flex_shrink_0()
                                         .size(px(26.0))
@@ -647,15 +1171,15 @@ fn render_side_chat_tab(
                                         .justify_center()
                                         .child(lucide_icon(Icon::Plus, 13.5, tokens.text_secondary))
                                         .tooltip(text_tooltip("Attach files or images", tokens))
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
                                             cx.stop_propagation();
-                                            app.open_side_attach_file_picker(cx);
+                                            app.open_side_attach_file_picker_for_tab(tab_id, cx);
                                         })),
                                 )
                                 .when(streaming, |slot| {
                                     slot.child(
                                         div()
-                                            .id("side-cancel-btn")
+                                            .id(("side-cancel-btn", tab_id))
                                             .cursor_pointer()
                                             .px_2()
                                             .py_0p5()
@@ -669,16 +1193,16 @@ fn render_side_chat_tab(
                                             .text_xs()
                                             .text_color(ThemeTokens::color(tokens.danger))
                                             .child("Cancel")
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
                                                 cx.stop_propagation();
                                                 if let Some(sid) =
                                                     app.state.active_session_id.as_deref()
-                                                {
-                                                    let cmd = app
+                                                    && let Some(cmd) = app
                                                         .state
                                                         .right_pane
-                                                        .side_chat
-                                                        .build_cancel_command(sid);
+                                                        .side(tab_id)
+                                                        .map(|s| s.build_cancel_command(sid))
+                                                {
                                                     app.send(cmd);
                                                     cx.notify();
                                                 }
@@ -688,12 +1212,12 @@ fn render_side_chat_tab(
                         )
                         .child(
                             div()
-                                .id("side-send-btn")
-                                .when(has_side_input, |el| el.cursor_pointer())
+                                .id(("side-send-btn", tab_id))
+                                .when(can_send, |el| el.cursor_pointer())
                                 .flex_shrink_0()
                                 .size(px(26.0))
                                 .rounded_full()
-                                .bg(ThemeTokens::color(if has_side_input {
+                                .bg(ThemeTokens::color(if can_send {
                                     tokens.accent
                                 } else {
                                     tokens.send_disabled_bg
@@ -701,19 +1225,26 @@ fn render_side_chat_tab(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .tooltip(text_tooltip("Send side question (Enter)", tokens))
+                                .tooltip(text_tooltip(
+                                    if other_busy {
+                                        "Another Side Chat is currently answering"
+                                    } else {
+                                        "Send side question (Enter)"
+                                    },
+                                    tokens,
+                                ))
                                 .child(lucide_icon(
                                     Icon::ArrowUp,
                                     13.0,
-                                    if has_side_input {
+                                    if can_send {
                                         tokens.surface_canvas
                                     } else {
                                         tokens.send_disabled_fg
                                     },
                                 ))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
                                     cx.stop_propagation();
-                                    app.submit_side_chat(cx);
+                                    app.submit_side_chat_tab(tab_id, cx);
                                 })),
                         ),
                 ),
@@ -871,12 +1402,13 @@ fn render_side_chat_tab(
                                 .text_color(ThemeTokens::color(tokens.accent_text))
                                 .child("Promote to Main")
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    if let Some(sid) = app.state.active_session_id.as_deref() {
-                                        let cmd = app
+                                    if let Some(sid) = app.state.active_session_id.as_deref()
+                                        && let Some(cmd) = app
                                             .state
                                             .right_pane
-                                            .side_chat
-                                            .build_promote_command(sid, Some(q_seq));
+                                            .side(tab_id)
+                                            .map(|s| s.build_promote_command(sid, Some(q_seq)))
+                                    {
                                         app.send(cmd);
                                         cx.notify();
                                     }
@@ -988,13 +1520,19 @@ fn small_review_pill(label: &'static str, fg: u32, tokens: &ThemeTokens) -> impl
 
 fn render_diffs_tab(
     app: &mut ZealGuiApp,
+    tab_id: u64,
     cols: usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let rows = app.state.right_pane.diffs.rows(cols);
+    let rows = match app.state.right_pane.diffs_mut(tab_id) {
+        Some(diffs) => diffs.rows(cols),
+        None => return div().flex_1().into_any_element(),
+    };
     let app = &*app;
-    let diffs = &app.state.right_pane.diffs;
+    let Some(diffs) = app.state.right_pane.diffs(tab_id) else {
+        return div().flex_1().into_any_element();
+    };
     let has_wt = diffs.worktree_id.is_some();
     let accepted_count = diffs
         .files
@@ -1112,7 +1650,9 @@ fn render_diffs_tab(
             row_count,
             cx.processor(
                 move |app: &mut ZealGuiApp, range: std::ops::Range<usize>, _w, cx| {
-                    let diffs = &app.state.right_pane.diffs;
+                    let Some(diffs) = app.state.right_pane.diffs(tab_id) else {
+                        return Vec::new();
+                    };
                     let code_row_height = app.state.appearance.mono_row_height_px();
                     let mono_px = app.state.appearance.mono_px();
                     let mono_family = app.state.appearance.mono_font_family();
@@ -1153,7 +1693,10 @@ fn render_diffs_tab(
                                     .id(("diff-hunk", idx))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        app.state.right_pane.diffs.toggle_hunk(&hunk_id);
+                                        if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id)
+                                        {
+                                            diffs.toggle_hunk(&hunk_id);
+                                        }
                                         cx.notify();
                                     }))
                                     .into_any_element()
@@ -1414,12 +1957,9 @@ fn render_diffs_tab(
                                 .tooltip(text_tooltip(full_tip, tokens))
                                 .when(can_expand, |el| {
                                     el.on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        if app
-                                            .state
-                                            .right_pane
-                                            .diffs
-                                            .toggle_change_expand(&path_for_click)
-                                        {
+                                        if app.state.right_pane.diffs_mut(tab_id).is_some_and(|d| {
+                                            d.toggle_change_expand(&path_for_click)
+                                        }) {
                                             let cmd = app
                                                 .state
                                                 .request_changes(Some(path_for_click.clone()));
@@ -1614,11 +2154,13 @@ fn render_diffs_tab(
                         .justify_center()
                         .tooltip(text_tooltip("Refresh diffs", tokens))
                         .child(lucide_icon(Icon::RotateCcw, 13.5, tokens.text_secondary))
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
                             let cmd = app.state.request_changes(None);
                             app.send(cmd);
                             if let Some(wt) = app.state.active_worktree_id.clone() {
-                                app.state.right_pane.diffs.expect_worktree(Some(wt.clone()));
+                                if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+                                    diffs.expect_worktree(Some(wt.clone()));
+                                }
                                 app.send(ClientCommand::GetWorktreeDiff { worktree_id: wt });
                             }
                             cx.notify();
@@ -1634,10 +2176,13 @@ fn render_diffs_tab(
                             tokens.text_secondary,
                             tokens,
                         )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
                             if let Some(sid) = app.state.active_session_id.as_deref()
-                                && let Some(cmd) =
-                                    app.state.right_pane.diffs.build_request_review_command(sid)
+                                && let Some(cmd) = app
+                                    .state
+                                    .right_pane
+                                    .diffs(tab_id)
+                                    .and_then(|d| d.build_request_review_command(sid))
                             {
                                 app.send(cmd);
                                 cx.notify();
@@ -1655,13 +2200,13 @@ fn render_diffs_tab(
                                 tokens,
                             )
                             .on_click(cx.listener(
-                                |app, _ev, _w, cx| {
+                                move |app, _ev, _w, cx| {
                                     if let Some(sid) = app.state.active_session_id.as_deref()
                                         && let Some(cmd) = app
                                             .state
                                             .right_pane
-                                            .diffs
-                                            .build_address_findings_command(sid)
+                                            .diffs(tab_id)
+                                            .and_then(|d| d.build_address_findings_command(sid))
                                     {
                                         app.send(cmd);
                                         cx.notify();
@@ -1683,8 +2228,10 @@ fn render_diffs_tab(
                             tokens.success,
                             tokens,
                         )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            let diffs = &app.state.right_pane.diffs;
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            let Some(diffs) = app.state.right_pane.diffs(tab_id) else {
+                                return;
+                            };
                             if let Some(ClientCommand::ApplyWorktreeHunks {
                                 worktree_id,
                                 selected_hunk_ids,
@@ -1717,9 +2264,12 @@ fn render_diffs_tab(
                             tokens.danger,
                             tokens,
                         )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            if let Some(worktree_id) =
-                                app.state.right_pane.diffs.worktree_id.clone()
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            if let Some(worktree_id) = app
+                                .state
+                                .right_pane
+                                .diffs(tab_id)
+                                .and_then(|d| d.worktree_id.clone())
                             {
                                 app.state.request_confirmation(
                                     PendingConfirmation::DiscardWorktree { worktree_id },
@@ -1743,32 +2293,87 @@ fn render_diffs_tab(
             )
         })
         .child(list_el)
+        .into_any_element()
 }
 
 fn render_files_tab(
     app: &mut ZealGuiApp,
+    tab_id: u64,
     pane_width: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let explorer_open = app.state.right_pane.files.explorer_open;
-    let max_explorer_w = (pane_width - 160.0).clamp(136.0, 360.0);
-    let default_explorer_w = (pane_width * 0.36).clamp(156.0, 236.0);
-    let explorer_w = if explorer_open {
+    let Some((explorer_open, compact_show_code, wrap_lines, has_open_file)) =
+        app.state.right_pane.files(tab_id).map(|f| {
+            (
+                f.explorer_open,
+                f.compact_show_code,
+                f.wrap_lines,
+                f.open_path.is_some(),
+            )
+        })
+    else {
+        return div().flex_1().into_any_element();
+    };
+    let split_side_by_side = files_shows_tree_and_code(pane_width, explorer_open);
+    let compact_mode = explorer_open && !split_side_by_side;
+    let show_explorer = if compact_mode {
+        !compact_show_code || !has_open_file
+    } else {
+        explorer_open
+    };
+    let show_viewer = if compact_mode {
+        compact_show_code && has_open_file
+    } else {
+        true
+    };
+    let max_explorer_w =
+        (pane_width - FILES_MIN_VIEWER_PX - FILES_DIVIDER_PX).max(FILES_MIN_TREE_PX);
+    let default_explorer_w = (pane_width * 0.36).clamp(FILES_MIN_TREE_PX, 240.0);
+    let explorer_w = if split_side_by_side {
         app.file_explorer_width_override
             .unwrap_or(default_explorer_w)
-            .clamp(136.0, max_explorer_w)
+            .clamp(FILES_MIN_TREE_PX, max_explorer_w)
+    } else if compact_mode && show_explorer {
+        pane_width
     } else {
         0.0
     };
     let resizing_explorer = app.resizing_pane == Some(PaneResizeSide::FileExplorer);
-    let viewer_w = (pane_width - explorer_w - if explorer_open { 5.0 } else { 0.0 }).max(120.0);
+    let viewer_w = if split_side_by_side {
+        (pane_width - explorer_w - FILES_DIVIDER_PX).max(FILES_MIN_VIEWER_PX)
+    } else {
+        pane_width.max(120.0)
+    };
     let code_cols =
         ((viewer_w - CODE_ROW_PADDING - LINE_NUMBER_WIDTH).max(0.0) / app.code_cell_width) as usize;
 
-    let rows = app.state.right_pane.files.rows(code_cols.max(20));
+    let Some(rows) = app
+        .state
+        .right_pane
+        .files_mut(tab_id)
+        .map(|f| f.display_rows(code_cols.max(20)))
+    else {
+        return div().flex_1().into_any_element();
+    };
     let app = &*app;
-    let files = &app.state.right_pane.files;
+    let Some(files) = app.state.right_pane.files(tab_id) else {
+        return div().flex_1().into_any_element();
+    };
+    let side_chat_targets: Vec<(u64, String)> = app
+        .state
+        .right_pane
+        .side_chat_tabs()
+        .into_iter()
+        .map(|(id, inst)| {
+            let label = if inst > 1 {
+                format!("@Side {inst}")
+            } else {
+                "@Side".to_string()
+            };
+            (id, label)
+        })
+        .collect();
     let tokens_copy = *tokens;
 
     let root_label = files
@@ -1787,7 +2392,7 @@ fn render_files_tab(
     let active_open_path = files.open_path.clone();
     let more_entries = files.may_miss_entries();
 
-    let explorer_panel = if explorer_open {
+    let explorer_panel = if show_explorer {
         let tree_body = if tree_count == 0 {
             div()
                 .flex_1()
@@ -1901,20 +2506,30 @@ fn render_files_tab(
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                     if let Some(sid) = app.state.active_session_id.clone() {
                                         if is_dir {
-                                            let needs_fetch =
-                                                app.state.right_pane.files.toggle_dir(&path);
+                                            let needs_fetch = app
+                                                .state
+                                                .right_pane
+                                                .files_mut(tab_id)
+                                                .is_some_and(|f| f.toggle_dir(&path));
                                             if needs_fetch {
-                                                app.send(ClientCommand::ListWorkspaceFiles {
-                                                    session_id: sid,
-                                                    path: Some(path.clone()),
-                                                });
+                                                let cmd = app.state.track_file_command(
+                                                    Some(tab_id),
+                                                    ClientCommand::ListWorkspaceFiles {
+                                                        session_id: sid,
+                                                        path: Some(path.clone()),
+                                                        request_id: None,
+                                                    },
+                                                );
+                                                app.send(cmd);
                                             }
-                                        } else {
-                                            let command = app.state.right_pane.files.read_page(
-                                                &sid,
-                                                path.clone(),
-                                                1,
-                                            );
+                                        } else if let Some(command) =
+                                            app.state.right_pane.files_mut(tab_id).map(|f| {
+                                                f.compact_show_code = true;
+                                                f.read_page(&sid, path.clone(), 1)
+                                            })
+                                        {
+                                            let command =
+                                                app.state.track_file_command(Some(tab_id), command);
                                             app.send(command);
                                         }
                                         cx.notify();
@@ -1976,27 +2591,28 @@ fn render_files_tab(
                                                 12.0,
                                                 tokens.text_secondary,
                                             ))
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
                                                 if let Some(sid) =
                                                     app.state.active_session_id.clone()
+                                                    && let Some(files) =
+                                                        app.state.right_pane.files_mut(tab_id)
                                                 {
-                                                    let parent = app
-                                                        .state
-                                                        .right_pane
-                                                        .files
+                                                    let parent = files
                                                         .current_dir
                                                         .as_deref()
                                                         .and_then(|p| p.rsplit_once('/'))
                                                         .map(|(dir, _)| dir.to_string())
                                                         .filter(|s| !s.is_empty());
-                                                    app.state
-                                                        .right_pane
-                                                        .files
-                                                        .expect_dir(parent.clone());
-                                                    app.send(ClientCommand::ListWorkspaceFiles {
-                                                        session_id: sid,
-                                                        path: parent,
-                                                    });
+                                                    files.expect_dir(parent.clone());
+                                                    let cmd = app.state.track_file_command(
+                                                        Some(tab_id),
+                                                        ClientCommand::ListWorkspaceFiles {
+                                                            session_id: sid,
+                                                            path: parent,
+                                                            request_id: None,
+                                                        },
+                                                    );
+                                                    app.send(cmd);
                                                     cx.notify();
                                                 }
                                             })),
@@ -2039,8 +2655,12 @@ fn render_files_tab(
                                                 12.5,
                                                 tokens.text_muted,
                                             ))
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                                app.state.right_pane.files.collapse_all_dirs();
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                if let Some(files) =
+                                                    app.state.right_pane.files_mut(tab_id)
+                                                {
+                                                    files.collapse_all_dirs();
+                                                }
                                                 cx.notify();
                                             })),
                                     )
@@ -2062,15 +2682,24 @@ fn render_files_tab(
                                             12.5,
                                             tokens.text_muted,
                                         ))
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            if let Some(sid) = app.state.active_session_id.clone() {
-                                                let dirs =
-                                                    app.state.right_pane.files.prepare_refresh();
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                            if let Some(sid) = app.state.active_session_id.clone()
+                                                && let Some(dirs) = app
+                                                    .state
+                                                    .right_pane
+                                                    .files_mut(tab_id)
+                                                    .map(|f| f.prepare_refresh())
+                                            {
                                                 for dir in dirs {
-                                                    app.send(ClientCommand::ListWorkspaceFiles {
-                                                        session_id: sid.clone(),
-                                                        path: dir,
-                                                    });
+                                                    let cmd = app.state.track_file_command(
+                                                        Some(tab_id),
+                                                        ClientCommand::ListWorkspaceFiles {
+                                                            session_id: sid.clone(),
+                                                            path: dir,
+                                                            request_id: None,
+                                                        },
+                                                    );
+                                                    app.send(cmd);
                                                 }
                                                 cx.notify();
                                             }
@@ -2148,44 +2777,72 @@ fn render_files_tab(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(
-                    div()
-                        .id("files-toggle-explorer")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(radius::TRIGGER))
-                        .when(explorer_open, |el| {
-                            el.bg(ThemeTokens::color(tokens.surface_subtle))
-                        })
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tooltip(text_tooltip(
-                            if explorer_open {
-                                "Hide file explorer"
-                            } else {
-                                "Show file explorer"
-                            },
-                            tokens,
-                        ))
-                        .child(lucide_icon(
-                            Icon::PanelLeft,
-                            13.0,
-                            if explorer_open {
-                                tokens.text_primary
-                            } else {
-                                tokens.text_muted
-                            },
-                        ))
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.right_pane.files.explorer_open =
-                                !app.state.right_pane.files.explorer_open;
-                            cx.notify();
-                        })),
-                )
+                .when(compact_mode && show_viewer, |row| {
+                    row.child(
+                        div()
+                            .id(("files-back-to-tree", tab_id))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(radius::TRIGGER))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(lucide_icon(Icon::ArrowLeft, 12.0, tokens.text_secondary))
+                            .child("Back to files")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                if let Some(files) = app.state.right_pane.files_mut(tab_id) {
+                                    files.compact_show_code = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(!compact_mode, |row| {
+                    row.child(
+                        div()
+                            .id(("files-toggle-explorer", tab_id))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(radius::TRIGGER))
+                            .when(explorer_open, |el| {
+                                el.bg(ThemeTokens::color(tokens.surface_subtle))
+                            })
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(text_tooltip(
+                                if explorer_open {
+                                    "Hide file explorer"
+                                } else {
+                                    "Show file explorer"
+                                },
+                                tokens,
+                            ))
+                            .child(lucide_icon(
+                                Icon::PanelLeft,
+                                13.0,
+                                if explorer_open {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_muted
+                                },
+                            ))
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                if let Some(files) = app.state.right_pane.files_mut(tab_id) {
+                                    files.explorer_open = !files.explorer_open;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
                 .when(open_path.is_some(), |row| {
                     row.when_some(crumb_dir, |r, dir| {
                         r.child(
@@ -2225,10 +2882,9 @@ fn render_files_tab(
                 .gap_1()
                 .when_some(mention_preview, |row, mention| {
                     let m_main = mention.clone();
-                    let m_side = mention;
-                    row.child(
+                    let mut group = row.child(
                         div()
-                            .id("attach-mention-main")
+                            .id(("attach-mention-main", tab_id))
                             .cursor_pointer()
                             .tooltip(text_tooltip("Attach selected lines to main chat", tokens))
                             .px_1p5()
@@ -2250,37 +2906,113 @@ fn render_files_tab(
                                 app.state.focus_composer();
                                 cx.notify();
                             })),
-                    )
-                    .child(
-                        div()
-                            .id("attach-mention-side")
-                            .cursor_pointer()
-                            .tooltip(text_tooltip("Attach selected lines to side chat", tokens))
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(radius::TRIGGER))
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.accent_text))
-                            .child("@Side")
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                if !app.state.side_chat_input.is_empty()
-                                    && !app.state.side_chat_input.ends_with(' ')
-                                {
-                                    app.state.side_chat_input.push(' ');
-                                }
-                                app.state.side_chat_input.push_str(&m_side);
-                                app.state.side_chat_input.push(' ');
-                                app.state.right_pane.open_tab(RightPaneTab::SideChat);
-                                app.state.input_focus = InputFocus::SideChatInput;
-                                cx.notify();
-                            })),
-                    )
+                    );
+                    if side_chat_targets.len() > 1 {
+                        for (target_id, label) in &side_chat_targets {
+                            let target_id = *target_id;
+                            let m_side = mention.clone();
+                            group = group.child(
+                                div()
+                                    .id(("attach-mention-side-target", tab_id * 1000 + target_id))
+                                    .cursor_pointer()
+                                    .tooltip(text_tooltip(
+                                        format!(
+                                            "Attach selected lines to {}",
+                                            label.trim_start_matches('@')
+                                        ),
+                                        tokens,
+                                    ))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(radius::TRIGGER))
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
+                                    .child(label.clone())
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        app.state.right_pane.activate_tab_id(target_id);
+                                        if let Some(side) = app.state.right_pane.side_mut(target_id)
+                                        {
+                                            if !side.draft.is_empty() && !side.draft.ends_with(' ')
+                                            {
+                                                side.draft.push(' ');
+                                            }
+                                            side.draft.push_str(&m_side);
+                                            side.draft.push(' ');
+                                        }
+                                        app.state.input_focus = InputFocus::SideChatInput;
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                    } else {
+                        let m_side = mention;
+                        group = group.child(
+                            div()
+                                .id(("attach-mention-side", tab_id))
+                                .cursor_pointer()
+                                .tooltip(text_tooltip("Attach selected lines to Side Chat", tokens))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(radius::TRIGGER))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.accent_text))
+                                .child("@Side")
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    app.state.right_pane.open_tab(RightPaneTab::SideChat);
+                                    let draft = &mut app.state.right_pane.active_side_mut().draft;
+                                    if !draft.is_empty() && !draft.ends_with(' ') {
+                                        draft.push(' ');
+                                    }
+                                    draft.push_str(&m_side);
+                                    draft.push(' ');
+                                    app.state.input_focus = InputFocus::SideChatInput;
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    group
                 })
                 .when(open_path.is_some(), |row| {
                     row.child(
+                        div()
+                            .id(("files-wrap-toggle", tab_id))
+                            .cursor_pointer()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(radius::TRIGGER))
+                            .when(wrap_lines, |el| {
+                                el.bg(ThemeTokens::color(tokens.surface_subtle))
+                            })
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(if wrap_lines {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            }))
+                            .tooltip(text_tooltip(
+                                if wrap_lines {
+                                    "Disable line wrap (horizontal scroll)"
+                                } else {
+                                    "Enable line wrap"
+                                },
+                                tokens,
+                            ))
+                            .child(if wrap_lines { "Wrap" } else { "Scroll" })
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                if let Some(files) = app.state.right_pane.files_mut(tab_id) {
+                                    files.toggle_wrap();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         div()
                             .pl_1()
                             .text_size(px(font_size::CAPTION))
@@ -2290,8 +3022,22 @@ fn render_files_tab(
                     .when(
                         previous_page.is_some() || next_page.is_some(),
                         |r| {
-                            r.child(page_pill("file-prev", "Prev", previous_page, tokens, cx))
-                                .child(page_pill("file-next", "Next", next_page, tokens, cx))
+                            r.child(page_pill(
+                                "file-prev",
+                                "Prev",
+                                tab_id,
+                                previous_page,
+                                tokens,
+                                cx,
+                            ))
+                            .child(page_pill(
+                                "file-next",
+                                "Next",
+                                tab_id,
+                                next_page,
+                                tokens,
+                                cx,
+                            ))
                         },
                     )
                 }),
@@ -2353,15 +3099,16 @@ fn render_files_tab(
                                 el.bg(ThemeTokens::color(tokens_copy.accent_soft))
                             })
                             .on_click(cx.listener(move |app, ev: &gpui::ClickEvent, _w, cx| {
-                                if ev.modifiers().shift
-                                    && let Some((anchor, _)) =
-                                        app.state.right_pane.files.selected_lines
-                                {
-                                    app.state.right_pane.files.select_lines(anchor, line_no);
-                                } else {
-                                    app.state.right_pane.files.select_lines(line_no, line_no);
+                                if let Some(files) = app.state.right_pane.files_mut(tab_id) {
+                                    if ev.modifiers().shift
+                                        && let Some((anchor, _)) = files.selected_lines
+                                    {
+                                        files.select_lines(anchor, line_no);
+                                    } else {
+                                        files.select_lines(line_no, line_no);
+                                    }
+                                    cx.notify();
                                 }
-                                cx.notify();
                             }))
                             .child(
                                 div()
@@ -2416,13 +3163,13 @@ fn render_files_tab(
             .into_any_element()
     };
 
-    let explorer_splitter = explorer_open.then(|| {
+    let explorer_splitter = split_side_by_side.then(|| {
         let accent = tokens.accent;
         let hairline = tokens.border_hairline;
         div()
-            .id("files-explorer-splitter")
+            .id(("files-explorer-splitter", tab_id))
             .group("files-splitter-grp")
-            .w(px(5.0))
+            .w(px(FILES_DIVIDER_PX))
             .flex_shrink_0()
             .h_full()
             .cursor(CursorStyle::ResizeLeftRight)
@@ -2462,7 +3209,7 @@ fn render_files_tab(
     });
 
     div()
-        .id("files-split-view")
+        .id(("files-split-view", tab_id))
         .flex_1()
         .min_h_0()
         .w_full()
@@ -2470,23 +3217,37 @@ fn render_files_tab(
         .flex_row()
         .when_some(explorer_panel, |row, panel| row.child(panel))
         .when_some(explorer_splitter, |row, splitter| row.child(splitter))
-        .child(
-            div()
-                .id("files-code-viewer-pane")
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .flex_col()
-                .child(viewer_header)
-                .child(viewer_body),
-        )
+        .when(show_viewer, |row| {
+            row.child(
+                div()
+                    .id(("files-code-viewer-pane", tab_id))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(viewer_header)
+                    .child(
+                        div()
+                            .id(("files-code-scroll-wrap", tab_id))
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .when(!wrap_lines, |el| el.overflow_x_scroll())
+                            .flex()
+                            .flex_col()
+                            .child(viewer_body),
+                    ),
+            )
+        })
+        .into_any_element()
 }
 
 /// Button that shows another page of the open file.
 fn page_pill(
     id: &'static str,
     label: &'static str,
+    tab_id: u64,
     start_line: Option<usize>,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -2501,13 +3262,18 @@ fn page_pill(
     .on_click(cx.listener(move |app, _ev, _w, cx| {
         if let Some(start_line) = start_line
             && let Some(session_id) = app.state.active_session_id.clone()
-            && let Some(path) = app.state.right_pane.files.open_path.clone()
-        {
-            let command = app
+            && let Some(path) = app
                 .state
                 .right_pane
-                .files
-                .read_page(&session_id, path, start_line);
+                .files(tab_id)
+                .and_then(|f| f.open_path.clone())
+            && let Some(command) = app
+                .state
+                .right_pane
+                .files_mut(tab_id)
+                .map(|f| f.read_page(&session_id, path, start_line))
+        {
+            let command = app.state.track_file_command(Some(tab_id), command);
             app.send(command);
             cx.notify();
         }
@@ -2660,17 +3426,28 @@ fn render_checkpoints_tab(
 
 fn render_terminal_tab(
     app: &ZealGuiApp,
+    tab_id: u64,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let screen_opt = app.state.active_terminal();
+    let focused_cell = app.state.right_pane.active_tab_id == Some(tab_id)
+        && app.state.input_focus == InputFocus::Terminal;
+    let term_key = app
+        .state
+        .active_session_id
+        .as_deref()
+        .and_then(|sid| app.state.right_pane.terminal_key_for_tab(sid, tab_id));
+    let screen_opt = term_key
+        .as_deref()
+        .and_then(|k| app.state.right_pane.terminal_for_session(k));
     let scroll_offset = screen_opt.map_or(0, |s| s.scroll_offset());
     let is_exited = screen_opt.is_some_and(|s| s.is_exited());
     let exit_code = screen_opt.and_then(|s| s.exited());
 
     let mono_family = app.state.appearance.mono_font_family();
+    let scroll_key = term_key.clone();
     let mut grid_el = div()
-        .id("terminal-viewport")
+        .id(("terminal-viewport", tab_id))
         .relative()
         .cursor_text()
         .flex_1()
@@ -2681,34 +3458,39 @@ fn render_terminal_tab(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .on_click(cx.listener(|app, _ev, _w, cx| {
+        .on_click(cx.listener(move |app, _ev, _w, cx| {
+            app.state.right_pane.activate_tab_id(tab_id);
             app.state.input_focus = InputFocus::Terminal;
             cx.notify();
         }))
-        .on_scroll_wheel(cx.listener(|app, ev: &gpui::ScrollWheelEvent, _w, cx| {
-            let delta_lines = match ev.delta {
-                ScrollDelta::Lines(pt) => pt.y.round() as i32,
-                ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
-            };
-            if let Some(screen) = app.state.active_terminal_mut() {
-                if delta_lines > 0 {
-                    screen.scroll_up(delta_lines as usize);
-                } else if delta_lines < 0 {
-                    screen.scroll_down(delta_lines.unsigned_abs() as usize);
+        .on_scroll_wheel(
+            cx.listener(move |app, ev: &gpui::ScrollWheelEvent, _w, cx| {
+                let delta_lines = match ev.delta {
+                    ScrollDelta::Lines(pt) => pt.y.round() as i32,
+                    ScrollDelta::Pixels(pt) => (f32::from(pt.y) / 16.0).round() as i32,
+                };
+                if let Some(key) = scroll_key.as_deref()
+                    && let Some(screen) = app.state.right_pane.terminal_for_session_mut(key)
+                {
+                    if delta_lines > 0 {
+                        screen.scroll_up(delta_lines as usize);
+                    } else if delta_lines < 0 {
+                        screen.scroll_down(delta_lines.unsigned_abs() as usize);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        }));
+            }),
+        );
 
     let entity = cx.entity();
     grid_el = grid_el.child(
         canvas(
             move |bounds, _window, cx| {
                 let area = bounds.size;
-                if entity.read(cx).terminal_needs_resize(area) {
+                if entity.read(cx).terminal_needs_resize(tab_id, area) {
                     let entity = entity.clone();
                     cx.defer(move |cx| {
-                        entity.update(cx, |app, cx| app.resize_terminal(area, cx));
+                        entity.update(cx, |app, cx| app.resize_terminal(tab_id, area, cx));
                     });
                 }
             },
@@ -2725,7 +3507,7 @@ fn render_terminal_tab(
     if let Some(screen) = screen_opt {
         let grid = screen.cells();
         let cursor = screen.cursor_position();
-        let show_cursor = !screen.cursor_hidden() && scroll_offset == 0;
+        let show_cursor = focused_cell && !screen.cursor_hidden() && scroll_offset == 0;
 
         for (r_idx, row_cells) in grid.iter().enumerate() {
             let row_u16 = r_idx as u16;

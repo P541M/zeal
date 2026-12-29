@@ -1913,9 +1913,16 @@ impl TuiApp {
                 };
                 self.push_system(text);
             }
-            ServerEvent::SideChatQuestion { content, fresh } => {
-                self.side_chat
-                    .push_question(envelope.seq, content, fresh, self.replaying);
+            ServerEvent::SideChatQuestion {
+                content,
+                fresh,
+                thread_id,
+                ..
+            } => {
+                if thread_id.is_none() {
+                    self.side_chat
+                        .push_question(envelope.seq, content, fresh, self.replaying);
+                }
             }
             ServerEvent::SideChatAnswer {
                 question_seq,
@@ -4753,6 +4760,8 @@ mod tests {
             event: ServerEvent::SideChatQuestion {
                 content: "quick side question".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         });
         assert!(app.is_side_panel_open());
@@ -4803,6 +4812,8 @@ mod tests {
             event: ServerEvent::SideChatQuestion {
                 content: content.to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         };
         // The first one never got an answer, for example after a crash.
@@ -4851,6 +4862,8 @@ mod tests {
             event: ServerEvent::SideChatQuestion {
                 content: "SIDE_Q".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         });
         app.apply_event(EventEnvelope {
@@ -5101,6 +5114,8 @@ mod tests {
             event: ServerEvent::SideChatQuestion {
                 content: "q".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         });
         app.apply_event(EventEnvelope {

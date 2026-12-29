@@ -95,9 +95,12 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
     };
     // Nobody asked for this one, so it belongs to a session that was left.
     state.apply_event(diff(files.clone()));
-    assert_eq!(state.right_pane.diffs.build_apply_command(), None);
+    assert_eq!(state.right_pane.active_diffs().build_apply_command(), None);
     let request = Some("wt-1".to_string());
-    state.right_pane.diffs.expect_worktree(request.clone());
+    state
+        .right_pane
+        .active_diffs_mut()
+        .expect_worktree(request.clone());
     state.apply_event(diff(files.clone()));
     state.apply_event(env(
         "s1",
@@ -141,7 +144,7 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
         },
     ));
 
-    let diffs = &state.right_pane.diffs;
+    let diffs = state.right_pane.active_diffs();
     let h1 = &diffs.files[0].hunks[0];
     let h2 = &diffs.files[0].hunks[1];
 
@@ -164,9 +167,9 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
     assert_eq!(unknown_findings[0].comment, "unknown file issue");
 
     // Toggle hunk 2 off -> apply command includes only hunk 1.
-    state.right_pane.diffs.toggle_hunk("h2");
+    state.right_pane.active_diffs_mut().toggle_hunk("h2");
     assert_eq!(
-        state.right_pane.diffs.build_apply_command(),
+        state.right_pane.active_diffs().build_apply_command(),
         Some(ClientCommand::ApplyWorktreeHunks {
             worktree_id: "wt-1".to_string(),
             selected_hunk_ids: vec!["h1".to_string()],
@@ -178,30 +181,33 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
         worktree_id: "wt-1".to_string(),
         files: files.clone(),
     }));
-    assert!(state.right_pane.diffs.is_hunk_accepted("h1"));
-    assert!(!state.right_pane.diffs.is_hunk_accepted("h2"));
+    assert!(state.right_pane.active_diffs().is_hunk_accepted("h1"));
+    assert!(!state.right_pane.active_diffs().is_hunk_accepted("h2"));
 
     // Deselecting all hunks must NOT build an apply command.
-    state.right_pane.diffs.toggle_hunk("h1");
-    assert_eq!(state.right_pane.diffs.build_apply_command(), None);
+    state.right_pane.active_diffs_mut().toggle_hunk("h1");
+    assert_eq!(state.right_pane.active_diffs().build_apply_command(), None);
 
     // A refresh accepts nothing that the user rejected or has not seen.
-    state.right_pane.diffs.toggle_hunk("h1");
-    state.right_pane.diffs.expect_worktree(request);
+    state.right_pane.active_diffs_mut().toggle_hunk("h1");
+    state.right_pane.active_diffs_mut().expect_worktree(request);
     state.apply_event(diff(sample_diff_files("h1", "h2-v2")));
-    assert!(state.right_pane.diffs.is_hunk_accepted("h1"));
-    assert!(!state.right_pane.diffs.is_hunk_accepted("h2-v2"));
+    assert!(state.right_pane.active_diffs().is_hunk_accepted("h1"));
+    assert!(!state.right_pane.active_diffs().is_hunk_accepted("h2-v2"));
 
     // Late diff for a worktree the user has already left is ignored.
     state
         .right_pane
-        .diffs
+        .active_diffs_mut()
         .expect_worktree(Some("wt-2".to_string()));
     state.apply_event(global_env(ServerEvent::DiffUpdated {
         worktree_id: "wt-1".to_string(),
         files,
     }));
-    assert_ne!(state.right_pane.diffs.worktree_id.as_deref(), Some("wt-1"));
+    assert_ne!(
+        state.right_pane.active_diffs().worktree_id.as_deref(),
+        Some("wt-1")
+    );
 }
 
 #[test]
@@ -284,10 +290,10 @@ fn late_checkout_reply() {
 
     let visible_branch = state
         .right_pane
-        .diffs
+        .active_diffs()
         .visible_branch()
         .expect("visible branch");
-    let apply_command = state.right_pane.diffs.build_apply_command();
+    let apply_command = state.right_pane.active_diffs().build_apply_command();
     assert_eq!(visible_branch, "fresh");
     assert!(
         apply_command.is_none(),
@@ -341,8 +347,11 @@ fn late_checkout_reply() {
             partial: false,
         },
     }));
-    assert_eq!(state.right_pane.diffs.net_change_totals(), Some((1, 3, 1)));
-    assert_eq!(state.right_pane.diffs.index_only_count(), 1);
+    assert_eq!(
+        state.right_pane.active_diffs().net_change_totals(),
+        Some((1, 3, 1))
+    );
+    assert_eq!(state.right_pane.active_diffs().index_only_count(), 1);
 }
 
 #[test]
@@ -350,7 +359,7 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
     let mut state = GuiState::new("E:\\repo".to_string());
     state.select_session("s1".to_string());
 
-    state.right_pane.files.expect_dir(None);
+    state.right_pane.active_files_mut().expect_dir(None);
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
         session_id: "s1".to_string(),
         path: None,
@@ -359,12 +368,13 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
             is_dir: false,
             size_bytes: Some(1234),
         }],
+        request_id: None,
     }));
-    assert_eq!(state.right_pane.files.entries.len(), 1);
+    assert_eq!(state.right_pane.active_files().entries.len(), 1);
 
     state
         .right_pane
-        .files
+        .active_files_mut()
         .expect_file("crates/zeal-gui/src/state.rs".to_string());
     state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
         session_id: "s1".to_string(),
@@ -373,24 +383,25 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
         total_lines: 100,
         truncated: false,
         content: "line1\nline2\n".to_string(),
+        request_id: None,
     }));
 
-    state.right_pane.files.select_lines(12, 25);
+    state.right_pane.active_files_mut().select_lines(12, 25);
     assert_eq!(
         state
             .right_pane
-            .files
+            .active_files()
             .format_line_range_mention()
             .as_deref(),
         Some("@crates/zeal-gui/src/state.rs:12-25")
     );
 
     // Single line has no range hyphen
-    state.right_pane.files.select_lines(12, 12);
+    state.right_pane.active_files_mut().select_lines(12, 12);
     assert_eq!(
         state
             .right_pane
-            .files
+            .active_files()
             .format_line_range_mention()
             .as_deref(),
         Some("@crates/zeal-gui/src/state.rs:12")
@@ -399,7 +410,7 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
     // Path with spaces uses quoted mention syntax readable by zeal-plugins/zeal-core
     state
         .right_pane
-        .files
+        .active_files_mut()
         .expect_file("docs/my notes.md".to_string());
     state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
         session_id: "s1".to_string(),
@@ -408,28 +419,32 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
         total_lines: 20,
         truncated: false,
         content: "hello\n".to_string(),
+        request_id: None,
     }));
-    state.right_pane.files.select_lines(3, 7);
+    state.right_pane.active_files_mut().select_lines(3, 7);
     assert_eq!(
         state
             .right_pane
-            .files
+            .active_files()
             .format_line_range_mention()
             .as_deref(),
         Some("@\"docs/my notes.md\":3-7")
     );
-    state.right_pane.files.select_lines(3, 3);
+    state.right_pane.active_files_mut().select_lines(3, 3);
     assert_eq!(
         state
             .right_pane
-            .files
+            .active_files()
             .format_line_range_mention()
             .as_deref(),
         Some("@\"docs/my notes.md\":3")
     );
 
     // Late response for a file the user already left is ignored
-    state.right_pane.files.expect_file("src/new.rs".to_string());
+    state
+        .right_pane
+        .active_files_mut()
+        .expect_file("src/new.rs".to_string());
     state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
         session_id: "s1".to_string(),
         path: "src/stale.rs".to_string(),
@@ -437,9 +452,10 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
         total_lines: 5,
         truncated: false,
         content: "stale".to_string(),
+        request_id: None,
     }));
     assert_ne!(
-        state.right_pane.files.open_path.as_deref(),
+        state.right_pane.active_files().open_path.as_deref(),
         Some("src/stale.rs")
     );
 }
@@ -456,10 +472,12 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
         ServerEvent::SideChatQuestion {
             content: "What does apply_event do?".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
     ));
-    assert!(state.right_pane.side_chat.is_streaming());
-    assert_eq!(state.right_pane.side_chat.entries.len(), 1);
+    assert!(state.right_pane.active_side().is_streaming());
+    assert_eq!(state.right_pane.active_side().entries.len(), 1);
 
     state.apply_event(env(
         "s1",
@@ -470,9 +488,9 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             error: None,
         },
     ));
-    assert!(!state.right_pane.side_chat.is_streaming());
+    assert!(!state.right_pane.active_side().is_streaming());
     assert_eq!(
-        state.right_pane.side_chat.entries[0].answer,
+        state.right_pane.active_side().entries[0].answer,
         Some(Ok("It reduces ServerEvents deterministically.".to_string()))
     );
 
@@ -481,7 +499,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
         12,
         ServerEvent::SideChatPromoted { question_seq: 10 },
     ));
-    assert!(state.right_pane.side_chat.entries[0].promoted);
+    assert!(state.right_pane.active_side().entries[0].promoted);
 
     // Checkpoints
     state.apply_event(global_env(ServerEvent::CheckpointList {
@@ -780,6 +798,8 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
         ServerEvent::SideChatQuestion {
             content: "s1 question".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
@@ -790,6 +810,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             is_dir: false,
             size_bytes: Some(10),
         }],
+        request_id: None,
     }));
 
     // Events for another session must not mutate active session's panes
@@ -799,6 +820,8 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
         ServerEvent::SideChatQuestion {
             content: "s2 question".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
@@ -809,6 +832,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             is_dir: false,
             size_bytes: Some(20),
         }],
+        request_id: None,
     }));
     state.apply_event(global_env(ServerEvent::CheckpointList {
         session_id: "s2".to_string(),
@@ -821,20 +845,20 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
         }],
     }));
 
-    assert_eq!(state.right_pane.side_chat.entries.len(), 1);
+    assert_eq!(state.right_pane.active_side().entries.len(), 1);
     assert_eq!(
-        state.right_pane.side_chat.entries[0].question,
+        state.right_pane.active_side().entries[0].question,
         "s1 question"
     );
-    assert_eq!(state.right_pane.files.entries.len(), 1);
-    assert_eq!(state.right_pane.files.entries[0].path, "a.rs");
+    assert_eq!(state.right_pane.active_files().entries.len(), 1);
+    assert_eq!(state.right_pane.active_files().entries[0].path, "a.rs");
     assert!(state.right_pane.checkpoints.checkpoints.is_empty());
 
     // Switching sessions clears previous session's right-pane views
     state.select_session("s2".to_string());
-    assert!(state.right_pane.side_chat.entries.is_empty());
-    assert!(state.right_pane.files.entries.is_empty());
-    assert!(state.right_pane.diffs.files.is_empty());
+    assert!(state.right_pane.active_side().entries.is_empty());
+    assert!(state.right_pane.active_files().entries.is_empty());
+    assert!(state.right_pane.active_diffs().files.is_empty());
     assert!(state.right_pane.checkpoints.checkpoints.is_empty());
 }
 
@@ -1105,7 +1129,7 @@ fn merged_hunks_cannot_be_selected_again() {
     let show = |state: &mut GuiState| {
         state
             .right_pane
-            .diffs
+            .active_diffs_mut()
             .expect_worktree(Some("wt-1".to_string()));
         state.apply_event(global_env(ServerEvent::DiffUpdated {
             worktree_id: "wt-1".to_string(),
@@ -1113,7 +1137,10 @@ fn merged_hunks_cannot_be_selected_again() {
         }));
     };
     show(&mut state);
-    state.right_pane.diffs.set_hunk_accepted("h2", false);
+    state
+        .right_pane
+        .active_diffs_mut()
+        .set_hunk_accepted("h2", false);
     state.request_confirmation(PendingConfirmation::MergeWorktreeHunks {
         worktree_id: "wt-1".to_string(),
         hunk_ids: vec!["h1".to_string()],
@@ -1139,7 +1166,7 @@ fn merged_hunks_cannot_be_selected_again() {
     state.select_session("s2".to_string());
     state.select_session("s1".to_string());
     show(&mut state);
-    let diffs = &mut state.right_pane.diffs;
+    let diffs = state.right_pane.active_diffs_mut();
     assert!(diffs.is_hunk_merged("h1"));
     assert!(!diffs.is_hunk_accepted("h1"));
     diffs.toggle_hunk("h1");
@@ -1163,7 +1190,7 @@ fn worktrees_of_other_sessions_are_not_shown() {
     assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
     state
         .right_pane
-        .diffs
+        .active_diffs_mut()
         .expect_worktree(Some("wt-1".to_string()));
     state.apply_event(global_env(ServerEvent::DiffUpdated {
         worktree_id: "wt-1".to_string(),
@@ -1175,11 +1202,11 @@ fn worktrees_of_other_sessions_are_not_shown() {
         worktree: worktree("wt-9", "s9", WorktreeStatus::Active),
     }));
     assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
-    assert_eq!(state.right_pane.diffs.files.len(), 1);
+    assert_eq!(state.right_pane.active_diffs().files.len(), 1);
 
     state.apply_event(list(vec![worktree("wt-1", "s1", WorktreeStatus::Merged)]));
     assert_eq!(state.active_worktree_id, None);
-    assert!(state.right_pane.diffs.files.is_empty());
+    assert!(state.right_pane.active_diffs().files.is_empty());
 }
 
 #[test]
@@ -1261,14 +1288,14 @@ fn a_diff_shows_hidden_characters_and_whole_lines() {
     files[0].hunks[1].lines[1].content = long.clone();
     state
         .right_pane
-        .diffs
+        .active_diffs_mut()
         .expect_worktree(Some("wt-1".to_string()));
     state.apply_event(global_env(ServerEvent::DiffUpdated {
         worktree_id: "wt-1".to_string(),
         files,
     }));
 
-    let rows = state.right_pane.diffs.rows(30);
+    let rows = state.right_pane.active_diffs_mut().rows(30);
     let mut added = String::new();
     for row in &rows[rows.len() - 4..] {
         let DiffRow::Line { kind, text } = row else {
@@ -1282,9 +1309,9 @@ fn a_diff_shows_hidden_characters_and_whole_lines() {
     assert_eq!(added, long.replace('\u{202E}', "<U+202E>"));
 
     // A selection changes no row, so the list keeps its place.
-    state.right_pane.diffs.toggle_hunk("h1");
-    assert_eq!(state.right_pane.diffs.rows(30), rows);
-    assert!(state.right_pane.diffs.rows(200).len() < rows.len());
+    state.right_pane.active_diffs_mut().toggle_hunk("h1");
+    assert_eq!(state.right_pane.active_diffs_mut().rows(30), rows);
+    assert!(state.right_pane.active_diffs_mut().rows(200).len() < rows.len());
 }
 
 #[test]
@@ -1327,7 +1354,7 @@ fn opening_a_session_loads_what_the_panes_show() {
     // The replay of the session must not drop what was requested with it.
     state.right_pane.open_tab(RightPaneTab::Files);
     let _ = commands_for_session(&mut state, "s1", 24, 80);
-    state.right_pane.files.entries = vec![WorkspaceFileEntry {
+    state.right_pane.active_files_mut().entries = vec![WorkspaceFileEntry {
         path: "a.rs".to_string(),
         is_dir: false,
         size_bytes: None,
@@ -1340,7 +1367,7 @@ fn opening_a_session_loads_what_the_panes_show() {
             title: "First".to_string(),
         },
     ));
-    assert_eq!(state.right_pane.files.entries.len(), 1);
+    assert_eq!(state.right_pane.active_files().entries.len(), 1);
 }
 
 #[test]
@@ -1402,7 +1429,7 @@ fn palette_shows_the_files_found_for_its_query() {
 #[test]
 fn file_viewer_pages_through_long_files() {
     let mut state = session_state();
-    let files = &mut state.right_pane.files;
+    let files = state.right_pane.active_files_mut();
     let total = 2 * FILE_PAGE_LINES + 5;
     let mut show = |start: usize| {
         let command = files.read_page("s1", "a.rs".to_string(), start);
@@ -2325,4 +2352,464 @@ fn activity_keyboard_toggle_pin_collapse_escape_and_close_transitions() {
     assert!(!state.activity.pinned);
     assert!(!state.activity.collapsed);
     assert_eq!(state.key_target(), KeyTarget::ActivityTrigger);
+}
+
+#[test]
+fn drafts_follow_tab_ids() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    let tab_a = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    let thread_a = state
+        .right_pane
+        .side(tab_a)
+        .and_then(|s| s.thread_id.clone())
+        .expect("tab A thread_id");
+    {
+        let a = state.right_pane.side_mut(tab_a).expect("tab A");
+        a.draft = "First tab draft".to_string();
+        a.scroll_offset = 42;
+    }
+    state.attach_side_files_for_tab(tab_a, vec![std::path::PathBuf::from("src/lib.rs")]);
+
+    let tab_b = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    let thread_b = state
+        .right_pane
+        .side(tab_b)
+        .and_then(|s| s.thread_id.clone())
+        .expect("tab B thread_id");
+    assert_ne!(thread_a, thread_b);
+    let b = state.right_pane.side(tab_b).expect("tab B");
+    assert!(b.draft.is_empty() && b.attachments.is_empty());
+
+    // Deliver A's question and answer while B has focus.
+    state.apply_event(env(
+        "s1",
+        20,
+        ServerEvent::SideChatQuestion {
+            content: "Question for A".to_string(),
+            fresh: false,
+            thread_id: Some(thread_a.clone()),
+            quote: None,
+        },
+    ));
+    assert!(state.right_pane.is_any_side_chat_busy());
+    assert_eq!(state.right_pane.busy_side_chat_tab(), Some(tab_a));
+    // B can still edit its own draft while A is running.
+    state.right_pane.side_mut(tab_b).expect("tab B").draft = "Draft in B".to_string();
+    state.apply_event(env(
+        "s1",
+        21,
+        ServerEvent::SideChatAnswer {
+            question_seq: 20,
+            content: "Answer for A".to_string(),
+            error: None,
+        },
+    ));
+    assert!(
+        state
+            .right_pane
+            .side(tab_b)
+            .expect("tab B")
+            .entries
+            .is_empty()
+    );
+    assert_eq!(
+        state.right_pane.side(tab_a).expect("tab A").entries[0].answer,
+        Some(Ok("Answer for A".to_string()))
+    );
+
+    // Switching back to A preserves draft, attachment, and scroll offset.
+    state.right_pane.activate_tab_id(tab_a);
+    let a = state.right_pane.side(tab_a).expect("tab A");
+    assert_eq!(a.draft, "First tab draft");
+    assert_eq!(a.attachments.len(), 1);
+    assert_eq!(a.scroll_offset, 42);
+
+    // Start another question in A, close A, and ensure late reply is never donated to B.
+    state.apply_event(env(
+        "s1",
+        22,
+        ServerEvent::SideChatQuestion {
+            content: "In-flight in A".to_string(),
+            fresh: false,
+            thread_id: Some(thread_a),
+            quote: None,
+        },
+    ));
+    assert_eq!(
+        state
+            .right_pane
+            .side(tab_a)
+            .expect("tab A")
+            .running_question_seq(),
+        Some(22)
+    );
+    state.right_pane.close_tab_id(tab_a);
+    state.apply_event(env(
+        "s1",
+        23,
+        ServerEvent::SideChatAnswer {
+            question_seq: 22,
+            content: "Late reply from closed A".to_string(),
+            error: None,
+        },
+    ));
+    assert!(
+        state
+            .right_pane
+            .side(tab_b)
+            .expect("tab B")
+            .entries
+            .is_empty()
+    );
+    assert_eq!(
+        state.right_pane.side(tab_b).expect("tab B").draft,
+        "Draft in B"
+    );
+
+    // Concurrent Files tabs correlate async responses by session + tab + request_id.
+    let f1 = state.right_pane.open_new_tab(RightPaneTab::Files);
+    let f2 = state.right_pane.open_new_tab(RightPaneTab::Files);
+    let c1 = state
+        .right_pane
+        .files_mut(f1)
+        .unwrap()
+        .read_page("s1", "a.rs".to_string(), 1);
+    let c1 = state.track_file_command(Some(f1), c1);
+    let c2 = state
+        .right_pane
+        .files_mut(f2)
+        .unwrap()
+        .read_page("s1", "b.rs".to_string(), 1);
+    let c2 = state.track_file_command(Some(f2), c2);
+    let r1 = match c1 {
+        ClientCommand::ReadWorkspaceFile { request_id, .. } => request_id,
+        other => panic!("expected ReadWorkspaceFile, got {other:?}"),
+    };
+    let r2 = match c2 {
+        ClientCommand::ReadWorkspaceFile { request_id, .. } => request_id,
+        other => panic!("expected ReadWorkspaceFile, got {other:?}"),
+    };
+    assert_ne!(r1, r2);
+    // Deliver r2 then r1; each lands strictly in its owning tab.
+    state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
+        session_id: "s1".to_string(),
+        path: "b.rs".to_string(),
+        start_line: 1,
+        total_lines: 1,
+        truncated: false,
+        content: "fn b() {}".to_string(),
+        request_id: r2,
+    }));
+    state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
+        session_id: "s1".to_string(),
+        path: "a.rs".to_string(),
+        start_line: 1,
+        total_lines: 1,
+        truncated: false,
+        content: "fn a() {}".to_string(),
+        request_id: r1,
+    }));
+    assert_eq!(
+        state.right_pane.files(f1).unwrap().open_path.as_deref(),
+        Some("a.rs")
+    );
+    assert_eq!(
+        state.right_pane.files(f2).unwrap().open_path.as_deref(),
+        Some("b.rs")
+    );
+
+    // Confirming CloseRunningSideChat emits CancelSideChat with the exact sequence.
+    let cancel_cmds = PendingConfirmation::CloseRunningSideChat {
+        session_id: "s1".to_string(),
+        tab_id: tab_b,
+        question_seq: 99,
+    }
+    .into_commands();
+    assert_eq!(
+        cancel_cmds,
+        vec![ClientCommand::CancelSideChat {
+            session_id: "s1".to_string(),
+            question_seq: Some(99),
+        }]
+    );
+}
+
+#[test]
+fn active_tab_stays_visible() {
+    use zeal_gui::right_pane::{tab_strip_offset, tab_strip_viewport_width};
+
+    let mut right = zeal_gui::right_pane::RightPaneState::default();
+    let _files = right.open_new_tab(RightPaneTab::Files);
+    let side1 = right.open_new_tab(RightPaneTab::SideChat);
+    let third = right.open_new_tab(RightPaneTab::SideChat);
+
+    let side2_entry = right
+        .tab_entries
+        .iter()
+        .copied()
+        .find(|e| e.id == third)
+        .expect("Side Chat 2 entry");
+    let label = right.tab_display_label(side2_entry);
+    assert_eq!(label, "Side Chat 2");
+
+    // Closing the first Side Chat never renumbers the second.
+    right.close_tab_id(side1);
+    assert_eq!(right.tab_display_label(side2_entry), "Side Chat 2");
+
+    // At 365 px total right-pane width, reserve overflow + `+` before measuring strip.
+    let overflow_left = tab_strip_viewport_width(365.0, false);
+    assert!(overflow_left < 365.0);
+    let widths = [120.0, 120.0, 120.0];
+    let gap = 4.0;
+    let third_start = 120.0 + gap + 120.0 + gap;
+    let third_end = third_start + widths[2];
+    let offset = tab_strip_offset(overflow_left, third_start..third_end, 0.0);
+    let close_right = third_end - offset;
+    assert!(
+        close_right <= overflow_left,
+        "{close_right} > {overflow_left}"
+    );
+    let visible_left = third_start - offset;
+    assert!(visible_left >= 0.0);
+
+    // Duplicate open filenames disambiguate with the shortest parent path.
+    let f1 = right.open_new_tab(RightPaneTab::Files);
+    let f2 = right.open_new_tab(RightPaneTab::Files);
+    right.files_mut(f1).unwrap().open_path = Some("crates/alpha/Cargo.toml".to_string());
+    right.files_mut(f2).unwrap().open_path = Some("crates/beta/Cargo.toml".to_string());
+    let e1 = *right.tab_entries.iter().find(|e| e.id == f1).unwrap();
+    let e2 = *right.tab_entries.iter().find(|e| e.id == f2).unwrap();
+    assert_eq!(right.tab_display_label(e1), "alpha/Cargo.toml");
+    assert_eq!(right.tab_display_label(e2), "beta/Cargo.toml");
+}
+
+#[test]
+fn split_thresholds() {
+    use zeal_gui::right_pane::{RightPaneState, can_show_split};
+
+    let split = |w: f32, currently_split: bool| {
+        can_show_split(RightPaneTab::Files, RightPaneTab::Diffs, w, currently_split)
+    };
+    assert!(!split(711.0, false));
+    assert!(split(712.0, false));
+    assert!(split(688.0, true));
+    assert!(!split(687.0, true));
+
+    let mut right = RightPaneState::default();
+    let files = right.open_new_tab(RightPaneTab::Files);
+    let review = right.open_new_tab(RightPaneTab::Diffs);
+    assert_eq!(right.visible_pair(711.0), (Some(review), None));
+    assert_eq!(right.visible_pair(712.0), (Some(files), Some(review)));
+    // Hysteresis keeps the pair visible down to 688 px and collapses at 687 px.
+    assert_eq!(right.visible_pair(688.0), (Some(files), Some(review)));
+    assert_eq!(right.visible_pair(687.0), (Some(review), None));
+    // Re-widening restores the retained pair.
+    assert_eq!(right.visible_pair(720.0), (Some(files), Some(review)));
+
+    // Focusing the partner keeps left/right order stable.
+    right.activate_tab_id(files);
+    assert_eq!(right.visible_pair(720.0), (Some(files), Some(review)));
+
+    // Selecting a third tab replaces only the focused side (files).
+    let term = right.open_new_tab(RightPaneTab::Terminal);
+    assert_eq!(right.visible_pair(720.0), (Some(term), Some(review)));
+
+    // Explicit Single view persists through resizing.
+    right.set_single_view(true);
+    assert_eq!(right.visible_pair(1200.0), (Some(term), None));
+    right.set_single_view(false);
+    assert_eq!(right.visible_pair(1200.0), (Some(term), Some(review)));
+
+    // Closing one visible tab leaves the survivor single without immediately re-pairing.
+    right.close_tab_id(term);
+    assert_eq!(right.visible_pair(1200.0), (Some(review), None));
+}
+
+#[test]
+fn terminal_cells_are_independent() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.right_pane_open = true;
+
+    let t1 = state.right_pane.open_new_tab(RightPaneTab::Terminal);
+    let t2 = state.right_pane.open_new_tab(RightPaneTab::Terminal);
+    let k1 = state.right_pane.terminal_key_for_tab("s1", t1).expect("k1");
+    let k2 = state.right_pane.terminal_key_for_tab("s1", t2).expect("k2");
+    assert_ne!(k1, k2);
+
+    state.right_pane.open_terminal(&k1, 24, 80);
+    state.right_pane.open_terminal(&k2, 24, 80);
+
+    // Distinct cell sizes resize independently, and unchanged sizes emit no resize.
+    assert!(matches!(
+        state.right_pane.resize_terminal_cell("s1", t1, 20, 60),
+        Some(ClientCommand::ResizeTerminal { session_id, cols: 60, rows: 20 }) if session_id == k1
+    ));
+    assert_eq!(
+        state.right_pane.resize_terminal_cell("s1", t1, 20, 60),
+        None
+    );
+    assert!(matches!(
+        state.right_pane.resize_terminal_cell("s1", t2, 30, 90),
+        Some(ClientCommand::ResizeTerminal { session_id, cols: 90, rows: 30 }) if session_id == k2
+    ));
+    let left_grid = state.right_pane.terminal_for_session(&k1).unwrap().size();
+    let right_grid = state.right_pane.terminal_for_session(&k2).unwrap().size();
+    assert_ne!(left_grid, right_grid);
+
+    // Output streams stay isolated.
+    state
+        .right_pane
+        .apply_terminal_output(&k1, 1, 1, "LEFT_OUT");
+    state
+        .right_pane
+        .apply_terminal_output(&k2, 1, 1, "RIGHT_OUT");
+    let text1 = state
+        .right_pane
+        .terminal_for_session(&k1)
+        .unwrap()
+        .visible_lines()
+        .join("\n");
+    let text2 = state
+        .right_pane
+        .terminal_for_session(&k2)
+        .unwrap()
+        .visible_lines()
+        .join("\n");
+    assert!(text1.contains("LEFT_OUT"));
+    assert!(!text1.contains("RIGHT_OUT"));
+    assert!(text2.contains("RIGHT_OUT"));
+
+    // Input targets only the focused terminal tab.
+    state.right_pane.activate_tab_id(t1);
+    assert_eq!(
+        state.active_terminal_session_key().as_deref(),
+        Some(k1.as_str())
+    );
+    state.right_pane.activate_tab_id(t2);
+    assert_eq!(
+        state.active_terminal_session_key().as_deref(),
+        Some(k2.as_str())
+    );
+
+    // Closing t2 leaves t1 intact.
+    state.right_pane.close_tab_id(t2);
+    assert!(state.right_pane.terminal_for_session(&k1).is_some());
+
+    // Browser stays visible & watched when paired on the unfocused side of a split.
+    let browser = state.right_pane.open_new_tab(RightPaneTab::Browser);
+    let (l, r) = state.right_pane.visible_pair(800.0);
+    assert!(l == Some(browser) || r == Some(browser));
+    // Focus t1 while Browser remains visible as the partner.
+    state.right_pane.activate_tab_id(t1);
+    assert_eq!(state.visible_browser_session(), Some("s1"));
+    // Collapsing below split threshold hides Browser and stops watching it.
+    let _ = state.right_pane.visible_pair(400.0);
+    assert_eq!(state.visible_browser_session(), None);
+}
+
+#[test]
+fn files_follow_cell_width() {
+    use zeal_gui::right_pane::files_shows_tree_and_code;
+
+    let tree_and_code = |w: f32| files_shows_tree_and_code(w, true);
+    assert!(!tree_and_code(487.0));
+    assert!(tree_and_code(488.0));
+    assert!(!files_shows_tree_and_code(640.0, false));
+
+    let mut right = zeal_gui::right_pane::RightPaneState::default();
+    let fid = right.open_new_tab(RightPaneTab::Files);
+    let files = right.files_mut(fid).expect("files tab");
+    files.expanded_dirs.insert("crates".to_string());
+    files.tree_scroll_offset = 180;
+    files.apply_file_content(
+        "Cargo.toml".to_string(),
+        1,
+        3,
+        false,
+        "key_one = \"a_very_long_toml_value_that_should_not_lose_line_numbers\"\nkey_two = \"b\"\nkey_three = \"c\"\n".to_string(),
+    );
+    files.select_lines(2, 3);
+
+    // Compact toggle at 365 px switches to code view and back while preserving
+    // expansion, tree scroll, wider layout preference, and source line mention.
+    files.compact_show_code = true;
+    assert!(!tree_and_code(365.0));
+    assert_eq!(
+        files.format_line_range_mention().as_deref(),
+        Some("@Cargo.toml:2-3")
+    );
+    let rows = files.display_rows(20);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].line, 1);
+    assert_eq!(rows[1].line, 2);
+
+    files.compact_show_code = false;
+    assert!(files.explorer_open);
+    assert!(files.expanded_dirs.contains("crates"));
+    assert_eq!(files.tree_scroll_offset, 180);
+    assert_eq!(files.selected_lines, Some((2, 3)));
+}
+
+#[test]
+fn open_side_chat_preserves_main() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.composer_text = "Unsent main draft".to_string();
+    state.streaming = true;
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::UserMessage {
+            content: "Original main message with @Cargo.toml".to_string(),
+        },
+    ));
+    let main_before = (
+        state.composer_text.clone(),
+        state.attached_files.clone(),
+        state.streaming,
+        state.blocks.len(),
+    );
+
+    let tab_id = state.open_side_from_message(5, None);
+    let main_after = (
+        state.composer_text.clone(),
+        state.attached_files.clone(),
+        state.streaming,
+        state.blocks.len(),
+    );
+    assert_eq!(main_after, main_before);
+    assert_eq!(state.right_pane.active_tab_id, Some(tab_id));
+    assert_eq!(state.key_target(), KeyTarget::SideChat);
+
+    let side = state.right_pane.side(tab_id).expect("new Side Chat tab");
+    assert_eq!(
+        side.quote.as_deref(),
+        Some("Original main message with @Cargo.toml")
+    );
+    assert_eq!(side.source_seq, Some(5));
+    // Nothing was sent automatically.
+    assert!(side.entries.is_empty());
+    assert!(!side.pending_send);
+
+    // Excerpt can be removed cleanly without affecting main chat.
+    state.right_pane.side_mut(tab_id).unwrap().quote = None;
+    assert_eq!(state.right_pane.side(tab_id).unwrap().quote, None);
+    assert_eq!(state.composer_text, "Unsent main draft");
+
+    // Back to source returns focus to the main pane (Composer in Standard,
+    // Conversation in Vim) and finds the exact block index.
+    assert_eq!(state.return_to_source_message(5), Some(0));
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+    state.shortcuts = zeal_gui::shortcuts::Shortcuts::from_config(
+        zeal_gui::shortcuts::Preset::Vim,
+        &std::collections::BTreeMap::new(),
+    );
+    assert_eq!(state.return_to_source_message(5), Some(0));
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
+    // Missing source falls back to transcript focus gracefully.
+    assert_eq!(state.return_to_source_message(999), None);
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
 }
