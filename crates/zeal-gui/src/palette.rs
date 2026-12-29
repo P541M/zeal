@@ -890,6 +890,7 @@ mod tests {
             vec![
                 ("SESSION", false),
                 ("PANELS", true),
+                ("PLUGINS", true),
                 ("LAYOUT", true),
                 ("AUTONOMY MODE", true),
                 ("SETTINGS", true),
