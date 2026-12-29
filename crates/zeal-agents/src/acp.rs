@@ -1,12 +1,13 @@
 //! Generic ACP v1 JSON-RPC 2.0 stdio client adapter (`agy acp`, `gemini`, `opencode`, custom).
 
-use crate::process::{apply_scrubbed_env, resolve_cli};
-use crate::spawn_agent;
+use crate::process::{PROVIDER_CREDENTIAL_ENV_VARS, resolve_cli, scrubbed_child_env_allowing};
+use crate::spawn_agent_with_env;
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, PermissionCallback,
 };
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -80,6 +81,38 @@ impl AcpBackend {
     pub fn config(&self) -> &AcpAgentConfig {
         &self.config
     }
+}
+
+/// Provider credentials intentionally inherited by the Gemini CLI ACP preset.
+const GEMINI_ALLOWED_ENV_VARS: &[&str] =
+    &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"];
+
+fn acp_allowed_credentials(agent_name: &str) -> &'static [&'static str] {
+    if agent_name.eq_ignore_ascii_case("gemini") {
+        GEMINI_ALLOWED_ENV_VARS
+    } else {
+        PROVIDER_CREDENTIAL_ENV_VARS
+    }
+}
+
+fn acp_child_env(
+    agent_name: &str,
+    base_vars: Vec<(OsString, OsString)>,
+    overrides: Vec<(String, String)>,
+) -> Vec<(OsString, OsString)> {
+    let mut env = scrubbed_child_env_allowing(base_vars, acp_allowed_credentials(agent_name));
+    for (k, v) in filter_acp_env(overrides) {
+        set_env_var_os(&mut env, &k, &v);
+    }
+    env
+}
+
+fn set_env_var_os(env: &mut Vec<(OsString, OsString)>, key: &str, value: &str) {
+    #[cfg(windows)]
+    env.retain(|(k, _)| !k.to_string_lossy().eq_ignore_ascii_case(key));
+    #[cfg(not(windows))]
+    env.retain(|(k, _)| k.as_os_str() != std::ffi::OsStr::new(key));
+    env.push((OsString::from(key), OsString::from(value)));
 }
 
 /// Filters custom ACP environment overrides, dropping `ZEAL_*` variables and
@@ -445,20 +478,14 @@ impl AgentBackend for AcpBackend {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            apply_scrubbed_env(&mut cmd);
-            for (k, v) in filter_acp_env(self.config.env.clone()) {
-                cmd.env(k, v);
-            }
-            #[cfg(windows)]
-            if program
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-            {
-                cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
-            }
+            let env = acp_child_env(
+                &self.config.name,
+                std::env::vars_os().collect(),
+                self.config.env.clone(),
+            );
 
-            let mut managed =
-                spawn_agent(&mut cmd, req.sandbox_policy.as_ref()).map_err(|err| {
+            let mut managed = spawn_agent_with_env(&mut cmd, env, req.sandbox_policy.as_ref())
+                .map_err(|err| {
                     AgentError::SpawnFailed(format!(
                         "failed to spawn ACP binary '{}': {err}",
                         program.display()
@@ -1064,5 +1091,51 @@ mod tests {
     fn a_workspace_that_cannot_be_resolved_is_refused() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         assert!(env_file_refusal(&dir.path().join("missing"), None).is_some());
+    }
+
+    #[test]
+    fn acp_child_env_scopes_gemini_and_preserves_explicit_overrides() {
+        let base = || {
+            vec![
+                ("GEMINI_API_KEY".into(), "synth-gem".into()),
+                ("GOOGLE_API_KEY".into(), "synth-goog".into()),
+                ("GOOGLE_GENAI_API_KEY".into(), "synth-genai".into()),
+                ("ANTHROPIC_API_KEY".into(), "synth-ant".into()),
+                ("OPENAI_API_KEY".into(), "synth-oai".into()),
+                ("ZEAL_CONTROL_TOKEN".into(), "synth-zeal".into()),
+                ("PATH".into(), "/bin".into()),
+            ]
+        };
+
+        let gemini_env = acp_child_env("gemini", base(), Vec::new());
+        let has = |env: &[(OsString, OsString)], name: &str| {
+            env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+        };
+        assert!(has(&gemini_env, "GEMINI_API_KEY"));
+        assert!(has(&gemini_env, "GOOGLE_API_KEY"));
+        assert!(has(&gemini_env, "GOOGLE_GENAI_API_KEY"));
+        assert!(has(&gemini_env, "PATH"));
+        assert!(!has(&gemini_env, "ANTHROPIC_API_KEY"));
+        assert!(!has(&gemini_env, "OPENAI_API_KEY"));
+        assert!(!has(&gemini_env, "ZEAL_CONTROL_TOKEN"));
+
+        let custom_env = acp_child_env(
+            "custom-acp",
+            base(),
+            vec![
+                ("CUSTOM_TOKEN".to_string(), "synth-custom".to_string()),
+                ("ZEAL_BYPASS".to_string(), "blocked".to_string()),
+            ],
+        );
+        assert!(has(&custom_env, "ANTHROPIC_API_KEY"));
+        assert!(has(&custom_env, "OPENAI_API_KEY"));
+        assert!(has(&custom_env, "GEMINI_API_KEY"));
+        assert!(
+            custom_env
+                .iter()
+                .any(|(k, v)| k == "CUSTOM_TOKEN" && v == "synth-custom")
+        );
+        assert!(!has(&custom_env, "ZEAL_CONTROL_TOKEN"));
+        assert!(!has(&custom_env, "ZEAL_BYPASS"));
     }
 }

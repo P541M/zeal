@@ -963,11 +963,17 @@ mod tests {
     fn the_shell_gets_no_control_variables() {
         let vars = vec![
             ("ZEAL_CONTROL_TOKEN".into(), "secret".into()),
+            ("ANTHROPIC_API_KEY".into(), "synth-ant".into()),
+            ("openai_api_key".into(), "synth-oai".into()),
+            ("GEMINI_API_KEY".into(), "synth-gem".into()),
             ("KEPT".into(), "yes".into()),
             ("TERM".into(), "dumb".into()),
         ];
         let cmd = build_interactive_shell_command(Path::new("."), &SandboxPolicy::off(), vars);
         assert!(cmd.get_env("ZEAL_CONTROL_TOKEN").is_none());
+        assert!(cmd.get_env("ANTHROPIC_API_KEY").is_none());
+        assert!(cmd.get_env("openai_api_key").is_none());
+        assert!(cmd.get_env("GEMINI_API_KEY").is_none());
         assert_eq!(cmd.get_env("KEPT").and_then(|v| v.to_str()), Some("yes"));
         #[cfg(not(windows))]
         assert_eq!(

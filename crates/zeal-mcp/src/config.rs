@@ -3,21 +3,15 @@
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::ops::Range;
 use url::{Host, Url};
+use zeal_process::is_provider_credential_env_name;
 use zeal_protocol::redact_secrets;
 
 /// Maximum per-call timeout accepted in global MCP server configuration.
 pub const MAX_TIMEOUT_SECS: u64 = 600;
-
-/// Provider API key environment variables that a project MCP server may never request.
-const FORBIDDEN_PROJECT_ENV_VARS: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-];
 
 /// Reference to a runtime environment variable (`"env:NAME"`) or OS keychain secret
 /// (`"secret:NAME"`). Holds only the name, never a resolved value.
@@ -352,7 +346,7 @@ fn validate_value_ref(
                         "MCP server '{server}': project servers may not reference '{var}'"
                     ));
                 }
-                if FORBIDDEN_PROJECT_ENV_VARS.contains(&upper.as_str()) {
+                if is_provider_credential_env_name(OsStr::new(var)) {
                     return Err(format!(
                         "MCP server '{server}': project servers may not reference provider key '{var}'"
                     ));
@@ -574,6 +568,20 @@ mod tests {
                     env_from: BTreeMap::from([(
                         "KEY".to_string(),
                         ValueRef::Env("ANTHROPIC_API_KEY".to_string()),
+                    )]),
+                    ..Default::default()
+                },
+                Origin::Project,
+                false,
+            ),
+            (
+                "project env ANTHROPIC_AUTH_TOKEN",
+                "docs",
+                McpServerConfig {
+                    command: vec!["fake".to_string()],
+                    env_from: BTreeMap::from([(
+                        "KEY".to_string(),
+                        ValueRef::Env("ANTHROPIC_AUTH_TOKEN".to_string()),
                     )]),
                     ..Default::default()
                 },

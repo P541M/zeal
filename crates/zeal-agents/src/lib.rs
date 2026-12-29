@@ -321,15 +321,16 @@ pub type PermissionCallback = Arc<
         + Sync,
 >;
 
-/// Starts an agent under `policy`, or without limits. Either way its whole process tree
-/// ends with the returned handle.
-fn spawn_agent(
+/// Starts an agent with an explicit `OsString` environment under `policy`, or
+/// without limits. Either way its whole process tree ends with the returned handle.
+fn spawn_agent_with_env(
     cmd: &mut tokio::process::Command,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     policy: Option<&SandboxPolicy>,
 ) -> Result<SandboxedChild, SandboxError> {
     match policy {
-        Some(policy) => SandboxRunner::spawn(cmd, policy),
-        None => SandboxRunner::spawn(cmd, &SandboxPolicy::off()),
+        Some(policy) => SandboxRunner::spawn_with_env_os(cmd, env, policy),
+        None => SandboxRunner::spawn_with_env_os(cmd, env, &SandboxPolicy::off()),
     }
 }
 

@@ -30,9 +30,9 @@ pub use net_policy::{
     AddressRule, HostPattern, HostVerdict, NetDefault, NetPolicy, PatternError, check_address,
 };
 pub use policy::{
-    ProxyEndpoint, SandboxCapabilities, SandboxPolicy, build_bwrap_args, build_bwrap_launch_args,
-    build_env, build_env_os, build_seatbelt_args, build_seatbelt_profile, clean_temp_path,
-    validate_policy,
+    PROVIDER_CREDENTIAL_ENV_VARS, ProxyEndpoint, SandboxCapabilities, SandboxPolicy,
+    build_bwrap_args, build_bwrap_launch_args, build_env, build_env_os, build_seatbelt_args,
+    build_seatbelt_profile, clean_temp_path, is_provider_credential_env_name, validate_policy,
 };
 pub use proxy::{
     Dialer, NetProxy, ProxyShared, ProxyStream, RefusalObserver, SystemDialer, serve_connection,
@@ -191,8 +191,8 @@ impl SandboxRunner {
         policy::check_enforceable(policy, capabilities)
     }
 
-    /// Scrubs `ZEAL_*` env vars and redirects `TEMP`/`TMP`/`TMPDIR` to
-    /// `policy.temp_dir` when set.
+    /// Scrubs `ZEAL_*` control variables and known provider API credentials, and
+    /// redirects `TEMP`/`TMP`/`TMPDIR` to `policy.temp_dir` when set.
     #[must_use]
     pub fn build_env(
         policy: &SandboxPolicy,
@@ -201,8 +201,9 @@ impl SandboxRunner {
         policy::build_env(policy, base_env)
     }
 
-    /// Scrubs `ZEAL_*` env vars from `OsString` pairs without losing non-UTF-8
-    /// values and redirects `TEMP`/`TMP`/`TMPDIR` when sandboxing is enabled.
+    /// Scrubs `ZEAL_*` control variables from `OsString` pairs without losing
+    /// non-UTF-8 values, preserves caller-selected provider credentials, and
+    /// redirects `TEMP`/`TMP`/`TMPDIR` when sandboxing is enabled.
     #[must_use]
     pub fn build_env_os(
         policy: &SandboxPolicy,
@@ -293,7 +294,8 @@ impl SandboxRunner {
     }
 
     /// Validates `policy`, prepares the isolated temp directory, scrubs `ZEAL_*`
-    /// env vars, and spawns `cmd` inside the platform process-tree sandbox.
+    /// and known provider API credential env vars, and spawns `cmd` inside the
+    /// platform process-tree sandbox.
     ///
     /// Note: Because `std::process::Command::get_envs()` does not reveal whether
     /// `cmd.env_clear()` was called, this method merges `std::env::vars_os()` with
@@ -343,7 +345,7 @@ impl SandboxRunner {
 
     /// Like [`Self::spawn`], but uses the caller's exact `OsString` environment
     /// instead of inheriting ambient `std::env::vars_os()`. Preserves non-UTF-8
-    /// values and caller-scrubbed environments while still stripping `ZEAL_*`
+    /// values and caller-selected credentials while still stripping `ZEAL_*`
     /// and isolating `TEMP`/`TMP`/`TMPDIR` when `policy.mode != SandboxMode::Off`.
     pub fn spawn_with_env_os(
         cmd: &mut Command,
