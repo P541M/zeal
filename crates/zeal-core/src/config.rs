@@ -6,6 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use zeal_mcp::{McpServerConfig, Origin, ValueRef};
+pub use zeal_protocol::SetupStatus;
 use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
 use zeal_sandbox::net_policy::HostPattern;
 
@@ -809,6 +810,15 @@ pub struct UpdateSettings {
     pub channel: UpdateChannel,
 }
 
+/// Desktop-only client preferences (`[desktop]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    /// First-run onboarding completion state. `None` means undecided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_status: Option<SetupStatus>,
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -832,6 +842,7 @@ pub struct ZealConfig {
     pub queue: QueueConfig,
     pub review: ReviewConfig,
     pub appearance: AppearanceConfig,
+    pub desktop: DesktopConfig,
     pub notifications: NotificationConfig,
     pub keybindings: KeybindingsConfig,
     pub tui: TuiConfig,
@@ -923,6 +934,20 @@ impl From<ZealConfig> for LiveConfig {
     fn from(config: ZealConfig) -> Self {
         Self::new(config)
     }
+}
+
+/// Updates `[desktop] setup_status` in `raw`, preserving unrelated sections,
+/// comments, key ordering, and CRLF/LF line endings.
+///
+/// Validates the resulting document against [`ZealConfig::parse`] before returning.
+pub fn set_setup_status_toml(raw: &str, status: SetupStatus) -> Result<String, String> {
+    let val = match status {
+        SetupStatus::Dismissed => "dismissed",
+        SetupStatus::Complete => "complete",
+    };
+    let updated = upsert_toml_string_key(raw, "desktop", "setup_status", val)?;
+    ZealConfig::parse(Path::new("config.toml"), &updated).map_err(|err| err.to_string())?;
+    Ok(updated)
 }
 
 /// Updates `[routing] default_backend` (and optionally `[llm] default_model` or

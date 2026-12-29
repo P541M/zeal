@@ -6,6 +6,7 @@ mod chat;
 mod composer;
 mod launchpad;
 mod left_pane;
+mod onboarding;
 mod palette_modal;
 mod profile;
 mod right_pane;
@@ -33,7 +34,8 @@ use crate::right_pane::RightPaneTab;
 use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
 use crate::shortcuts::{Movement, ShortcutAction, scrolled};
 use crate::state::{
-    ActivityAction, GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments,
+    ActivityAction, GuiState, NewProjectField, NewProjectMode, SetupAgentMode, SetupFocus,
+    SetupStep, format_prompt_with_attachments,
 };
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
@@ -53,7 +55,7 @@ use std::time::{Duration, Instant};
 use zeal_core::ZealPaths;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, MemoryChange,
-    ServerEvent, WorkspaceRef, WorktreeStatus,
+    ServerEvent, SetupStatus, WorkspaceRef, WorktreeStatus,
 };
 
 const MENTION_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -206,6 +208,8 @@ pub struct ZealGuiApp {
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
     activity_anim: SmoothValue,
+    onboarding_anim: SmoothValue,
+    onboarding_progress_val: f32,
     context_gauge_anim: SmoothValue,
     pub(crate) context_ring_fill: f32,
     reasoning_thumb_anim: SmoothValue,
@@ -263,6 +267,17 @@ impl ZealGuiApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
+        state.setup.explicit_session_attach = opts.session_id.is_some();
+        state.setup.launch_backend = opts.backend;
+        state.setup.launch_model = opts.model.clone();
+        state.setup.launch_acp_agent = opts.acp_agent.clone();
+        state.setup.launch_folder = opts.workspace_root.clone();
+        if let Some(backend) = opts.backend {
+            state.setup.selected_backend = backend;
+        }
+        state.setup.selected_model = opts.model.clone();
+        state.setup.selected_acp_agent = opts.acp_agent.clone();
+
         let _ = bridge.send(ClientCommand::GetSettings);
 
         let initial_list_requested = if let Some(sid) = opts.session_id.clone() {
@@ -281,29 +296,14 @@ impl ZealGuiApp {
                 let _ = bridge.send(command);
             }
             true
-        } else if let Some(ws) = opts.workspace_root.clone() {
-            let _ = bridge.send(ClientCommand::GetWorkspaceInfo {
-                workspace_root: ws.clone(),
-            });
-            let _ = bridge.send(ClientCommand::GetWorkspaceTrust {
-                workspace: WorkspaceRef::Path {
-                    workspace_root: ws.clone(),
-                },
-            });
-            state.awaiting_session_create = true;
-            let _ = bridge.send(ClientCommand::CreateSession {
-                workspace_root: ws,
-                title: None,
-                backend: opts.backend,
-                model: opts.model.clone(),
-                autonomy_mode: opts.autonomy_mode,
-                acp_agent: opts.acp_agent.clone(),
-                reasoning_effort: None,
-            });
-            false
         } else {
-            // Start menu, home directory, filesystem root, or install directory launch:
-            // avoid indexing or creating a session until a valid project is chosen or restored.
+            // Defer eager CreateSession until the local profile snapshot resolves setup entry.
+            state.setup.resolving = true;
+            state.setup.pending_launch_workspace = opts.workspace_root.clone();
+            if opts.workspace_root.is_some() {
+                // Keep launch flags scoped to the session; do not overwrite saved defaults silently.
+                state.setup.save_as_default = false;
+            }
             let _ = bridge.send(ClientCommand::ListSessions);
             true
         };
@@ -366,6 +366,8 @@ impl ZealGuiApp {
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             activity_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            onboarding_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            onboarding_progress_val: 0.0,
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
             context_ring_fill: gauge_init,
             reasoning_thumb_anim: SmoothValue::new(0.0, REASONING_THUMB_DURATION),
@@ -552,6 +554,40 @@ impl ZealGuiApp {
         let previous_root = is_session_list.then(|| self.state.workspace_root.clone());
         let was_awaiting_initial = self.state.awaiting_initial_workspace;
         self.state.apply_event(envelope);
+        if self.state.setup.deferred_launch_ready {
+            self.state.setup.deferred_launch_ready = false;
+            if let Some(ws) = self.state.setup.pending_launch_workspace.take() {
+                self.send(ClientCommand::GetWorkspaceInfo {
+                    workspace_root: ws.clone(),
+                });
+                self.send(ClientCommand::GetWorkspaceTrust {
+                    workspace: WorkspaceRef::Path {
+                        workspace_root: ws.clone(),
+                    },
+                });
+                self.state.awaiting_session_create = true;
+                self.send(ClientCommand::CreateSession {
+                    workspace_root: ws,
+                    title: None,
+                    backend: self.launch_backend,
+                    model: self.launch_model.clone(),
+                    autonomy_mode: self.launch_mode,
+                    acp_agent: self.launch_acp_agent.clone(),
+                    reasoning_effort: None,
+                });
+            }
+        }
+        if self.state.setup.session_confirmed && self.state.setup.awaiting_status_save.is_none() {
+            if self.state.setup.manual_reopen {
+                self.state.setup.session_confirmed = false;
+                self.state.close_setup_preserving_session();
+            } else if let Some(cmd) = self
+                .state
+                .build_save_setup_status_command(SetupStatus::Complete)
+            {
+                self.send(cmd);
+            }
+        }
         let active = self.state.active_session_id.clone();
         if is_session_list
             && was_awaiting_initial
@@ -1478,7 +1514,233 @@ impl ZealGuiApp {
         .detach();
     }
 
+    pub(crate) fn onboarding_progress(&self) -> f32 {
+        self.onboarding_progress_val
+    }
+
+    pub(crate) fn skip_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.state.clear_setup_secret_draft();
+        if self.state.setup.manual_reopen {
+            self.state.close_setup_preserving_session();
+            cx.notify();
+            return;
+        }
+        if self.state.setup.resolving {
+            self.state.setup.skip_requested_while_resolving = true;
+            self.state.setup.open = false;
+            self.state.setup.step = SetupStep::Done;
+            cx.notify();
+            return;
+        }
+        if let Some(cmd) = self
+            .state
+            .build_save_setup_status_command(SetupStatus::Dismissed)
+        {
+            self.send(cmd);
+        } else {
+            self.state.setup.open = false;
+            self.state.setup.step = SetupStep::Done;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_back(&mut self, cx: &mut Context<Self>) {
+        match self.state.setup.step {
+            SetupStep::Agent => self.state.set_setup_step(SetupStep::Welcome),
+            SetupStep::Project => self.state.set_setup_step(SetupStep::Agent),
+            SetupStep::Welcome => {
+                if self.state.setup.manual_reopen {
+                    self.state.close_setup_preserving_session();
+                }
+            }
+            SetupStep::Pending | SetupStep::Done => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_continue(&mut self, cx: &mut Context<Self>) {
+        match self.state.setup.step {
+            SetupStep::Welcome => {
+                self.state.set_setup_step(SetupStep::Agent);
+                self.send(ClientCommand::CheckProviderHealth);
+            }
+            SetupStep::Agent => {
+                if !self.state.setup_continue_enabled() {
+                    cx.notify();
+                    return;
+                }
+                if self.state.setup.save_as_default {
+                    if let Some(cmd) = self.state.build_save_setup_default_command() {
+                        self.state.setup.pending_advance_to_project = true;
+                        self.send(cmd);
+                    }
+                } else {
+                    self.state.active_backend = match self.state.setup.agent_mode {
+                        SetupAgentMode::Cli => self.state.setup.selected_backend,
+                        SetupAgentMode::ApiKey => BackendKind::Native,
+                    };
+                    self.state.acp_agent = if self.state.active_backend == BackendKind::Acp {
+                        self.state.setup.selected_acp_agent.clone()
+                    } else {
+                        None
+                    };
+                    self.state.model = self.state.setup.selected_model.clone();
+                    self.state.set_setup_step(SetupStep::Project);
+                }
+            }
+            SetupStep::Project => {
+                self.submit_new_project(cx);
+                return;
+            }
+            SetupStep::Pending | SetupStep::Done => {}
+        }
+        cx.notify();
+    }
+
+    fn handle_onboarding_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let primary_mod = ks.modifiers.control || ks.modifiers.platform;
+
+        if self.state.setup.resolving {
+            if key == "escape" {
+                self.skip_onboarding(cx);
+            }
+            return;
+        }
+        if self.state.setup.step == SetupStep::Pending {
+            return;
+        }
+        match self.state.setup.step {
+            SetupStep::Welcome => {
+                if key == "escape" {
+                    self.skip_onboarding(cx);
+                } else if key == "enter" && !event.is_held {
+                    self.onboarding_continue(cx);
+                }
+            }
+            SetupStep::Agent => {
+                if key == "escape" {
+                    if self
+                        .state
+                        .settings
+                        .masked_api_key()
+                        .is_some_and(|m| !m.is_empty())
+                    {
+                        self.state.clear_setup_secret_draft();
+                        cx.notify();
+                    } else {
+                        self.onboarding_back(cx);
+                    }
+                    return;
+                }
+                if self.state.setup.agent_mode == SetupAgentMode::ApiKey
+                    && self.state.setup.focus == SetupFocus::ApiKey
+                {
+                    if key == "backspace" {
+                        self.state.settings.edit_api_key(|k| {
+                            k.pop();
+                        });
+                        self.state.setup.api_key_error = None;
+                        cx.notify();
+                        return;
+                    }
+                    if key.eq_ignore_ascii_case("v") && primary_mod {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            let clean: String =
+                                text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                            if self.state.settings.api_key_entry.is_none() {
+                                self.state
+                                    .settings
+                                    .begin_api_key_entry(self.state.setup.selected_provider);
+                            }
+                            self.state.settings.edit_api_key(|k| k.push_str(&clean));
+                            self.state.setup.api_key_error = None;
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if key == "enter" && !event.is_held {
+                        if self
+                            .state
+                            .settings
+                            .masked_api_key()
+                            .is_some_and(|m| !m.is_empty())
+                        {
+                            self.submit_api_key(cx);
+                        } else {
+                            self.onboarding_continue(cx);
+                        }
+                        return;
+                    }
+                    if !primary_mod
+                        && !ks.modifiers.alt
+                        && let Some(ch) = ks.key_char.as_deref()
+                        && !ch.is_empty()
+                        && !ch.chars().all(char::is_control)
+                    {
+                        if self.state.settings.api_key_entry.is_none() {
+                            self.state
+                                .settings
+                                .begin_api_key_entry(self.state.setup.selected_provider);
+                        }
+                        self.state.settings.edit_api_key(|k| k.push_str(ch));
+                        self.state.setup.api_key_error = None;
+                        cx.notify();
+                        return;
+                    }
+                }
+                if key == "enter" && !event.is_held {
+                    self.onboarding_continue(cx);
+                }
+            }
+            SetupStep::Project => {
+                if key == "escape" {
+                    self.onboarding_back(cx);
+                } else if key == "enter" && !event.is_held {
+                    self.onboarding_continue(cx);
+                } else if key == "tab" {
+                    self.state.new_project_modal.focus = match self.state.new_project_modal.focus {
+                        NewProjectField::Name => NewProjectField::Folder,
+                        NewProjectField::Folder => NewProjectField::Name,
+                    };
+                    cx.notify();
+                } else if key == "backspace" {
+                    self.state.new_project_modal.active_field_mut().pop();
+                    self.state.new_project_modal.error = None;
+                    cx.notify();
+                } else if key.eq_ignore_ascii_case("v") && primary_mod {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let clean: String =
+                            text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                        self.state
+                            .new_project_modal
+                            .active_field_mut()
+                            .push_str(&clean);
+                        self.state.new_project_modal.error = None;
+                        cx.notify();
+                    }
+                } else if !primary_mod
+                    && !ks.modifiers.alt
+                    && let Some(ch) = ks.key_char.as_deref()
+                    && !ch.is_empty()
+                    && !ch.chars().all(char::is_control)
+                {
+                    self.state.new_project_modal.active_field_mut().push_str(ch);
+                    self.state.new_project_modal.error = None;
+                    cx.notify();
+                }
+            }
+            SetupStep::Pending | SetupStep::Done => {}
+        }
+    }
+
     pub(crate) fn submit_new_project(&mut self, cx: &mut Context<Self>) {
+        let in_onboarding = self.state.setup.open;
+        if in_onboarding && self.state.setup.step == SetupStep::Pending {
+            // Freeze confirmation while a workspace open/create request is in flight.
+            return;
+        }
         let mode = self.state.new_project_modal.mode;
         let name = self.state.new_project_modal.name.trim().to_string();
         let folder = self.state.new_project_modal.folder.trim().to_string();
@@ -1491,53 +1753,75 @@ impl ZealGuiApp {
             return;
         }
 
-        let target = match mode {
-            NewProjectMode::OpenExisting => {
-                let path = std::path::PathBuf::from(&folder);
-                if !path.is_dir() {
-                    self.state.new_project_modal.error = Some(
-                        "That folder does not exist. Choose an existing folder or switch to Create New."
-                            .into(),
-                    );
-                    cx.notify();
-                    return;
+        let reused_created_dir = in_onboarding
+            .then(|| self.state.setup.created_project_dir.clone())
+            .flatten()
+            .filter(|dir| std::path::Path::new(dir).is_dir());
+
+        let target = if let Some(existing) = reused_created_dir {
+            std::path::PathBuf::from(existing)
+        } else {
+            match mode {
+                NewProjectMode::OpenExisting => {
+                    let path = std::path::PathBuf::from(&folder);
+                    if !path.is_dir() {
+                        self.state.new_project_modal.error = Some(
+                            "That folder does not exist. Choose an existing folder or switch to Create New."
+                                .into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    if let Err(reason) = zeal_core::check_default_workspace(
+                        &path,
+                        Some(&self.reconnect_paths.state_dir),
+                    ) {
+                        self.state.new_project_modal.error = Some(reason.explanation().to_string());
+                        cx.notify();
+                        return;
+                    }
+                    path
                 }
-                if let Err(reason) =
-                    zeal_core::check_default_workspace(&path, Some(&self.reconnect_paths.state_dir))
-                {
-                    self.state.new_project_modal.error = Some(reason.explanation().to_string());
-                    cx.notify();
-                    return;
+                NewProjectMode::CreateNew => {
+                    if name.is_empty() {
+                        self.state.new_project_modal.error =
+                            Some("Please enter a name for the new project.".into());
+                        cx.notify();
+                        return;
+                    }
+                    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                        self.state.new_project_modal.error =
+                            Some("Project name cannot contain path separators.".into());
+                        cx.notify();
+                        return;
+                    }
+                    let path = std::path::PathBuf::from(&folder).join(&name);
+                    if let Err(reason) = zeal_core::check_default_workspace(
+                        &path,
+                        Some(&self.reconnect_paths.state_dir),
+                    ) {
+                        self.state.new_project_modal.error = Some(reason.explanation().to_string());
+                        cx.notify();
+                        return;
+                    }
+                    if let Err(err) = std::fs::create_dir_all(&path) {
+                        self.state.new_project_modal.error =
+                            Some(format!("Could not create folder: {err}"));
+                        cx.notify();
+                        return;
+                    }
+                    if init_git && !path.join(".git").exists() {
+                        let _ = std::process::Command::new("git")
+                            .arg("init")
+                            .current_dir(&path)
+                            .output();
+                    }
+                    if in_onboarding {
+                        self.state.setup.created_project_dir =
+                            Some(path.to_string_lossy().into_owned());
+                    }
+                    path
                 }
-                path
-            }
-            NewProjectMode::CreateNew => {
-                if name.is_empty() {
-                    self.state.new_project_modal.error =
-                        Some("Please enter a name for the new project.".into());
-                    cx.notify();
-                    return;
-                }
-                if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
-                    self.state.new_project_modal.error =
-                        Some("Project name cannot contain path separators.".into());
-                    cx.notify();
-                    return;
-                }
-                let path = std::path::PathBuf::from(&folder).join(&name);
-                if let Err(err) = std::fs::create_dir_all(&path) {
-                    self.state.new_project_modal.error =
-                        Some(format!("Could not create folder: {err}"));
-                    cx.notify();
-                    return;
-                }
-                if init_git && !path.join(".git").exists() {
-                    let _ = std::process::Command::new("git")
-                        .arg("init")
-                        .current_dir(&path)
-                        .output();
-                }
-                path
             }
         };
 
@@ -1548,7 +1832,27 @@ impl ZealGuiApp {
             .unwrap_or(&raw_root)
             .to_string();
 
-        self.state.new_project_modal.close();
+        if in_onboarding {
+            self.state.setup.created_project_dir = Some(workspace_root.clone());
+            self.state
+                .setup
+                .begin_session_request(workspace_root.clone());
+            // Default new users to Supervised while respecting explicit launch mode.
+            self.state.autonomy_mode = self.launch_mode.unwrap_or(AutonomyMode::Supervised);
+            self.state.active_backend = match self.state.setup.agent_mode {
+                SetupAgentMode::Cli => self.state.setup.selected_backend,
+                SetupAgentMode::ApiKey => BackendKind::Native,
+            };
+            self.state.acp_agent = if self.state.active_backend == BackendKind::Acp {
+                self.state.setup.selected_acp_agent.clone()
+            } else {
+                None
+            };
+            self.state.model = self.state.setup.selected_model.clone();
+        } else {
+            self.state.new_project_modal.close();
+        }
+
         self.state.awaiting_initial_workspace = false;
         self.state.workspace_root = workspace_root.clone();
         self.state.workspace_info = None;
@@ -1577,6 +1881,13 @@ impl ZealGuiApp {
             reasoning_effort,
         }) {
             self.send(ClientCommand::ListSessions);
+        } else if in_onboarding {
+            self.state.setup.active_request_id = None;
+            self.state.setup.pending_project_root = None;
+            self.state.setup.session_create_error =
+                Some("Not connected to Zeal daemon. Retry when connected.".to_string());
+            self.state.setup.step = SetupStep::Project;
+            self.state.awaiting_session_create = false;
         }
         cx.notify();
     }
@@ -2183,6 +2494,7 @@ impl ZealGuiApp {
             KeyTarget::Settings => self.edit_settings_text(edit),
             // The URL bar and the page get their keys in `views/browser.rs`.
             KeyTarget::Confirmation
+            | KeyTarget::Onboarding
             | KeyTarget::NewProjectModal
             | KeyTarget::Terminal
             | KeyTarget::BrowserAddress
@@ -2400,6 +2712,10 @@ impl ZealGuiApp {
             } else if key == "enter" && !event.is_held {
                 self.confirm_pending_action(cx);
             }
+            return;
+        }
+        if target == KeyTarget::Onboarding || self.state.setup.resolving {
+            self.handle_onboarding_key(event, cx);
             return;
         }
         if target == KeyTarget::NewProjectModal {
@@ -2958,10 +3274,20 @@ impl Render for ZealGuiApp {
             reduced_motion,
         );
         let activity_progress = self.activity_anim.value_at(now);
+        let onboarding_dialog_target =
+            if self.state.setup.open && self.state.setup.step != SetupStep::Welcome {
+                1.0
+            } else {
+                0.0
+            };
+        self.onboarding_anim
+            .set_target_at(onboarding_dialog_target, now, reduced_motion);
+        self.onboarding_progress_val = self.onboarding_anim.value_at(now);
 
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.activity_anim.is_animating(now)
+            || self.onboarding_anim.is_animating(now)
             || self.context_gauge_anim.is_animating(now)
             || self.reasoning_thumb_anim.is_animating(now)
             || wave_active
@@ -2969,6 +3295,7 @@ impl Render for ZealGuiApp {
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.activity_anim.settle_if_done(now);
+        self.onboarding_anim.settle_if_done(now);
         self.context_gauge_anim.settle_if_done(now);
         self.reasoning_thumb_anim.settle_if_done(now);
         if any_animating {
@@ -2987,6 +3314,18 @@ impl Render for ZealGuiApp {
         }
 
         let ui_font_family = self.state.appearance.ui_font_family();
+        if self.state.setup.open || self.state.setup.resolving {
+            return div()
+                .id("zeal-root")
+                .when_some(ui_font_family, |el, family| el.font_family(family))
+                .relative()
+                .size_full()
+                .bg(ThemeTokens::color(tokens.surface_canvas))
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .child(onboarding::render_onboarding(self, &tokens, cx))
+                .into_any_element();
+        }
         let body = if self.state.is_launchpad() {
             launchpad::render_launchpad(self, &tokens, cx).into_any_element()
         } else {
@@ -3512,6 +3851,7 @@ impl Render for ZealGuiApp {
                 palette_modal::render_confirmation_modal(self, &tokens, cx),
                 |el, modal| el.child(modal),
             )
+            .into_any_element()
     }
 }
 
