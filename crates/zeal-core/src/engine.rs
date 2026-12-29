@@ -1278,6 +1278,7 @@ pub struct CoreEngine {
     live_questions: LiveQuestions,
     github: Arc<GitHubAccountManager>,
     review_cache: Arc<ReviewCache>,
+    feedback_previews: Arc<pull_requests::FeedbackPreviewStore>,
     next_caller_id: Arc<std::sync::atomic::AtomicU64>,
     caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>>,
 }
@@ -1421,15 +1422,30 @@ impl CoreEngine {
             Arc::new(NoopNotifier),
         ));
         let review_cache = Arc::new(ReviewCache::new());
+        let feedback_previews = Arc::new(pull_requests::FeedbackPreviewStore::new());
         let github = Arc::new(GitHubAccountManager::new(
             &state_dir,
             Arc::new(InMemorySecretStore::new()),
         ));
         {
             let cache = Arc::clone(&review_cache);
+            let previews = Arc::clone(&feedback_previews);
             github.add_disconnect_hook(Arc::new(move |account_id| {
                 cache.clear_account(account_id);
+                previews.clear_account(account_id);
             }));
+        }
+        let caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let previews = Arc::clone(&feedback_previews);
+            let hook: CallerRevokeHook = Arc::new(move |caller_id| {
+                previews.clear_caller(caller_id);
+            });
+            match caller_revocation_hooks.lock() {
+                Ok(mut guard) => guard.push(hook),
+                Err(poisoned) => poisoned.into_inner().push(hook),
+            }
         }
         Self {
             store,
@@ -1474,8 +1490,9 @@ impl CoreEngine {
             live_questions,
             github,
             review_cache,
+            feedback_previews,
             next_caller_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            caller_revocation_hooks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            caller_revocation_hooks,
         }
     }
 
@@ -1695,8 +1712,10 @@ impl CoreEngine {
         ));
         {
             let cache = Arc::clone(&self.review_cache);
+            let previews = Arc::clone(&self.feedback_previews);
             self.github.add_disconnect_hook(Arc::new(move |account_id| {
                 cache.clear_account(account_id);
+                previews.clear_account(account_id);
             }));
         }
         self.settings = Some(SettingsSource::new(config_dir.clone(), secrets, config));
@@ -1994,6 +2013,14 @@ impl CoreEngine {
         .map_err(|err| err.to_string())?
     }
 
+    pub(super) async fn is_session_busy(&self, session_id: &str) -> bool {
+        self.session_turns
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|state| Arc::strong_count(&state.busy) > 1)
+    }
+
     pub(super) async fn enqueue_user_turn(
         &self,
         session_id: String,
@@ -2001,6 +2028,26 @@ impl CoreEngine {
         resolve_mentions: bool,
         allow_privileged: bool,
         worktree: Option<(PathBuf, WorktreeUse)>,
+    ) -> Result<CommandOutcome, CoreError> {
+        self.enqueue_user_turn_checked(
+            session_id,
+            content,
+            resolve_mentions,
+            allow_privileged,
+            worktree,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn enqueue_user_turn_checked(
+        &self,
+        session_id: String,
+        content: String,
+        resolve_mentions: bool,
+        allow_privileged: bool,
+        worktree: Option<(PathBuf, WorktreeUse)>,
+        reject_if_busy: bool,
     ) -> Result<CommandOutcome, CoreError> {
         let store = Arc::clone(&self.store);
         let sid_check = session_id.clone();
@@ -2066,6 +2113,13 @@ impl CoreEngine {
 
         // Hold enqueue_lock only while persisting the message and pushing onto the queue.
         let _enqueue_guard = self.enqueue_lock.lock().await;
+        if reject_if_busy && self.is_session_busy(&session_id).await {
+            return Ok(CommandOutcome::Rejected {
+                reason:
+                    "Session is busy with an active turn. Wait for it to finish and retry sending."
+                        .to_string(),
+            });
+        }
         // The backend was chosen before the lock was taken.
         let store = Arc::clone(&self.store);
         let sid = session_id.clone();
@@ -2691,13 +2745,13 @@ impl CoreEngine {
                 sources,
             } => {
                 pull_requests::handle_preview_review_feedback(
-                    caller_id, request_id, target, head_sha, sources,
+                    self, caller_id, request_id, target, head_sha, sources,
                 )
                 .await
             }
 
             ClientCommand::SendReviewFeedback { preview_id } => {
-                pull_requests::handle_send_review_feedback(caller_id, preview_id).await
+                pull_requests::handle_send_review_feedback(self, caller_id, preview_id).await
             }
 
             ClientCommand::BuildPullDraft {
@@ -4229,6 +4283,7 @@ impl CoreEngine {
         self.session_turns.lock().await.remove(&session_id);
         self.checkout_states.lock().await.remove(&session_id);
         self.review_cache.clear_session(&session_id);
+        self.feedback_previews.clear_session(&session_id);
 
         let store = Arc::clone(&self.store);
         let uses = Arc::clone(&self.worktree_uses);

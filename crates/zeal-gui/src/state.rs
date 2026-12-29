@@ -1416,6 +1416,18 @@ pub struct ReviewJobLogState {
     pub safe_url: Option<String>,
 }
 
+/// Inline preview/send state for selected PR review feedback (never touches composer draft).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewFeedbackPanelState {
+    pub open: bool,
+    pub loading: bool,
+    pub sending: bool,
+    pub pending_request_id: Option<u64>,
+    pub preview: Option<zeal_protocol::FeedbackPreview>,
+    pub error: Option<String>,
+    pub sent_notice: Option<String>,
+}
+
 /// Ephemeral in-memory state for the Right Pane GitHub PR Review view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullReviewState {
@@ -1430,6 +1442,8 @@ pub struct PullReviewState {
     pub resolved_head_sha: Option<String>,
     pub expanded_check_ids: std::collections::BTreeSet<u64>,
     pub job_logs: std::collections::BTreeMap<(String, u64), ReviewJobLogState>,
+    pub selected_feedback: Vec<zeal_protocol::FeedbackSourceId>,
+    pub feedback: ReviewFeedbackPanelState,
     pub disconnected: bool,
     pub unlinked: bool,
     pub draft_mode: bool,
@@ -1447,6 +1461,8 @@ impl PullReviewState {
         self.resolved_head_sha = None;
         self.expanded_check_ids.clear();
         self.job_logs.clear();
+        self.selected_feedback.clear();
+        self.feedback = ReviewFeedbackPanelState::default();
     }
 }
 
@@ -2944,6 +2960,8 @@ impl GuiState {
             resolved_head_sha: None,
             expanded_check_ids: std::collections::BTreeSet::new(),
             job_logs: std::collections::BTreeMap::new(),
+            selected_feedback: Vec::new(),
+            feedback: ReviewFeedbackPanelState::default(),
             disconnected,
             unlinked: false,
             draft_mode: false,
@@ -3003,6 +3021,8 @@ impl GuiState {
             resolved_head_sha: None,
             expanded_check_ids: std::collections::BTreeSet::new(),
             job_logs: std::collections::BTreeMap::new(),
+            selected_feedback: Vec::new(),
+            feedback: ReviewFeedbackPanelState::default(),
             disconnected,
             unlinked: false,
             draft_mode: true,
@@ -3035,12 +3055,110 @@ impl GuiState {
         true
     }
 
-    /// Handles `Escape` while GitHub PR Review is open, unwinding one level.
+    /// Handles `Escape` while GitHub PR Review is open, unwinding one level
+    /// (dismissing the feedback preview before closing the Review view itself).
     pub fn handle_pull_review_escape(&mut self) -> bool {
         if self.pull_review.is_none() {
             return false;
         }
+        if self.cancel_feedback_preview() {
+            return true;
+        }
         self.close_pull_review()
+    }
+
+    /// Toggles selection of one feedback source for explicit preview/send.
+    pub fn toggle_feedback_source(&mut self, source: zeal_protocol::FeedbackSourceId) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.draft_mode || review.disconnected || review.unlinked || review.feedback.sending {
+            return;
+        }
+        if let Some(pos) = review.selected_feedback.iter().position(|s| s == &source) {
+            review.selected_feedback.remove(pos);
+        } else {
+            review.selected_feedback.push(source);
+        }
+        review.feedback = ReviewFeedbackPanelState::default();
+    }
+
+    /// Clears selected feedback sources without touching the composer draft.
+    pub fn clear_feedback_selection(&mut self) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.feedback.sending {
+            return;
+        }
+        review.selected_feedback.clear();
+        review.feedback = ReviewFeedbackPanelState::default();
+    }
+
+    /// Requests a bounded preview of selected review feedback without sending a turn.
+    pub fn request_feedback_preview(&mut self) -> Option<ClientCommand> {
+        let (target, head_sha, sources) = {
+            let review = self.pull_review.as_ref()?;
+            if review.draft_mode
+                || review.disconnected
+                || review.unlinked
+                || review.feedback.sending
+                || review.selected_feedback.is_empty()
+            {
+                return None;
+            }
+            (
+                review.target.clone()?,
+                review.resolved_head_sha.clone()?,
+                review.selected_feedback.clone(),
+            )
+        };
+        let request_id = self.next_review_request_id();
+        if let Some(review) = self.pull_review.as_mut() {
+            review.feedback = ReviewFeedbackPanelState {
+                open: true,
+                loading: true,
+                sending: false,
+                pending_request_id: Some(request_id),
+                preview: None,
+                error: None,
+                sent_notice: None,
+            };
+        }
+        Some(ClientCommand::PreviewReviewFeedback {
+            request_id,
+            target,
+            head_sha,
+            sources,
+        })
+    }
+
+    /// Dismisses the feedback preview while retaining selection and composer draft.
+    pub fn cancel_feedback_preview(&mut self) -> bool {
+        let Some(review) = self.pull_review.as_mut() else {
+            return false;
+        };
+        if !review.feedback.open && !review.feedback.loading {
+            return false;
+        }
+        if review.feedback.sending {
+            return true;
+        }
+        review.feedback = ReviewFeedbackPanelState::default();
+        true
+    }
+
+    /// Explicitly sends the currently previewed feedback excerpt once.
+    pub fn send_feedback_preview(&mut self) -> Option<ClientCommand> {
+        let review = self.pull_review.as_mut()?;
+        if review.draft_mode || review.disconnected || review.unlinked || review.feedback.sending {
+            return None;
+        }
+        let preview_id = review.feedback.preview.as_ref()?.preview_id.clone();
+        review.feedback.sending = true;
+        review.feedback.error = None;
+        review.feedback.sent_notice = None;
+        Some(ClientCommand::SendReviewFeedback { preview_id })
     }
 
     /// Switches between Checks and Discussion inside the active PR Review view,
@@ -3324,6 +3442,8 @@ impl GuiState {
                 review.job_logs.retain(|(sha, _), _| sha == &new_sha);
                 if review.resolved_head_sha.is_some() {
                     review.expanded_check_ids.clear();
+                    review.selected_feedback.clear();
+                    review.feedback = ReviewFeedbackPanelState::default();
                 }
                 review.resolved_head_sha = Some(new_sha);
             }
@@ -3474,6 +3594,57 @@ impl GuiState {
                 safe_url,
             },
         );
+    }
+
+    fn apply_review_feedback_preview(
+        &mut self,
+        request_id: u64,
+        preview: Option<zeal_protocol::FeedbackPreview>,
+        error: Option<String>,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if review.draft_mode || review.disconnected || review.unlinked {
+            return;
+        }
+        if review.feedback.pending_request_id != Some(request_id) {
+            return;
+        }
+        review.feedback.loading = false;
+        review.feedback.pending_request_id = None;
+        review.feedback.preview = preview;
+        review.feedback.error = error;
+    }
+
+    fn apply_review_feedback_sent(
+        &mut self,
+        preview_id: String,
+        sent: bool,
+        error: Option<String>,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        let matches_active = review
+            .feedback
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.preview_id == preview_id);
+        if !matches_active {
+            return;
+        }
+        review.feedback.sending = false;
+        if sent {
+            review.selected_feedback.clear();
+            review.feedback = ReviewFeedbackPanelState {
+                sent_notice: Some("Sent feedback excerpt to conversation.".to_string()),
+                ..ReviewFeedbackPanelState::default()
+            };
+        } else {
+            // Retain selection and preview so the user can retry deliberately.
+            review.feedback.error = error.or_else(|| Some("Could not send feedback.".to_string()));
+        }
     }
 
     fn merge_pull_links(&mut self, links: Vec<zeal_protocol::PullLink>) {
@@ -5003,6 +5174,8 @@ impl GuiState {
                 | ServerEvent::GitHubAccounts { .. }
                 | ServerEvent::PullReviewDetails { .. }
                 | ServerEvent::PullJobLogExcerpt { .. }
+                | ServerEvent::ReviewFeedbackPreview { .. }
+                | ServerEvent::ReviewFeedbackSent { .. }
                 | ServerEvent::CrossReviewCompleted { .. }
                 | ServerEvent::CheckpointList { .. }
                 | ServerEvent::WorkspaceFileList { .. }
@@ -6337,9 +6510,21 @@ impl GuiState {
                     safe_url,
                 );
             }
+            ServerEvent::ReviewFeedbackPreview {
+                request_id,
+                preview,
+                error,
+            } => {
+                self.apply_review_feedback_preview(request_id, preview.map(|b| *b), error);
+            }
+            ServerEvent::ReviewFeedbackSent {
+                preview_id,
+                sent,
+                error,
+            } => {
+                self.apply_review_feedback_sent(preview_id, sent, error);
+            }
             ServerEvent::BrowserInfo { .. }
-            | ServerEvent::ReviewFeedbackPreview { .. }
-            | ServerEvent::ReviewFeedbackSent { .. }
             | ServerEvent::PullDraftBuilt { .. }
             | ServerEvent::PullMutationPrepared { .. }
             | ServerEvent::PullMutationCancelled { .. }

@@ -2319,6 +2319,40 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn toggle_feedback_source(
+        &mut self,
+        source: zeal_protocol::FeedbackSourceId,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.toggle_feedback_source(source);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_feedback_selection(&mut self, cx: &mut Context<Self>) {
+        self.state.clear_feedback_selection();
+        cx.notify();
+    }
+
+    pub(crate) fn request_feedback_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.request_feedback_preview() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_feedback_preview(&mut self, cx: &mut Context<Self>) {
+        if self.state.cancel_feedback_preview() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn send_feedback_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.send_feedback_preview() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn dispatch_activity_action(
         &mut self,
         action: ActivityAction,

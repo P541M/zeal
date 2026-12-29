@@ -12,8 +12,9 @@ use crate::views::right_pane::middle_elide;
 use crate::views::{ZealGuiApp, text_tooltip};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_protocol::{
-    CheckRunDetail, IssueComment, LegacyStatusDetail, RequestedReviewer, ReviewComment,
-    ReviewFailureKind, ReviewSection, ReviewThread, SubmittedReview, WorkflowJobDetail,
+    CheckRunDetail, FeedbackSourceId, IssueComment, LegacyStatusDetail, RequestedReviewer,
+    ReviewComment, ReviewFailureKind, ReviewSection, ReviewThread, SubmittedReview,
+    WorkflowJobDetail,
 };
 
 fn safe_github_url(url: &str) -> Option<&str> {
@@ -193,6 +194,312 @@ fn section_heading(label: &'static str, tokens: &ThemeTokens) -> gpui::Div {
         .child(label)
 }
 
+fn feedback_toggle_button(
+    id: impl Into<gpui::ElementId>,
+    selected: bool,
+    source: FeedbackSourceId,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::AnyElement {
+    let icon = if selected { Icon::Check } else { Icon::Plus };
+    let label = if selected { "Selected" } else { "Select" };
+    let fg = if selected {
+        tokens.accent_text
+    } else {
+        tokens.text_secondary
+    };
+    div()
+        .id(id)
+        .cursor_pointer()
+        .flex_shrink_0()
+        .px(px(space::XS))
+        .py(px(2.0))
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(ThemeTokens::color(if selected {
+            tokens.accent
+        } else {
+            tokens.border_subtle
+        }))
+        .bg(ThemeTokens::color(if selected {
+            tokens.accent_soft
+        } else {
+            tokens.surface_button_secondary
+        }))
+        .hover(|s| {
+            s.bg(ThemeTokens::color(if selected {
+                tokens.accent_soft
+            } else {
+                tokens.surface_button_secondary_hover
+            }))
+        })
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(font_size::CAPTION))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ThemeTokens::color(fg))
+        .tooltip(text_tooltip(
+            if selected {
+                "Remove from feedback preview"
+            } else {
+                "Select for feedback preview (does not send yet)"
+            },
+            tokens,
+        ))
+        .child(lucide_icon(icon, 11.0, fg))
+        .child(label)
+        .on_click(cx.listener(move |app, _ev, _w, cx| {
+            app.toggle_feedback_source(source.clone(), cx);
+        }))
+        .into_any_element()
+}
+
+fn render_feedback_bar(
+    review: &PullReviewState,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let count = review.selected_feedback.len();
+    div()
+        .id("pull-feedback-bar")
+        .flex_shrink_0()
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .border_t_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::SM))
+        .child(if count > 0 {
+            div()
+                .text_size(px(font_size::TRIGGER))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(format!("{count} selected for feedback"))
+        } else {
+            div()
+                .text_size(px(font_size::TRIGGER))
+                .text_color(ThemeTokens::color(tokens.status_ready_text))
+                .child(review.feedback.sent_notice.clone().unwrap_or_default())
+        })
+        .when(count > 0, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::XS))
+                    .child(
+                        action_button("pull-feedback-clear", "Clear", false, tokens).on_click(
+                            cx.listener(|app, _ev, _w, cx| {
+                                app.clear_feedback_selection(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        action_button(
+                            "pull-feedback-preview-btn",
+                            format!("Preview feedback ({count})"),
+                            true,
+                            tokens,
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.request_feedback_preview(cx);
+                        })),
+                    ),
+            )
+        })
+}
+
+fn render_feedback_preview_panel(
+    review: &PullReviewState,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let fb = &review.feedback;
+    let count = review.selected_feedback.len();
+
+    let mut panel = div()
+        .id("pull-feedback-preview-panel")
+        .flex_shrink_0()
+        .max_h(px(360.0))
+        .border_t_1()
+        .border_color(ThemeTokens::color(tokens.border_focus))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .p(px(space::MD))
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .text_size(px(font_size::BASE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(format!("Preview feedback ({count})")),
+                )
+                .child(
+                    action_button("pull-feedback-cancel-top", "Cancel", false, tokens).on_click(
+                        cx.listener(|app, _ev, _w, cx| {
+                            app.cancel_feedback_preview(cx);
+                        }),
+                    ),
+                ),
+        );
+
+    if fb.loading {
+        panel = panel.child(
+            div()
+                .text_size(px(font_size::TRIGGER))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("Preparing bounded excerpt…"),
+        );
+    }
+
+    if let Some(err) = fb.error.as_deref() {
+        panel = panel.child(
+            div()
+                .rounded(px(radius::CONTROL))
+                .bg(ThemeTokens::color(tokens.status_warning_bg))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.warning))
+                .p(px(space::SM))
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .child(lucide_icon(
+                    Icon::TriangleExclamationPoint,
+                    13.0,
+                    tokens.warning,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(sanitize_untrusted_text(err)),
+                ),
+        );
+    }
+
+    if let Some(preview) = &fb.preview {
+        let model_part = preview
+            .destination_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| format!(" ({})", sanitize_single_line(m)))
+            .unwrap_or_default();
+        let dest = format!(
+            "Session {} · {}{model_part}",
+            sanitize_single_line(&preview.destination_session_id),
+            preview.destination_backend.as_str()
+        );
+        let sources_text = preview
+            .source_labels
+            .iter()
+            .map(|l| sanitize_single_line(l))
+            .collect::<Vec<_>>()
+            .join(" · ");
+
+        panel = panel
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!("Destination: {dest}")),
+                    )
+                    .when(!sources_text.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(format!("Sources: {sources_text}")),
+                        )
+                    })
+                    .when(preview.truncated, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.warning))
+                                .child("Excerpt truncated to safe size/line limits."),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("pull-feedback-quoted-scroll")
+                    .flex_1()
+                    .min_h(px(64.0))
+                    .max_h(px(160.0))
+                    .overflow_y_scroll()
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.surface_canvas))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .p(px(space::SM))
+                    .font_family(mono_family)
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.terminal_fg))
+                    .child(sanitize_untrusted_text(&preview.quoted_text)),
+            )
+            .child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(sanitize_untrusted_text(&preview.disclosure)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .child(
+                        action_button(
+                            "pull-feedback-send",
+                            if fb.sending {
+                                "Sending…"
+                            } else {
+                                "Send to agent"
+                            },
+                            true,
+                            tokens,
+                        )
+                        .when(!fb.sending, |el| {
+                            el.on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.send_feedback_preview(cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        action_button("pull-feedback-cancel", "Cancel", false, tokens).when(
+                            !fb.sending,
+                            |el| {
+                                el.on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.cancel_feedback_preview(cx);
+                                }))
+                            },
+                        ),
+                    ),
+            );
+    }
+
+    panel
+}
+
 /// Renders the GitHub Pull Request Review view inside the existing Right Pane.
 pub(crate) fn render_pull_review(
     app: &ZealGuiApp,
@@ -283,6 +590,17 @@ pub(crate) fn render_pull_review(
         .gap(px(space::MD))
         .child(body_content);
 
+    let show_feedback_footer = !review.draft_mode && !review.disconnected && !review.unlinked;
+    let footer = if show_feedback_footer && review.feedback.open {
+        Some(render_feedback_preview_panel(&review, mono_family, tokens, cx).into_any_element())
+    } else if show_feedback_footer
+        && (!review.selected_feedback.is_empty() || review.feedback.sent_notice.is_some())
+    {
+        Some(render_feedback_bar(&review, tokens, cx).into_any_element())
+    } else {
+        None
+    };
+
     div()
         .id("pull-review-pane")
         .flex_1()
@@ -294,6 +612,7 @@ pub(crate) fn render_pull_review(
         .child(header)
         .child(tabs)
         .child(body)
+        .when_some(footer, |el, f| el.child(f))
         .into_any_element()
 }
 
@@ -874,6 +1193,7 @@ fn render_checks_section(
                 expanded,
                 review.resolved_head_sha.is_some(),
                 log_state,
+                &review.selected_feedback,
                 mono_family,
                 tokens,
                 cx,
@@ -904,6 +1224,7 @@ fn render_checks_section(
                 job,
                 review.resolved_head_sha.is_some(),
                 log_state,
+                &review.selected_feedback,
                 mono_family,
                 tokens,
                 cx,
@@ -937,11 +1258,13 @@ fn render_checks_section(
     col
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_check_run_row(
     check: &CheckRunDetail,
     expanded: bool,
     has_head_sha: bool,
     log_state: Option<&crate::state::ReviewJobLogState>,
+    selected_feedback: &[FeedbackSourceId],
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -1092,6 +1415,11 @@ fn render_check_run_row(
                     }
                 });
                 let full_loc = loc.clone();
+                let source = FeedbackSourceId::CheckAnnotation {
+                    check_run_id: check_id,
+                    annotation_index: i,
+                };
+                let selected = selected_feedback.contains(&source);
                 ann_col = ann_col.child(
                     div()
                         .id(("pull-check-ann", check_id.wrapping_mul(1000) + i as u64))
@@ -1101,21 +1429,47 @@ fn render_check_run_row(
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .when_some(loc, |el, l| {
-                            el.child(
-                                div()
-                                    .id((
-                                        "pull-check-ann-loc",
-                                        check_id.wrapping_mul(1000) + i as u64,
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(space::XS))
+                                .child(
+                                    loc.map(|l| {
+                                        div()
+                                            .id((
+                                                "pull-check-ann-loc",
+                                                check_id.wrapping_mul(1000) + i as u64,
+                                            ))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .font_family(mono_family)
+                                            .text_size(px(font_size::CAPTION))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .truncate()
+                                            .tooltip(text_tooltip(
+                                                full_loc.unwrap_or_default(),
+                                                tokens,
+                                            ))
+                                            .child(middle_elide(&l, 48))
+                                            .into_any_element()
+                                    })
+                                    .unwrap_or_else(|| div().flex_1().into_any_element()),
+                                )
+                                .when(has_head_sha, |el| {
+                                    el.child(feedback_toggle_button(
+                                        (
+                                            "pull-check-ann-select",
+                                            check_id.wrapping_mul(1000) + i as u64,
+                                        ),
+                                        selected,
+                                        source,
+                                        tokens,
+                                        cx,
                                     ))
-                                    .font_family(mono_family)
-                                    .text_size(px(font_size::CAPTION))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .truncate()
-                                    .tooltip(text_tooltip(full_loc.unwrap_or_default(), tokens))
-                                    .child(middle_elide(&l, 48)),
-                            )
-                        })
+                                }),
+                        )
                         .child(
                             div()
                                 .text_size(px(font_size::TRIGGER))
@@ -1166,7 +1520,13 @@ fn render_check_run_row(
         details = details.child(actions);
 
         if let Some(ls) = log_state {
-            details = details.child(render_job_log_state(ls, mono_family, tokens, cx));
+            details = details.child(render_job_log_state(
+                ls,
+                selected_feedback,
+                mono_family,
+                tokens,
+                cx,
+            ));
         }
 
         card = card.child(details);
@@ -1264,6 +1624,7 @@ fn render_unmatched_job_row(
     job: &WorkflowJobDetail,
     has_head_sha: bool,
     log_state: Option<&crate::state::ReviewJobLogState>,
+    selected_feedback: &[FeedbackSourceId],
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -1362,13 +1723,20 @@ fn render_unmatched_job_row(
         );
 
     if let Some(ls) = log_state {
-        card = card.child(render_job_log_state(ls, mono_family, tokens, cx));
+        card = card.child(render_job_log_state(
+            ls,
+            selected_feedback,
+            mono_family,
+            tokens,
+            cx,
+        ));
     }
     card
 }
 
 fn render_job_log_state(
     ls: &crate::state::ReviewJobLogState,
+    selected_feedback: &[FeedbackSourceId],
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -1388,6 +1756,14 @@ fn render_job_log_state(
         if excerpt.redacted {
             notes.push("Secrets redacted".to_string());
         }
+        let source = FeedbackSourceId::JobLogSlice {
+            run_id: ls.run_id,
+            run_attempt: ls.run_attempt,
+            job_id: ls.job_id,
+            start_line: 1,
+            end_line: excerpt.line_count.max(1),
+        };
+        let selected = selected_feedback.contains(&source);
         return div()
             .rounded(px(radius::CONTROL))
             .bg(ThemeTokens::color(tokens.surface_canvas))
@@ -1409,18 +1785,31 @@ fn render_job_log_state(
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(notes.join(" · ")),
                     )
-                    .when_some(ls.safe_url.as_deref(), |el, url| {
-                        el.when_some(
-                            open_github_link_button(
-                                ("pull-log-open", ls.job_id),
-                                "Full log",
-                                url,
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .child(feedback_toggle_button(
+                                ("pull-log-select", ls.job_id),
+                                selected,
+                                source,
                                 tokens,
                                 cx,
-                            ),
-                            |el, btn| el.child(btn),
-                        )
-                    }),
+                            ))
+                            .when_some(ls.safe_url.as_deref(), |el, url| {
+                                el.when_some(
+                                    open_github_link_button(
+                                        ("pull-log-open", ls.job_id),
+                                        "Full log",
+                                        url,
+                                        tokens,
+                                        cx,
+                                    ),
+                                    |el, btn| el.child(btn),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -1471,7 +1860,7 @@ fn render_job_log_state(
 }
 
 fn render_discussion_section(
-    _review: &PullReviewState,
+    review: &PullReviewState,
     state: &ReviewDiscussionPageState,
     mono_family: &'static str,
     tokens: &ThemeTokens,
@@ -1551,7 +1940,12 @@ fn render_discussion_section(
         let mut rev_col = div().flex().flex_col().gap(px(space::XS));
         rev_col = rev_col.child(section_heading("Submitted reviews", tokens));
         for rev in &page.reviews {
-            rev_col = rev_col.child(render_submitted_review(rev, tokens, cx));
+            rev_col = rev_col.child(render_submitted_review(
+                rev,
+                &review.selected_feedback,
+                tokens,
+                cx,
+            ));
         }
         col = col.child(rev_col);
     }
@@ -1560,7 +1954,12 @@ fn render_discussion_section(
         let mut msg_col = div().flex().flex_col().gap(px(space::XS));
         msg_col = msg_col.child(section_heading("Conversation", tokens));
         for comment in &page.issue_comments {
-            msg_col = msg_col.child(render_issue_comment(comment, tokens, cx));
+            msg_col = msg_col.child(render_issue_comment(
+                comment,
+                &review.selected_feedback,
+                tokens,
+                cx,
+            ));
         }
         col = col.child(msg_col);
     }
@@ -1569,7 +1968,13 @@ fn render_discussion_section(
         let mut thread_col = div().flex().flex_col().gap(px(space::SM));
         thread_col = thread_col.child(section_heading("Inline file threads", tokens));
         for thread in &page.threads {
-            thread_col = thread_col.child(render_review_thread(thread, mono_family, tokens, cx));
+            thread_col = thread_col.child(render_review_thread(
+                thread,
+                &review.selected_feedback,
+                mono_family,
+                tokens,
+                cx,
+            ));
         }
         col = col.child(thread_col);
     }
@@ -1674,11 +2079,17 @@ fn render_requested_reviewer(
 
 fn render_submitted_review(
     review: &SubmittedReview,
+    selected_feedback: &[FeedbackSourceId],
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
     let (icon, decision, color) =
         review_decision_presentation(&review.state, review.dismissed, tokens);
+    let has_body = !review.body.trim().is_empty();
+    let source = FeedbackSourceId::ReviewSummary {
+        review_id: review.id,
+    };
+    let selected = selected_feedback.contains(&source);
     div()
         .id(("pull-submitted-review", review.id))
         .p(px(space::SM))
@@ -1732,6 +2143,15 @@ fn render_submitted_review(
                                     .child(sanitize_single_line(ts)),
                             )
                         })
+                        .when(has_body, |el| {
+                            el.child(feedback_toggle_button(
+                                ("pull-review-item-select", review.id),
+                                selected,
+                                source,
+                                tokens,
+                                cx,
+                            ))
+                        })
                         .when_some(review.safe_url.as_deref(), |el, url| {
                             el.when_some(
                                 open_github_link_button(
@@ -1758,9 +2178,14 @@ fn render_submitted_review(
 
 fn render_issue_comment(
     comment: &IssueComment,
+    selected_feedback: &[FeedbackSourceId],
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
+    let source = FeedbackSourceId::IssueComment {
+        comment_id: comment.id,
+    };
+    let selected = selected_feedback.contains(&source);
     div()
         .id(("pull-issue-comment", comment.id))
         .p(px(space::SM))
@@ -1805,6 +2230,13 @@ fn render_issue_comment(
                                 )
                             },
                         )
+                        .child(feedback_toggle_button(
+                            ("pull-issue-select", comment.id),
+                            selected,
+                            source,
+                            tokens,
+                            cx,
+                        ))
                         .when_some(comment.safe_url.as_deref(), |el, url| {
                             el.when_some(
                                 open_github_link_button(
@@ -1830,9 +2262,14 @@ fn render_issue_comment(
 fn render_inline_comment(
     comment: &ReviewComment,
     is_reply: bool,
+    selected_feedback: &[FeedbackSourceId],
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
+    let source = FeedbackSourceId::InlineComment {
+        comment_id: comment.id,
+    };
+    let selected = selected_feedback.contains(&source);
     div()
         .id(("pull-inline-comment", comment.id))
         .when(is_reply, |el| {
@@ -1871,6 +2308,13 @@ fn render_inline_comment(
                                     .child(sanitize_single_line(ts)),
                             )
                         })
+                        .child(feedback_toggle_button(
+                            ("pull-inline-select", comment.id),
+                            selected,
+                            source,
+                            tokens,
+                            cx,
+                        ))
                         .when_some(comment.safe_url.as_deref(), |el, url| {
                             el.when_some(
                                 open_github_link_button(
@@ -1895,6 +2339,7 @@ fn render_inline_comment(
 
 fn render_review_thread(
     thread: &ReviewThread,
+    selected_feedback: &[FeedbackSourceId],
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -1952,10 +2397,22 @@ fn render_review_thread(
                     )
                 }),
         )
-        .child(render_inline_comment(root, false, tokens, cx));
+        .child(render_inline_comment(
+            root,
+            false,
+            selected_feedback,
+            tokens,
+            cx,
+        ));
 
     for reply in &thread.replies {
-        card = card.child(render_inline_comment(reply, true, tokens, cx));
+        card = card.child(render_inline_comment(
+            reply,
+            true,
+            selected_feedback,
+            tokens,
+            cx,
+        ));
     }
     card
 }

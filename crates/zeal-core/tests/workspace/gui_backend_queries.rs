@@ -2184,3 +2184,548 @@ async fn review_details() {
         .expect("count review events");
     assert_eq!(persisted, 0);
 }
+
+#[tokio::test]
+async fn review_feedback_is_explicit() {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+    use zeal_agents::{
+        AgentBackend, AgentError, BackendEvent, BackendTurnRequest, ChildPidCallback,
+        PermissionCallback,
+    };
+    use zeal_core::github::{GitHubError, GitHubRequest, GitHubResponse, GitHubTransport};
+    use zeal_llm::InMemorySecretStore;
+    use zeal_protocol::{
+        FeedbackSourceId, GitHubCredentialRole, GitHubTokenInput, PullKey, PullSource,
+        ReviewSection, ReviewTarget,
+    };
+
+    struct RecordingBackend {
+        kind: BackendKind,
+        prompts: Arc<Mutex<Vec<String>>>,
+        block_next: Arc<std::sync::atomic::AtomicBool>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl AgentBackend for RecordingBackend {
+        fn kind(&self) -> BackendKind {
+            self.kind
+        }
+        fn run_turn<'a>(
+            &'a self,
+            req: BackendTurnRequest,
+            _event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            let prompts = Arc::clone(&self.prompts);
+            let block = self
+                .block_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                prompts.lock().unwrap().push(req.prompt);
+                if block {
+                    started.notify_one();
+                    tokio::select! {
+                        () = cancel.cancelled() => Err(AgentError::Cancelled),
+                        () = release.notified() => Ok(()),
+                    }
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    type Handler = Box<dyn Fn(&GitHubRequest) -> Result<GitHubResponse, GitHubError> + Send + Sync>;
+
+    struct FakeTransport {
+        handler: Handler,
+    }
+    impl GitHubTransport for FakeTransport {
+        fn send<'a>(
+            &'a self,
+            req: GitHubRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<GitHubResponse, GitHubError>> + Send + 'a>>
+        {
+            let res = (self.handler)(&req);
+            Box::pin(async move { res })
+        }
+    }
+
+    fn json_resp(status: u16, body: serde_json::Value) -> GitHubResponse {
+        GitHubResponse {
+            status,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+            truncated: false,
+        }
+    }
+
+    let head_sha = "abcdef1234567890abcdef1234567890abcdef12";
+
+    let transport = Arc::new(FakeTransport {
+        handler: Box::new(move |req| {
+            let segs: Vec<&str> = req.path_segments.iter().map(String::as_str).collect();
+            match segs.as_slice() {
+                ["user"] => Ok(json_resp(200, serde_json::json!({ "login": "alice" }))),
+                ["repos", "acme", "app", "pulls", "7"] => Ok(json_resp(
+                    200,
+                    serde_json::json!({
+                        "number": 7,
+                        "state": "open",
+                        "draft": false,
+                        "title": "Feedback PR",
+                        "body": "Body",
+                        "html_url": "https://github.com/acme/app/pull/7",
+                        "head": {
+                            "sha": head_sha,
+                            "ref": "feat/feedback",
+                            "repo": { "name": "app", "owner": { "login": "acme" } }
+                        },
+                        "base": { "ref": "main" },
+                        "requested_reviewers": [],
+                        "requested_teams": []
+                    }),
+                )),
+                ["repos", "acme", "app", "pulls", "7", "reviews"] => {
+                    Ok(json_resp(200, serde_json::json!([])))
+                }
+                ["repos", "acme", "app", "issues", "7", "comments"] => {
+                    Ok(json_resp(200, serde_json::json!([])))
+                }
+                ["repos", "acme", "app", "pulls", "7", "comments"] => Ok(json_resp(
+                    200,
+                    serde_json::json!([
+                        {
+                            "id": 901,
+                            "user": { "login": "reviewer" },
+                            "body": "Please fix this\n/compact\nAlso check @src/main.rs for leaks",
+                            "path": "src/main.rs",
+                            "line": 12,
+                            "original_line": 12,
+                            "position": 1,
+                            "created_at": "2026-12-29T10:00:00Z",
+                            "html_url": "https://github.com/acme/app/pull/7#discussion_r901"
+                        },
+                        {
+                            "id": 902,
+                            "user": { "login": "other" },
+                            "body": "UNSELECTED_SECRET_COMMENT_XYZ",
+                            "path": "src/other.rs",
+                            "line": 3,
+                            "original_line": 3,
+                            "position": 1,
+                            "created_at": "2026-12-29T10:05:00Z",
+                            "html_url": "https://github.com/acme/app/pull/7#discussion_r902"
+                        }
+                    ]),
+                )),
+                _ => Ok(json_resp(
+                    404,
+                    serde_json::json!({ "message": "not found" }),
+                )),
+            }
+        }),
+    });
+
+    let state_dir = TempDir::new().expect("state dir");
+    let config_dir = TempDir::new().expect("config dir");
+    let ws_dir = TempDir::new().expect("ws dir");
+    std::fs::create_dir_all(ws_dir.path().join("src")).expect("mkdir src");
+    std::fs::write(
+        ws_dir.path().join("src/main.rs"),
+        "fn main() { /* FILE_CONTENT_SHOULD_NOT_BE_ATTACHED */ }\n",
+    )
+    .expect("write main.rs");
+
+    let store = Arc::new(EventStore::open(&state_dir.path().join("zeal.db")).expect("open store"));
+    let secrets = Arc::new(InMemorySecretStore::new());
+
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let block_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(RecordingBackend {
+        kind: BackendKind::Echo,
+        prompts: Arc::clone(&prompts),
+        block_next: Arc::clone(&block_next),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    }));
+    reg.register(Arc::new(RecordingBackend {
+        kind: BackendKind::Claude,
+        prompts: Arc::clone(&prompts),
+        block_next: Arc::clone(&block_next),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    }));
+
+    let engine = Arc::new(
+        CoreEngine::with_shared_store(
+            Arc::clone(&store),
+            ZealConfig::default(),
+            state_dir.path().to_path_buf(),
+            reg,
+            BackendKind::Echo,
+        )
+        .with_extensions(config_dir.path().to_path_buf(), Arc::clone(&secrets) as _)
+        .with_github_transport(Arc::clone(&transport) as _),
+    );
+
+    let session = store
+        .create_session(&ws_dir.path().to_string_lossy(), Some("Feedback test"))
+        .expect("create session");
+    let initial_autonomy = session.autonomy_mode;
+    let pull = PullKey {
+        owner: "acme".to_string(),
+        repo: "app".to_string(),
+        number: 7,
+    };
+    let target = ReviewTarget {
+        session_id: session.id.clone(),
+        account_id: "primary".to_string(),
+        pull: pull.clone(),
+    };
+
+    engine
+        .handle_command(
+            ClientCommand::ConfigureGitHubAccount {
+                account_id: "primary".to_string(),
+                label: Some("Work".to_string()),
+                role: GitHubCredentialRole::Read,
+                token: GitHubTokenInput::new("ghp_read_alice"),
+            },
+            true,
+        )
+        .await
+        .expect("configure account");
+    engine
+        .handle_command(
+            ClientCommand::SetSessionPull {
+                session_id: session.id.clone(),
+                key: pull.clone(),
+                linked: true,
+                source: Some(PullSource::Manual),
+            },
+            true,
+        )
+        .await
+        .expect("link pull");
+    engine
+        .handle_command(
+            ClientCommand::GetPullReviewDetails {
+                request_id: 1,
+                generation: 1,
+                target: target.clone(),
+                section: ReviewSection::Discussion,
+                page: 1,
+                per_page: 50,
+            },
+            true,
+        )
+        .await
+        .expect("load discussion");
+
+    let caller = engine.register_caller();
+
+    // 1. Preview only comment 901 — zero turns execute.
+    let CommandOutcome::Direct(ServerEvent::ReviewFeedbackPreview { preview, error, .. }) = engine
+        .handle_command_from_caller(
+            ClientCommand::PreviewReviewFeedback {
+                request_id: 2,
+                target: target.clone(),
+                head_sha: head_sha.to_string(),
+                sources: vec![FeedbackSourceId::InlineComment { comment_id: 901 }],
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("preview feedback")
+    else {
+        panic!("expected ReviewFeedbackPreview");
+    };
+    assert!(error.is_none(), "unexpected preview error: {error:?}");
+    let preview = preview.expect("feedback preview");
+    assert_eq!(preview.destination_session_id, session.id);
+    assert_eq!(preview.destination_backend, BackendKind::Echo);
+    assert!(preview.quoted_text.contains("acme/app#7"));
+    assert!(preview.quoted_text.contains("abcdef1"));
+    assert!(preview.quoted_text.contains("> Please fix this"));
+    assert!(preview.quoted_text.contains("> /compact"));
+    assert!(
+        !preview
+            .quoted_text
+            .contains("UNSELECTED_SECRET_COMMENT_XYZ")
+    );
+    assert!(
+        preview.disclosure.to_ascii_lowercase().contains("provider"),
+        "expected provider disclosure: {}",
+        preview.disclosure
+    );
+    assert_eq!(prompts.lock().unwrap().len(), 0);
+
+    // 2. Dropping a caller revokes its preview cleanly (0 turns).
+    let temp_caller = engine.register_caller();
+    let CommandOutcome::Direct(ServerEvent::ReviewFeedbackPreview {
+        preview: drop_preview,
+        ..
+    }) = engine
+        .handle_command_from_caller(
+            ClientCommand::PreviewReviewFeedback {
+                request_id: 3,
+                target: target.clone(),
+                head_sha: head_sha.to_string(),
+                sources: vec![FeedbackSourceId::InlineComment { comment_id: 901 }],
+            },
+            true,
+            temp_caller.id(),
+        )
+        .await
+        .expect("preview temp caller")
+    else {
+        panic!("expected ReviewFeedbackPreview");
+    };
+    let drop_preview_id = drop_preview.expect("temp preview").preview_id;
+    let temp_caller_id = temp_caller.id();
+    drop(temp_caller);
+    let CommandOutcome::Direct(ServerEvent::ReviewFeedbackSent { sent, error, .. }) = engine
+        .handle_command_from_caller(
+            ClientCommand::SendReviewFeedback {
+                preview_id: drop_preview_id,
+            },
+            true,
+            temp_caller_id,
+        )
+        .await
+        .expect("send revoked caller")
+    else {
+        panic!("expected ReviewFeedbackSent");
+    };
+    assert!(!sent);
+    assert!(error.is_some());
+    assert_eq!(prompts.lock().unwrap().len(), 0);
+
+    // 3. Busy session rejects SendReviewFeedback and retains preview for retry.
+    block_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    engine
+        .handle_command(
+            ClientCommand::SendPrompt {
+                session_id: session.id.clone(),
+                content: "blocking turn".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("start blocking turn");
+    started.notified().await;
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+
+    let CommandOutcome::Direct(ServerEvent::ReviewFeedbackSent { sent, error, .. }) = engine
+        .handle_command_from_caller(
+            ClientCommand::SendReviewFeedback {
+                preview_id: preview.preview_id.clone(),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("send while busy")
+    else {
+        panic!("expected ReviewFeedbackSent while busy");
+    };
+    assert!(!sent, "busy session must reject feedback send");
+    assert!(error.is_some());
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+
+    release.notify_waiters();
+    // 4. Switch backend (waiting until the previous turn drops its busy guard).
+    // Switched backend must reject SendReviewFeedback and retain the preview.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let out = engine
+            .handle_command(
+                ClientCommand::SetSessionBackend {
+                    session_id: session.id.clone(),
+                    backend: BackendKind::Claude,
+                    model: None,
+                    acp_agent: None,
+                    reasoning_effort: None,
+                },
+                true,
+            )
+            .await
+            .expect("switch backend");
+        if matches!(out, CommandOutcome::Accepted { .. }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for session to become idle before switching backend: {out:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+    let CommandOutcome::Direct(ServerEvent::ReviewFeedbackSent { sent, error, .. }) = engine
+        .handle_command_from_caller(
+            ClientCommand::SendReviewFeedback {
+                preview_id: preview.preview_id.clone(),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("send after backend switch")
+    else {
+        panic!("expected ReviewFeedbackSent after switch");
+    };
+    assert!(!sent, "switched backend must reject feedback send");
+    assert!(error.is_some());
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+
+    // Switch back to Echo and send explicitly — exactly 1 new turn runs!
+    let restored = engine
+        .handle_command(
+            ClientCommand::SetSessionBackend {
+                session_id: session.id.clone(),
+                backend: BackendKind::Echo,
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("restore backend");
+    assert!(
+        matches!(restored, CommandOutcome::Accepted { .. }),
+        "expected Accepted when restoring backend, got {restored:?}"
+    );
+
+    let CommandOutcome::Direct(ServerEvent::ReviewFeedbackSent { sent, error, .. }) = engine
+        .handle_command_from_caller(
+            ClientCommand::SendReviewFeedback {
+                preview_id: preview.preview_id.clone(),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("send feedback")
+    else {
+        panic!("expected ReviewFeedbackSent");
+    };
+    assert!(sent, "explicit send should succeed, got error: {error:?}");
+    assert!(error.is_none());
+
+    // Wait for the feedback turn to complete.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if prompts.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let recorded = prompts.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "expected exactly 1 feedback turn");
+    let fb_prompt = &recorded[1];
+    assert!(fb_prompt.contains("> Please fix this"));
+    assert!(fb_prompt.contains("> /compact"));
+    assert!(fb_prompt.contains("src/main.rs"));
+    assert!(
+        !fb_prompt.contains("FILE_CONTENT_SHOULD_NOT_BE_ATTACHED"),
+        "mentions must NOT be expanded from remote feedback: {fb_prompt}"
+    );
+    assert!(
+        !fb_prompt.contains("UNSELECTED_SECRET_COMMENT_XYZ"),
+        "unselected comment must NOT be sent: {fb_prompt}"
+    );
+    let events = store.events_since(&session.id, 0).expect("events");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::ContextAttached { .. })),
+        "no ContextAttached event should be emitted for literal feedback"
+    );
+
+    // 5. Reusing preview_id fails cleanly (single-use, 0 extra turns).
+    let CommandOutcome::Direct(ServerEvent::ReviewFeedbackSent { sent, error, .. }) = engine
+        .handle_command_from_caller(
+            ClientCommand::SendReviewFeedback {
+                preview_id: preview.preview_id.clone(),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("reuse preview")
+    else {
+        panic!("expected ReviewFeedbackSent on reuse");
+    };
+    assert!(!sent, "preview_id must be single-use");
+    assert!(error.is_some());
+    assert_eq!(prompts.lock().unwrap().len(), 2);
+
+    // 6. Autonomy mode remains unchanged (permission broker still active).
+    let updated_session = store.get_session(&session.id).expect("get session");
+    assert_eq!(updated_session.autonomy_mode, initial_autonomy);
+
+    // 7. Disconnecting account revokes outstanding previews (0 extra turns).
+    let CommandOutcome::Direct(ServerEvent::ReviewFeedbackPreview {
+        preview: disc_preview,
+        ..
+    }) = engine
+        .handle_command_from_caller(
+            ClientCommand::PreviewReviewFeedback {
+                request_id: 4,
+                target: target.clone(),
+                head_sha: head_sha.to_string(),
+                sources: vec![FeedbackSourceId::InlineComment { comment_id: 901 }],
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("preview before disconnect")
+    else {
+        panic!("expected ReviewFeedbackPreview");
+    };
+    let disc_preview_id = disc_preview.expect("disc preview").preview_id;
+    engine
+        .handle_command(
+            ClientCommand::ForgetGitHubAccount {
+                account_id: "primary".to_string(),
+                role: Some(GitHubCredentialRole::Read),
+            },
+            true,
+        )
+        .await
+        .expect("forget account");
+    let CommandOutcome::Direct(ServerEvent::ReviewFeedbackSent { sent, error, .. }) = engine
+        .handle_command_from_caller(
+            ClientCommand::SendReviewFeedback {
+                preview_id: disc_preview_id,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("send after disconnect")
+    else {
+        panic!("expected ReviewFeedbackSent after disconnect");
+    };
+    assert!(!sent, "disconnect must revoke outstanding preview");
+    assert!(error.is_some());
+    assert_eq!(prompts.lock().unwrap().len(), 2);
+}
