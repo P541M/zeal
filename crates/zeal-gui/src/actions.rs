@@ -42,6 +42,7 @@ pub enum InputFocus {
     ActivityTrigger,
     ActivityPanel,
     PullReview,
+    MessageAction,
 }
 
 impl InputFocus {
@@ -83,6 +84,7 @@ pub enum KeyTarget {
     ActivityTrigger,
     ActivityPanel,
     PullReview,
+    MessageAction,
     Conversation,
     Composer,
 }
