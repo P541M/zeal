@@ -539,6 +539,34 @@ fn main_text_is_readable_in_the_default_theme() {
 }
 
 #[test]
+fn activity_popover_text_is_readable_on_surface_raised_across_themes() {
+    for theme in THEMES {
+        let t = ThemeTokens::for_mode(theme.0, theme.1);
+        // Activity renders with `popover_bg()` (opaque `surface_raised`), keeping
+        // text readable over translucent frosted windows as well as solid modes.
+        let popover_bg = t.popover_bg();
+        for (name, fg) in [
+            ("text_primary", t.text_primary),
+            ("text_secondary", t.text_secondary),
+        ] {
+            let ratio_popover = contrast_ratio(fg, popover_bg, BACKDROP);
+            assert!(
+                ratio_popover >= 4.5,
+                "Activity {name} {fg:08X} on popover_bg {popover_bg:08X} in {theme:?}: {ratio_popover:.2}"
+            );
+            if theme.1 == SurfaceStyle::Solid {
+                let ratio_raised = contrast_ratio(fg, t.surface_raised, BACKDROP);
+                assert!(
+                    ratio_raised >= 4.5,
+                    "Activity {name} {fg:08X} on surface_raised {:08X} in {theme:?}: {ratio_raised:.2}",
+                    t.surface_raised
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn accent_text_is_readable_for_every_user_accent() {
     for preset in ThemePreset::ALL {
         for theme in THEMES {

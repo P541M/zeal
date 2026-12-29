@@ -19,9 +19,9 @@ use std::time::Instant;
 use zeal_core::AppearanceConfig;
 use zeal_protocol::{
     AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode, CheckpointKind,
-    ClientCommand, EventEnvelope, MemoryChange, MentionSuggestion, MentionSuggestionKind,
-    PermissionDecision, ProjectConfigFile, ServerEvent, SessionSearchMatch, SessionSummary,
-    WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    ClientCommand, EventEnvelope, HookStage, MemoryChange, MentionSuggestion,
+    MentionSuggestionKind, PermissionDecision, ProjectConfigFile, ServerEvent, SessionSearchMatch,
+    SessionSummary, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Default context window budget assumed by the composer gauge ring before
@@ -515,6 +515,241 @@ impl NewProjectModalState {
     }
 }
 
+/// Preferred width (px) for the floating session Activity popover.
+pub const ACTIVITY_PREFERRED_WIDTH_PX: f32 = 320.0;
+/// Minimum conversation width (px) needed to display the Activity popover expanded.
+pub const ACTIVITY_MIN_WIDTH_PX: f32 = 220.0;
+/// Minimum height (px) inside the popover to fit its header plus one content row.
+pub const ACTIVITY_HEADER_AND_ONE_ROW_PX: f32 = 88.0;
+/// Vertical space (px) reserved for the composer below the Activity popover.
+pub const ACTIVITY_COMPOSER_RESERVE_PX: f32 = 128.0;
+/// Top inset (px) separating the Activity popover from the conversation pane edge.
+pub const ACTIVITY_TOP_INSET_PX: f32 = 8.0;
+
+/// Window-local state for the collapsible session Activity popover.
+///
+/// Preserves `pinned` across collapse and session switches; only explicit close
+/// clears `open`, `pinned`, and `collapsed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActivityState {
+    pub open: bool,
+    pub pinned: bool,
+    pub collapsed: bool,
+}
+
+impl ActivityState {
+    /// Returns `true` when the popover body should be rendered expanded.
+    #[must_use]
+    pub const fn is_expanded(&self) -> bool {
+        self.open && !self.collapsed
+    }
+
+    /// Computes the clamped popover width (px) inside a conversation of `conversation_width`.
+    #[must_use]
+    pub fn popover_width(conversation_width: f32) -> f32 {
+        (conversation_width - 16.0).clamp(0.0, ACTIVITY_PREFERRED_WIDTH_PX)
+    }
+
+    /// Computes the maximum popover height (px) above the composer.
+    #[must_use]
+    pub fn popover_max_height(conversation_height: f32) -> f32 {
+        (conversation_height - ACTIVITY_COMPOSER_RESERVE_PX - ACTIVITY_TOP_INSET_PX).max(0.0)
+    }
+
+    /// Opens and expands the popover without altering `pinned`.
+    pub fn open_panel(&mut self) {
+        self.open = true;
+        self.collapsed = false;
+    }
+
+    /// Toggles the popover: closed -> open, collapsed -> expanded, pinned+expanded -> collapsed,
+    /// transient+expanded -> closed.
+    pub fn toggle(&mut self) {
+        if !self.open {
+            self.open = true;
+            self.collapsed = false;
+        } else if self.collapsed {
+            self.collapsed = false;
+        } else if self.pinned {
+            self.collapsed = true;
+        } else {
+            self.close();
+        }
+    }
+
+    /// Toggles pin state; pinning a closed popover opens it expanded.
+    pub fn toggle_pin(&mut self) {
+        self.pinned = !self.pinned;
+        if self.pinned {
+            self.open = true;
+            self.collapsed = false;
+        }
+    }
+
+    /// Collapses an open popover while retaining its `pinned` state.
+    pub fn collapse(&mut self) {
+        if self.open {
+            self.collapsed = true;
+        }
+    }
+
+    /// Expands an open popover.
+    pub fn expand(&mut self) {
+        if self.open {
+            self.collapsed = false;
+        }
+    }
+
+    /// Explicitly closes the popover and clears `pinned` and `collapsed`.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.pinned = false;
+        self.collapsed = false;
+    }
+
+    /// Auto-collapses the popover when a permission decision is waiting or when
+    /// the conversation viewport cannot fit its header and one row above the
+    /// composer. Retains `pinned` so it can be restored once space/decisions clear.
+    pub fn sync_constraints(
+        &mut self,
+        conversation_width: f32,
+        conversation_height: f32,
+        has_pending_permission: bool,
+    ) {
+        if !self.open || self.collapsed {
+            return;
+        }
+        let max_h = Self::popover_max_height(conversation_height);
+        if has_pending_permission
+            || max_h < ACTIVITY_HEADER_AND_ONE_ROW_PX
+            || conversation_width < ACTIVITY_MIN_WIDTH_PX
+        {
+            self.collapsed = true;
+        }
+    }
+}
+
+/// Headline status classification prioritized by urgency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityStatusKind {
+    WaitingApproval,
+    Failed,
+    Working,
+    Idle,
+}
+
+impl ActivityStatusKind {
+    /// Returns a concise accessible label for status indicators.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WaitingApproval => "Waiting for approval",
+            Self::Failed => "Failed",
+            Self::Working => "Working",
+            Self::Idle => "Idle",
+        }
+    }
+}
+
+/// Display projection for a pull request linked to the active session.
+///
+/// Serves as the clean hook wired to `session_pulls` once #95 merges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityPullOverview {
+    pub key_label: String,
+    pub number: u64,
+    pub title: String,
+    pub status_label: String,
+    pub url: String,
+}
+
+/// Latest verification or hook outcome recorded in the active session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityVerification {
+    pub label: String,
+    pub detail: String,
+    pub failed: bool,
+}
+
+/// Typed display row projected into the collapsible session Activity popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivityRow {
+    Status {
+        kind: ActivityStatusKind,
+        label: String,
+        elapsed_secs: Option<u64>,
+    },
+    Checkout {
+        project_name: String,
+        branch: Option<String>,
+        mode_label: String,
+        path: String,
+    },
+    Changes {
+        file_count: usize,
+        added_lines: u32,
+        removed_lines: u32,
+        index_only_count: usize,
+    },
+    PullRequest(ActivityPullOverview),
+    LinkPr,
+    Subagent {
+        agent_id: String,
+        label: String,
+        status: String,
+        is_waiting_or_failed: bool,
+    },
+    Tasks {
+        completed: usize,
+        total: usize,
+        failed: usize,
+    },
+    Verification {
+        label: String,
+        detail: String,
+        failed: bool,
+    },
+    ContextAndUsage {
+        context_percent: Option<u8>,
+        estimated_cost_label: Option<String>,
+        tokens_summary: Option<String>,
+    },
+}
+
+/// Interactive action triggered by a row or control inside the Activity popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivityAction {
+    OpenReview,
+    OpenPull(String),
+    LinkPull,
+    FocusAgent(String),
+    Refresh,
+}
+
+/// Formats an elapsed duration in seconds compactly (`14s`, `2m 14s`, `1h 02m`).
+#[must_use]
+pub fn format_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Formats a token count compactly (`842`, `12.4k`, `1.2M`).
+#[must_use]
+pub fn format_token_count(tokens: u64) -> String {
+    if tokens < 1_000 {
+        format!("{tokens}")
+    } else if tokens < 1_000_000 {
+        format!("{:.1}k", (tokens as f64) / 1_000.0)
+    } else {
+        format!("{:.1}M", (tokens as f64) / 1_000_000.0)
+    }
+}
+
 /// Complete pure UI state for the GPUI desktop shell.
 #[derive(Debug)]
 pub struct GuiState {
@@ -542,8 +777,11 @@ pub struct GuiState {
     pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
     pub streaming: bool,
+    pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
     pub pending_approvals: VecDeque<PendingApproval>,
+    pub latest_verification: Option<ActivityVerification>,
+    pub activity: ActivityState,
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
     pub composer_text: String,
@@ -646,8 +884,11 @@ impl GuiState {
             pending_worktree_prompt: None,
             blocks: Vec::new(),
             streaming: false,
+            turn_started_at: None,
             thinking_started_at: None,
             pending_approvals: VecDeque::new(),
+            latest_verification: None,
+            activity: ActivityState::default(),
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
@@ -798,8 +1039,10 @@ impl GuiState {
         self.blocks.clear();
         self.block_seqs.clear();
         self.streaming = false;
+        self.turn_started_at = None;
         self.thinking_started_at = None;
         self.pending_approvals.clear();
+        self.latest_verification = None;
         self.active_worktree_id = None;
         self.active_worktree_path = None;
         self.active_worktree_branch = None;
@@ -975,6 +1218,8 @@ impl GuiState {
                 KeyTarget::ProjectRename
             }
             InputFocus::LinkPrInput if self.link_pr_open => KeyTarget::LinkPrInput,
+            InputFocus::ActivityPanel if self.activity.is_expanded() => KeyTarget::ActivityPanel,
+            InputFocus::ActivityTrigger => KeyTarget::ActivityTrigger,
             _ => KeyTarget::Composer,
         }
     }
@@ -1036,7 +1281,9 @@ impl GuiState {
     pub fn disconnect(&mut self, reason: String) {
         self.disconnected = Some(reason);
         self.streaming = false;
+        self.turn_started_at = None;
         self.thinking_started_at = None;
+        self.latest_verification = None;
         self.pending_confirmation = None;
         self.in_flight = None;
         if std::mem::take(&mut self.worktree_pending)
@@ -1306,8 +1553,10 @@ impl GuiState {
         self.blocks.clear();
         self.block_seqs.clear();
         self.streaming = false;
+        self.turn_started_at = None;
         self.thinking_started_at = None;
         self.pending_approvals.clear();
+        self.latest_verification = None;
         self.context_gauge = ContextGauge::default();
         self.sync_context_window_for_active_model();
         self.right_pane.reset_session_views();
@@ -1318,6 +1567,397 @@ impl GuiState {
         self.last_checkpoint_failure = None;
         self.invalidate_changes();
         self.invalidate_pulls();
+    }
+
+    /// Returns the recorded elapsed seconds for the active streaming turn.
+    #[must_use]
+    pub fn active_elapsed_secs(&self, now: Instant) -> Option<u64> {
+        if !self.streaming {
+            return None;
+        }
+        let started = self.turn_started_at.or(self.thinking_started_at)?;
+        Some(now.saturating_duration_since(started).as_secs())
+    }
+
+    /// Returns pull-request overview entries derived from the active session's linked PRs.
+    #[must_use]
+    pub fn activity_pull_overviews(&self) -> Vec<ActivityPullOverview> {
+        use zeal_protocol::{PullChecksState, PullState};
+
+        self.pulls
+            .iter()
+            .map(|rec| {
+                let key_label = format!("{}/{}", rec.link.key.owner, rec.link.key.repo);
+                let number = rec.link.key.number;
+                let (title, status_label) = match rec.metadata.as_ref() {
+                    Some(meta) => {
+                        let state_text = match meta.state {
+                            PullState::Draft => "Draft",
+                            PullState::Open => "Open",
+                            PullState::Merged => "Merged",
+                            PullState::Closed => "Closed",
+                        };
+                        let ci_text = match meta.checks {
+                            PullChecksState::Passed => " · CI passed",
+                            PullChecksState::Failed => " · CI failed",
+                            PullChecksState::Pending => " · CI pending",
+                            PullChecksState::Unavailable => "",
+                        };
+                        let stale_text = if meta.stale { " · Stale" } else { "" };
+                        let title = if meta.title.trim().is_empty() {
+                            format!("Pull request #{number}")
+                        } else {
+                            crate::actions::sanitize_single_line(&meta.title)
+                        };
+                        (title, format!("{state_text}{ci_text}{stale_text}"))
+                    }
+                    None => (format!("Pull request #{number}"), "Unverified".to_string()),
+                };
+                ActivityPullOverview {
+                    key_label,
+                    number,
+                    title,
+                    status_label,
+                    url: rec.link.key.canonical_url(),
+                }
+            })
+            .collect()
+    }
+
+    /// Computes the highest-priority session status for the Activity trigger
+    /// and header: approvals and failures always outrank running and idle states.
+    #[must_use]
+    pub fn activity_status(&self) -> (ActivityStatusKind, String) {
+        if !self.pending_approvals.is_empty() {
+            let count = self.pending_approvals.len();
+            let label = if count == 1 {
+                "Waiting for approval".to_string()
+            } else {
+                format!("{count} approvals waiting")
+            };
+            return (ActivityStatusKind::WaitingApproval, label);
+        }
+        if let Some(ref verif) = self.latest_verification
+            && verif.failed
+        {
+            return (
+                ActivityStatusKind::Failed,
+                format!("Failed: {}", verif.label),
+            );
+        }
+        if let Some(active) = self.active_session_id.as_deref() {
+            let failed_agent = self
+                .left_pane
+                .subagents
+                .iter()
+                .any(|a| a.session_id == active && a.status.eq_ignore_ascii_case("failed"));
+            if failed_agent {
+                return (ActivityStatusKind::Failed, "Subagent failed".to_string());
+            }
+            let failed_task =
+                self.left_pane.tasks.iter().any(|t| {
+                    t.session_id.as_deref() == Some(active) && t.status == TaskStatus::Failed
+                });
+            if failed_task {
+                return (ActivityStatusKind::Failed, "Task failed".to_string());
+            }
+        }
+        if !self.streaming
+            && let Some(ChatBlock::ToolGroup(group)) = self.blocks.last()
+            && group.has_error()
+        {
+            return (ActivityStatusKind::Failed, "Tool call failed".to_string());
+        }
+        if self.streaming {
+            return (ActivityStatusKind::Working, "Working".to_string());
+        }
+        (ActivityStatusKind::Idle, "Idle".to_string())
+    }
+
+    /// Projects the active session's typed overview rows for the Activity popover.
+    /// Absent or empty sections are hidden, except `LinkPr` which is always offered
+    /// when a session is active.
+    #[must_use]
+    pub fn activity_rows(&self) -> Vec<ActivityRow> {
+        self.activity_rows_at(Instant::now())
+    }
+
+    /// Same as [`Self::activity_rows`], accepting an explicit `now` for deterministic tests.
+    #[must_use]
+    pub fn activity_rows_at(&self, now: Instant) -> Vec<ActivityRow> {
+        let Some(active_sid) = self.active_session_id.as_deref() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+
+        let (kind, status_label) = self.activity_status();
+        rows.push(ActivityRow::Status {
+            kind,
+            label: status_label,
+            elapsed_secs: self.active_elapsed_secs(now),
+        });
+
+        let checkout_identity = self.right_pane.diffs.checkout.as_ref();
+        let checkout_path = checkout_identity
+            .and_then(|c| c.path.as_deref())
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or_else(|| self.execution_directory());
+        if !checkout_path.trim().is_empty() {
+            let project_name = self
+                .workspace_info
+                .as_ref()
+                .map(WorkspaceInfoState::repo_name)
+                .unwrap_or_else(|| {
+                    std::path::Path::new(&self.workspace_root)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| checkout_path.to_string())
+                });
+            let branch = checkout_identity
+                .and_then(|c| c.branch.clone())
+                .or_else(|| self.active_worktree_branch.clone())
+                .or_else(|| {
+                    self.workspace_info
+                        .as_ref()
+                        .and_then(|info| info.git_branch.clone())
+                });
+            let mode = checkout_identity
+                .map(|c| c.mode)
+                .unwrap_or(self.checkout_mode);
+            let mode_label = match mode {
+                CheckoutMode::Local => "Local".to_string(),
+                CheckoutMode::Worktree => "Worktree".to_string(),
+            };
+            rows.push(ActivityRow::Checkout {
+                project_name,
+                branch,
+                mode_label,
+                path: checkout_path.to_string(),
+            });
+        }
+
+        if let Some((file_count, added_lines, removed_lines)) =
+            self.right_pane.diffs.net_change_totals()
+        {
+            let index_only_count = self.right_pane.diffs.index_only_count();
+            if file_count > 0 || index_only_count > 0 {
+                rows.push(ActivityRow::Changes {
+                    file_count,
+                    added_lines,
+                    removed_lines,
+                    index_only_count,
+                });
+            }
+        }
+
+        for pr in self.activity_pull_overviews() {
+            rows.push(ActivityRow::PullRequest(pr));
+        }
+        rows.push(ActivityRow::LinkPr);
+
+        let mut session_agents: Vec<&zeal_protocol::SubagentSummary> = self
+            .left_pane
+            .subagents
+            .iter()
+            .filter(|a| a.session_id == active_sid)
+            .collect();
+        session_agents.sort_by_key(|a| {
+            let s = a.status.to_ascii_lowercase();
+            let priority = if s.contains("wait") || s.contains("input") || s == "failed" {
+                0
+            } else if s == "running" {
+                1
+            } else {
+                2
+            };
+            (priority, a.agent_id.as_str())
+        });
+        for agent in session_agents {
+            let lower = agent.status.to_ascii_lowercase();
+            let is_waiting_or_failed =
+                lower.contains("wait") || lower.contains("input") || lower == "failed";
+            let label = agent
+                .branch
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .unwrap_or(agent.agent_id.as_str())
+                .to_string();
+            rows.push(ActivityRow::Subagent {
+                agent_id: agent.agent_id.clone(),
+                label,
+                status: agent.status.clone(),
+                is_waiting_or_failed,
+            });
+        }
+
+        let session_tasks: Vec<&zeal_protocol::TaskSummary> = self
+            .left_pane
+            .tasks
+            .iter()
+            .filter(|t| t.session_id.as_deref() == Some(active_sid))
+            .collect();
+        if !session_tasks.is_empty() {
+            let completed = session_tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Done)
+                .count();
+            let failed = session_tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Failed)
+                .count();
+            rows.push(ActivityRow::Tasks {
+                completed,
+                total: session_tasks.len(),
+                failed,
+            });
+        }
+
+        if let Some(ref verif) = self.latest_verification {
+            rows.push(ActivityRow::Verification {
+                label: verif.label.clone(),
+                detail: verif.detail.clone(),
+                failed: verif.failed,
+            });
+        }
+
+        let total_tokens = self
+            .context_gauge
+            .input_tokens
+            .saturating_add(self.context_gauge.output_tokens);
+        let context_percent =
+            (total_tokens > 0 && self.context_gauge.window_tokens > 0).then(|| {
+                (self.context_gauge.fill_fraction() * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            });
+        let estimated_cost_label = (self.context_gauge.cost_micros > 0).then(|| {
+            let dollars = (self.context_gauge.cost_micros as f64) / 1_000_000.0;
+            if self.context_gauge.cost_micros < 10_000 {
+                format!("Est. cost ${dollars:.4}")
+            } else {
+                format!("Est. cost ${dollars:.2}")
+            }
+        });
+        let tokens_summary =
+            (total_tokens > 0).then(|| format!("{} tokens", format_token_count(total_tokens)));
+        if context_percent.is_some() || estimated_cost_label.is_some() || tokens_summary.is_some() {
+            rows.push(ActivityRow::ContextAndUsage {
+                context_percent,
+                estimated_cost_label,
+                tokens_summary,
+            });
+        }
+
+        rows
+    }
+
+    /// Opens and expands Activity, focusing the panel and requesting a coalesced
+    /// checkout summary refresh.
+    pub fn open_activity(&mut self) -> Option<ClientCommand> {
+        self.activity.open_panel();
+        self.input_focus = InputFocus::ActivityPanel;
+        self.request_summary_refresh()
+    }
+
+    /// Toggles Activity via the top-right trigger and manages focus cleanly.
+    pub fn toggle_activity(&mut self) -> Option<ClientCommand> {
+        let was_expanded = self.activity.is_expanded();
+        self.activity.toggle();
+        if self.activity.is_expanded() {
+            self.input_focus = InputFocus::ActivityPanel;
+            self.request_summary_refresh()
+        } else {
+            if was_expanded && self.input_focus == InputFocus::ActivityPanel {
+                self.input_focus = InputFocus::ActivityTrigger;
+            }
+            None
+        }
+    }
+
+    /// Toggles Activity pin state without losing focus or right-pane tabs.
+    pub fn toggle_activity_pin(&mut self) {
+        self.activity.toggle_pin();
+    }
+
+    /// Collapses Activity while retaining its `pinned` state and moves focus to the trigger.
+    pub fn collapse_activity(&mut self) {
+        self.activity.collapse();
+        if self.input_focus == InputFocus::ActivityPanel {
+            self.input_focus = InputFocus::ActivityTrigger;
+        }
+    }
+
+    /// Explicitly closes Activity, clears `pinned`, and restores focus to the trigger.
+    pub fn close_activity(&mut self) {
+        self.activity.close();
+        if self.input_focus == InputFocus::ActivityPanel {
+            self.input_focus = InputFocus::ActivityTrigger;
+        }
+    }
+
+    /// Dismisses a transient (unpinned) Activity panel and returns focus to its
+    /// trigger without cancelling a turn, eating composer drafts, or altering tabs.
+    pub fn dismiss_transient_activity(&mut self) -> bool {
+        if self.activity.is_expanded() && !self.activity.pinned {
+            self.activity.close();
+            self.input_focus = InputFocus::ActivityTrigger;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles `Escape` with Activity precedence before any global cancel shortcut.
+    ///
+    /// - Transient (unpinned) expanded panel: closes Activity and focuses trigger.
+    /// - Pinned expanded panel with focus inside it: keeps panel open and focuses trigger.
+    /// - Otherwise returns `false`.
+    pub fn handle_activity_escape(&mut self) -> bool {
+        if self.dismiss_transient_activity() {
+            return true;
+        }
+        if self.activity.is_expanded() && self.input_focus == InputFocus::ActivityPanel {
+            self.input_focus = InputFocus::ActivityTrigger;
+            return true;
+        }
+        false
+    }
+
+    /// Applies a row/header [`ActivityAction`] while preserving composer drafts and
+    /// unrelated right-pane tabs.
+    pub fn apply_activity_action(&mut self, action: ActivityAction) -> Option<ClientCommand> {
+        match action {
+            ActivityAction::OpenReview => {
+                self.right_pane_open = true;
+                self.saved_panes_before_focus = None;
+                self.right_pane.open_tab(RightPaneTab::Diffs);
+                self.request_summary_refresh()
+            }
+            ActivityAction::OpenPull(_url) => {
+                // External URL launch is executed by the GPUI shell in `dispatch_activity_action`.
+                None
+            }
+            ActivityAction::LinkPull => {
+                if !self.activity.pinned {
+                    self.activity.open = false;
+                    self.activity.collapsed = false;
+                }
+                self.open_link_pr();
+                None
+            }
+            ActivityAction::FocusAgent(agent_id) => {
+                if self.sessions.iter().any(|s| s.session_id == agent_id) {
+                    self.select_session(agent_id);
+                } else {
+                    self.left_pane_open = true;
+                    self.saved_panes_before_focus = None;
+                    self.status_message = Some(format!("Subagent: {agent_id}"));
+                }
+                None
+            }
+            ActivityAction::Refresh => self.request_summary_refresh(),
+        }
     }
 
     /// Toggles the disclosure state of the tool activity group at `block_index`.
@@ -1907,8 +2547,10 @@ impl GuiState {
                     self.awaiting_session_create = false;
                     self.blocks.clear();
                     self.streaming = false;
+                    self.turn_started_at = None;
                     self.thinking_started_at = None;
                     self.pending_approvals.clear();
+                    self.latest_verification = None;
                     self.context_gauge = ContextGauge::default();
                     if matches_active {
                         // A replay. Only the side chat comes again with it.
@@ -1974,18 +2616,23 @@ impl GuiState {
             ServerEvent::UserMessage { content } => {
                 self.finish_streaming_assistant();
                 self.streaming = true;
+                self.turn_started_at = Some(Instant::now());
                 self.thinking_started_at = None;
                 self.blocks.push(ChatBlock::User(content));
             }
             ServerEvent::AgentStateChanged { state } => {
                 if state == "idle" {
                     self.streaming = false;
+                    self.turn_started_at = None;
                     self.thinking_started_at = None;
                     self.finish_streaming_assistant();
                 }
             }
             ServerEvent::ThinkingDelta { text } => {
                 self.streaming = true;
+                if self.turn_started_at.is_none() {
+                    self.turn_started_at = Some(Instant::now());
+                }
                 if self.thinking_started_at.is_none() {
                     self.thinking_started_at = Some(Instant::now());
                 }
@@ -2140,6 +2787,7 @@ impl GuiState {
             }
             ServerEvent::TurnCompleted => {
                 self.streaming = false;
+                self.turn_started_at = None;
                 self.thinking_started_at = None;
                 self.finish_streaming_assistant();
                 self.auto_fold_trailing_tool_groups();
@@ -2147,6 +2795,7 @@ impl GuiState {
             ServerEvent::Error { message } => {
                 self.in_flight = None;
                 self.streaming = false;
+                self.turn_started_at = None;
                 self.thinking_started_at = None;
                 self.finish_streaming_assistant();
                 self.blocks.push(ChatBlock::SystemNotice(message));
@@ -2359,10 +3008,29 @@ impl GuiState {
                 detail,
             } => {
                 if !ok {
+                    self.latest_verification = Some(ActivityVerification {
+                        label: hook.clone(),
+                        detail: if detail.trim().is_empty() {
+                            format!("{} failed", stage.as_str())
+                        } else {
+                            detail.clone()
+                        },
+                        failed: true,
+                    });
                     self.blocks.push(ChatBlock::SystemNotice(format!(
                         "Hook {hook} ({}) failed: {detail}",
                         stage.as_str()
                     )));
+                } else if matches!(stage, HookStage::OnStop | HookStage::PreMerge) {
+                    self.latest_verification = Some(ActivityVerification {
+                        label: hook,
+                        detail: if detail.trim().is_empty() {
+                            "Passed".to_string()
+                        } else {
+                            detail
+                        },
+                        failed: false,
+                    });
                 }
             }
             ServerEvent::VerificationFailed {
@@ -2371,6 +3039,11 @@ impl GuiState {
                 max_attempts,
                 feedback,
             } => {
+                self.latest_verification = Some(ActivityVerification {
+                    label: hook.clone(),
+                    detail: format!("Failed ({attempt}/{max_attempts}): {feedback}"),
+                    failed: true,
+                });
                 self.blocks.push(ChatBlock::SystemNotice(format!(
                     "Verification '{hook}' failed ({attempt}/{max_attempts}): {feedback}"
                 )));

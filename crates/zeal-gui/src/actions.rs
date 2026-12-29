@@ -40,6 +40,8 @@ pub enum InputFocus {
     LinkPrInput,
     BrowserAddress,
     BrowserPage,
+    ActivityTrigger,
+    ActivityPanel,
 }
 
 impl InputFocus {
@@ -71,6 +73,8 @@ pub enum KeyTarget {
     BrowserAddress,
     /// The user has control of the page, and the page gets the keys.
     BrowserPage,
+    ActivityTrigger,
+    ActivityPanel,
     Conversation,
     Composer,
 }

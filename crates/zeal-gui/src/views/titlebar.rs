@@ -2,10 +2,12 @@
 //! popover, draggable session header, command palette trigger, and integrated
 //! window controls.
 
-use crate::actions::sanitize_single_line;
+use crate::actions::{InputFocus, sanitize_single_line};
 use crate::icons::{Icon, lucide_icon};
 use crate::shortcuts::ShortcutAction;
+use crate::state::ActivityStatusKind;
 use crate::theme::{ThemeTokens, font_size, radius};
+use crate::views::activity;
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Context, Decorations, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement,
@@ -308,16 +310,92 @@ pub(crate) fn render_titlebar(
                         .window_control_area(WindowControlArea::Drag),
                 ),
         )
-        // Right cluster: PanelRight toggle
-        .child(
-            div().flex().items_center().flex_shrink_0().gap_1().child(
-                title_icon_btn("toggle-right", Icon::PanelRight, true, tokens)
-                    .tooltip(text_tooltip("Toggle inspector pane", tokens))
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.toggle_right_pane(cx);
-                    })),
-            ),
-        )
+        // Right cluster: Activity trigger + PanelRight toggle
+        .child({
+            let (status_kind, status_label) = state.activity_status();
+            let trigger_focused = state.input_focus == InputFocus::ActivityTrigger;
+            let show_badge = state.activity.open
+                || matches!(
+                    status_kind,
+                    ActivityStatusKind::WaitingApproval
+                        | ActivityStatusKind::Failed
+                        | ActivityStatusKind::Working
+                );
+            let badge_color = activity::status_color(status_kind, tokens);
+            let badge_icon = if show_badge {
+                activity::status_icon(status_kind)
+            } else {
+                Icon::Activity
+            };
+            let trigger_tooltip = match status_kind {
+                ActivityStatusKind::Idle => "Session Activity".to_string(),
+                _ => format!("Session Activity — {status_label}"),
+            };
+            let trigger_active = state.activity.is_expanded() || state.activity.pinned;
+            let trigger_text = match status_kind {
+                ActivityStatusKind::WaitingApproval => Some("Approval"),
+                ActivityStatusKind::Failed => Some("Failed"),
+                ActivityStatusKind::Working if state.activity.collapsed => Some("Working"),
+                _ => None,
+            };
+
+            div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap_1()
+                .child(
+                    div()
+                        .id("toggle-activity")
+                        .cursor_pointer()
+                        .h(px(26.0))
+                        .px_1p5()
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(ThemeTokens::color(if trigger_focused {
+                            tokens.border_focus
+                        } else {
+                            0x0000_0000
+                        }))
+                        .when(trigger_active, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .tooltip(text_tooltip(trigger_tooltip, tokens))
+                        .on_click(cx.listener(|app, _ev, window, cx| {
+                            app.focus_handle.focus(window);
+                            app.toggle_activity(cx);
+                        }))
+                        .child(lucide_icon(
+                            badge_icon,
+                            14.0,
+                            if show_badge {
+                                badge_color
+                            } else {
+                                tokens.text_secondary
+                            },
+                        ))
+                        .when_some(trigger_text, |el, label| {
+                            el.child(
+                                div()
+                                    .text_size(px(font_size::CAPTION))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(badge_color))
+                                    .child(label),
+                            )
+                        }),
+                )
+                .child(
+                    title_icon_btn("toggle-right", Icon::PanelRight, true, tokens)
+                        .tooltip(text_tooltip("Toggle inspector pane", tokens))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.toggle_right_pane(cx);
+                        })),
+                )
+        })
         // Integrated OS window controls (Windows & Linux client-side decorations).
         .when(chrome.show_window_controls, |el| {
             el.child(render_window_controls(is_maximized, tokens))
