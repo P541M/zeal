@@ -10,6 +10,10 @@ rust-version.workspace = true
 name = "zeal"
 path = "src/main.rs"
 
+[features]
+default = ["gui"]
+gui = ["dep:zeal-gui"]
+
 [dependencies]
 zeal-agents.workspace = true
 zeal-browser.workspace = true
@@ -19,7 +23,7 @@ zeal-llm.workspace = true
 zeal-protocol.workspace = true
 zeal-sandbox.workspace = true
 zeal-update.workspace = true
-zeal-gui.workspace = true
+zeal-gui = { workspace = true, optional = true }
 zeal-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -33,6 +37,7 @@ tracing-subscriber.workspace = true
 [[bench]]
 name = "budgets"
 harness = false
+required-features = ["gui"]
 
 [dev-dependencies]
 ratatui.workspace = true

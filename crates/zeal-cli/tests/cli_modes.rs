@@ -769,6 +769,37 @@ fn cli_help_lists_gui_subcommand() {
     }
 }
 
+#[cfg(not(feature = "gui"))]
+#[test]
+fn gui_subcommand_reports_missing_gui_feature_without_stdout() {
+    let output = Command::new(zeal_bin())
+        .arg("gui")
+        .output()
+        .expect("run zeal gui");
+    assert!(
+        !output.status.success(),
+        "zeal gui should fail when built without the `gui` feature"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "expected empty stdout, got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for expected in [
+        "without desktop GUI support",
+        "`gui`",
+        "`zeal`",
+        "`zeal run",
+        "--features gui",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "zeal gui stderr missing `{expected}`:\n{stderr}"
+        );
+    }
+}
+
 #[test]
 fn browser_host_without_arguments_exits_2_and_prints_nothing_to_stdout() {
     let output = Command::new(zeal_bin())
