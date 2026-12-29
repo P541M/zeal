@@ -545,6 +545,13 @@ impl ChatScrollState {
     }
 }
 
+/// Collapsible end-of-turn summary rendered in the conversation transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnSummaryBlock {
+    pub summary: zeal_protocol::TurnSummary,
+    pub expanded: bool,
+}
+
 /// Top-level renderable block in the centered ~720px chat canvas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatBlock {
@@ -559,6 +566,7 @@ pub enum ChatBlock {
         agent_id: String,
         expanded: bool,
     },
+    TurnSummary(Box<TurnSummaryBlock>),
     SystemNotice(String),
     HandoffDivider {
         from: BackendKind,
@@ -5297,6 +5305,13 @@ impl GuiState {
         }
     }
 
+    /// Toggles the disclosure state of the turn summary block at `block_index`.
+    pub fn toggle_turn_summary(&mut self, block_index: usize) {
+        if let Some(ChatBlock::TurnSummary(block)) = self.blocks.get_mut(block_index) {
+            block.expanded = !block.expanded;
+        }
+    }
+
     /// Toggles the expanded detail state of an individual tool call.
     pub fn toggle_tool_item(&mut self, block_index: usize, item_index: usize) {
         if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index)
@@ -6605,6 +6620,32 @@ impl GuiState {
                 self.turn_outcome = SessionTurnOutcome::Cancelled;
                 self.finish_streaming_assistant();
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
+            }
+            ServerEvent::TurnSummary { summary } => {
+                self.streaming = false;
+                self.turn_started_at = None;
+                self.thinking_started_at = None;
+                self.finish_streaming_assistant();
+                let orphan_status = if summary.outcome == zeal_protocol::TurnOutcome::Failed {
+                    zeal_protocol::ToolCallStatus::Failed
+                } else {
+                    zeal_protocol::ToolCallStatus::Cancelled
+                };
+                self.finalize_orphan_running_tools(orphan_status);
+                self.turn_outcome = match summary.outcome {
+                    zeal_protocol::TurnOutcome::Completed => SessionTurnOutcome::Completed,
+                    zeal_protocol::TurnOutcome::Failed => SessionTurnOutcome::Failed {
+                        message: summary.reason.clone().unwrap_or_default(),
+                    },
+                    zeal_protocol::TurnOutcome::Cancelled
+                    | zeal_protocol::TurnOutcome::Interrupted => SessionTurnOutcome::Cancelled,
+                };
+                let expanded = summary.should_auto_expand();
+                self.blocks
+                    .push(ChatBlock::TurnSummary(Box::new(TurnSummaryBlock {
+                        summary: *summary,
+                        expanded,
+                    })));
             }
             ServerEvent::Error { message } => {
                 self.in_flight = None;

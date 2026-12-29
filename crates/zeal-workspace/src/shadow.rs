@@ -1,7 +1,9 @@
 //! Snapshot and restore of a workspace through a shadow Git repository.
 
 use crate::WorkspaceError;
-use crate::diff::is_absent;
+use crate::diff::{
+    ReviewFile, ReviewFileKind, ReviewUnavailableReason, is_absent, is_excluded_diff_path,
+};
 use crate::filter::{is_builtin_secret, matches_protected_glob};
 use crate::git::{GitBinary, ShadowGit};
 use std::collections::{HashMap, HashSet};
@@ -81,6 +83,16 @@ pub struct RestoreReport {
     /// Paths that differ in the target but were left alone because the safety
     /// snapshot does not cover their current content.
     pub skipped: Vec<String>,
+}
+
+/// Summary of eligible file changes between a prior [`Snapshot`] and the current workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShadowDiffSummary {
+    pub files: Vec<ReviewFile>,
+    pub total_files: u32,
+    pub total_added: u32,
+    pub total_removed: u32,
+    pub partial: bool,
 }
 
 struct State {
@@ -202,12 +214,70 @@ impl ShadowRepo {
         }
     }
 
+    /// Computes the exact eligible file delta between `base` and the current workspace
+    /// without creating a checkpoint commit or ref.
+    pub fn diff_since_snapshot(
+        &self,
+        base: &Snapshot,
+        protected_globs: &[String],
+        max_files: usize,
+    ) -> Result<ShadowDiffSummary, WorkspaceError> {
+        let mut state = self.lock_state();
+        let after_tree_oid = match self.refresh_tree_locked(&mut state, protected_globs) {
+            Ok((tree_oid, _)) => tree_oid,
+            Err(err @ (WorkspaceError::TooLarge(_) | WorkspaceError::Io { .. })) => {
+                return Err(err);
+            }
+            Err(first) => {
+                tracing::debug!(error = %first, "retrying diff_since_snapshot with a new index");
+                self.reset_index(&mut state);
+                self.refresh_tree_locked(&mut state, protected_globs)?.0
+            }
+        };
+        if after_tree_oid == base.tree_oid {
+            return Ok(ShadowDiffSummary::default());
+        }
+        let index = state.index.clone();
+        self.diff_trees(
+            &index,
+            &base.tree_oid,
+            &after_tree_oid,
+            protected_globs,
+            max_files,
+        )
+    }
+
     fn snapshot_locked(
         &self,
         state: &mut State,
         message: &str,
         protected_globs: &[String],
     ) -> Result<Snapshot, WorkspaceError> {
+        let (tree_oid, skipped) = self.refresh_tree_locked(state, protected_globs)?;
+        let index = state.index.clone();
+        let commit_oid = match &state.last {
+            Some((tree, commit)) if *tree == tree_oid => commit.clone(),
+            _ => {
+                let commit = self.oid(&index, &["commit-tree", &tree_oid, "-m", message])?;
+                let reference = format!("refs/zeal/checkpoints/{commit}");
+                self.git
+                    .run(&index, ["update-ref", &reference, &commit], None)?;
+                commit
+            }
+        };
+        state.last = Some((tree_oid.clone(), commit_oid.clone()));
+        Ok(Snapshot {
+            commit_oid,
+            tree_oid,
+            skipped,
+        })
+    }
+
+    fn refresh_tree_locked(
+        &self,
+        state: &mut State,
+        protected_globs: &[String],
+    ) -> Result<(String, Vec<SkippedFile>), WorkspaceError> {
         let index = state.index.clone();
         let listing = self.git.run_ignore_case(
             &index,
@@ -324,21 +394,155 @@ impl ShadowRepo {
         }
 
         let tree_oid = self.oid(&index, &["write-tree"])?;
-        let commit_oid = match &state.last {
-            Some((tree, commit)) if *tree == tree_oid => commit.clone(),
-            _ => {
-                let commit = self.oid(&index, &["commit-tree", &tree_oid, "-m", message])?;
-                let reference = format!("refs/zeal/checkpoints/{commit}");
-                self.git
-                    .run(&index, ["update-ref", &reference, &commit], None)?;
-                commit
+        Ok((tree_oid, skipped))
+    }
+
+    fn diff_trees(
+        &self,
+        index: &Path,
+        base_tree_oid: &str,
+        after_tree_oid: &str,
+        protected_globs: &[String],
+        max_files: usize,
+    ) -> Result<ShadowDiffSummary, WorkspaceError> {
+        let name_status_raw = self.git.run(
+            index,
+            [
+                "diff-tree",
+                "-r",
+                "-M",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-status",
+                base_tree_oid,
+                after_tree_oid,
+            ],
+            None,
+        )?;
+        let numstat_raw = self.git.run(
+            index,
+            [
+                "diff-tree",
+                "-r",
+                "-M",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--numstat",
+                base_tree_oid,
+                after_tree_oid,
+            ],
+            None,
+        )?;
+
+        let stats = parse_diff_tree_numstat(&numstat_raw);
+        let mut eligible = Vec::new();
+        let mut fields = name_status_raw.split(|b| *b == 0);
+        while let Some(status_bytes) = fields.next() {
+            if status_bytes.is_empty() {
+                continue;
             }
-        };
-        state.last = Some((tree_oid.clone(), commit_oid.clone()));
-        Ok(Snapshot {
-            commit_oid,
-            tree_oid,
-            skipped,
+            let Ok(status) = std::str::from_utf8(status_bytes) else {
+                continue;
+            };
+            let code = status.as_bytes()[0];
+            let (kind, path, old_path) = match code {
+                b'R' | b'C' => {
+                    let Some(old_b) = fields.next() else {
+                        break;
+                    };
+                    let Some(new_b) = fields.next() else {
+                        break;
+                    };
+                    let (Ok(old_s), Ok(new_s)) =
+                        (std::str::from_utf8(old_b), std::str::from_utf8(new_b))
+                    else {
+                        continue;
+                    };
+                    (
+                        if code == b'R' {
+                            ReviewFileKind::Renamed
+                        } else {
+                            ReviewFileKind::Added
+                        },
+                        new_s.to_string(),
+                        Some(old_s.to_string()),
+                    )
+                }
+                b'A' => {
+                    let Some(p_b) = fields.next() else {
+                        break;
+                    };
+                    let Ok(p_s) = std::str::from_utf8(p_b) else {
+                        continue;
+                    };
+                    (ReviewFileKind::Added, p_s.to_string(), None)
+                }
+                b'D' => {
+                    let Some(p_b) = fields.next() else {
+                        break;
+                    };
+                    let Ok(p_s) = std::str::from_utf8(p_b) else {
+                        continue;
+                    };
+                    (ReviewFileKind::Deleted, p_s.to_string(), None)
+                }
+                _ => {
+                    let Some(p_b) = fields.next() else {
+                        break;
+                    };
+                    let Ok(p_s) = std::str::from_utf8(p_b) else {
+                        continue;
+                    };
+                    (ReviewFileKind::Modified, p_s.to_string(), None)
+                }
+            };
+
+            if is_excluded(&path, protected_globs)
+                || is_excluded_diff_path(&path)
+                || old_path.as_deref().is_some_and(|old| {
+                    is_excluded(old, protected_globs) || is_excluded_diff_path(old)
+                })
+            {
+                continue;
+            }
+
+            let (added_lines, removed_lines, unavailable) = match stats.get(&path) {
+                Some(NumStatEntry::Counts(add, rem)) => (Some(*add), Some(*rem), None),
+                Some(NumStatEntry::Binary) => (None, None, Some(ReviewUnavailableReason::Binary)),
+                None => (None, None, None),
+            };
+
+            eligible.push(ReviewFile {
+                path,
+                old_path,
+                kind,
+                untracked: false,
+                index_only: false,
+                added_lines,
+                removed_lines,
+                unavailable,
+            });
+        }
+
+        eligible.sort_by(|a, b| a.path.cmp(&b.path));
+        let total_files = u32::try_from(eligible.len()).unwrap_or(u32::MAX);
+        let mut total_added: u32 = 0;
+        let mut total_removed: u32 = 0;
+        for file in &eligible {
+            total_added = total_added.saturating_add(file.added_lines.unwrap_or(0));
+            total_removed = total_removed.saturating_add(file.removed_lines.unwrap_or(0));
+        }
+        let partial = eligible.len() > max_files;
+        eligible.truncate(max_files);
+
+        Ok(ShadowDiffSummary {
+            files: eligible,
+            total_files,
+            total_added,
+            total_removed,
+            partial,
         })
     }
 
@@ -949,6 +1153,50 @@ fn is_excluded(rel: &str, protected_globs: &[String]) -> bool {
         || protected_globs
             .iter()
             .any(|g| matches_protected_glob(g, rel))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumStatEntry {
+    Counts(u32, u32),
+    Binary,
+}
+
+fn parse_diff_tree_numstat(raw: &[u8]) -> HashMap<String, NumStatEntry> {
+    let mut map = HashMap::new();
+    let mut parts = raw.split(|b| *b == 0);
+    while let Some(chunk) = parts.next() {
+        if chunk.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(chunk) else {
+            continue;
+        };
+        let mut tabs = text.splitn(3, '\t');
+        let (Some(add_s), Some(rem_s), Some(rest)) = (tabs.next(), tabs.next(), tabs.next()) else {
+            continue;
+        };
+        let stat = if add_s == "-" && rem_s == "-" {
+            NumStatEntry::Binary
+        } else {
+            match (add_s.parse::<u32>(), rem_s.parse::<u32>()) {
+                (Ok(a), Ok(r)) => NumStatEntry::Counts(a, r),
+                _ => continue,
+            }
+        };
+        if rest.is_empty() {
+            // Rename/copy format under `-z`: `<add>\t<rem>\t\0<old_path>\0<new_path>\0`
+            let _old = parts.next();
+            let Some(new_b) = parts.next() else {
+                break;
+            };
+            if let Ok(new_s) = std::str::from_utf8(new_b) {
+                map.insert(new_s.to_string(), stat);
+            }
+        } else {
+            map.insert(rest.to_string(), stat);
+        }
+    }
+    map
 }
 
 fn split_paths(raw: &[u8]) -> HashSet<String> {

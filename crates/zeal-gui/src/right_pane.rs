@@ -372,6 +372,13 @@ impl DiffPanelState {
         self.detail_error = None;
     }
 
+    /// Focuses and expands a specific changed file path in the Review tab.
+    pub fn focus_change_path(&mut self, path: &str) {
+        self.expanded_change_path = Some(path.to_string());
+        self.expanded_detail = None;
+        self.detail_error = None;
+    }
+
     /// Returns the active checkout branch name reported by `SessionChanges`.
     #[must_use]
     pub fn visible_branch(&self) -> Option<&str> {
@@ -1264,6 +1271,7 @@ impl FileViewerState {
 pub struct CheckpointsPanelState {
     pub checkpoints: Vec<CheckpointSummary>,
     pub last_restore_report: Option<String>,
+    pub highlighted_checkpoint_id: Option<String>,
 }
 
 impl CheckpointsPanelState {
@@ -1271,6 +1279,7 @@ impl CheckpointsPanelState {
     pub fn reset(&mut self) {
         self.checkpoints.clear();
         self.last_restore_report = None;
+        self.highlighted_checkpoint_id = None;
     }
 
     /// Replaces the displayed checkpoint timeline.

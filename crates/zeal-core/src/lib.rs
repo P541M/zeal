@@ -34,6 +34,7 @@ pub mod store;
 pub mod terminal;
 pub mod transport;
 pub mod trust;
+pub mod turn_summary;
 mod turn_text;
 pub mod updates;
 pub mod usage;

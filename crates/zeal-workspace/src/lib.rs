@@ -19,7 +19,8 @@ pub use git::redact_git_text;
 pub use git::{GitBinary, MIN_GIT_VERSION, find_git};
 pub use git_view::{GitView, diff_stat, git_view, github_origin, workspace_git_info};
 pub use shadow::{
-    RestoreReport, RestoreTarget, ShadowOptions, ShadowRepo, SkipReason, SkippedFile, Snapshot,
+    RestoreReport, RestoreTarget, ShadowDiffSummary, ShadowOptions, ShadowRepo, SkipReason,
+    SkippedFile, Snapshot,
 };
 pub use worktree::{CleanRemoval, WorktreeInfo, WorktreeManager, resolve_worktree_execution_dir};
 

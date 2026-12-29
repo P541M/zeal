@@ -13,7 +13,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1382,6 +1382,328 @@ pub enum PullMutationOutcome {
         #[serde(default)]
         pull: Option<PullKey>,
     },
+}
+
+/// Terminal outcome of an agent turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+/// Available token and cost usage recorded for a single turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsageSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+}
+
+impl TurnUsageSummary {
+    /// Returns `true` if any token count or estimated cost is recorded.
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.cached_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cost_micros.is_some()
+    }
+
+    /// Returns input plus output tokens, or `None` when neither was reported.
+    ///
+    /// Every backend reports `input_tokens` including `cached_tokens`.
+    #[must_use]
+    pub fn total_tokens(&self) -> Option<u64> {
+        match (self.input_tokens, self.output_tokens) {
+            (None, None) => None,
+            (input, output) => Some(input.unwrap_or(0).saturating_add(output.unwrap_or(0))),
+        }
+    }
+}
+
+/// Category of an executed verification check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnCheckKind {
+    Build,
+    Lint,
+    Test,
+    Other,
+}
+
+/// Recorded execution result of a verification check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnCheckOutcome {
+    Passed,
+    Failed,
+    /// Started during the turn but did not finish (cancelled or interrupted).
+    Aborted,
+    /// Part of a failed command chain that does not reveal which of its checks failed.
+    Inconclusive,
+}
+
+/// Execution source that produced a verification check record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnCheckSource {
+    Shell,
+    Hook,
+    Lsp,
+}
+
+/// Derived summary status for a verification category (`Build`, `Lint`, `Test`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnCategoryStatus {
+    Passed,
+    PassedStale,
+    Failed,
+    Aborted,
+    Inconclusive,
+    Unrun,
+}
+
+/// One recorded verification check executed during a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckEntry {
+    pub kind: TurnCheckKind,
+    pub outcome: TurnCheckOutcome,
+    pub source: TurnCheckSource,
+    /// Redacted short label (e.g. `"cargo test -p zeal-core"` or `"on_stop: clippy"`).
+    pub label: String,
+    /// `true` if a file edit ran after this check completed without re-running it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+}
+
+/// One changed file included in a [`TurnChangesSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnChangedFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub kind: ChangeFileKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_lines: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_lines: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<ChangeUnavailableReason>,
+}
+
+/// Scope of file changes reported in a [`TurnChangesSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnChangesScope {
+    /// Exact delta from this turn's pre-turn shadow checkpoint.
+    TurnDelta,
+    /// Fallback when checkpoints were disabled/unavailable: checkout entries changed during session.
+    SessionCheckout,
+    /// Diff could not be computed (e.g. crash recovery, non-Git with checkpoints disabled, timeout).
+    Unavailable { reason: String },
+}
+
+/// File change summary for a single turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnChangesSummary {
+    pub scope: TurnChangesScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<TurnChangedFile>,
+    #[serde(default)]
+    pub total_files: u32,
+    #[serde(default)]
+    pub total_added: u32,
+    #[serde(default)]
+    pub total_removed: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+impl TurnChangesSummary {
+    /// Returns an empty `TurnDelta` change summary.
+    #[must_use]
+    pub const fn empty_turn_delta() -> Self {
+        Self {
+            scope: TurnChangesScope::TurnDelta,
+            files: Vec::new(),
+            total_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            partial: false,
+        }
+    }
+
+    /// Returns an `Unavailable` change summary with the given redacted reason.
+    #[must_use]
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            scope: TurnChangesScope::Unavailable {
+                reason: reason.into(),
+            },
+            files: Vec::new(),
+            total_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            partial: false,
+        }
+    }
+}
+
+/// Provenance of a pull request reference attached to a [`TurnSummary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnPullRequestSource {
+    /// Durable session PR link or validated structured GitHub tool creation result.
+    Linked,
+    /// Validated canonical GitHub PR URL observed in executed shell/tool output.
+    ObservedInToolOutput,
+}
+
+/// Validated GitHub pull request reference associated with a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnPullRequestRef {
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    pub source: TurnPullRequestSource,
+}
+
+impl TurnPullRequestRef {
+    /// Builds the canonical GitHub HTTPS pull request URL from validated fields.
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!(
+            "https://github.com/{}/{}/pull/{}",
+            self.owner, self.repo, self.number
+        )
+    }
+
+    /// Returns the case-insensitive identity key `(owner_lower, repo_lower, number)`.
+    #[must_use]
+    pub fn identity_key(&self) -> (String, String, u64) {
+        (
+            self.owner.to_ascii_lowercase(),
+            self.repo.to_ascii_lowercase(),
+            self.number,
+        )
+    }
+
+    /// Validates owner, repo, and positive PR number.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.number >= 1
+            && PullKey::is_valid_segment(&self.owner)
+            && PullKey::is_valid_segment(&self.repo)
+    }
+}
+
+/// End-of-turn summary with execution-verified changes, checks, timing, usage, checkpoints, and PRs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSummary {
+    /// Sequence number of the `UserMessage` that initiated this turn.
+    pub turn_seq: u64,
+    pub outcome: TurnOutcome,
+    /// Short redacted failure/interruption reason when `outcome` is `Failed` or `Interrupted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Monotonic elapsed duration in milliseconds (`None` on crash-recovered turns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub usage: TurnUsageSummary,
+    /// Number of non-read/non-search tool calls attempted during the turn.
+    #[serde(default)]
+    pub mutating_tool_calls: u32,
+    pub changes: TurnChangesSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<TurnCheckEntry>,
+    /// Pre-turn checkpoint ID (`CheckpointKind::Turn`), if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    /// Pre-shell checkpoint IDs taken during this turn, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_shell_checkpoint_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_failed: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<TurnPullRequestRef>,
+}
+
+impl TurnSummary {
+    /// Returns `true` when this turn performed meaningful coding work (file edits,
+    /// verification checks, PR activity, or mutating tool calls) and warrants a
+    /// structured summary rather than a lightweight chat footer.
+    #[must_use]
+    pub fn is_meaningful_coding_turn(&self) -> bool {
+        !self.changes.files.is_empty()
+            || self.changes.total_files > 0
+            || !self.checks.is_empty()
+            || !self.pull_requests.is_empty()
+            || self.mutating_tool_calls > 0
+    }
+
+    /// Returns `true` if any recorded verification check failed.
+    #[must_use]
+    pub fn has_failed_checks(&self) -> bool {
+        self.checks
+            .iter()
+            .any(|c| c.outcome == TurnCheckOutcome::Failed)
+    }
+
+    /// Returns `true` when clients should expand the coding turn summary by default.
+    #[must_use]
+    pub fn should_auto_expand(&self) -> bool {
+        self.is_meaningful_coding_turn()
+            && (self.outcome != TurnOutcome::Completed || self.has_failed_checks())
+    }
+
+    /// Derives the aggregate status for a verification category (`Build`, `Lint`, `Test`).
+    ///
+    /// Rules:
+    /// - If no check of `kind` ran, returns [`TurnCategoryStatus::Unrun`].
+    /// - Otherwise, inspects entries of `kind` in execution order: the latest entry determines
+    ///   the current state, except that an earlier `Failed` entry is only cleared by a later
+    ///   `Passed` entry (a later `Aborted` entry does not clear a prior failure, and `Aborted`
+    ///   is never treated as `Passed`).
+    #[must_use]
+    pub fn category_status(&self, kind: TurnCheckKind) -> TurnCategoryStatus {
+        let mut status = TurnCategoryStatus::Unrun;
+        for entry in self.checks.iter().filter(|c| c.kind == kind) {
+            status = match entry.outcome {
+                TurnCheckOutcome::Passed => {
+                    if entry.stale {
+                        TurnCategoryStatus::PassedStale
+                    } else {
+                        TurnCategoryStatus::Passed
+                    }
+                }
+                TurnCheckOutcome::Failed => TurnCategoryStatus::Failed,
+                // Neither outcome clears an earlier failure.
+                TurnCheckOutcome::Aborted | TurnCheckOutcome::Inconclusive
+                    if status == TurnCategoryStatus::Failed =>
+                {
+                    TurnCategoryStatus::Failed
+                }
+                TurnCheckOutcome::Aborted => TurnCategoryStatus::Aborted,
+                TurnCheckOutcome::Inconclusive => TurnCategoryStatus::Inconclusive,
+            };
+        }
+        status
+    }
 }
 
 /// OS-level process sandboxing mode for shells and external CLIs (D20).
@@ -2762,6 +3084,11 @@ pub enum ServerEvent {
         explanation: Option<String>,
         entries: Vec<PlanEntry>,
     },
+    /// Structured end-of-turn summary emitted once per finished, failed, cancelled,
+    /// or interrupted turn.
+    TurnSummary {
+        summary: Box<TurnSummary>,
+    },
     Error {
         message: String,
     },
@@ -3277,6 +3604,7 @@ impl ServerEvent {
             | Self::TurnCompleted
             | Self::TurnCancelled
             | Self::PlanUpdated { .. }
+            | Self::TurnSummary { .. }
             | Self::Error { .. }
             | Self::CommandRejected { .. }
             | Self::WorkspaceTrustStatus { .. }

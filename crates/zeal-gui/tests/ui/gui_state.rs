@@ -2484,3 +2484,162 @@ fn hub_navigation() {
     assert!(blocked.open_connections_hub(HubOrigin::Settings).is_empty());
     assert!(!blocked.connections.open);
 }
+
+#[test]
+fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
+    use zeal_protocol::{
+        ChangeFileKind, TurnChangedFile, TurnChangesScope, TurnChangesSummary, TurnCheckEntry,
+        TurnCheckKind, TurnCheckOutcome, TurnCheckSource, TurnOutcome, TurnSummary,
+        TurnUsageSummary,
+    };
+
+    let mut state = GuiState::new("/repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+
+    // 1. Casual completed turn -> collapsed, not meaningful coding turn.
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::TurnSummary {
+            summary: Box::new(TurnSummary {
+                turn_seq: 1,
+                outcome: TurnOutcome::Completed,
+                reason: None,
+                elapsed_ms: Some(900),
+                usage: TurnUsageSummary::default(),
+                mutating_tool_calls: 0,
+                changes: TurnChangesSummary::empty_turn_delta(),
+                checks: Vec::new(),
+                checkpoint_id: None,
+                pre_shell_checkpoint_ids: Vec::new(),
+                checkpoint_failed: None,
+                pull_requests: Vec::new(),
+            }),
+        },
+    ));
+    assert_eq!(state.blocks.len(), 1);
+    match &state.blocks[0] {
+        ChatBlock::TurnSummary(b) => {
+            assert!(!b.expanded);
+            assert!(!b.summary.is_meaningful_coding_turn());
+        }
+        other => panic!("expected TurnSummary, got {other:?}"),
+    }
+
+    // 2. Clean coding turn -> collapsed by default, toggle expands it.
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::TurnSummary {
+            summary: Box::new(TurnSummary {
+                turn_seq: 2,
+                outcome: TurnOutcome::Completed,
+                reason: None,
+                elapsed_ms: Some(4_200),
+                usage: TurnUsageSummary::default(),
+                mutating_tool_calls: 1,
+                changes: TurnChangesSummary {
+                    scope: TurnChangesScope::TurnDelta,
+                    files: vec![TurnChangedFile {
+                        path: "src/lib.rs".to_string(),
+                        old_path: None,
+                        kind: ChangeFileKind::Modified,
+                        added_lines: Some(5),
+                        removed_lines: Some(1),
+                        unavailable: None,
+                    }],
+                    total_files: 1,
+                    total_added: 5,
+                    total_removed: 1,
+                    partial: false,
+                },
+                checks: vec![TurnCheckEntry {
+                    kind: TurnCheckKind::Test,
+                    outcome: TurnCheckOutcome::Passed,
+                    source: TurnCheckSource::Shell,
+                    label: "cargo test".to_string(),
+                    stale: false,
+                }],
+                checkpoint_id: Some("cp-2".to_string()),
+                pre_shell_checkpoint_ids: Vec::new(),
+                checkpoint_failed: None,
+                pull_requests: Vec::new(),
+            }),
+        },
+    ));
+    match &state.blocks[1] {
+        ChatBlock::TurnSummary(b) => assert!(!b.expanded),
+        other => panic!("expected TurnSummary, got {other:?}"),
+    }
+    state.toggle_turn_summary(1);
+    match &state.blocks[1] {
+        ChatBlock::TurnSummary(b) => assert!(b.expanded),
+        other => panic!("expected TurnSummary, got {other:?}"),
+    }
+
+    // 3. Coding turn with failed check -> auto-expanded.
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::TurnSummary {
+            summary: Box::new(TurnSummary {
+                turn_seq: 3,
+                outcome: TurnOutcome::Completed,
+                reason: None,
+                elapsed_ms: Some(3_000),
+                usage: TurnUsageSummary::default(),
+                mutating_tool_calls: 1,
+                changes: TurnChangesSummary::empty_turn_delta(),
+                checks: vec![TurnCheckEntry {
+                    kind: TurnCheckKind::Lint,
+                    outcome: TurnCheckOutcome::Failed,
+                    source: TurnCheckSource::Shell,
+                    label: "cargo clippy".to_string(),
+                    stale: false,
+                }],
+                checkpoint_id: None,
+                pre_shell_checkpoint_ids: Vec::new(),
+                checkpoint_failed: None,
+                pull_requests: Vec::new(),
+            }),
+        },
+    ));
+    match &state.blocks[2] {
+        ChatBlock::TurnSummary(b) => assert!(b.expanded),
+        other => panic!("expected TurnSummary, got {other:?}"),
+    }
+
+    // 4. Right-pane navigation targets focus cleanly and reset on session switch.
+    state
+        .right_pane
+        .open_tab(zeal_gui::right_pane::RightPaneTab::Diffs);
+    let diff_tab_id = state
+        .right_pane
+        .active_diffs_tab_id()
+        .expect("diffs tab id");
+    state
+        .right_pane
+        .diffs_mut(diff_tab_id)
+        .expect("diffs tab")
+        .focus_change_path("src/lib.rs");
+    assert_eq!(
+        state
+            .right_pane
+            .diffs(diff_tab_id)
+            .expect("diffs tab")
+            .expanded_change_path
+            .as_deref(),
+        Some("src/lib.rs")
+    );
+    state.right_pane.checkpoints.highlighted_checkpoint_id = Some("cp-2".to_string());
+    assert_eq!(
+        state
+            .right_pane
+            .checkpoints
+            .highlighted_checkpoint_id
+            .as_deref(),
+        Some("cp-2")
+    );
+    state.right_pane.checkpoints.reset();
+    assert_eq!(state.right_pane.checkpoints.highlighted_checkpoint_id, None);
+}
