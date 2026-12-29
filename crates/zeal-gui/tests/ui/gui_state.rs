@@ -573,7 +573,27 @@ fn contrast_ratio_matches_known_values() {
 fn main_text_is_readable_in_the_default_theme() {
     for theme in THEMES.map(|(mode, _)| (mode, SurfaceStyle::Solid)) {
         let t = ThemeTokens::for_mode(theme.0, theme.1);
-        assert_readable("text_primary", t.text_primary, &t, theme);
+        let all_surfaces = [
+            ("surface_chrome", t.surface_chrome),
+            ("surface_canvas", t.surface_canvas),
+            ("surface_raised", t.surface_raised),
+            ("surface_composer", t.surface_composer),
+            ("surface_subtle", t.surface_subtle),
+            ("surface_active_item", t.surface_active_item),
+        ];
+        for (fg_name, fg) in [
+            ("text_primary", t.text_primary),
+            ("text_secondary", t.text_secondary),
+            ("text_muted", t.text_muted),
+        ] {
+            for (bg_name, bg) in all_surfaces {
+                let ratio = contrast_ratio(fg, bg, BACKDROP);
+                assert!(
+                    ratio >= 4.5,
+                    "{fg_name} {fg:08X} on {bg_name} {bg:08X} in {theme:?}: {ratio:.2}"
+                );
+            }
+        }
         assert_readable("accent_text", t.accent_text, &t, theme);
     }
 }
