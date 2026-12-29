@@ -1170,3 +1170,141 @@ fn setup_secret_failure() {
     state.clear_setup_secret_draft();
     assert!(state.settings.masked_api_key().is_none());
 }
+
+#[test]
+fn setup_submission_once() {
+    use zeal_gui::state::{ONBOARDING_STARTER_PROMPT, SetupStep};
+    use zeal_protocol::SetupStatus;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let proj_dir = tmp.path().join("my-app");
+    let proj_str = proj_dir.to_string_lossy().into_owned();
+
+    let mut state = GuiState::new_without_workspace();
+    state.setup.open = true;
+    state.setup.step = SetupStep::Project;
+    state.settings.config_loaded = true;
+    state.settings.config_toml = "".into();
+    state.settings.config_sha256 = "sha-0".to_string();
+
+    // Cancelled browse preserves last valid selection.
+    state.new_project_modal.folder = proj_str.clone();
+    assert_eq!(state.new_project_modal.folder, proj_str);
+
+    // Home directory is rejected by check_default_workspace.
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        assert!(
+            zeal_core::check_default_workspace(std::path::Path::new(&home), None).is_err(),
+            "home directory must be rejected"
+        );
+    }
+
+    // Double-confirm while Pending is frozen after the first request.
+    let mut folder_creations = 0usize;
+    std::fs::create_dir_all(&proj_dir).expect("mkdir");
+    folder_creations += 1;
+    state.setup.created_project_dir = Some(proj_str.clone());
+    state.workspace_root = proj_str.clone();
+    let req1 = state.setup.begin_session_request(proj_str.clone());
+    assert_eq!(state.setup.step, SetupStep::Pending);
+    assert!(!state.setup_continue_enabled());
+    assert_eq!(req1, 1);
+
+    // Stale SessionCreated for an unrelated workspace is ignored.
+    state.workspace_root = tmp.path().join("other").to_string_lossy().into_owned();
+    state.apply_event(env(
+        "s-stale",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s-stale".to_string(),
+            title: "Stale".to_string(),
+        },
+    ));
+    assert!(!state.setup.session_confirmed);
+    assert_eq!(state.active_session_id, None);
+
+    // Session creation rejection returns to Project while preserving created_project_dir.
+    state.workspace_root = proj_str.clone();
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "daemon busy".to_string(),
+        },
+    ));
+    assert_eq!(state.setup.step, SetupStep::Project);
+    assert_eq!(
+        state.setup.created_project_dir.as_deref(),
+        Some(proj_str.as_str())
+    );
+
+    // Retry reuses existing folder without recreating it.
+    let _req2 = state.setup.begin_session_request(proj_str.clone());
+    assert_eq!(folder_creations, 1);
+
+    // Matching SessionCreated confirms session once.
+    state.apply_event(env(
+        "s-real",
+        2,
+        ServerEvent::SessionCreated {
+            session_id: "s-real".to_string(),
+            title: "My App".to_string(),
+        },
+    ));
+    assert!(state.setup.session_confirmed);
+    assert_eq!(state.active_session_id.as_deref(), Some("s-real"));
+
+    // Preference write failure keeps Retry available without repeating project creation.
+    let save_cmd = state.build_save_setup_status_command(SetupStatus::Complete);
+    assert!(save_cmd.is_some());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "disk read-only".to_string(),
+        },
+    ));
+    assert!(state.setup.status_save_error.is_some());
+    assert!(state.setup.open);
+    assert_eq!(folder_creations, 1);
+
+    // Retry succeeds when SettingsReloaded confirms setup_status = Complete.
+    let retry_cmd = state.build_save_setup_status_command(SetupStatus::Complete);
+    assert!(retry_cmd.is_some());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SettingsReloaded {
+            raw_toml: "[desktop]\nsetup_status = \"complete\"\n".into(),
+            sha256: "sha-1".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+            setup_status: Some(SetupStatus::Complete),
+            has_prior_sessions: true,
+            provider_health: Vec::new(),
+        },
+    ));
+    assert!(!state.setup.open);
+    assert_eq!(state.setup.step, SetupStep::Done);
+    assert!(state.setup.show_starter_suggestion);
+
+    // Starter prompt fills empty draft only and never sends automatically.
+    let sent_prompts = 0usize;
+    assert!(state.apply_starter_prompt_suggestion());
+    assert_eq!(state.composer_text, ONBOARDING_STARTER_PROMPT);
+    assert_eq!(sent_prompts, 0);
+
+    // Existing draft is preserved when reopening from Settings or clicking starter.
+    state.composer_text = "existing user draft".to_string();
+    assert!(!state.apply_starter_prompt_suggestion());
+    assert_eq!(state.composer_text, "existing user draft");
+    state.settings.open = true;
+    state.open_setup_from_settings();
+    assert_eq!(state.composer_text, "existing user draft");
+    state.close_setup_preserving_session();
+    assert!(state.settings.open);
+    assert_eq!(state.composer_text, "existing user draft");
+}

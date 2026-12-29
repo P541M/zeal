@@ -1736,6 +1736,11 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn submit_new_project(&mut self, cx: &mut Context<Self>) {
+        let in_onboarding = self.state.setup.open;
+        if in_onboarding && self.state.setup.step == SetupStep::Pending {
+            // Freeze confirmation while a workspace open/create request is in flight.
+            return;
+        }
         let mode = self.state.new_project_modal.mode;
         let name = self.state.new_project_modal.name.trim().to_string();
         let folder = self.state.new_project_modal.folder.trim().to_string();
@@ -1748,53 +1753,75 @@ impl ZealGuiApp {
             return;
         }
 
-        let target = match mode {
-            NewProjectMode::OpenExisting => {
-                let path = std::path::PathBuf::from(&folder);
-                if !path.is_dir() {
-                    self.state.new_project_modal.error = Some(
-                        "That folder does not exist. Choose an existing folder or switch to Create New."
-                            .into(),
-                    );
-                    cx.notify();
-                    return;
+        let reused_created_dir = in_onboarding
+            .then(|| self.state.setup.created_project_dir.clone())
+            .flatten()
+            .filter(|dir| std::path::Path::new(dir).is_dir());
+
+        let target = if let Some(existing) = reused_created_dir {
+            std::path::PathBuf::from(existing)
+        } else {
+            match mode {
+                NewProjectMode::OpenExisting => {
+                    let path = std::path::PathBuf::from(&folder);
+                    if !path.is_dir() {
+                        self.state.new_project_modal.error = Some(
+                            "That folder does not exist. Choose an existing folder or switch to Create New."
+                                .into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    if let Err(reason) = zeal_core::check_default_workspace(
+                        &path,
+                        Some(&self.reconnect_paths.state_dir),
+                    ) {
+                        self.state.new_project_modal.error = Some(reason.explanation().to_string());
+                        cx.notify();
+                        return;
+                    }
+                    path
                 }
-                if let Err(reason) =
-                    zeal_core::check_default_workspace(&path, Some(&self.reconnect_paths.state_dir))
-                {
-                    self.state.new_project_modal.error = Some(reason.explanation().to_string());
-                    cx.notify();
-                    return;
+                NewProjectMode::CreateNew => {
+                    if name.is_empty() {
+                        self.state.new_project_modal.error =
+                            Some("Please enter a name for the new project.".into());
+                        cx.notify();
+                        return;
+                    }
+                    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                        self.state.new_project_modal.error =
+                            Some("Project name cannot contain path separators.".into());
+                        cx.notify();
+                        return;
+                    }
+                    let path = std::path::PathBuf::from(&folder).join(&name);
+                    if let Err(reason) = zeal_core::check_default_workspace(
+                        &path,
+                        Some(&self.reconnect_paths.state_dir),
+                    ) {
+                        self.state.new_project_modal.error = Some(reason.explanation().to_string());
+                        cx.notify();
+                        return;
+                    }
+                    if let Err(err) = std::fs::create_dir_all(&path) {
+                        self.state.new_project_modal.error =
+                            Some(format!("Could not create folder: {err}"));
+                        cx.notify();
+                        return;
+                    }
+                    if init_git && !path.join(".git").exists() {
+                        let _ = std::process::Command::new("git")
+                            .arg("init")
+                            .current_dir(&path)
+                            .output();
+                    }
+                    if in_onboarding {
+                        self.state.setup.created_project_dir =
+                            Some(path.to_string_lossy().into_owned());
+                    }
+                    path
                 }
-                path
-            }
-            NewProjectMode::CreateNew => {
-                if name.is_empty() {
-                    self.state.new_project_modal.error =
-                        Some("Please enter a name for the new project.".into());
-                    cx.notify();
-                    return;
-                }
-                if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
-                    self.state.new_project_modal.error =
-                        Some("Project name cannot contain path separators.".into());
-                    cx.notify();
-                    return;
-                }
-                let path = std::path::PathBuf::from(&folder).join(&name);
-                if let Err(err) = std::fs::create_dir_all(&path) {
-                    self.state.new_project_modal.error =
-                        Some(format!("Could not create folder: {err}"));
-                    cx.notify();
-                    return;
-                }
-                if init_git && !path.join(".git").exists() {
-                    let _ = std::process::Command::new("git")
-                        .arg("init")
-                        .current_dir(&path)
-                        .output();
-                }
-                path
             }
         };
 
@@ -1805,7 +1832,27 @@ impl ZealGuiApp {
             .unwrap_or(&raw_root)
             .to_string();
 
-        self.state.new_project_modal.close();
+        if in_onboarding {
+            self.state.setup.created_project_dir = Some(workspace_root.clone());
+            self.state
+                .setup
+                .begin_session_request(workspace_root.clone());
+            // Default new users to Supervised while respecting explicit launch mode.
+            self.state.autonomy_mode = self.launch_mode.unwrap_or(AutonomyMode::Supervised);
+            self.state.active_backend = match self.state.setup.agent_mode {
+                SetupAgentMode::Cli => self.state.setup.selected_backend,
+                SetupAgentMode::ApiKey => BackendKind::Native,
+            };
+            self.state.acp_agent = if self.state.active_backend == BackendKind::Acp {
+                self.state.setup.selected_acp_agent.clone()
+            } else {
+                None
+            };
+            self.state.model = self.state.setup.selected_model.clone();
+        } else {
+            self.state.new_project_modal.close();
+        }
+
         self.state.awaiting_initial_workspace = false;
         self.state.workspace_root = workspace_root.clone();
         self.state.workspace_info = None;
@@ -1834,6 +1881,13 @@ impl ZealGuiApp {
             reasoning_effort,
         }) {
             self.send(ClientCommand::ListSessions);
+        } else if in_onboarding {
+            self.state.setup.active_request_id = None;
+            self.state.setup.pending_project_root = None;
+            self.state.setup.session_create_error =
+                Some("Not connected to Zeal daemon. Retry when connected.".to_string());
+            self.state.setup.step = SetupStep::Project;
+            self.state.awaiting_session_create = false;
         }
         cx.notify();
     }

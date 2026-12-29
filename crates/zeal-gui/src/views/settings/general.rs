@@ -174,4 +174,16 @@ pub(super) fn render_general_section(
                     tokens,
                 )),
         )
+        .child(group_label("Setup", tokens))
+        .child(grouped_card(tokens).child(setting_row(
+            "Run setup",
+            Some("Reopen agent and project setup without changing your current chat or draft."),
+            option_pill(("run-setup", 0), "Run setup", false, tokens).on_click(cx.listener(
+                |app, _ev, _w, cx| {
+                    app.state.open_setup_from_settings();
+                    cx.notify();
+                },
+            )),
+            tokens,
+        )))
 }
