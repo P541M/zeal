@@ -13,11 +13,14 @@ use zeal_agents::{
     process::resolve_cli, run_acp_server,
 };
 use zeal_core::{
-    BackendRegistry, CoreEngine, EventStore, InProcessClient, LiveConfig, OsNotifier, ReleaseCheck,
-    SandboxSettings, ZealConfig, ZealPaths,
+    BackendRegistry, CoreEngine, CoreError, EventStore, InProcessClient, LiveConfig, OsNotifier,
+    ReleaseCheck, SandboxSettings, ZealConfig, ZealPaths,
 };
 use zeal_daemon::{DaemonClient, DaemonServer};
-use zeal_gui::{GuiLaunchOptions, SurfaceStyle, ThemeMode, run_gui};
+use zeal_gui::{
+    GuiError, GuiLaunchOptions, StartupErrorReport, SurfaceStyle, ThemeMode, run_gui,
+    run_startup_error_window,
+};
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
@@ -1865,71 +1868,234 @@ fn resolve_gui_workspace_root(
     Some(canonical_workspace_string(cwd))
 }
 
+fn open_gui_log(
+    paths: &ZealPaths,
+    dirs_ok: bool,
+) -> (Option<std::fs::File>, Option<std::path::PathBuf>) {
+    // Only write inside `state_dir` once it already exists as a directory (or was
+    // created with owner-only ACLs by `ensure_dirs`).
+    if !dirs_ok && !paths.state_dir.is_dir() {
+        return (None, None);
+    }
+    let log_path = paths.state_dir.join("gui.log");
+    match std::fs::File::create(&log_path) {
+        Ok(file) => (Some(file), Some(log_path)),
+        Err(_) => (None, None),
+    }
+}
+
+fn append_gui_diagnostic(log_path: Option<&std::path::Path>, text: &str) {
+    let Some(path) = log_path else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "\n{text}");
+    }
+}
+
+fn report_gui_startup_error(
+    report: StartupErrorReport,
+    paths: Option<ZealPaths>,
+    open_window: bool,
+) -> anyhow::Error {
+    let diagnostic = report.format_diagnostic_text();
+    let log_path = report.log_path.clone();
+    tracing::error!(kind = report.kind.label(), "desktop startup failed");
+    append_gui_diagnostic(log_path.as_deref(), &diagnostic);
+    let _ = writeln!(std::io::stderr(), "{diagnostic}");
+    if open_window && let Err(win_err) = run_startup_error_window(report, paths) {
+        let secondary = format!("could not open startup error window: {win_err}");
+        tracing::error!(error = %win_err, "could not open startup error window");
+        append_gui_diagnostic(log_path.as_deref(), &secondary);
+        let _ = writeln!(std::io::stderr(), "{secondary}");
+    }
+    anyhow::anyhow!("zeal gui failed to start")
+}
+
+fn run_with_runtime<F>(fut: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize tokio runtime")?;
+    let result = rt.block_on(fut);
+    // Dropping the runtime would wait for blocking work without a limit, such as a call to
+    // the network that hangs.
+    rt.shutdown_timeout(SHUTDOWN_LIMIT);
+    result
+}
+
 fn main() -> Result<()> {
     if let Some(code) = hidden::dispatch(&std::env::args_os().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
     let cli = Cli::parse();
-    let paths = ZealPaths::resolve()?;
-    let config = ZealConfig::load_or_default(&paths.config_file)?;
-    let (gui, gui_launcher, gui_workspace) = match &cli.command {
-        Some(Commands::Gui {
-            launcher,
-            workspace,
-        }) => (true, *launcher, workspace.clone()),
-        _ => (false, false, None),
-    };
-    let own_console = gui && console::is_own();
-    // Without its console window the program would have nowhere to write to.
-    let log_file = own_console
-        .then(|| {
-            paths.ensure_dirs().ok()?;
-            std::fs::File::create(paths.state_dir.join("gui.log")).ok()
-        })
-        .flatten();
-    init_tracing(&config.logging.level, log_file);
 
-    if gui {
-        let exe_path =
-            std::env::current_exe().context("failed to determine current zeal executable path")?;
-        let workspace_root = std::env::current_dir().ok().and_then(|cwd| {
-            resolve_gui_workspace_root(
-                gui_workspace.as_deref(),
-                gui_launcher,
-                cli.session.as_deref(),
-                &cwd,
-                &exe_path,
-                &paths.state_dir,
-            )
-        });
-        let in_process_engine = if cli.no_daemon {
-            Some(build_engine(&paths, config)?)
-        } else {
-            None
-        };
-        let opts = GuiLaunchOptions {
-            paths,
-            exe_path,
-            no_daemon: cli.no_daemon,
-            in_process_engine,
-            session_id: cli.session,
-            workspace_root,
-            backend: cli.backend.and_then(BackendArg::to_backend),
-            model: cli.model,
-            acp_agent: cli.acp_agent,
-            autonomy_mode: cli.mode.map(Into::into),
-            theme_mode: ThemeMode::Dark,
-            surface_style: SurfaceStyle::Solid,
-        };
-        if own_console {
-            console::release();
+    // Recovery-independent commands run without loading `config.toml` so users can
+    // inspect credentials, revoke sandbox grants, update, or stop a running daemon
+    // even when the configuration file is invalid or malformed.
+    match cli.command {
+        Some(Commands::Auth { action }) => {
+            init_tracing("info", None);
+            return run_auth(action);
         }
-        run_gui(opts)
-            // Without a console the returned error is shown nowhere.
-            .inspect_err(|err| tracing::error!(error = %err, "zeal gui failed"))
-            .context("zeal gui failed")?;
-        return Ok(());
+        Some(Commands::Sandbox {
+            action: SandboxAction::Revoke,
+        }) => {
+            init_tracing("info", None);
+            let paths = ZealPaths::resolve()?;
+            return run_sandbox_revoke(&paths);
+        }
+        Some(Commands::Daemon {
+            action: Some(DaemonAction::Stop { force }),
+            ..
+        }) => {
+            init_tracing("info", None);
+            let paths = ZealPaths::resolve()?;
+            return run_with_runtime(
+                async move { exit_with(update::stop_daemon(&paths, force).await) },
+            );
+        }
+        Some(Commands::Update { check, force }) => {
+            init_tracing("info", None);
+            let paths = ZealPaths::resolve()?;
+            return run_with_runtime(async move {
+                exit_with(update::update(&paths, check, force).await?)
+            });
+        }
+        Some(Commands::Gui {
+            launcher: gui_launcher,
+            workspace: gui_workspace,
+        }) => {
+            let own_console = console::is_own();
+            let paths = match ZealPaths::resolve() {
+                Ok(paths) => paths,
+                Err(err) => {
+                    init_tracing("info", None);
+                    return Err(report_gui_startup_error(
+                        StartupErrorReport::from_paths_error(&err, None, None),
+                        None,
+                        true,
+                    ));
+                }
+            };
+            let dirs_result = paths.ensure_dirs();
+            let (log_file, log_path) = open_gui_log(&paths, dirs_result.is_ok());
+            // Initialize logging before loading `config.toml` so parse/IO errors are captured.
+            init_tracing("info", log_file);
+            if let Err(err) = dirs_result {
+                return Err(report_gui_startup_error(
+                    StartupErrorReport::from_core_error(&err, Some(&paths), log_path),
+                    Some(paths),
+                    true,
+                ));
+            }
+            let config = match ZealConfig::load_or_default(&paths.config_file) {
+                Ok(config) => config,
+                Err(err) => {
+                    return Err(report_gui_startup_error(
+                        StartupErrorReport::from_core_error(&err, Some(&paths), log_path),
+                        Some(paths),
+                        true,
+                    ));
+                }
+            };
+            let exe_path = match std::env::current_exe() {
+                Ok(exe) => exe,
+                Err(err) => {
+                    return Err(report_gui_startup_error(
+                        StartupErrorReport::other(
+                            "Zeal could not locate its executable",
+                            &err.to_string(),
+                            Some(&paths),
+                            log_path,
+                        ),
+                        Some(paths),
+                        true,
+                    ));
+                }
+            };
+            let workspace_root = std::env::current_dir().ok().and_then(|cwd| {
+                resolve_gui_workspace_root(
+                    gui_workspace.as_deref(),
+                    gui_launcher,
+                    cli.session.as_deref(),
+                    &cwd,
+                    &exe_path,
+                    &paths.state_dir,
+                )
+            });
+            let in_process_engine = if cli.no_daemon {
+                match build_engine(&paths, config) {
+                    Ok(engine) => Some(engine),
+                    Err(err) => {
+                        let report = match err.downcast_ref::<CoreError>() {
+                            Some(core_err) => StartupErrorReport::from_core_error(
+                                core_err,
+                                Some(&paths),
+                                log_path,
+                            ),
+                            None => StartupErrorReport::other(
+                                "Zeal could not initialize its local engine",
+                                &err.to_string(),
+                                Some(&paths),
+                                log_path,
+                            ),
+                        };
+                        return Err(report_gui_startup_error(report, Some(paths), true));
+                    }
+                }
+            } else {
+                None
+            };
+            let recovery_paths = paths.clone();
+            let opts = GuiLaunchOptions {
+                paths,
+                exe_path,
+                no_daemon: cli.no_daemon,
+                in_process_engine,
+                session_id: cli.session,
+                workspace_root,
+                backend: cli.backend.and_then(BackendArg::to_backend),
+                model: cli.model,
+                acp_agent: cli.acp_agent,
+                autonomy_mode: cli.mode.map(Into::into),
+                theme_mode: ThemeMode::Dark,
+                surface_style: SurfaceStyle::Solid,
+            };
+            if own_console {
+                console::release();
+            }
+            if let Err(err) = run_gui(opts) {
+                let open_window = !matches!(err, GuiError::Window(_));
+                let report =
+                    StartupErrorReport::from_gui_error(&err, Some(&recovery_paths), log_path);
+                return Err(report_gui_startup_error(
+                    report,
+                    Some(recovery_paths),
+                    open_window,
+                ));
+            }
+            return Ok(());
+        }
+        _ => {}
     }
+
+    let paths = ZealPaths::resolve()?;
+    let config = match ZealConfig::load_or_default(&paths.config_file) {
+        Ok(config) => config,
+        Err(err) => {
+            let report = StartupErrorReport::from_core_error(&err, Some(&paths), None);
+            bail!("{}", report.format_diagnostic_text());
+        }
+    };
+    init_tracing(&config.logging.level, None);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

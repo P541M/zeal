@@ -14,6 +14,7 @@ pub mod right_pane;
 pub mod sandbox_settings;
 pub mod settings_model;
 pub mod shortcuts;
+pub mod startup_error;
 pub mod state;
 mod syntax;
 pub mod terminal_model;
@@ -23,6 +24,7 @@ pub mod views;
 
 pub use bridge::GuiBridge;
 pub use fonts::{MonoFontPreset, UiFontPreset};
+pub use startup_error::{StartupErrorKind, StartupErrorReport, run_startup_error_window};
 pub use theme::{
     GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
 };
