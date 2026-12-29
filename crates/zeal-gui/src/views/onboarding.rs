@@ -311,7 +311,7 @@ fn render_dialog(
                 .rounded(px(radius::MODAL))
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.surface_raised))
+                .bg(ThemeTokens::color(tokens.popover_bg()))
                 .shadow(vec![BoxShadow {
                     color: rgba(0x0000_0040).into(),
                     offset: point(px(0.0), px(12.0)),
@@ -376,7 +376,9 @@ fn render_dialog(
                         .flex_col()
                         .gap_4()
                         .child(match step {
-                            SetupStep::Agent => render_agent_step(app, tokens, cx).into_any_element(),
+                            SetupStep::Agent => {
+                                render_agent_step(app, tokens, cx).into_any_element()
+                            }
                             SetupStep::Project => {
                                 render_project_step(app, tokens, cx).into_any_element()
                             }
@@ -426,8 +428,9 @@ fn render_dialog(
                                                 } else {
                                                     SetupStatus::Dismissed
                                                 };
-                                                if let Some(cmd) =
-                                                    app.state.build_save_setup_status_command(target)
+                                                if let Some(cmd) = app
+                                                    .state
+                                                    .build_save_setup_status_command(target)
                                                 {
                                                     app.send(cmd);
                                                 }
@@ -490,13 +493,15 @@ fn render_dialog(
                                     div()
                                         .id("onboarding-continue-btn")
                                         .when(continue_enabled && !is_pending, |el| {
-                                            el.cursor_pointer()
-                                                .hover(|s| s.opacity(0.92))
-                                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            el.cursor_pointer().hover(|s| s.opacity(0.92)).on_click(
+                                                cx.listener(|app, _ev, _w, cx| {
                                                     app.onboarding_continue(cx);
-                                                }))
+                                                }),
+                                            )
                                         })
-                                        .when(!continue_enabled || is_pending, |el| el.opacity(0.45))
+                                        .when(!continue_enabled || is_pending, |el| {
+                                            el.opacity(0.45)
+                                        })
                                         .px_4()
                                         .py_1p5()
                                         .rounded(px(radius::CONTROL))
@@ -603,7 +608,9 @@ fn render_agent_step(
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.setup.agent_mode = SetupAgentMode::ApiKey;
                             app.state.setup.api_key_error = None;
-                            app.state.settings.begin_api_key_entry(app.state.setup.selected_provider);
+                            app.state
+                                .settings
+                                .begin_api_key_entry(app.state.setup.selected_provider);
                             cx.notify();
                         })),
                 ),
@@ -702,10 +709,7 @@ fn render_cli_choices(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let mut rows: Vec<(BackendKind, Option<String>, String, &'static str, bool)> = Vec::new();
-    for (backend, acp) in [
-        (BackendKind::Claude, None),
-        (BackendKind::Codex, None),
-    ] {
+    for (backend, acp) in [(BackendKind::Claude, None), (BackendKind::Codex, None)] {
         let name = cli_display_name(backend, acp.as_deref());
         let (label, launchable) = if let Some(entry) = app.state.setup.cli_health(backend, None) {
             (

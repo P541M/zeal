@@ -1130,7 +1130,9 @@ fn setup_secret_failure() {
     state.settings.config_sha256 = "sha-orig".to_string();
     state.settings.config_loaded = true;
 
-    state.settings.begin_api_key_entry(LlmProviderKind::Anthropic);
+    state
+        .settings
+        .begin_api_key_entry(LlmProviderKind::Anthropic);
     state
         .settings
         .edit_api_key(|k| k.push_str("sk-ant-synthetic-1234567890"));
@@ -1307,4 +1309,74 @@ fn setup_submission_once() {
     state.close_setup_preserving_session();
     assert!(state.settings.open);
     assert_eq!(state.composer_text, "existing user draft");
+}
+
+#[test]
+fn setup_keyboard_and_motion() {
+    use std::time::{Duration, Instant};
+    use zeal_gui::actions::KeyTarget;
+    use zeal_gui::anim::{POPUP_ENTER_DURATION, SmoothValue};
+    use zeal_gui::state::SetupStep;
+
+    // Motion timings: 0 ms reduced motion, 160 ms normal popup motion.
+    let now = Instant::now();
+    let mut reduced = SmoothValue::new(0.0, POPUP_ENTER_DURATION);
+    reduced.set_target_at(1.0, now, true);
+    let transition_ms_reduced = if reduced.is_animating(now) {
+        POPUP_ENTER_DURATION.as_millis()
+    } else {
+        0
+    };
+    assert_eq!(transition_ms_reduced, 0);
+    assert_eq!(reduced.value_at(now), 1.0);
+
+    let mut normal = SmoothValue::new(0.0, POPUP_ENTER_DURATION);
+    normal.set_target_at(1.0, now, false);
+    assert!(normal.is_animating(now));
+    let transition_ms = POPUP_ENTER_DURATION.as_millis();
+    assert_eq!(transition_ms, 160);
+    assert!(!normal.is_animating(now + Duration::from_millis(160)));
+    assert_eq!(normal.value_at(now + Duration::from_millis(160)), 1.0);
+
+    // Onboarding captures keys ahead of Settings, Palette, and Composer.
+    let mut state = GuiState::new_without_workspace();
+    state.settings.open = true;
+    state.open_setup_from_settings();
+    assert_eq!(state.key_target(), KeyTarget::Onboarding);
+
+    // Escape/back clears unsubmitted secret draft before leaving Agent step.
+    state.set_setup_step(SetupStep::Agent);
+    state
+        .settings
+        .begin_api_key_entry(zeal_protocol::LlmProviderKind::Anthropic);
+    state.settings.edit_api_key(|k| k.push_str("sk-secret"));
+    state.clear_setup_secret_draft();
+    assert!(state.settings.masked_api_key().is_none());
+    state.set_setup_step(SetupStep::Welcome);
+    assert_eq!(state.setup.step, SetupStep::Welcome);
+
+    // Pending disables primary continuation.
+    state.setup.step = SetupStep::Pending;
+    assert!(!state.setup_continue_enabled());
+
+    // Closing manual reopen returns focus to Settings.
+    state.close_setup_preserving_session();
+    assert!(!state.setup.open);
+    assert!(state.settings.open);
+
+    // Onboarding dialog text meets >= 4.5:1 contrast across dark/light and solid/frosted.
+    for theme in THEMES {
+        let t = ThemeTokens::for_mode(theme.0, theme.1);
+        let bg = t.popover_bg();
+        for (name, fg) in [
+            ("text_primary", t.text_primary),
+            ("text_secondary", t.text_secondary),
+        ] {
+            let ratio = contrast_ratio(fg, bg, BACKDROP);
+            assert!(
+                ratio >= 4.5,
+                "Onboarding {name} {fg:08X} on popover_bg {bg:08X} in {theme:?}: {ratio:.2}"
+            );
+        }
+    }
 }

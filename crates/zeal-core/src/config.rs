@@ -6,8 +6,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use zeal_mcp::{McpServerConfig, Origin, ValueRef};
-use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
 pub use zeal_protocol::SetupStatus;
+use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
 use zeal_sandbox::net_policy::HostPattern;
 
 /// Default daemon idle shutdown timeout in seconds (5 minutes).

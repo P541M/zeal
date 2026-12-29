@@ -1507,9 +1507,7 @@ impl GuiState {
                 let provider = model_provider_for_id(model);
                 self.native_provider_configured(provider)
             }
-            BackendKind::Claude | BackendKind::Codex => {
-                self.cli_backend_launchable(backend, None)
-            }
+            BackendKind::Claude | BackendKind::Codex => self.cli_backend_launchable(backend, None),
             BackendKind::Acp => {
                 let agent = self
                     .setup
@@ -1551,15 +1549,24 @@ impl GuiState {
         {
             return true;
         }
-        self.setup
-            .native_health(provider)
-            .is_some_and(|e| matches!(e.status, ProviderHealthStatus::Ready | ProviderHealthStatus::RateLimited { .. }))
+        self.setup.native_health(provider).is_some_and(|e| {
+            matches!(
+                e.status,
+                ProviderHealthStatus::Ready | ProviderHealthStatus::RateLimited { .. }
+            )
+        })
     }
 
     /// Returns `true` if the selected onboarding model is compatible with `provider`.
     #[must_use]
     pub fn setup_model_matches_provider(&self, provider: LlmProviderKind) -> bool {
-        let Some(model) = self.setup.selected_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(model) = self
+            .setup
+            .selected_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return true;
         };
         let parsed = model_provider_for_id(model);
@@ -1665,7 +1672,10 @@ impl GuiState {
     }
 
     /// Builds a version-checked `UpdateSettings` command to save `[desktop] setup_status`.
-    pub fn build_save_setup_status_command(&mut self, status: SetupStatus) -> Option<ClientCommand> {
+    pub fn build_save_setup_status_command(
+        &mut self,
+        status: SetupStatus,
+    ) -> Option<ClientCommand> {
         if !self.settings.config_loaded || self.settings.config_problem.is_some() {
             return None;
         }
@@ -1752,17 +1762,10 @@ impl GuiState {
             return self.build_save_setup_status_command(SetupStatus::Dismissed);
         }
 
-        let has_safe_launch_folder = self
-            .setup
-            .launch_folder
-            .as_deref()
-            .is_some_and(|ws| {
-                zeal_core::check_default_workspace(
-                    std::path::Path::new(ws),
-                    self.state_dir.as_deref(),
-                )
+        let has_safe_launch_folder = self.setup.launch_folder.as_deref().is_some_and(|ws| {
+            zeal_core::check_default_workspace(std::path::Path::new(ws), self.state_dir.as_deref())
                 .is_ok()
-            });
+        });
         let inputs = SetupInputs {
             explicit_session_attach: self.setup.explicit_session_attach,
             setup_status: self.setup.status,
@@ -1777,9 +1780,7 @@ impl GuiState {
                 self.setup.step = step;
                 self.setup.focus = SetupFocus::Primary;
                 self.awaiting_initial_workspace = false;
-                if has_safe_launch_folder
-                    && let Some(folder) = self.setup.launch_folder.clone()
-                {
+                if has_safe_launch_folder && let Some(folder) = self.setup.launch_folder.clone() {
                     self.new_project_modal.mode = NewProjectMode::OpenExisting;
                     self.new_project_modal.folder = folder;
                     self.new_project_modal.error = None;
@@ -3179,9 +3180,8 @@ impl GuiState {
                 if self.setup.open && self.setup.step == SetupStep::Pending {
                     // Correlate strictly with the originating request and project identity.
                     let expected_root = self.setup.pending_project_root.as_deref();
-                    let list_matches = expected_root.is_none_or(|root| {
-                        same_workspace(&self.workspace_root, root)
-                    });
+                    let list_matches =
+                        expected_root.is_none_or(|root| same_workspace(&self.workspace_root, root));
                     if !list_matches || self.setup.active_request_id.is_none() {
                         return;
                     }

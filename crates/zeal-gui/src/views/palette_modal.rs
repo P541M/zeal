@@ -555,13 +555,15 @@ pub(crate) fn render_new_project_form_fields(
                         } else {
                             tokens.text_primary
                         }))
-                        .when(focus == NewProjectField::Name && modal.name.is_empty(), |row| {
-                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                        })
+                        .when(
+                            focus == NewProjectField::Name && modal.name.is_empty(),
+                            |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                        )
                         .child(div().min_w_0().truncate().child(name_display))
-                        .when(focus == NewProjectField::Name && !modal.name.is_empty(), |row| {
-                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                        })
+                        .when(
+                            focus == NewProjectField::Name && !modal.name.is_empty(),
+                            |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                        )
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.new_project_modal.focus = NewProjectField::Name;
                             cx.notify();
