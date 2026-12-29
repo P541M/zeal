@@ -4166,6 +4166,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SideChatAnswer { .. } => "side_chat_answer",
         ServerEvent::SideChatPromoted { .. } => "side_chat_promoted",
         ServerEvent::ExtensionList { .. } => "extension_list",
+        ServerEvent::ConnectionsSnapshot { .. } => "connections_snapshot",
         ServerEvent::SubagentUpdated { .. } => "subagent_updated",
         ServerEvent::SubagentList { .. } => "subagent_list",
         ServerEvent::TurnCancelled => "turn_cancelled",

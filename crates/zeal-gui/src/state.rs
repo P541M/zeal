@@ -4248,6 +4248,7 @@ impl GuiState {
                 | ServerEvent::TaskQueueUpdated { .. }
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::SubagentList { .. }
+                | ServerEvent::ConnectionsSnapshot { .. }
                 | ServerEvent::DiffUpdated { .. }
                 | ServerEvent::SessionChanges { .. }
                 | ServerEvent::SessionPulls { .. }
@@ -5307,6 +5308,7 @@ impl GuiState {
             } => {
                 self.settings.apply_extension_list(servers, plugins, skills);
             }
+            ServerEvent::ConnectionsSnapshot { .. } => {}
             ServerEvent::SkillContent {
                 name,
                 scope,

@@ -21,7 +21,7 @@ use zeal_mcp::{
     Limits, ManagerHooks, McpError, McpInUse, McpManager, McpPause, McpServerConfig, Origin,
     Resolver, ServerSpec, ServerStatus, ToolInfo, ValueRef,
 };
-use zeal_plugins::{Override, PluginCatalog};
+use zeal_plugins::{MAX_MANIFEST_BYTES, Override, PluginCatalog};
 use zeal_protocol::{
     AutonomyMode, ConnectionAccessHint, ConnectionAction, ConnectionEntry, ConnectionHealth,
     ConnectionKey, ConnectionMembership, ConnectionRequirement, ConnectionRequirementKind,
@@ -1348,132 +1348,176 @@ impl Extensions {
                     .collect()
             })
             .unwrap_or_default();
+        project_connections_with_statuses(catalog, servers, trust, &statuses)
+    }
+}
 
-        let mut entries = Vec::with_capacity(
-            catalog.plugins.len()
-                + catalog.broken.len()
-                + servers.len()
-                + trust.map_or(0, |t| t.declared_mcp.servers.len()),
-        );
+/// Projects plugins and MCP servers into bounded, redacted connection entries using
+/// pre-fetched server statuses (or an empty map when no runtime manager exists).
+pub(crate) fn project_connections_with_statuses(
+    catalog: &PluginCatalog,
+    servers: &BTreeMap<String, McpServerConfig>,
+    trust: Option<&WorkspaceTrust>,
+    statuses: &HashMap<String, ServerStatus>,
+) -> Vec<ConnectionEntry> {
+    let mut entries = Vec::with_capacity(
+        catalog.plugins.len()
+            + catalog.broken.len()
+            + servers.len()
+            + trust.map_or(0, |t| t.declared_mcp.servers.len()),
+    );
 
-        // 1. Valid built-in and installed plugins (backing server merged into the same row).
-        for plugin in &catalog.plugins {
-            let source = if plugin.builtin {
-                ConnectionSourceKind::BuiltinPreset
-            } else {
-                ConnectionSourceKind::InstalledPlugin
-            };
-            let membership = if plugin.enabled {
-                ConnectionMembership::Connected
-            } else {
-                ConnectionMembership::Available
-            };
-            let (health, tools, tools_discovered, detail) = if plugin.enabled {
-                project_runtime_state(&plugin.id, &plugin.id, &statuses, trust, false)
-            } else {
-                (ConnectionHealth::Idle, Vec::new(), false, None)
-            };
-            let mut actions = Vec::new();
-            if plugin.enabled {
-                actions.push(ConnectionAction::Disconnect);
-                if trust.is_some()
-                    && matches!(health, ConnectionHealth::Failed | ConnectionHealth::Idle)
-                {
-                    actions.push(ConnectionAction::Restart);
-                }
-            } else {
-                actions.push(ConnectionAction::Connect);
-            }
-            let mentions = plugin
-                .mentions
-                .iter()
-                .map(|rule| {
-                    sanitize_bounded(
-                        &format!("@{}:{}", plugin.id, rule.pattern),
-                        MAX_CONNECTION_SHORT_LEN,
-                    )
-                })
-                .collect();
-            let example_mentions = plugin
-                .mentions
-                .iter()
-                .map(|rule| derive_example_mention(&plugin.id, &rule.pattern))
-                .collect();
-
-            entries.push(ConnectionEntry {
-                key: ConnectionKey {
-                    source,
-                    id: plugin.id.clone(),
-                },
-                name: sanitize_bounded(&plugin.name, MAX_CONNECTION_SHORT_LEN),
-                source,
-                scope: ExtensionScope::Plugin,
-                membership,
-                health,
-                access: plugin_access_hint(&plugin.server),
-                purpose: plugin
-                    .description
-                    .as_deref()
-                    .map(|d| sanitize_bounded(d, MAX_CONNECTION_DETAIL_LEN))
-                    .filter(|d| !d.is_empty()),
-                target: optional_target(&plugin.server),
-                mentions,
-                example_mentions,
-                tools,
-                tools_discovered,
-                requirements: derive_requirements(&plugin.server),
-                actions,
-                detail,
-                server_name: plugin.enabled.then(|| plugin.id.clone()),
-            });
-        }
-
-        // 2. Broken or colliding plugin manifests (non-actionable).
-        for (id, reason) in &catalog.broken {
-            let safe_id = sanitize_bounded(id, MAX_CONNECTION_SHORT_LEN);
-            entries.push(ConnectionEntry {
-                key: ConnectionKey {
-                    source: ConnectionSourceKind::InvalidPlugin,
-                    id: safe_id.clone(),
-                },
-                name: safe_id,
-                source: ConnectionSourceKind::InvalidPlugin,
-                scope: ExtensionScope::Plugin,
-                membership: ConnectionMembership::NeedsAttention,
-                health: ConnectionHealth::Invalid,
-                access: ConnectionAccessHint::LocalProcess,
-                purpose: None,
-                target: None,
-                mentions: Vec::new(),
-                example_mentions: Vec::new(),
-                tools: Vec::new(),
-                tools_discovered: false,
-                requirements: Vec::new(),
-                actions: Vec::new(),
-                detail: Some(sanitize_bounded(reason, MAX_CONNECTION_DETAIL_LEN)),
-                server_name: None,
-            });
-        }
-
-        // 3. Standalone global MCP servers.
-        for (name, config) in servers {
-            let (health, tools, tools_discovered, detail) =
-                project_runtime_state(name, name, &statuses, trust, false);
-            let mut actions = vec![ConnectionAction::RemoveGlobalServer];
+    // 1. Valid built-in and installed plugins (backing server merged into the same row).
+    for plugin in &catalog.plugins {
+        let source = if plugin.builtin {
+            ConnectionSourceKind::BuiltinPreset
+        } else {
+            ConnectionSourceKind::InstalledPlugin
+        };
+        let membership = if plugin.enabled {
+            ConnectionMembership::Connected
+        } else {
+            ConnectionMembership::Available
+        };
+        let (health, tools, tools_discovered, detail) = if plugin.enabled {
+            project_runtime_state(&plugin.id, &plugin.id, statuses, trust, false)
+        } else {
+            (ConnectionHealth::Idle, Vec::new(), false, None)
+        };
+        let mut actions = Vec::new();
+        if plugin.enabled {
+            actions.push(ConnectionAction::Disconnect);
             if trust.is_some()
                 && matches!(health, ConnectionHealth::Failed | ConnectionHealth::Idle)
             {
                 actions.push(ConnectionAction::Restart);
             }
+        } else {
+            actions.push(ConnectionAction::Connect);
+        }
+        let mentions = plugin
+            .mentions
+            .iter()
+            .map(|rule| {
+                sanitize_bounded(
+                    &format!("@{}:{}", plugin.id, rule.pattern),
+                    MAX_CONNECTION_SHORT_LEN,
+                )
+            })
+            .collect();
+        let example_mentions = plugin
+            .mentions
+            .iter()
+            .map(|rule| derive_example_mention(&plugin.id, &rule.pattern))
+            .collect();
+
+        entries.push(ConnectionEntry {
+            key: ConnectionKey {
+                source,
+                id: plugin.id.clone(),
+            },
+            name: sanitize_bounded(&plugin.name, MAX_CONNECTION_SHORT_LEN),
+            source,
+            scope: ExtensionScope::Plugin,
+            membership,
+            health,
+            access: plugin_access_hint(&plugin.server),
+            purpose: plugin
+                .description
+                .as_deref()
+                .map(|d| sanitize_bounded(d, MAX_CONNECTION_DETAIL_LEN))
+                .filter(|d| !d.is_empty()),
+            target: optional_target(&plugin.server),
+            mentions,
+            example_mentions,
+            tools,
+            tools_discovered,
+            requirements: derive_requirements(&plugin.server),
+            actions,
+            detail,
+            server_name: plugin.enabled.then(|| plugin.id.clone()),
+        });
+    }
+
+    // 2. Broken or colliding plugin manifests (non-actionable).
+    for (id, reason) in &catalog.broken {
+        let safe_id = sanitize_bounded(id, MAX_CONNECTION_SHORT_LEN);
+        entries.push(ConnectionEntry {
+            key: ConnectionKey {
+                source: ConnectionSourceKind::InvalidPlugin,
+                id: safe_id.clone(),
+            },
+            name: safe_id,
+            source: ConnectionSourceKind::InvalidPlugin,
+            scope: ExtensionScope::Plugin,
+            membership: ConnectionMembership::NeedsAttention,
+            health: ConnectionHealth::Invalid,
+            access: ConnectionAccessHint::LocalProcess,
+            purpose: None,
+            target: None,
+            mentions: Vec::new(),
+            example_mentions: Vec::new(),
+            tools: Vec::new(),
+            tools_discovered: false,
+            requirements: Vec::new(),
+            actions: Vec::new(),
+            detail: Some(sanitize_bounded(reason, MAX_CONNECTION_DETAIL_LEN)),
+            server_name: None,
+        });
+    }
+
+    // 3. Standalone global MCP servers.
+    for (name, config) in servers {
+        let (health, tools, tools_discovered, detail) =
+            project_runtime_state(name, name, statuses, trust, false);
+        let mut actions = vec![ConnectionAction::RemoveGlobalServer];
+        if trust.is_some() && matches!(health, ConnectionHealth::Failed | ConnectionHealth::Idle) {
+            actions.push(ConnectionAction::Restart);
+        }
+        entries.push(ConnectionEntry {
+            key: ConnectionKey {
+                source: ConnectionSourceKind::GlobalMcp,
+                id: name.clone(),
+            },
+            name: sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN),
+            source: ConnectionSourceKind::GlobalMcp,
+            scope: ExtensionScope::Global,
+            membership: ConnectionMembership::Connected,
+            health,
+            access: plugin_access_hint(config),
+            purpose: None,
+            target: optional_target(config),
+            mentions: Vec::new(),
+            example_mentions: Vec::new(),
+            tools,
+            tools_discovered,
+            requirements: derive_requirements(config),
+            actions,
+            detail,
+            server_name: Some(name.clone()),
+        });
+    }
+
+    // 4. Project MCP servers (only when a workspace trust context is supplied).
+    if let Some(t) = trust {
+        for (name, config) in &t.declared_mcp.servers {
+            let prefixed = project_name(name);
+            let (health, tools, tools_discovered, detail) =
+                project_runtime_state(&prefixed, &prefixed, statuses, Some(t), true);
+            let actions = if health == ConnectionHealth::Restricted {
+                vec![ConnectionAction::InspectTrust]
+            } else {
+                Vec::new()
+            };
             entries.push(ConnectionEntry {
                 key: ConnectionKey {
-                    source: ConnectionSourceKind::GlobalMcp,
+                    source: ConnectionSourceKind::ProjectMcp,
                     id: name.clone(),
                 },
                 name: sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN),
-                source: ConnectionSourceKind::GlobalMcp,
-                scope: ExtensionScope::Global,
-                membership: ConnectionMembership::Connected,
+                source: ConnectionSourceKind::ProjectMcp,
+                scope: ExtensionScope::Project,
+                membership: ConnectionMembership::Workspace,
                 health,
                 access: plugin_access_hint(config),
                 purpose: None,
@@ -1485,60 +1529,102 @@ impl Extensions {
                 requirements: derive_requirements(config),
                 actions,
                 detail,
-                server_name: Some(name.clone()),
+                server_name: Some(prefixed),
             });
         }
+    }
 
-        // 4. Project MCP servers (only when a workspace trust context is supplied).
-        if let Some(t) = trust {
-            for (name, config) in &t.declared_mcp.servers {
-                let prefixed = project_name(name);
-                let (health, tools, tools_discovered, detail) =
-                    project_runtime_state(&prefixed, &prefixed, &statuses, Some(t), true);
-                let actions = if health == ConnectionHealth::Restricted {
-                    vec![ConnectionAction::InspectTrust]
-                } else {
-                    Vec::new()
-                };
-                entries.push(ConnectionEntry {
-                    key: ConnectionKey {
-                        source: ConnectionSourceKind::ProjectMcp,
-                        id: name.clone(),
-                    },
-                    name: sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN),
-                    source: ConnectionSourceKind::ProjectMcp,
-                    scope: ExtensionScope::Project,
-                    membership: ConnectionMembership::Workspace,
-                    health,
-                    access: plugin_access_hint(config),
-                    purpose: None,
-                    target: optional_target(config),
-                    mentions: Vec::new(),
-                    example_mentions: Vec::new(),
-                    tools,
-                    tools_discovered,
-                    requirements: derive_requirements(config),
-                    actions,
-                    detail,
-                    server_name: Some(prefixed),
-                });
+    entries.sort_by(|a, b| {
+        (
+            a.name.to_ascii_lowercase(),
+            source_order(a.source),
+            a.key.id.as_str(),
+        )
+            .cmp(&(
+                b.name.to_ascii_lowercase(),
+                source_order(b.source),
+                b.key.id.as_str(),
+            ))
+    });
+    entries
+}
+
+/// Computes a deterministic revision digest over `config.toml`, discovered plugin
+/// entries, broken plugin entries, and raw local manifest bytes without starting
+/// any server or reading any secret.
+pub(crate) fn connections_revision(
+    config_sha256: &str,
+    config_dir: &Path,
+    catalog: &PluginCatalog,
+) -> String {
+    use std::fmt::Write as _;
+    let mut material = String::new();
+    let _ = writeln!(material, "config:{config_sha256}");
+
+    let mut plugins: Vec<_> = catalog.plugins.iter().collect();
+    plugins.sort_by(|a, b| a.id.cmp(&b.id));
+    for plugin in plugins {
+        let _ = writeln!(
+            material,
+            "plugin:{}:{}:{}",
+            plugin.id, plugin.builtin, plugin.enabled
+        );
+    }
+
+    let mut broken: Vec<_> = catalog.broken.iter().collect();
+    broken.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (id, reason) in broken {
+        let _ = writeln!(
+            material,
+            "broken:{id}:{}",
+            zeal_tools::sha256_hex(reason.as_bytes())
+        );
+    }
+
+    let plugins_root = config_dir.join("plugins");
+    if let Ok(entries) = std::fs::read_dir(&plugins_root) {
+        let mut dirs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                path.is_dir()
+                    .then(|| (entry.file_name().to_string_lossy().into_owned(), path))
+            })
+            .collect();
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (dir_name, dir_path) in dirs {
+            let manifest_path = dir_path.join("plugin.toml");
+            match std::fs::symlink_metadata(&manifest_path) {
+                Ok(meta) if meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES as u64 => {
+                    match std::fs::read(&manifest_path) {
+                        Ok(bytes) => {
+                            let _ = writeln!(
+                                material,
+                                "manifest:{dir_name}:{}",
+                                zeal_tools::sha256_hex(&bytes)
+                            );
+                        }
+                        Err(err) => {
+                            let _ =
+                                writeln!(material, "manifest:{dir_name}:read_err:{:?}", err.kind());
+                        }
+                    }
+                }
+                Ok(meta) if meta.is_file() => {
+                    let _ = writeln!(material, "manifest:{dir_name}:oversized:{}", meta.len());
+                }
+                Ok(_) => {
+                    let _ = writeln!(material, "manifest:{dir_name}:not_regular");
+                }
+                Err(err) => {
+                    let _ = writeln!(material, "manifest:{dir_name}:meta_err:{:?}", err.kind());
+                }
             }
         }
-
-        entries.sort_by(|a, b| {
-            (
-                a.name.to_ascii_lowercase(),
-                source_order(a.source),
-                a.key.id.as_str(),
-            )
-                .cmp(&(
-                    b.name.to_ascii_lowercase(),
-                    source_order(b.source),
-                    b.key.id.as_str(),
-                ))
-        });
-        entries
     }
+
+    zeal_tools::sha256_hex(material.as_bytes())
 }
 
 /// Loads the built-in and installed plugins with the settings in `[plugins.<id>]`.

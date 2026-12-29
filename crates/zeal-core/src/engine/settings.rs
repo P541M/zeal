@@ -6,7 +6,10 @@ use super::{
 };
 use crate::CoreError;
 use crate::config::{LiveConfig, ZealConfig};
-use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
+use crate::extensions::{
+    Extensions, connections_revision, load_plugins, plugin_skill_dirs,
+    project_connections_with_statuses,
+};
 use crate::health::evaluate_provider_health;
 use crate::instructions::{
     DisabledSkills, SkillSources, find_skill, save_global_skill, toggle_skill,
@@ -19,6 +22,7 @@ use crate::settings;
 use crate::storage::{clean_up_worktrees, disk_usage};
 use crate::store::EventStore;
 use crate::trust::WorkspaceTrust;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -30,7 +34,7 @@ use zeal_llm::{SecretStore, SecretString};
 use zeal_protocol::{
     ApiKeySource, BackendAvailability, BackendKind, EventEnvelope, LlmProviderKind,
     ProviderHealthEntry, ProviderKeyStatus, SandboxSupport, SecretText, ServerEvent, SetupStatus,
-    SkillState,
+    SkillState, WorkspaceTrustState, redact_secrets,
 };
 use zeal_sandbox::SandboxRunner;
 use zeal_tools::lsp::LspManager;
@@ -420,6 +424,70 @@ impl CoreEngine {
             has_prior_sessions: state.has_prior_sessions,
             provider_health: state.provider_health,
         }))
+    }
+
+    /// Read-only scoped projection of built-in presets, installed plugins, and MCP servers.
+    ///
+    /// Never starts servers, reads secrets, mutates engine state, writes SQLite rows,
+    /// or broadcasts events.
+    pub(super) async fn get_connections(
+        &self,
+        request_id: u64,
+        session_id: Option<String>,
+    ) -> Result<CommandOutcome, CoreError> {
+        let Some(config_dir) = self.config_dir.clone() else {
+            return Ok(unavailable());
+        };
+        let store = Arc::clone(&self.store);
+        let extensions = self.extensions.clone();
+        let live_config = self.config.clone();
+        blocking(move || {
+            let trust = match &session_id {
+                Some(sid) => {
+                    let session = store.get_session(sid)?;
+                    Some(WorkspaceTrust::evaluate(&store, &session.workspace_root))
+                }
+                None => None,
+            };
+            let workspace_trusted = trust
+                .as_ref()
+                .map(|t| t.state == WorkspaceTrustState::Trusted);
+
+            let config_path = config_dir.join("config.toml");
+            let (raw, config_sha256) = settings::read(&config_path)?;
+            let config = if raw.is_empty() {
+                live_config.current()
+            } else {
+                match ZealConfig::parse(&config_path, &raw) {
+                    Ok(parsed) => Arc::new(parsed),
+                    Err(_) => live_config.current(),
+                }
+            };
+
+            let catalog = load_plugins(&config, &config_dir);
+            let revision = connections_revision(&config_sha256, &config_dir, &catalog);
+            let entries = match extensions {
+                Some(ext) => ext.project_connections(&catalog, &config.mcp.servers, trust.as_ref()),
+                None => project_connections_with_statuses(
+                    &catalog,
+                    &config.mcp.servers,
+                    trust.as_ref(),
+                    &HashMap::new(),
+                ),
+            };
+            let plugins_dir_hint =
+                redact_secrets(&config_dir.join("plugins").display().to_string());
+
+            Ok(CommandOutcome::Direct(ServerEvent::ConnectionsSnapshot {
+                request_id,
+                session_id,
+                revision,
+                workspace_trusted,
+                plugins_dir_hint,
+                entries,
+            }))
+        })
+        .await
     }
 
     pub(super) async fn update_settings(

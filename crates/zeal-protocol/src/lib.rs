@@ -13,7 +13,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1708,6 +1708,13 @@ pub enum ClientCommand {
     ListExtensions {
         session_id: String,
     },
+    /// Queries the scoped, redacted plugin and connection inventory without starting servers
+    /// or probing secrets. Passing `session_id: None` returns global sources only.
+    GetConnections {
+        request_id: u64,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
     /// Restarts a configured MCP server for `session_id`'s workspace.
     RestartMcpServer {
         session_id: String,
@@ -1961,6 +1968,7 @@ impl ClientCommand {
                 | Self::SendPrompt { .. }
                 | Self::SendSideChatMessage { .. }
                 | Self::PromoteSideChatToMain { .. }
+                | Self::GetConnections { .. }
                 | Self::RestartMcpServer { .. }
                 | Self::SpawnAgent { .. }
                 | Self::ListSubagents { .. }
@@ -2269,6 +2277,17 @@ pub enum ServerEvent {
         plugins: Vec<PluginInfo>,
         skills: Vec<SkillInfo>,
     },
+    /// Direct reply to [`ClientCommand::GetConnections`] (never persisted or broadcast).
+    ConnectionsSnapshot {
+        request_id: u64,
+        #[serde(default)]
+        session_id: Option<String>,
+        revision: String,
+        #[serde(default)]
+        workspace_trusted: Option<bool>,
+        plugins_dir_hint: String,
+        entries: Vec<ConnectionEntry>,
+    },
     SubagentUpdated {
         agent: SubagentSummary,
     },
@@ -2472,7 +2491,8 @@ impl ServerEvent {
             | Self::SessionPulls { .. }
             | Self::SessionPullsUpdated { .. }
             | Self::ToolCallOutputPage { .. }
-            | Self::SubagentList { .. } => true,
+            | Self::SubagentList { .. }
+            | Self::ConnectionsSnapshot { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }
