@@ -4189,6 +4189,8 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::WorktreeMerged { .. } => "worktree_merged",
         ServerEvent::HandoffCreated { .. } => "handoff_created",
         ServerEvent::ProviderHealthUpdated { .. } => "provider_health_updated",
+        ServerEvent::ProviderLoginUpdated { .. } => "provider_login_updated",
+        ServerEvent::ProviderLoginPrompt { .. } => "provider_login_prompt",
         ServerEvent::ContextCompacted { .. } => "context_compacted",
         ServerEvent::ContextCompactionFailed { .. } => "context_compaction_failed",
         ServerEvent::ContextTainted { .. } => "context_tainted",

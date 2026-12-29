@@ -6112,6 +6112,7 @@ mod tests {
                     status: zeal_protocol::ProviderHealthStatus::RateLimited {
                         reset_at_unix: Some(now + 250),
                     },
+                    sign_in: None,
                     last_checked_at: now,
                 }],
             },

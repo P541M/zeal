@@ -4169,6 +4169,13 @@ impl CoreEngine {
                 reason: "There is no daemon to stop.".to_string(),
             }),
 
+            ClientCommand::StartProviderLogin { .. }
+            | ClientCommand::GetProviderLoginPrompt { .. }
+            | ClientCommand::CancelProviderLogin { .. }
+            | ClientCommand::SignOutProvider { .. } => Ok(CommandOutcome::Rejected {
+                reason: "Provider sign-in is not enabled.".to_string(),
+            }),
+
             command @ (ClientCommand::BrowserNavigate { .. }
             | ClientCommand::BrowserUserInput { .. }
             | ClientCommand::BrowserTakeover { .. }

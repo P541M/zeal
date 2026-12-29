@@ -1086,6 +1086,7 @@ fn setup_health_is_evidence_based() {
         status: ProviderHealthStatus::ExecutableFound {
             detail: "CLI executable found; authentication not verified".to_string(),
         },
+        sign_in: None,
         last_checked_at: 1,
     };
     let label = setup_provider_status_label(&cli_entry.status, true);
@@ -1106,6 +1107,7 @@ fn setup_health_is_evidence_based() {
             status: ProviderHealthStatus::Unavailable {
                 reason: "codex not found".to_string(),
             },
+            sign_in: None,
             last_checked_at: 1,
         },
     ];

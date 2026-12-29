@@ -136,6 +136,7 @@ impl RateLimitTracker {
                 llm_provider: None,
                 detail: None,
                 status: self.status(backend, now_unix),
+                sign_in: None,
                 last_checked_at: now_unix,
             })
             .collect()

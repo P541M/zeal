@@ -578,6 +578,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             llm_provider: None,
             detail: None,
             status: ProviderHealthStatus::Ready,
+            sign_in: None,
             last_checked_at: 1_760_000_000,
         }],
     }));

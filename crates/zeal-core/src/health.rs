@@ -129,6 +129,7 @@ fn probe_native_providers(
             llm_provider: Some(provider),
             detail: source,
             status,
+            sign_in: None,
             last_checked_at: now_unix,
         });
     }
@@ -164,6 +165,7 @@ fn probe_native_providers(
         llm_provider: None,
         detail: aggregate_detail,
         status: overlay_cooldown(&native_cooldown, aggregate_local),
+        sign_in: None,
         last_checked_at: now_unix,
     });
     entries.extend(per_provider_entries);
@@ -206,6 +208,7 @@ fn probe_cli_entry(
         llm_provider: None,
         detail,
         status: overlay_cooldown(&cooldown, local_status),
+        sign_in: None,
         last_checked_at: now_unix,
     }
 }
@@ -300,6 +303,7 @@ fn probe_cli_providers(
                             reason: "empty command configured".to_string(),
                         },
                     ),
+                    sign_in: None,
                     last_checked_at: now_unix,
                 });
             } else {
@@ -764,6 +768,7 @@ mod tests {
             status: ProviderHealthStatus::RateLimited {
                 reset_at_unix: None,
             },
+            sign_in: None,
             last_checked_at: 1_760_000_000,
         }];
         overlay_rate_limits(&mut report, &runtime);
