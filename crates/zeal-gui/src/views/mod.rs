@@ -443,6 +443,7 @@ impl ZealGuiApp {
                                     | KeyTarget::Confirmation
                                     | KeyTarget::ActivityTrigger
                                     | KeyTarget::ActivityPanel
+                                    | KeyTarget::MessageAction
                             )
                         {
                             CARET_BLINK_INTERVAL
@@ -3331,6 +3332,7 @@ impl ZealGuiApp {
             | KeyTarget::ActivityTrigger
             | KeyTarget::ActivityPanel
             | KeyTarget::PullReview
+            | KeyTarget::MessageAction
             | KeyTarget::Conversation => return,
         }
         cx.notify();
@@ -3761,6 +3763,73 @@ impl ZealGuiApp {
             return;
         }
 
+        if target == KeyTarget::MessageAction {
+            if let Some(focused) = self.state.focused_message_action {
+                match key {
+                    "tab" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_message_action_focus(shift);
+                        cx.notify();
+                        return;
+                    }
+                    "left" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_message_action_focus(true);
+                        cx.notify();
+                        return;
+                    }
+                    "right" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_message_action_focus(false);
+                        cx.notify();
+                        return;
+                    }
+                    "up" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_focused_message(-1);
+                        cx.notify();
+                        return;
+                    }
+                    "down" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_focused_message(1);
+                        cx.notify();
+                        return;
+                    }
+                    "enter" | "space" if !event.is_held && !primary_mod && !ks.modifiers.alt => {
+                        match focused.action {
+                            crate::state::MessageActionKind::Copy => {
+                                self.copy_message_at(focused.block_idx, cx);
+                            }
+                            crate::state::MessageActionKind::OpenInSideChat => {
+                                let seq = self
+                                    .state
+                                    .block_seqs
+                                    .get(focused.block_idx)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let text = self
+                                    .state
+                                    .copyable_message_text(focused.block_idx)
+                                    .map(str::to_string);
+                                self.state.open_side_from_message(seq, text);
+                                self.state.clear_message_action_focus();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    k if k.eq_ignore_ascii_case("c") && !ks.modifiers.alt => {
+                        self.copy_message_at(focused.block_idx, cx);
+                        return;
+                    }
+                    "escape" => {
+                        self.state.clear_message_action_focus();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            self.state.clear_message_action_focus();
+            target = KeyTarget::Composer;
+        }
+
         if target == KeyTarget::Conversation {
             if self.handle_conversation_key(event, cx) {
                 return;
@@ -3825,6 +3894,18 @@ impl ZealGuiApp {
             return;
         }
         if self.handle_target_key(target, key, shift, cx) {
+            return;
+        }
+        if key == "tab"
+            && target == KeyTarget::Composer
+            && !primary_mod
+            && !ks.modifiers.alt
+            && !self.state.slash_open
+            && self.state.mention_suggestions.is_empty()
+            && !self.state.is_launchpad()
+            && self.state.step_message_action_focus(shift)
+        {
+            cx.notify();
             return;
         }
         match key {
@@ -3927,7 +4008,11 @@ impl ZealGuiApp {
                     _ => {}
                 }
             }
-        } else if matches!(key, "escape" | "enter" | "tab") {
+        } else if key == "tab" && plain {
+            if !self.state.step_message_action_focus(modifiers.shift) {
+                self.state.focus_composer();
+            }
+        } else if matches!(key, "escape" | "enter") {
             // Only back to the composer: Enter must not send what waits there.
             self.state.focus_composer();
         } else {
@@ -3935,6 +4020,30 @@ impl ZealGuiApp {
         }
         cx.notify();
         true
+    }
+
+    pub(crate) fn copy_message_at(&mut self, block_idx: usize, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .state
+            .copyable_message_text(block_idx)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let generation = self.state.mark_message_copied(block_idx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.state.clear_copied_message_if(generation) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Returns `false` for keys that are not for the shell.
@@ -4373,7 +4482,7 @@ impl Render for ZealGuiApp {
         let body = if self.state.is_launchpad() {
             launchpad::render_launchpad(self, &tokens, cx).into_any_element()
         } else {
-            chat::render_chat_canvas(self, &tokens, cx).into_any_element()
+            chat::render_chat_canvas(self, conversation_w, &tokens, cx).into_any_element()
         };
 
         div()
@@ -4403,6 +4512,10 @@ impl Render for ZealGuiApp {
                         changed = true;
                     }
                     if app.state.close_message_menu() {
+                        changed = true;
+                    }
+                    if app.state.focused_message_action.is_some() {
+                        app.state.clear_message_action_focus();
                         changed = true;
                     }
                     if app.state.right_pane.close_split_menu() {
