@@ -1433,3 +1433,754 @@ async fn links_survive_reopen() {
     assert_eq!(link_count, 0);
     assert_eq!(disc_count, 0);
 }
+
+#[tokio::test]
+async fn review_details() {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zeal_core::github::{
+        GitHubError, GitHubMethod, GitHubRequest, GitHubResponse, GitHubTransport,
+    };
+    use zeal_llm::{InMemorySecretStore, LlmError, SecretStore, SecretString};
+    use zeal_protocol::{
+        GitHubCredentialRole, GitHubTokenInput, LlmProviderKind, PullKey, PullSource,
+        RequestedReviewer, ReviewFailureKind, ReviewSection, ReviewTarget,
+    };
+
+    struct WriteTrackingSecrets {
+        inner: InMemorySecretStore,
+        write_secret_reads: AtomicUsize,
+    }
+
+    impl SecretStore for WriteTrackingSecrets {
+        fn get_api_key(&self, provider: LlmProviderKind) -> Result<Option<SecretString>, LlmError> {
+            self.inner.get_api_key(provider)
+        }
+        fn set_api_key(
+            &self,
+            provider: LlmProviderKind,
+            key: &SecretString,
+        ) -> Result<(), LlmError> {
+            self.inner.set_api_key(provider, key)
+        }
+        fn delete_api_key(&self, provider: LlmProviderKind) -> Result<(), LlmError> {
+            self.inner.delete_api_key(provider)
+        }
+        fn get_named(&self, name: &str) -> Result<Option<SecretString>, LlmError> {
+            self.inner.get_named(name)
+        }
+        fn set_named(&self, name: &str, value: &SecretString) -> Result<(), LlmError> {
+            self.inner.set_named(name, value)
+        }
+        fn delete_named(&self, name: &str) -> Result<(), LlmError> {
+            self.inner.delete_named(name)
+        }
+        fn get_github_review_token(
+            &self,
+            account_id: &str,
+            role: GitHubCredentialRole,
+        ) -> Result<Option<SecretString>, LlmError> {
+            if role == GitHubCredentialRole::Write {
+                self.write_secret_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_github_review_token(account_id, role)
+        }
+        fn set_github_review_token(
+            &self,
+            account_id: &str,
+            role: GitHubCredentialRole,
+            token: &SecretString,
+        ) -> Result<(), LlmError> {
+            self.inner.set_github_review_token(account_id, role, token)
+        }
+        fn delete_github_review_token(
+            &self,
+            account_id: &str,
+            role: GitHubCredentialRole,
+        ) -> Result<(), LlmError> {
+            self.inner.delete_github_review_token(account_id, role)
+        }
+    }
+
+    type Handler = Box<dyn Fn(&GitHubRequest) -> Result<GitHubResponse, GitHubError> + Send + Sync>;
+
+    struct FakeTransport {
+        handler: Handler,
+    }
+
+    impl GitHubTransport for FakeTransport {
+        fn send<'a>(
+            &'a self,
+            req: GitHubRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<GitHubResponse, GitHubError>> + Send + 'a>>
+        {
+            let res = (self.handler)(&req);
+            Box::pin(async move { res })
+        }
+    }
+
+    fn json_resp(status: u16, value: serde_json::Value) -> GitHubResponse {
+        GitHubResponse {
+            status,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&value).expect("serialize json"),
+            truncated: false,
+        }
+    }
+
+    fn query_val<'a>(req: &'a GitHubRequest, key: &str) -> Option<&'a str> {
+        req.query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    let fresh_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let old_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let state_dir = TempDir::new().expect("state dir");
+    let config_dir = TempDir::new().expect("config dir");
+    let ws_dir = TempDir::new().expect("ws dir");
+    let secrets = Arc::new(WriteTrackingSecrets {
+        inner: InMemorySecretStore::new(),
+        write_secret_reads: AtomicUsize::new(0),
+    });
+    let store = Arc::new(EventStore::open(&state_dir.path().join("zeal.db")).expect("open store"));
+    let deny_page_2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deny_page_2_ref = Arc::clone(&deny_page_2);
+    let deny_inline_page_2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deny_inline_page_2_ref = Arc::clone(&deny_inline_page_2);
+    let head_sha_state = Arc::new(std::sync::Mutex::new(fresh_sha.to_string()));
+    let head_sha_ref = Arc::clone(&head_sha_state);
+
+    let transport = Arc::new(FakeTransport {
+        handler: Box::new(move |req| {
+            assert_eq!(req.method, GitHubMethod::Get, "review reads must use GET");
+            let path: Vec<&str> = req.path_segments.iter().map(String::as_str).collect();
+            let current_head = head_sha_ref.lock().unwrap().clone();
+            match path.as_slice() {
+                ["user"] => Ok(json_resp(200, serde_json::json!({ "login": "alice" }))),
+                ["repos", "acme", "app", "pulls", "7"] => Ok(json_resp(
+                    200,
+                    serde_json::json!({
+                        "number": 7,
+                        "state": "open",
+                        "draft": false,
+                        "title": "Fix review pane",
+                        "body": "PR description",
+                        "html_url": "https://github.com/acme/app/pull/7",
+                        "head": {
+                            "sha": current_head,
+                            "ref": "feat/review",
+                            "repo": { "name": "app", "owner": { "login": "acme" } }
+                        },
+                        "base": { "ref": "main" },
+                        "requested_reviewers": [
+                            { "login": "carol", "html_url": "https://github.com/carol" }
+                        ],
+                        "requested_teams": [
+                            { "name": "Platform", "slug": "platform", "html_url": "https://github.com/orgs/acme/teams/platform" }
+                        ]
+                    }),
+                )),
+                ["repos", "acme", "app", "commits", sha, "check-runs"] => {
+                    if query_val(req, "page") == Some("2") && deny_page_2_ref.load(Ordering::SeqCst)
+                    {
+                        return Ok(json_resp(
+                            403,
+                            serde_json::json!({ "message": "forbidden page 2" }),
+                        ));
+                    }
+                    assert_eq!(
+                        *sha, fresh_sha,
+                        "checks must be requested for fresh head SHA"
+                    );
+                    Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "total_count": 3,
+                            "check_runs": [
+                                {
+                                    "id": 1001,
+                                    "name": "test",
+                                    "app": { "slug": "github-actions", "name": "GitHub Actions" },
+                                    "status": "completed",
+                                    "conclusion": "failure",
+                                    "html_url": "https://github.com/acme/app/actions/runs/500/job/1001",
+                                    "details_url": "https://github.com/acme/app/actions/runs/500/job/1001",
+                                    "output": { "summary": "attempt 1 failed", "annotations_count": 1 }
+                                },
+                                {
+                                    "id": 1002,
+                                    "name": "test",
+                                    "app": { "slug": "github-actions", "name": "GitHub Actions" },
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                    "html_url": "https://github.com/acme/app/actions/runs/500/job/1002",
+                                    "details_url": "https://github.com/acme/app/actions/runs/500/job/1002",
+                                    "output": { "summary": "attempt 2 passed", "annotations_count": 0 }
+                                },
+                                {
+                                    "id": 9999,
+                                    "name": "External CI",
+                                    "app": { "slug": "buildkite", "name": "Buildkite" },
+                                    "status": "completed",
+                                    "conclusion": "failure",
+                                    "details_url": "https://buildkite.com/acme/app/builds/42",
+                                    "output": { "summary": "lint failed externally", "annotations_count": 0 }
+                                }
+                            ]
+                        }),
+                    ))
+                }
+                ["repos", "acme", "app", "check-runs", "1001", "annotations"] => Ok(json_resp(
+                    200,
+                    serde_json::json!([
+                        {
+                            "path": "src/lib.rs",
+                            "start_line": 12,
+                            "end_line": 12,
+                            "annotation_level": "failure",
+                            "title": "assertion failed",
+                            "message": "expected ok"
+                        }
+                    ]),
+                )),
+                ["repos", "acme", "app", "check-runs", "9999", "annotations"] => Ok(json_resp(
+                    404,
+                    serde_json::json!({ "message": "not found" }),
+                )),
+                ["repos", "acme", "app", "commits", sha, "statuses"] => {
+                    if query_val(req, "page") == Some("2") && deny_page_2_ref.load(Ordering::SeqCst)
+                    {
+                        return Ok(json_resp(
+                            403,
+                            serde_json::json!({ "message": "forbidden statuses page 2" }),
+                        ));
+                    }
+                    assert_eq!(*sha, fresh_sha);
+                    Ok(json_resp(
+                        200,
+                        serde_json::json!([
+                            {
+                                "id": 77,
+                                "context": "legacy/security",
+                                "state": "pending",
+                                "description": "scanning",
+                                "target_url": "https://ci.example.com/status/77",
+                                "updated_at": "2026-12-29T10:00:00Z"
+                            }
+                        ]),
+                    ))
+                }
+                ["repos", "acme", "app", "actions", "runs"] => {
+                    if query_val(req, "page") == Some("2") && deny_page_2_ref.load(Ordering::SeqCst)
+                    {
+                        return Ok(json_resp(
+                            403,
+                            serde_json::json!({ "message": "forbidden runs page 2" }),
+                        ));
+                    }
+                    Ok(json_resp(
+                        200,
+                        serde_json::json!({
+                            "workflow_runs": [
+                                {
+                                    "id": 500,
+                                    "run_attempt": 1,
+                                    "name": "CI",
+                                    "head_sha": fresh_sha
+                                },
+                                {
+                                    "id": 500,
+                                    "run_attempt": 2,
+                                    "name": "CI",
+                                    "head_sha": fresh_sha
+                                },
+                                {
+                                    "id": 499,
+                                    "run_attempt": 1,
+                                    "name": "Old CI",
+                                    "head_sha": old_sha
+                                }
+                            ]
+                        }),
+                    ))
+                }
+                [
+                    "repos",
+                    "acme",
+                    "app",
+                    "actions",
+                    "runs",
+                    "500",
+                    "attempts",
+                    "1",
+                    "jobs",
+                ] => Ok(json_resp(
+                    200,
+                    serde_json::json!({
+                        "jobs": [
+                            {
+                                "id": 1001,
+                                "run_id": 500,
+                                "run_attempt": 1,
+                                "name": "test",
+                                "status": "completed",
+                                "conclusion": "failure",
+                                "html_url": "https://github.com/acme/app/actions/runs/500/job/1001",
+                                "steps": [
+                                    { "name": "Run cargo test", "conclusion": "failure" }
+                                ]
+                            }
+                        ]
+                    }),
+                )),
+                [
+                    "repos",
+                    "acme",
+                    "app",
+                    "actions",
+                    "runs",
+                    "500",
+                    "attempts",
+                    "2",
+                    "jobs",
+                ] => Ok(json_resp(
+                    200,
+                    serde_json::json!({
+                        "jobs": [
+                            {
+                                "id": 1002,
+                                "run_id": 500,
+                                "run_attempt": 2,
+                                "name": "test",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "html_url": "https://github.com/acme/app/actions/runs/500/job/1002",
+                                "steps": [
+                                    { "name": "Run cargo test", "conclusion": "success" }
+                                ]
+                            }
+                        ]
+                    }),
+                )),
+                ["repos", "acme", "app", "pulls", "7", "reviews"] => {
+                    if query_val(req, "page") == Some("2") && deny_page_2_ref.load(Ordering::SeqCst)
+                    {
+                        return Ok(json_resp(
+                            403,
+                            serde_json::json!({ "message": "forbidden reviews page 2" }),
+                        ));
+                    }
+                    Ok(json_resp(
+                        200,
+                        serde_json::json!([
+                            {
+                                "id": 301,
+                                "user": { "login": "bob" },
+                                "state": "DISMISSED",
+                                "body": "Previous concern",
+                                "submitted_at": "2026-12-28T12:00:00Z",
+                                "html_url": "https://github.com/acme/app/pull/7#pullrequestreview-301"
+                            },
+                            {
+                                "id": 302,
+                                "user": { "login": "dana" },
+                                "state": "APPROVED",
+                                "body": "Looks good",
+                                "submitted_at": "2026-12-29T09:00:00Z",
+                                "html_url": "https://github.com/acme/app/pull/7#pullrequestreview-302"
+                            }
+                        ]),
+                    ))
+                }
+                ["repos", "acme", "app", "issues", "7", "comments"] => {
+                    if query_val(req, "page") == Some("2") && deny_page_2_ref.load(Ordering::SeqCst)
+                    {
+                        return Ok(json_resp(
+                            403,
+                            serde_json::json!({ "message": "forbidden comments page 2" }),
+                        ));
+                    }
+                    Ok(json_resp(
+                        200,
+                        serde_json::json!([
+                            {
+                                "id": 401,
+                                "user": { "login": "eve" },
+                                "body": "Top-level conversation note",
+                                "created_at": "2026-12-29T08:00:00Z",
+                                "updated_at": "2026-12-29T08:05:00Z",
+                                "html_url": "https://github.com/acme/app/pull/7#issuecomment-401"
+                            }
+                        ]),
+                    ))
+                }
+                ["repos", "acme", "app", "pulls", "7", "comments"] => {
+                    if query_val(req, "page") == Some("2")
+                        && (deny_page_2_ref.load(Ordering::SeqCst)
+                            || deny_inline_page_2_ref.load(Ordering::SeqCst))
+                    {
+                        return Ok(json_resp(
+                            403,
+                            serde_json::json!({ "message": "forbidden inline page 2" }),
+                        ));
+                    }
+                    Ok(json_resp(
+                        200,
+                        serde_json::json!([
+                            {
+                                "id": 501,
+                                "user": { "login": "bob" },
+                                "body": "Check this edge case",
+                                "path": "src/main.rs",
+                                "line": null,
+                                "original_line": 42,
+                                "position": null,
+                                "created_at": "2026-12-28T11:00:00Z",
+                                "html_url": "https://github.com/acme/app/pull/7#discussion_r501"
+                            },
+                            {
+                                "id": 502,
+                                "in_reply_to_id": 501,
+                                "user": { "login": "alice" },
+                                "body": "Fixed in latest commit",
+                                "path": "src/main.rs",
+                                "line": null,
+                                "original_line": 42,
+                                "position": null,
+                                "created_at": "2026-12-29T07:00:00Z",
+                                "html_url": "https://github.com/acme/app/pull/7#discussion_r502"
+                            }
+                        ]),
+                    ))
+                }
+                _ => Ok(json_resp(
+                    404,
+                    serde_json::json!({ "message": "unexpected path" }),
+                )),
+            }
+        }),
+    });
+
+    // Wire with_extensions first to verify disconnect hook survives replacement!
+    let engine = Arc::new(
+        CoreEngine::with_shared_store(
+            Arc::clone(&store),
+            ZealConfig::default(),
+            state_dir.path().to_path_buf(),
+            BackendRegistry::echo_only(),
+            BackendKind::Echo,
+        )
+        .with_extensions(config_dir.path().to_path_buf(), Arc::clone(&secrets) as _)
+        .with_github_transport(Arc::clone(&transport) as _),
+    );
+
+    let session = store
+        .create_session(
+            &ws_dir.path().to_string_lossy(),
+            Some("Review details test"),
+        )
+        .expect("create session");
+    let pull = PullKey {
+        owner: "acme".to_string(),
+        repo: "app".to_string(),
+        number: 7,
+    };
+    let target = ReviewTarget {
+        session_id: session.id.clone(),
+        account_id: "primary".to_string(),
+        pull: pull.clone(),
+    };
+
+    // Configure read account only.
+    engine
+        .handle_command(
+            ClientCommand::ConfigureGitHubAccount {
+                account_id: "primary".to_string(),
+                label: Some("Work".to_string()),
+                role: GitHubCredentialRole::Read,
+                token: GitHubTokenInput::new("ghp_read_alice"),
+            },
+            true,
+        )
+        .await
+        .expect("configure account");
+
+    // 1. Unlinked PR must be rejected before fetching.
+    let CommandOutcome::Direct(ServerEvent::PullReviewDetails { failure, .. }) = engine
+        .handle_command(
+            ClientCommand::GetPullReviewDetails {
+                request_id: 1,
+                generation: 1,
+                target: target.clone(),
+                section: ReviewSection::Checks,
+                page: 1,
+                per_page: 50,
+            },
+            true,
+        )
+        .await
+        .expect("unlinked review details")
+    else {
+        panic!("expected PullReviewDetails");
+    };
+    assert_eq!(failure, Some(ReviewFailureKind::InvalidTarget));
+
+    // Link PR durably via #95 path.
+    engine
+        .handle_command(
+            ClientCommand::SetSessionPull {
+                session_id: session.id.clone(),
+                key: pull.clone(),
+                linked: true,
+                source: Some(PullSource::Manual),
+            },
+            true,
+        )
+        .await
+        .expect("link pull");
+
+    // 2. Fetch checks page 1.
+    let CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+        resolved_head_sha,
+        checks,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetPullReviewDetails {
+                request_id: 2,
+                generation: 1,
+                target: target.clone(),
+                section: ReviewSection::Checks,
+                page: 1,
+                per_page: 50,
+            },
+            true,
+        )
+        .await
+        .expect("checks page 1")
+    else {
+        panic!("expected PullReviewDetails for checks");
+    };
+    assert_eq!(resolved_head_sha.as_deref(), Some(fresh_sha));
+    let checks = checks.expect("checks page");
+    assert_eq!(checks.check_runs.len(), 3);
+    assert_eq!(checks.legacy_statuses.len(), 1);
+    assert_eq!(checks.legacy_statuses[0].context, "legacy/security");
+    assert!(
+        checks.unmatched_jobs.is_empty(),
+        "both Actions jobs should match strictly by job_id"
+    );
+
+    // Same-name jobs on different attempts correlated by (run_id, run_attempt, job_id).
+    let attempt1 = checks.check_runs.iter().find(|c| c.id == 1001).unwrap();
+    assert_eq!(attempt1.run_id, Some(500));
+    assert_eq!(attempt1.run_attempt, Some(1));
+    assert_eq!(attempt1.job_id, Some(1001));
+    assert_eq!(attempt1.failed_step.as_deref(), Some("Run cargo test"));
+    assert!(attempt1.log_available);
+    assert_eq!(attempt1.annotations.len(), 1);
+    assert_eq!(attempt1.annotations[0].path.as_deref(), Some("src/lib.rs"));
+
+    let attempt2 = checks.check_runs.iter().find(|c| c.id == 1002).unwrap();
+    assert_eq!(attempt2.run_id, Some(500));
+    assert_eq!(attempt2.run_attempt, Some(2));
+    assert_eq!(attempt2.job_id, Some(1002));
+    assert_eq!(attempt2.conclusion.as_deref(), Some("success"));
+
+    // External third-party check remains visible with safe HTTPS link even without Actions job.
+    let ext = checks.check_runs.iter().find(|c| c.id == 9999).unwrap();
+    assert_eq!(ext.run_id, None);
+    assert_eq!(ext.job_id, None);
+    assert!(!ext.log_available);
+    assert_eq!(
+        ext.safe_url.as_deref(),
+        Some("https://buildkite.com/acme/app/builds/42")
+    );
+
+    // 3. Old head mismatch on log request returns Stale cleanly.
+    let CommandOutcome::Direct(ServerEvent::PullJobLogExcerpt {
+        failure, excerpt, ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetPullJobLogExcerpt {
+                request_id: 3,
+                generation: 1,
+                target: target.clone(),
+                head_sha: old_sha.to_string(),
+                run_id: 500,
+                run_attempt: 1,
+                job_id: 1001,
+            },
+            true,
+        )
+        .await
+        .expect("stale log")
+    else {
+        panic!("expected PullJobLogExcerpt");
+    };
+    assert_eq!(failure, Some(ReviewFailureKind::Stale));
+    assert!(excerpt.is_none());
+
+    // 4. Fetch discussion page 1.
+    let CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+        discussion,
+        failure,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetPullReviewDetails {
+                request_id: 4,
+                generation: 1,
+                target: target.clone(),
+                section: ReviewSection::Discussion,
+                page: 1,
+                per_page: 50,
+            },
+            true,
+        )
+        .await
+        .expect("discussion page 1")
+    else {
+        panic!("expected PullReviewDetails for discussion");
+    };
+    assert!(failure.is_none());
+    let disc = discussion.expect("discussion page");
+    assert!(disc.requested_reviewers.iter().any(|r| matches!(
+        r,
+        RequestedReviewer::User { login, .. } if login == "carol"
+    )));
+    assert!(disc.requested_reviewers.iter().any(|r| matches!(
+        r,
+        RequestedReviewer::Team { slug, .. } if slug == "platform"
+    )));
+    let dismissed = disc
+        .reviews
+        .iter()
+        .find(|r| r.id == 301)
+        .expect("dismissed review");
+    assert_eq!(dismissed.state, "DISMISSED");
+    assert!(dismissed.dismissed);
+    assert_eq!(disc.issue_comments.len(), 1);
+    assert_eq!(disc.issue_comments[0].id, 401);
+    assert_eq!(disc.threads.len(), 1);
+    assert_eq!(disc.threads[0].root.id, 501);
+    assert!(disc.threads[0].root.outdated);
+    assert_eq!(disc.threads[0].root.original_line, Some(42));
+    assert_eq!(disc.threads[0].root.line, None);
+    assert_eq!(disc.threads[0].replies.len(), 1);
+    assert_eq!(disc.threads[0].replies[0].id, 502);
+
+    // 5. Denied second page returns PermissionDenied, never touches write secrets,
+    //    and preserves previously cached page 1 data.
+    deny_page_2.store(true, Ordering::SeqCst);
+    let CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+        failure, checks, ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetPullReviewDetails {
+                request_id: 5,
+                generation: 1,
+                target: target.clone(),
+                section: ReviewSection::Checks,
+                page: 2,
+                per_page: 50,
+            },
+            true,
+        )
+        .await
+        .expect("denied page 2")
+    else {
+        panic!("expected PullReviewDetails for denied page 2");
+    };
+    assert_eq!(failure, Some(ReviewFailureKind::PermissionDenied));
+    assert!(checks.is_none());
+    assert_eq!(secrets.write_secret_reads.load(Ordering::SeqCst), 0);
+    assert!(
+        engine.has_cached_review_page(
+            &session.id,
+            "primary",
+            &pull,
+            fresh_sha,
+            ReviewSection::Checks,
+            1
+        ),
+        "denied page 2 must preserve readable page 1 cache"
+    );
+
+    // 5b. Partial failure on discussion page 2 (only inline comments denied) keeps
+    //     readable reviews and conversation comments intact.
+    deny_page_2.store(false, Ordering::SeqCst);
+    deny_inline_page_2.store(true, Ordering::SeqCst);
+    let CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+        failure,
+        discussion,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetPullReviewDetails {
+                request_id: 6,
+                generation: 1,
+                target: target.clone(),
+                section: ReviewSection::Discussion,
+                page: 2,
+                per_page: 50,
+            },
+            true,
+        )
+        .await
+        .expect("partial discussion page 2")
+    else {
+        panic!("expected PullReviewDetails for partial page 2");
+    };
+    assert_eq!(failure, Some(ReviewFailureKind::Partial));
+    let partial_disc = discussion.expect("readable discussion sections retained");
+    assert!(!partial_disc.reviews.is_empty());
+    assert!(!partial_disc.issue_comments.is_empty());
+    assert!(partial_disc.threads.is_empty());
+    assert_eq!(secrets.write_secret_reads.load(Ordering::SeqCst), 0);
+
+    // 6. Disconnecting account clears cached review details while keeping #95 durable link.
+    *head_sha_state.lock().unwrap() = fresh_sha.to_string();
+    engine
+        .handle_command(
+            ClientCommand::ForgetGitHubAccount {
+                account_id: "primary".to_string(),
+                role: Some(GitHubCredentialRole::Read),
+            },
+            true,
+        )
+        .await
+        .expect("disconnect read account");
+    assert!(
+        !engine.has_cached_review_page(
+            &session.id,
+            "primary",
+            &pull,
+            fresh_sha,
+            ReviewSection::Checks,
+            1
+        ),
+        "disconnecting account must clear cached review details"
+    );
+    let links = store
+        .list_session_pull_links(&session.id)
+        .expect("links intact");
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].key, pull);
+
+    // Verify private review details were NEVER written to SQLite events.
+    let conn = Connection::open(state_dir.path().join("zeal.db")).expect("raw sqlite");
+    let persisted: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE event_type LIKE '%review%' OR event_type LIKE '%log%'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count review events");
+    assert_eq!(persisted, 0);
+}

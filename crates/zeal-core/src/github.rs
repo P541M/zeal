@@ -11,10 +11,11 @@
 
 use crate::acl::replace_owner_only_file;
 use crate::config::GitHubAccountConfig;
+use crate::extensions::sanitize_pull_text;
 use crate::permissions::redact_secrets;
 use crate::store::now_unix_secs;
 use futures_util::StreamExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,12 @@ use thiserror::Error;
 use tracing::warn;
 use url::Url;
 use zeal_llm::{SecretStore, SecretString};
-use zeal_protocol::{GitHubAccountSummary, GitHubCredentialRole, GitHubTokenInput, PullKey};
+use zeal_protocol::{
+    CheckAnnotation, CheckRunDetail, ChecksPage, DiscussionPage, GitHubAccountSummary,
+    GitHubCredentialRole, GitHubTokenInput, IssueComment, JobLogExcerpt, LegacyStatusDetail,
+    PullKey, RequestedReviewer, ReviewComment, ReviewFailureKind, ReviewSection, ReviewTarget,
+    ReviewThread, SubmittedReview, WorkflowJobDetail,
+};
 
 /// Fixed GitHub.com REST API base URL (Enterprise hosts are out of scope).
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
@@ -36,6 +42,27 @@ pub const GITHUB_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum response body size accepted for GitHub JSON API responses (1 MiB).
 pub const GITHUB_MAX_JSON_BYTES: usize = 1024 * 1024;
+
+/// Maximum decompressed byte count accepted for GitHub Actions job logs (1 MiB).
+pub const GITHUB_MAX_LOG_BYTES: usize = 1024 * 1024;
+
+/// Maximum rows requested per page for review checks and discussion queries.
+pub const MAX_REVIEW_PAGE_SIZE: u32 = 50;
+
+/// Maximum lines returned in one Actions job log excerpt.
+pub const MAX_LOG_EXCERPT_LINES: usize = 200;
+
+/// Maximum UTF-8 bytes returned in one Actions job log excerpt (32 KiB).
+pub const MAX_LOG_EXCERPT_BYTES: usize = 32 * 1024;
+
+/// Maximum annotations fetched for a single failed check run.
+const MAX_ANNOTATIONS_PER_CHECK: usize = 20;
+
+/// Maximum byte length preserved for remote comment/review/summary bodies.
+const MAX_REMOTE_BODY_BYTES: usize = 8192;
+
+/// Maximum cached `(session, account, pull, head_sha)` review snapshots kept in memory.
+const MAX_REVIEW_CACHE_ENTRIES: usize = 64;
 
 /// GitHub REST API version header value.
 pub const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -159,6 +186,22 @@ pub trait GitHubTransport: Send + Sync {
         &'a self,
         req: GitHubRequest,
     ) -> Pin<Box<dyn Future<Output = Result<GitHubResponse, GitHubError>> + Send + 'a>>;
+
+    /// Fetches a bounded raw response from an allowlisted HTTPS download URL using
+    /// a fresh unauthenticated request (zero `Authorization` header, zero cookies,
+    /// and redirects disabled).
+    fn download_unauthenticated<'a>(
+        &'a self,
+        _url: Url,
+        _max_bytes: usize,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<GitHubResponse, GitHubError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(GitHubError::Transport(
+                "unauthenticated download is not supported by this transport".to_string(),
+            ))
+        })
+    }
 }
 
 /// Production [`GitHubTransport`] enforcing `https://api.github.com`, no redirects,
@@ -260,6 +303,76 @@ impl GitHubTransport for ReqwestGitHubTransport {
             })
         })
     }
+
+    fn download_unauthenticated<'a>(
+        &'a self,
+        url: Url,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<GitHubResponse, GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let validated_url = validate_actions_log_download_url(url.as_str())?;
+            let timeout = if timeout.is_zero() {
+                GITHUB_REQUEST_TIMEOUT
+            } else {
+                timeout.min(GITHUB_REQUEST_TIMEOUT)
+            };
+            let cap = max_bytes.min(GITHUB_MAX_LOG_BYTES);
+
+            // Fresh request: self.client disables redirects and has no cookie store,
+            // and no Authorization or Cookie header is attached.
+            let response = tokio::time::timeout(
+                timeout,
+                self.client
+                    .get(validated_url)
+                    .timeout(timeout)
+                    .header(reqwest::header::USER_AGENT, "zeal-github-review")
+                    .send(),
+            )
+            .await
+            .map_err(|_| GitHubError::Timeout)?
+            .map_err(|err| {
+                if err.is_timeout() {
+                    GitHubError::Timeout
+                } else {
+                    GitHubError::Transport(sanitize_error_text(&err.to_string()))
+                }
+            })?;
+
+            let status = response.status().as_u16();
+            let mut headers = BTreeMap::new();
+            for (name, value) in response.headers() {
+                if let Ok(val) = value.to_str() {
+                    headers.insert(name.as_str().to_ascii_lowercase(), val.to_string());
+                }
+            }
+
+            let mut body = Vec::new();
+            let mut truncated = false;
+            let mut stream = response.bytes_stream();
+            while let Some(chunk_res) = tokio::time::timeout(timeout, stream.next())
+                .await
+                .map_err(|_| GitHubError::Timeout)?
+            {
+                let chunk = chunk_res
+                    .map_err(|err| GitHubError::Transport(sanitize_error_text(&err.to_string())))?;
+                let remaining = cap.saturating_sub(body.len());
+                if chunk.len() > remaining {
+                    body.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                body.extend_from_slice(&chunk);
+            }
+
+            Ok(GitHubResponse {
+                status,
+                headers,
+                body,
+                truncated,
+            })
+        })
+    }
 }
 
 /// Callback invoked when a GitHub account is forgotten or disconnected.
@@ -267,31 +380,500 @@ pub type AccountDisconnectHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+/// Replaces query strings on any `http://` or `https://` URL (including inside
+/// quotes, parens, brackets, or delimiters) with `?<redacted>`.
+fn strip_url_query_strings(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let start = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..start]);
+        let url_slice = &rest[start..];
+        let url_end = url_slice
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | '<' | '`')
+            })
+            .unwrap_or(url_slice.len());
+        let url_text = &url_slice[..url_end];
+        if let Some((base, _query)) = url_text.split_once('?') {
+            out.push_str(base);
+            out.push_str("?<redacted>");
+        } else {
+            out.push_str(url_text);
+        }
+        rest = &url_slice[url_end..];
+    }
+    out
+}
+
+/// Strips ANSI CSI/OSC escape sequences and control characters (preserving `\n` and `\t`).
+#[must_use]
+pub fn strip_ansi_and_controls(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                // CSI: ESC [ params intermediates final(0x40..=0x7e)
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                // OSC: ESC ] ... (BEL | ESC \)
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // 2-byte escape sequence
+                _ => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 1;
+            }
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        let ch = match raw[i..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        i += ch.len_utf8();
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+/// Sanitizes untrusted multiline remote text (comments, review summaries, annotations)
+/// by stripping ANSI/controls, redacting signed URL queries and secrets, and bounding size.
+#[must_use]
+pub fn sanitize_multiline_text(raw: &str, max_bytes: usize) -> (String, bool) {
+    let cleaned = strip_ansi_and_controls(raw);
+    let no_query = strip_url_query_strings(&cleaned);
+    let redacted = redact_secrets(&no_query);
+    let did_redact = redacted != cleaned;
+    let (bounded, _) = truncate_utf8_bytes(redacted.trim(), max_bytes);
+    (bounded.to_string(), did_redact)
+}
+
+fn is_strong_failure_marker(line_lower: &str) -> bool {
+    line_lower.contains("##[error]")
+        || line_lower.contains("panicked at")
+        || line_lower.contains("assertion failed")
+        || line_lower.contains("test result: failed")
+        || line_lower.contains("error[e")
+        || line_lower.contains("fatal:")
+        || line_lower.contains("traceback (most recent call last)")
+}
+
+fn is_general_failure_marker(line_lower: &str) -> bool {
+    line_lower.contains("error:")
+        || line_lower.contains("failed")
+        || line_lower.contains("failure")
+        || line_lower.contains("exception:")
+}
+
+/// Sanitizes raw Actions job log bytes and extracts a bounded excerpt (<= 200 lines,
+/// <= 32 KiB) centered around the most relevant failure marker.
+#[must_use]
+pub fn sanitize_and_excerpt_log(
+    raw_bytes: &[u8],
+    stream_truncated: bool,
+) -> (String, u32, bool, bool) {
+    let mut truncated = stream_truncated || raw_bytes.len() > GITHUB_MAX_LOG_BYTES;
+    let capped = if raw_bytes.len() > GITHUB_MAX_LOG_BYTES {
+        &raw_bytes[..GITHUB_MAX_LOG_BYTES]
+    } else {
+        raw_bytes
+    };
+    let decoded = String::from_utf8_lossy(capped);
+    let stripped = strip_ansi_and_controls(&decoded);
+    let no_query = strip_url_query_strings(&stripped);
+    let redacted_text = redact_secrets(&no_query);
+    let redacted = redacted_text != stripped;
+
+    let lines: Vec<&str> = redacted_text.lines().collect();
+    if lines.is_empty() {
+        return (String::new(), 0, truncated, redacted);
+    }
+
+    let marker_idx = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, l)| is_strong_failure_marker(&l.to_ascii_lowercase()))
+        .or_else(|| {
+            lines
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, l)| is_general_failure_marker(&l.to_ascii_lowercase()))
+        })
+        .map(|(idx, _)| idx);
+
+    let (mut start, mut end) = if lines.len() <= MAX_LOG_EXCERPT_LINES {
+        (0, lines.len())
+    } else {
+        truncated = true;
+        if let Some(m) = marker_idx {
+            let before = (MAX_LOG_EXCERPT_LINES * 3) / 5; // 120 lines before
+            let mut s = m.saturating_sub(before);
+            let e = s.saturating_add(MAX_LOG_EXCERPT_LINES).min(lines.len());
+            if e - s < MAX_LOG_EXCERPT_LINES {
+                s = e.saturating_sub(MAX_LOG_EXCERPT_LINES);
+            }
+            (s, e)
+        } else {
+            (lines.len() - MAX_LOG_EXCERPT_LINES, lines.len())
+        }
+    };
+
+    let joined_len = |s: usize, e: usize| -> usize {
+        if s >= e {
+            return 0;
+        }
+        lines[s..e].iter().map(|l| l.len()).sum::<usize>() + (e - s - 1)
+    };
+
+    while end - start > 1 && joined_len(start, end) > MAX_LOG_EXCERPT_BYTES {
+        truncated = true;
+        if let Some(m) = marker_idx {
+            let dist_before = m.saturating_sub(start);
+            let dist_after = end.saturating_sub(m + 1);
+            if dist_before >= dist_after && start < m {
+                start += 1;
+            } else if end > m + 1 {
+                end -= 1;
+            } else {
+                start += 1;
+            }
+        } else {
+            start += 1;
+        }
+    }
+
+    let mut text = lines[start..end].join("\n");
+    if text.len() > MAX_LOG_EXCERPT_BYTES {
+        let (bounded, did_trunc) = truncate_utf8_bytes(&text, MAX_LOG_EXCERPT_BYTES);
+        text = bounded.to_string();
+        truncated |= did_trunc;
+    }
+    let line_count = if text.is_empty() {
+        0
+    } else {
+        u32::try_from(text.lines().count()).unwrap_or(MAX_LOG_EXCERPT_LINES as u32)
+    };
+    (text, line_count, truncated, redacted)
+}
+
 /// Strips tokens, signed URL query strings, and control characters from error text.
 #[must_use]
 pub fn sanitize_error_text(raw: &str) -> String {
-    let mut stripped = String::with_capacity(raw.len());
-    let mut chars = raw.split_whitespace();
-    for (idx, word) in chars.by_ref().enumerate() {
-        if idx > 0 {
-            stripped.push(' ');
-        }
-        if (word.starts_with("https://") || word.starts_with("http://")) && word.contains('?') {
-            if let Some((base, _)) = word.split_once('?') {
-                stripped.push_str(base);
-                stripped.push_str("?<redacted>");
-                continue;
-            }
-        }
-        stripped.push_str(word);
-    }
+    let stripped = strip_url_query_strings(raw);
     let redacted = redact_secrets(&stripped);
     let cleaned: String = redacted
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .take(300)
         .collect();
-    cleaned.trim().to_string()
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Validates a Git commit SHA (7..=64 ASCII hex digits) and normalizes to lowercase.
+pub fn validate_commit_sha(sha: &str) -> Result<String, GitHubError> {
+    let trimmed = sha.trim();
+    if !(7..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GitHubError::InvalidInput("Invalid commit SHA.".to_string()));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validates a GitHub.com HTTPS HTML URL (no userinfo, default port, exact host).
+#[must_use]
+pub fn validate_github_html_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let url = Url::parse(trimmed).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|p| p != 443)
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+/// Validates an external HTTPS link (for third-party checks/statuses) while
+/// stripping sensitive query parameters.
+#[must_use]
+pub fn validate_external_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let mut url = Url::parse(trimmed).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|p| p != 443)
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host.is_empty()
+        || host.ends_with('.')
+        || host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let has_sensitive_query = url.query_pairs().any(|(k, _)| {
+        let lower = k.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "sig"
+                | "signature"
+                | "token"
+                | "access_token"
+                | "x-amz-signature"
+                | "x-amz-credential"
+                | "x-amz-security-token"
+                | "sv"
+                | "se"
+        )
+    });
+    if has_sensitive_query {
+        url.set_query(None);
+    }
+    Some(url.to_string())
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Strictly validates a GitHub Actions job-log redirect download URL against
+/// an explicit HTTPS host allowlist. Rejects non-HTTPS, userinfo, non-443 ports,
+/// trailing dots, and all unapproved hosts.
+pub fn validate_actions_log_download_url(raw: &str) -> Result<Url, GitHubError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(GitHubError::InvalidUrl(
+            "invalid Actions log download URL".to_string(),
+        ));
+    }
+    let url = Url::parse(trimmed)
+        .map_err(|_| GitHubError::InvalidUrl("invalid Actions log download URL".to_string()))?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|p| p != 443)
+    {
+        return Err(GitHubError::InvalidUrl(
+            "Actions log download URL failed HTTPS security checks".to_string(),
+        ));
+    }
+    let Some(host_raw) = url.host_str() else {
+        return Err(GitHubError::InvalidUrl(
+            "Actions log download URL is missing a host".to_string(),
+        ));
+    };
+    if host_raw.ends_with('.') {
+        return Err(GitHubError::InvalidUrl(
+            "Actions log download URL host is not allowlisted".to_string(),
+        ));
+    }
+    let host = host_raw.to_ascii_lowercase();
+    let allowed = host == "pipelines.actions.githubusercontent.com"
+        || host == "objects.githubusercontent.com"
+        || host
+            .strip_suffix(".actions.githubusercontent.com")
+            .is_some_and(|sub| !sub.contains('.') && is_valid_dns_label(sub))
+        || host
+            .strip_suffix(".blob.core.windows.net")
+            .is_some_and(|sub| {
+                !sub.contains('.')
+                    && is_valid_dns_label(sub)
+                    && sub.starts_with("productionresultssa")
+            });
+    if !allowed {
+        return Err(GitHubError::InvalidUrl(
+            "Actions log download host is not allowlisted".to_string(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Maps a [`GitHubError`] to a typed [`ReviewFailureKind`] and sanitized message.
+#[must_use]
+pub fn map_github_error(err: &GitHubError) -> (ReviewFailureKind, String) {
+    match err {
+        GitHubError::SignedOut | GitHubError::AccountNotFound => (
+            ReviewFailureKind::SignedOut,
+            "GitHub account is signed out. Reconnect in Settings.".to_string(),
+        ),
+        GitHubError::PermissionDenied => (
+            ReviewFailureKind::PermissionDenied,
+            "GitHub denied access to this resource with the current read token.".to_string(),
+        ),
+        GitHubError::Api {
+            status: 429,
+            retry_after_unix,
+            message,
+        } => (
+            ReviewFailureKind::RateLimited {
+                retry_after_unix: *retry_after_unix,
+            },
+            format!("GitHub rate limit reached: {message}"),
+        ),
+        GitHubError::Api {
+            status: 403,
+            retry_after_unix: Some(ts),
+            message,
+        } => (
+            ReviewFailureKind::RateLimited {
+                retry_after_unix: Some(*ts),
+            },
+            format!("GitHub rate limit reached: {message}"),
+        ),
+        GitHubError::Api {
+            status: 403,
+            retry_after_unix: None,
+            message,
+        } => (
+            ReviewFailureKind::PermissionDenied,
+            format!("GitHub denied access: {message}"),
+        ),
+        GitHubError::InvalidInput(msg) | GitHubError::InvalidUrl(msg) => {
+            (ReviewFailureKind::InvalidTarget, sanitize_error_text(msg))
+        }
+        GitHubError::Api {
+            status: 404,
+            message,
+            ..
+        } => (
+            ReviewFailureKind::Unavailable,
+            format!("GitHub resource was not found: {message}"),
+        ),
+        GitHubError::Timeout => (
+            ReviewFailureKind::Unavailable,
+            "GitHub request timed out.".to_string(),
+        ),
+        GitHubError::ResponseTooLarge { limit } => (
+            ReviewFailureKind::Unavailable,
+            format!("GitHub response exceeded the {limit}-byte limit."),
+        ),
+        GitHubError::Api { message, .. }
+        | GitHubError::Transport(message)
+        | GitHubError::InvalidResponse(message)
+        | GitHubError::SecretStore(message) => {
+            (ReviewFailureKind::Unavailable, sanitize_error_text(message))
+        }
+        GitHubError::IdentityMismatch
+        | GitHubError::TokenReused
+        | GitHubError::WriteNotAuthorized => (
+            ReviewFailureKind::PermissionDenied,
+            sanitize_error_text(&err.to_string()),
+        ),
+    }
+}
+
+fn parse_actions_run_and_job_from_url(raw: &str) -> Option<(u64, u64)> {
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https" || !url.host_str()?.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let segs: Vec<&str> = url.path_segments()?.collect();
+    if segs.len() < 7 || segs[2] != "actions" || segs[3] != "runs" {
+        return None;
+    }
+    if segs[5] != "job" && segs[5] != "jobs" {
+        return None;
+    }
+    let run_id = segs[4].parse::<u64>().ok().filter(|n| *n > 0)?;
+    let job_id = segs[6].parse::<u64>().ok().filter(|n| *n > 0)?;
+    Some((run_id, job_id))
+}
+
+fn parse_has_more(headers: &BTreeMap<String, String>, items_len: usize, per_page: u32) -> bool {
+    if let Some(link) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("link"))
+        .map(|(_, v)| v.as_str())
+    {
+        return link.contains("rel=\"next\"");
+    }
+    items_len >= per_page as usize
+}
+
+fn clamp_review_page_size(per_page: u32) -> u32 {
+    if per_page == 0 {
+        MAX_REVIEW_PAGE_SIZE
+    } else {
+        per_page.min(MAX_REVIEW_PAGE_SIZE)
+    }
 }
 
 /// Validates a single GitHub REST API path segment against traversal, injection,
@@ -920,6 +1502,60 @@ fn verify_write_grant(cfg: &GitHubAccountConfig, normalized_repo: &str) -> Resul
     Ok(())
 }
 
+/// Fresh PR metadata retrieved before loading revision-specific review details.
+#[derive(Debug, Clone)]
+pub struct FetchedPullMeta {
+    pub head_sha: String,
+    pub state: String,
+    pub draft: bool,
+    pub title: String,
+    pub body: String,
+    pub html_url: String,
+    pub requested_reviewers: Vec<RequestedReviewer>,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub head_owner: Option<String>,
+    pub head_repo: Option<String>,
+}
+
+/// One checks page together with validated GitHub Actions job URLs and any partial error.
+#[derive(Debug, Clone)]
+pub struct ChecksPageResult {
+    pub page: ChecksPage,
+    pub job_urls: BTreeMap<u64, String>,
+    pub partial_error: Option<String>,
+}
+
+/// One discussion page together with any partial section error.
+#[derive(Debug, Clone)]
+pub struct DiscussionPageResult {
+    pub page: DiscussionPage,
+    pub partial_error: Option<String>,
+}
+
+/// Outcome of an on-demand GitHub Actions job log excerpt request.
+#[derive(Debug, Clone)]
+pub struct JobLogOutcome {
+    pub excerpt: Option<JobLogExcerpt>,
+    pub failure: Option<ReviewFailureKind>,
+    pub message: Option<String>,
+    pub safe_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedActionsJob {
+    run_id: u64,
+    run_attempt: u32,
+    job_id: u64,
+    workflow_name: Option<String>,
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+    failed_step: Option<String>,
+    log_available: bool,
+    safe_url: Option<String>,
+}
+
 /// Read-only GitHub REST client. Never accesses write credentials or falls back to them.
 pub struct GitHubReadClient {
     account_id: String,
@@ -935,26 +1571,9 @@ impl GitHubReadClient {
         path_segments: Vec<String>,
         query: Vec<(String, String)>,
     ) -> Result<(serde_json::Value, BTreeMap<String, String>), GitHubError> {
-        let token = self
-            .secrets
-            .get_github_review_token(&self.account_id, GitHubCredentialRole::Read)
-            .map_err(|err| GitHubError::SecretStore(sanitize_error_text(&err.to_string())))?
-            .ok_or(GitHubError::SignedOut)?;
-
         let resp = self
-            .transport
-            .send(GitHubRequest {
-                method: GitHubMethod::Get,
-                path_segments,
-                query,
-                body: None,
-                bearer_token: Some(token),
-                accept: Some("application/vnd.github+json".to_string()),
-                max_bytes: GITHUB_MAX_JSON_BYTES,
-                timeout: GITHUB_REQUEST_TIMEOUT,
-            })
+            .get_raw_with_headers(path_segments, query, "application/vnd.github+json")
             .await?;
-
         if !(200..300).contains(&resp.status) {
             return Err(map_api_error(&resp, (self.clock)()));
         }
@@ -970,6 +1589,1400 @@ impl GitHubReadClient {
     ) -> Result<serde_json::Value, GitHubError> {
         let (json, _) = self.get_json_with_headers(path_segments, query).await?;
         Ok(json)
+    }
+
+    async fn get_raw_with_headers(
+        &self,
+        path_segments: Vec<String>,
+        query: Vec<(String, String)>,
+        accept: &str,
+    ) -> Result<GitHubResponse, GitHubError> {
+        let token = self
+            .secrets
+            .get_github_review_token(&self.account_id, GitHubCredentialRole::Read)
+            .map_err(|err| GitHubError::SecretStore(sanitize_error_text(&err.to_string())))?
+            .ok_or(GitHubError::SignedOut)?;
+
+        self.transport
+            .send(GitHubRequest {
+                method: GitHubMethod::Get,
+                path_segments,
+                query,
+                body: None,
+                bearer_token: Some(token),
+                accept: Some(accept.to_string()),
+                max_bytes: GITHUB_MAX_JSON_BYTES,
+                timeout: GITHUB_REQUEST_TIMEOUT,
+            })
+            .await
+    }
+
+    /// Fetches the fresh pull request summary (head SHA, requested reviewers, branches, state).
+    pub async fn fetch_pull_summary(&self, pull: &PullKey) -> Result<FetchedPullMeta, GitHubError> {
+        let valid = pull
+            .validated()
+            .ok_or_else(|| GitHubError::InvalidInput("Invalid pull request key.".to_string()))?;
+        let val = self
+            .get_json(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "pulls".to_string(),
+                    valid.number.to_string(),
+                ],
+                Vec::new(),
+            )
+            .await?;
+
+        let raw_sha = val
+            .pointer("/head/sha")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                GitHubError::InvalidResponse("PR response did not include head.sha".to_string())
+            })?;
+        let head_sha = validate_commit_sha(raw_sha)?;
+        let draft = val
+            .get("draft")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let state = if val.get("merged").and_then(serde_json::Value::as_bool) == Some(true)
+            || val.get("merged_at").is_some_and(|v| !v.is_null())
+        {
+            "merged".to_string()
+        } else {
+            val.get("state")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "open".to_string())
+        };
+        let title = val
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_pull_text)
+            .unwrap_or_default();
+        let body = val
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .map(|b| sanitize_multiline_text(b, MAX_REMOTE_BODY_BYTES).0)
+            .unwrap_or_default();
+        let html_url = val
+            .get("html_url")
+            .and_then(serde_json::Value::as_str)
+            .and_then(validate_github_html_url)
+            .unwrap_or_else(|| valid.canonical_url());
+
+        let mut requested_reviewers = Vec::new();
+        if let Some(users) = val
+            .get("requested_reviewers")
+            .and_then(serde_json::Value::as_array)
+        {
+            for u in users {
+                if let Some(login) = u.get("login").and_then(serde_json::Value::as_str) {
+                    let safe_url = u
+                        .get("html_url")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(validate_github_html_url);
+                    requested_reviewers.push(RequestedReviewer::User {
+                        login: sanitize_pull_text(login),
+                        safe_url,
+                    });
+                }
+            }
+        }
+        if let Some(teams) = val
+            .get("requested_teams")
+            .and_then(serde_json::Value::as_array)
+        {
+            for t in teams {
+                if let Some(slug) = t.get("slug").and_then(serde_json::Value::as_str) {
+                    let name = t
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(sanitize_pull_text)
+                        .unwrap_or_else(|| sanitize_pull_text(slug));
+                    let safe_url = t
+                        .get("html_url")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(validate_github_html_url);
+                    requested_reviewers.push(RequestedReviewer::Team {
+                        name,
+                        slug: sanitize_pull_text(slug),
+                        safe_url,
+                    });
+                }
+            }
+        }
+
+        let base_ref = val
+            .pointer("/base/ref")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_pull_text)
+            .unwrap_or_default();
+        let head_ref = val
+            .pointer("/head/ref")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_pull_text)
+            .unwrap_or_default();
+        let head_owner = val
+            .pointer("/head/repo/owner/login")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_pull_text);
+        let head_repo = val
+            .pointer("/head/repo/name")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_pull_text);
+
+        Ok(FetchedPullMeta {
+            head_sha,
+            state,
+            draft,
+            title,
+            body,
+            html_url,
+            requested_reviewers,
+            base_ref,
+            head_ref,
+            head_owner,
+            head_repo,
+        })
+    }
+
+    /// Fetches one page of check runs, legacy statuses, and Actions jobs for `head_sha`,
+    /// correlating jobs strictly by verified `(run_id, run_attempt, job_id)` — never by name.
+    pub async fn fetch_checks_page(
+        &self,
+        pull: &PullKey,
+        head_sha: &str,
+        page: u32,
+        per_page: u32,
+    ) -> Result<ChecksPageResult, GitHubError> {
+        let valid = pull
+            .validated()
+            .ok_or_else(|| GitHubError::InvalidInput("Invalid pull request key.".to_string()))?;
+        let sha = validate_commit_sha(head_sha)?;
+        let page = page.max(1);
+        let per_page = clamp_review_page_size(per_page);
+        let pagination = vec![
+            ("per_page".to_string(), per_page.to_string()),
+            ("page".to_string(), page.to_string()),
+        ];
+
+        let mut partial_errors = Vec::new();
+        let mut any_ok = false;
+        let mut first_err: Option<GitHubError> = None;
+        let mut has_more = false;
+        let mut truncated = false;
+        let mut check_runs = Vec::new();
+        let mut legacy_statuses = Vec::new();
+        let mut job_urls = BTreeMap::new();
+        let mut actions_jobs: BTreeMap<u64, ParsedActionsJob> = BTreeMap::new();
+
+        // 1. Check runs
+        match self
+            .get_json_with_headers(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "commits".to_string(),
+                    sha.clone(),
+                    "check-runs".to_string(),
+                ],
+                pagination.clone(),
+            )
+            .await
+        {
+            Ok((json, headers)) => {
+                any_ok = true;
+                let items = json
+                    .get("check_runs")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                has_more |= parse_has_more(&headers, items.len(), per_page);
+                if items.len() > per_page as usize {
+                    truncated = true;
+                }
+                for item in items.into_iter().take(per_page as usize) {
+                    let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) else {
+                        continue;
+                    };
+                    let name = item
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(sanitize_pull_text)
+                        .unwrap_or_else(|| format!("check-{id}"));
+                    let app_slug = item
+                        .pointer("/app/slug")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|s| s.to_ascii_lowercase());
+                    let provider = item
+                        .pointer("/app/name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(sanitize_pull_text)
+                        .or_else(|| app_slug.as_deref().map(sanitize_pull_text));
+                    let status = item
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .map(sanitize_pull_text)
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let conclusion = item
+                        .get("conclusion")
+                        .and_then(serde_json::Value::as_str)
+                        .map(sanitize_pull_text);
+                    let summary = item
+                        .pointer("/output/summary")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|s| sanitize_multiline_text(s, MAX_REMOTE_BODY_BYTES).0)
+                        .filter(|s| !s.is_empty());
+                    let raw_details_url =
+                        item.get("details_url").and_then(serde_json::Value::as_str);
+                    let raw_html_url = item.get("html_url").and_then(serde_json::Value::as_str);
+                    let safe_url = raw_details_url
+                        .and_then(validate_external_https_url)
+                        .or_else(|| raw_html_url.and_then(validate_external_https_url));
+
+                    let is_failed = matches!(
+                        conclusion
+                            .as_deref()
+                            .map(|s| s.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("failure" | "timed_out" | "action_required" | "cancelled")
+                    );
+                    let annotations_count = item
+                        .pointer("/output/annotations_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let mut annotations = Vec::new();
+                    if is_failed && annotations_count > 0 {
+                        match self
+                            .get_json(
+                                vec![
+                                    "repos".to_string(),
+                                    valid.owner.clone(),
+                                    valid.repo.clone(),
+                                    "check-runs".to_string(),
+                                    id.to_string(),
+                                    "annotations".to_string(),
+                                ],
+                                vec![(
+                                    "per_page".to_string(),
+                                    MAX_ANNOTATIONS_PER_CHECK.to_string(),
+                                )],
+                            )
+                            .await
+                        {
+                            Ok(ann_json) => {
+                                if let Some(arr) = ann_json.as_array() {
+                                    for ann in arr.iter().take(MAX_ANNOTATIONS_PER_CHECK) {
+                                        let message = ann
+                                            .get("message")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(|m| sanitize_multiline_text(m, 2048).0)
+                                            .unwrap_or_default();
+                                        let level = ann
+                                            .get("annotation_level")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(sanitize_pull_text)
+                                            .unwrap_or_else(|| "notice".to_string());
+                                        annotations.push(CheckAnnotation {
+                                            path: ann
+                                                .get("path")
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(sanitize_pull_text),
+                                            start_line: ann
+                                                .get("start_line")
+                                                .and_then(serde_json::Value::as_u64)
+                                                .and_then(|v| u32::try_from(v).ok()),
+                                            end_line: ann
+                                                .get("end_line")
+                                                .and_then(serde_json::Value::as_u64)
+                                                .and_then(|v| u32::try_from(v).ok()),
+                                            level,
+                                            title: ann
+                                                .get("title")
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(sanitize_pull_text)
+                                                .filter(|s| !s.is_empty()),
+                                            message,
+                                        });
+                                    }
+                                    if arr.len() > MAX_ANNOTATIONS_PER_CHECK {
+                                        truncated = true;
+                                    }
+                                }
+                            }
+                            Err(GitHubError::SignedOut) => return Err(GitHubError::SignedOut),
+                            Err(err) => {
+                                partial_errors.push(format!(
+                                    "Annotations unavailable for {name}: {}",
+                                    sanitize_error_text(&err.to_string())
+                                ));
+                            }
+                        }
+                    }
+
+                    let url_ids = raw_details_url
+                        .and_then(parse_actions_run_and_job_from_url)
+                        .or_else(|| raw_html_url.and_then(parse_actions_run_and_job_from_url));
+
+                    check_runs.push((
+                        CheckRunDetail {
+                            id,
+                            name,
+                            provider,
+                            status,
+                            conclusion,
+                            summary,
+                            annotations,
+                            workflow_name: None,
+                            run_id: None,
+                            run_attempt: None,
+                            job_id: None,
+                            failed_step: None,
+                            log_available: false,
+                            safe_url,
+                        },
+                        app_slug,
+                        url_ids,
+                    ));
+                }
+            }
+            Err(GitHubError::SignedOut) => return Err(GitHubError::SignedOut),
+            Err(err) => {
+                partial_errors.push(format!(
+                    "Check runs unavailable: {}",
+                    sanitize_error_text(&err.to_string())
+                ));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        // 2. Legacy commit statuses (kept separate from check runs)
+        match self
+            .get_json_with_headers(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "commits".to_string(),
+                    sha.clone(),
+                    "statuses".to_string(),
+                ],
+                pagination.clone(),
+            )
+            .await
+        {
+            Ok((json, headers)) => {
+                any_ok = true;
+                let items = json.as_array().cloned().unwrap_or_default();
+                has_more |= parse_has_more(&headers, items.len(), per_page);
+                if items.len() > per_page as usize {
+                    truncated = true;
+                }
+                for item in items.into_iter().take(per_page as usize) {
+                    let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) else {
+                        continue;
+                    };
+                    legacy_statuses.push(LegacyStatusDetail {
+                        id,
+                        context: item
+                            .get("context")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text)
+                            .unwrap_or_else(|| format!("status-{id}")),
+                        state: item
+                            .get("state")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text)
+                            .unwrap_or_else(|| "pending".to_string()),
+                        description: item
+                            .get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text)
+                            .filter(|s| !s.is_empty()),
+                        safe_url: item
+                            .get("target_url")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(validate_external_https_url),
+                        updated_at: item
+                            .get("updated_at")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text),
+                    });
+                }
+            }
+            Err(GitHubError::SignedOut) => return Err(GitHubError::SignedOut),
+            Err(err) => {
+                partial_errors.push(format!(
+                    "Commit statuses unavailable: {}",
+                    sanitize_error_text(&err.to_string())
+                ));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        // 3. GitHub Actions workflow runs for this exact head_sha, then jobs per (run_id, run_attempt)
+        let mut runs_query = pagination.clone();
+        runs_query.push(("head_sha".to_string(), sha.clone()));
+        match self
+            .get_json_with_headers(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "actions".to_string(),
+                    "runs".to_string(),
+                ],
+                runs_query,
+            )
+            .await
+        {
+            Ok((json, headers)) => {
+                any_ok = true;
+                let runs = json
+                    .get("workflow_runs")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                has_more |= parse_has_more(&headers, runs.len(), per_page);
+                for run in runs.into_iter().take(per_page as usize) {
+                    let Some(run_head) = run.get("head_sha").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if !run_head.eq_ignore_ascii_case(&sha) {
+                        // Never mix runs from a different commit SHA.
+                        continue;
+                    }
+                    let Some(run_id) = run.get("id").and_then(serde_json::Value::as_u64) else {
+                        continue;
+                    };
+                    let run_attempt = run
+                        .get("run_attempt")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|a| *a >= 1)
+                        .unwrap_or(1);
+                    let workflow_name = run
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(sanitize_pull_text);
+
+                    match self
+                        .get_json(
+                            vec![
+                                "repos".to_string(),
+                                valid.owner.clone(),
+                                valid.repo.clone(),
+                                "actions".to_string(),
+                                "runs".to_string(),
+                                run_id.to_string(),
+                                "attempts".to_string(),
+                                run_attempt.to_string(),
+                                "jobs".to_string(),
+                            ],
+                            vec![("per_page".to_string(), per_page.to_string())],
+                        )
+                        .await
+                    {
+                        Ok(jobs_json) => {
+                            let jobs = jobs_json
+                                .get("jobs")
+                                .and_then(serde_json::Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            if jobs.len() > per_page as usize {
+                                truncated = true;
+                            }
+                            for job in jobs.into_iter().take(per_page as usize) {
+                                let Some(job_id) =
+                                    job.get("id").and_then(serde_json::Value::as_u64)
+                                else {
+                                    continue;
+                                };
+                                let resp_run_id = job
+                                    .get("run_id")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(run_id);
+                                let resp_attempt = job
+                                    .get("run_attempt")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|v| u32::try_from(v).ok())
+                                    .unwrap_or(run_attempt);
+                                if resp_run_id != run_id || resp_attempt != run_attempt {
+                                    continue;
+                                }
+                                let status = job
+                                    .get("status")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(sanitize_pull_text)
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                let conclusion = job
+                                    .get("conclusion")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(sanitize_pull_text);
+                                let failed_step = job
+                                    .get("steps")
+                                    .and_then(serde_json::Value::as_array)
+                                    .and_then(|steps| {
+                                        steps.iter().find(|s| {
+                                            matches!(
+                                                s.get("conclusion")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .map(|c| c.to_ascii_lowercase())
+                                                    .as_deref(),
+                                                Some("failure" | "timed_out" | "cancelled")
+                                            )
+                                        })
+                                    })
+                                    .and_then(|s| s.get("name").and_then(serde_json::Value::as_str))
+                                    .map(sanitize_pull_text);
+                                let safe_url = job
+                                    .get("html_url")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(validate_github_html_url);
+                                if let Some(ref u) = safe_url {
+                                    job_urls.insert(job_id, u.clone());
+                                }
+                                let log_available = status.eq_ignore_ascii_case("completed");
+                                actions_jobs.insert(
+                                    job_id,
+                                    ParsedActionsJob {
+                                        run_id,
+                                        run_attempt,
+                                        job_id,
+                                        workflow_name: workflow_name.clone(),
+                                        name: job
+                                            .get("name")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(sanitize_pull_text)
+                                            .unwrap_or_else(|| format!("job-{job_id}")),
+                                        status,
+                                        conclusion,
+                                        failed_step,
+                                        log_available,
+                                        safe_url,
+                                    },
+                                );
+                            }
+                        }
+                        Err(GitHubError::SignedOut) => return Err(GitHubError::SignedOut),
+                        Err(err) => {
+                            partial_errors.push(format!(
+                                "Actions jobs unavailable for run {run_id}: {}",
+                                sanitize_error_text(&err.to_string())
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(GitHubError::SignedOut) => return Err(GitHubError::SignedOut),
+            Err(err) => {
+                partial_errors.push(format!(
+                    "Actions runs unavailable: {}",
+                    sanitize_error_text(&err.to_string())
+                ));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        if !any_ok {
+            return Err(first_err.unwrap_or_else(|| {
+                GitHubError::Transport("failed to load checks page".to_string())
+            }));
+        }
+
+        // Strict ID join: correlate ONLY when job_id == check_run.id (never by name),
+        // app slug is GitHub Actions (or omitted), and any run/job ID encoded in the URL matches.
+        let mut matched_job_ids = HashSet::new();
+        let mut final_check_runs = Vec::with_capacity(check_runs.len());
+        for (mut detail, app_slug, url_ids) in check_runs {
+            let is_actions_app = app_slug
+                .as_deref()
+                .is_none_or(|slug| slug == "github-actions");
+            if is_actions_app && let Some(job) = actions_jobs.get(&detail.id) {
+                let url_matches =
+                    url_ids.is_none_or(|(u_run, u_job)| u_run == job.run_id && u_job == job.job_id);
+                if url_matches {
+                    matched_job_ids.insert(job.job_id);
+                    detail.workflow_name = job.workflow_name.clone();
+                    detail.run_id = Some(job.run_id);
+                    detail.run_attempt = Some(job.run_attempt);
+                    detail.job_id = Some(job.job_id);
+                    detail.failed_step = job.failed_step.clone();
+                    detail.log_available = job.log_available;
+                    if detail.safe_url.is_none() {
+                        detail.safe_url = job.safe_url.clone();
+                    }
+                }
+            }
+            final_check_runs.push(detail);
+        }
+
+        let unmatched_jobs = actions_jobs
+            .into_values()
+            .filter(|j| !matched_job_ids.contains(&j.job_id))
+            .map(|j| WorkflowJobDetail {
+                run_id: j.run_id,
+                run_attempt: j.run_attempt,
+                job_id: j.job_id,
+                name: j.name,
+                workflow_name: j.workflow_name,
+                status: j.status,
+                conclusion: j.conclusion,
+                failed_step: j.failed_step,
+                log_available: j.log_available,
+                safe_url: j.safe_url,
+            })
+            .collect();
+
+        let partial_error = if partial_errors.is_empty() {
+            None
+        } else {
+            Some(partial_errors.join("; "))
+        };
+
+        Ok(ChecksPageResult {
+            page: ChecksPage {
+                page,
+                per_page,
+                has_more,
+                truncated,
+                check_runs: final_check_runs,
+                legacy_statuses,
+                unmatched_jobs,
+            },
+            job_urls,
+            partial_error,
+        })
+    }
+
+    /// Fetches one page of PR discussion: requested reviewers, submitted reviews
+    /// (preserving `DISMISSED`), conversation comments, and threaded inline comments.
+    pub async fn fetch_discussion_page(
+        &self,
+        pull: &PullKey,
+        requested_reviewers: Vec<RequestedReviewer>,
+        page: u32,
+        per_page: u32,
+    ) -> Result<DiscussionPageResult, GitHubError> {
+        let valid = pull
+            .validated()
+            .ok_or_else(|| GitHubError::InvalidInput("Invalid pull request key.".to_string()))?;
+        let page = page.max(1);
+        let per_page = clamp_review_page_size(per_page);
+        let pagination = vec![
+            ("per_page".to_string(), per_page.to_string()),
+            ("page".to_string(), page.to_string()),
+        ];
+
+        let mut partial_errors = Vec::new();
+        let mut any_ok = false;
+        let mut first_err: Option<GitHubError> = None;
+        let mut has_more = false;
+        let mut truncated = false;
+        let mut reviews = Vec::new();
+        let mut issue_comments = Vec::new();
+        let mut inline_comments = Vec::new();
+
+        // 1. Submitted reviews (including DISMISSED)
+        match self
+            .get_json_with_headers(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "pulls".to_string(),
+                    valid.number.to_string(),
+                    "reviews".to_string(),
+                ],
+                pagination.clone(),
+            )
+            .await
+        {
+            Ok((json, headers)) => {
+                any_ok = true;
+                let items = json.as_array().cloned().unwrap_or_default();
+                has_more |= parse_has_more(&headers, items.len(), per_page);
+                if items.len() > per_page as usize {
+                    truncated = true;
+                }
+                for item in items.into_iter().take(per_page as usize) {
+                    let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) else {
+                        continue;
+                    };
+                    let author = item
+                        .pointer("/user/login")
+                        .and_then(serde_json::Value::as_str)
+                        .map(sanitize_pull_text)
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let state = item
+                        .get("state")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|s| sanitize_pull_text(s).to_ascii_uppercase())
+                        .unwrap_or_else(|| "COMMENTED".to_string());
+                    let dismissed = state == "DISMISSED";
+                    let body = item
+                        .get("body")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|b| sanitize_multiline_text(b, MAX_REMOTE_BODY_BYTES).0)
+                        .unwrap_or_default();
+                    let submitted_at = item
+                        .get("submitted_at")
+                        .and_then(serde_json::Value::as_str)
+                        .map(sanitize_pull_text);
+                    let safe_url = item
+                        .get("html_url")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(validate_github_html_url);
+                    reviews.push(SubmittedReview {
+                        id,
+                        author,
+                        state,
+                        body,
+                        submitted_at,
+                        dismissed,
+                        safe_url,
+                    });
+                }
+            }
+            Err(GitHubError::SignedOut) => return Err(GitHubError::SignedOut),
+            Err(err) => {
+                partial_errors.push(format!(
+                    "Submitted reviews unavailable: {}",
+                    sanitize_error_text(&err.to_string())
+                ));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        // 2. Top-level conversation (issue) comments
+        match self
+            .get_json_with_headers(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "issues".to_string(),
+                    valid.number.to_string(),
+                    "comments".to_string(),
+                ],
+                pagination.clone(),
+            )
+            .await
+        {
+            Ok((json, headers)) => {
+                any_ok = true;
+                let items = json.as_array().cloned().unwrap_or_default();
+                has_more |= parse_has_more(&headers, items.len(), per_page);
+                if items.len() > per_page as usize {
+                    truncated = true;
+                }
+                for item in items.into_iter().take(per_page as usize) {
+                    let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) else {
+                        continue;
+                    };
+                    issue_comments.push(IssueComment {
+                        id,
+                        author: item
+                            .pointer("/user/login")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text)
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        body: item
+                            .get("body")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|b| sanitize_multiline_text(b, MAX_REMOTE_BODY_BYTES).0)
+                            .unwrap_or_default(),
+                        created_at: item
+                            .get("created_at")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text),
+                        updated_at: item
+                            .get("updated_at")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text),
+                        safe_url: item
+                            .get("html_url")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(validate_github_html_url),
+                    });
+                }
+            }
+            Err(GitHubError::SignedOut) => return Err(GitHubError::SignedOut),
+            Err(err) => {
+                partial_errors.push(format!(
+                    "Conversation comments unavailable: {}",
+                    sanitize_error_text(&err.to_string())
+                ));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        // 3. Inline file review comments grouped by `in_reply_to_id`
+        match self
+            .get_json_with_headers(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "pulls".to_string(),
+                    valid.number.to_string(),
+                    "comments".to_string(),
+                ],
+                pagination,
+            )
+            .await
+        {
+            Ok((json, headers)) => {
+                any_ok = true;
+                let items = json.as_array().cloned().unwrap_or_default();
+                has_more |= parse_has_more(&headers, items.len(), per_page);
+                if items.len() > per_page as usize {
+                    truncated = true;
+                }
+                for item in items.into_iter().take(per_page as usize) {
+                    let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) else {
+                        continue;
+                    };
+                    let in_reply_to_id = item
+                        .get("in_reply_to_id")
+                        .and_then(serde_json::Value::as_u64);
+                    let line = item
+                        .get("line")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    let original_line = item
+                        .get("original_line")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    let position = item.get("position").and_then(serde_json::Value::as_u64);
+                    let explicit_outdated = item
+                        .get("outdated")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let outdated = explicit_outdated
+                        || (line.is_none() && original_line.is_some() && position.is_none());
+                    inline_comments.push(ReviewComment {
+                        id,
+                        in_reply_to_id,
+                        author: item
+                            .pointer("/user/login")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text)
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        body: item
+                            .get("body")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|b| sanitize_multiline_text(b, MAX_REMOTE_BODY_BYTES).0)
+                            .unwrap_or_default(),
+                        path: item
+                            .get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text)
+                            .unwrap_or_default(),
+                        line,
+                        original_line,
+                        outdated,
+                        created_at: item
+                            .get("created_at")
+                            .and_then(serde_json::Value::as_str)
+                            .map(sanitize_pull_text),
+                        safe_url: item
+                            .get("html_url")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(validate_github_html_url),
+                    });
+                }
+            }
+            Err(GitHubError::SignedOut) => return Err(GitHubError::SignedOut),
+            Err(err) => {
+                partial_errors.push(format!(
+                    "Inline review comments unavailable: {}",
+                    sanitize_error_text(&err.to_string())
+                ));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        if !any_ok {
+            return Err(first_err.unwrap_or_else(|| {
+                GitHubError::Transport("failed to load discussion page".to_string())
+            }));
+        }
+
+        let threads = group_review_threads(inline_comments);
+        let partial_error = if partial_errors.is_empty() {
+            None
+        } else {
+            Some(partial_errors.join("; "))
+        };
+
+        Ok(DiscussionPageResult {
+            page: DiscussionPage {
+                page,
+                per_page,
+                has_more,
+                truncated,
+                requested_reviewers,
+                reviews,
+                issue_comments,
+                threads,
+            },
+            partial_error,
+        })
+    }
+
+    /// Fetches a bounded, redacted Actions job log excerpt on demand.
+    ///
+    /// Disables automatic redirects, strictly validates the redirect destination
+    /// against the HTTPS Actions download allowlist, fetches it with zero auth
+    /// and zero cookies, caps raw bytes at 1 MiB, strips ANSI/control characters,
+    /// masks secrets and signed query strings, and windows around failure markers.
+    pub async fn fetch_job_log_excerpt(
+        &self,
+        pull: &PullKey,
+        run_id: u64,
+        run_attempt: u32,
+        job_id: u64,
+        fallback_job_url: Option<String>,
+    ) -> JobLogOutcome {
+        let Some(valid) = pull.validated() else {
+            return JobLogOutcome {
+                excerpt: None,
+                failure: Some(ReviewFailureKind::InvalidTarget),
+                message: Some("Invalid pull request key.".to_string()),
+                safe_url: None,
+            };
+        };
+        let safe_fallback = fallback_job_url
+            .as_deref()
+            .and_then(validate_github_html_url)
+            .unwrap_or_else(|| valid.canonical_url());
+        if job_id == 0 {
+            return JobLogOutcome {
+                excerpt: None,
+                failure: Some(ReviewFailureKind::InvalidTarget),
+                message: Some("Invalid Actions job ID.".to_string()),
+                safe_url: Some(safe_fallback),
+            };
+        }
+
+        let resp = match self
+            .get_raw_with_headers(
+                vec![
+                    "repos".to_string(),
+                    valid.owner.clone(),
+                    valid.repo.clone(),
+                    "actions".to_string(),
+                    "jobs".to_string(),
+                    job_id.to_string(),
+                    "logs".to_string(),
+                ],
+                Vec::new(),
+                "application/vnd.github+json",
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let (failure, message) = map_github_error(&err);
+                return JobLogOutcome {
+                    excerpt: None,
+                    failure: Some(failure),
+                    message: Some(message),
+                    safe_url: Some(safe_fallback),
+                };
+            }
+        };
+
+        let log_resp = if matches!(resp.status, 302 | 307) {
+            let Some(location) = resp.header("location") else {
+                return JobLogOutcome {
+                    excerpt: None,
+                    failure: Some(ReviewFailureKind::Unavailable),
+                    message: Some(
+                        "GitHub log redirect did not include a download location. Open the job on GitHub."
+                            .to_string(),
+                    ),
+                    safe_url: Some(safe_fallback),
+                };
+            };
+            let validated_url = match validate_actions_log_download_url(location) {
+                Ok(u) => u,
+                Err(_) => {
+                    return JobLogOutcome {
+                        excerpt: None,
+                        failure: Some(ReviewFailureKind::Unavailable),
+                        message: Some(
+                            "GitHub returned an unapproved log download destination. Open the job on GitHub."
+                                .to_string(),
+                        ),
+                        safe_url: Some(safe_fallback),
+                    };
+                }
+            };
+            match self
+                .transport
+                .download_unauthenticated(
+                    validated_url,
+                    GITHUB_MAX_LOG_BYTES,
+                    GITHUB_REQUEST_TIMEOUT,
+                )
+                .await
+            {
+                Ok(r) => {
+                    if !(200..300).contains(&r.status) {
+                        return JobLogOutcome {
+                            excerpt: None,
+                            failure: Some(ReviewFailureKind::Unavailable),
+                            message: Some(
+                                "Actions log download failed or redirected. Open the job on GitHub."
+                                    .to_string(),
+                            ),
+                            safe_url: Some(safe_fallback),
+                        };
+                    }
+                    r
+                }
+                Err(err) => {
+                    let (failure, message) = map_github_error(&err);
+                    return JobLogOutcome {
+                        excerpt: None,
+                        failure: Some(failure),
+                        message: Some(message),
+                        safe_url: Some(safe_fallback),
+                    };
+                }
+            }
+        } else if (200..300).contains(&resp.status) {
+            resp
+        } else {
+            let err = map_api_error(&resp, (self.clock)());
+            let (failure, message) = map_github_error(&err);
+            return JobLogOutcome {
+                excerpt: None,
+                failure: Some(failure),
+                message: Some(message),
+                safe_url: Some(safe_fallback),
+            };
+        };
+
+        let (text, line_count, truncated, redacted) =
+            sanitize_and_excerpt_log(&log_resp.body, log_resp.truncated);
+        JobLogOutcome {
+            excerpt: Some(JobLogExcerpt {
+                run_id,
+                run_attempt,
+                job_id,
+                text,
+                line_count,
+                truncated,
+                redacted,
+            }),
+            failure: None,
+            message: None,
+            safe_url: Some(safe_fallback),
+        }
+    }
+}
+
+fn group_review_threads(comments: Vec<ReviewComment>) -> Vec<ReviewThread> {
+    let parent_map: BTreeMap<u64, u64> = comments
+        .iter()
+        .filter_map(|c| c.in_reply_to_id.map(|p| (c.id, p)))
+        .collect();
+    let present_ids: HashSet<u64> = comments.iter().map(|c| c.id).collect();
+
+    let mut roots: BTreeMap<u64, ReviewThread> = BTreeMap::new();
+    let mut replies: Vec<(u64, ReviewComment)> = Vec::new();
+
+    for comment in comments {
+        if let Some(parent_id) = comment.in_reply_to_id
+            && present_ids.contains(&parent_id)
+        {
+            // Walk up to the root comment in case a reply references another reply.
+            let mut root_id = parent_id;
+            let mut visited = HashSet::new();
+            visited.insert(comment.id);
+            while let Some(&next) = parent_map.get(&root_id) {
+                if !present_ids.contains(&next) || !visited.insert(next) {
+                    break;
+                }
+                root_id = next;
+            }
+            replies.push((root_id, comment));
+        } else {
+            roots.insert(
+                comment.id,
+                ReviewThread {
+                    root: comment,
+                    replies: Vec::new(),
+                },
+            );
+        }
+    }
+
+    for (root_id, reply) in replies {
+        if let Some(thread) = roots.get_mut(&root_id) {
+            thread.replies.push(reply);
+        } else {
+            roots.insert(
+                reply.id,
+                ReviewThread {
+                    root: reply,
+                    replies: Vec::new(),
+                },
+            );
+        }
+    }
+
+    for thread in roots.values_mut() {
+        thread.replies.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    roots.into_values().collect()
+}
+
+/// Key scoping cached review snapshots to one session, account, PR, and commit SHA.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReviewCacheKey {
+    pub session_id: String,
+    pub account_id: String,
+    pub owner_lower: String,
+    pub repo_lower: String,
+    pub number: u64,
+    pub head_sha: String,
+}
+
+impl ReviewCacheKey {
+    #[must_use]
+    pub fn new(session_id: &str, account_id: &str, pull: &PullKey, head_sha: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            account_id: account_id.to_string(),
+            owner_lower: pull.owner.to_ascii_lowercase(),
+            repo_lower: pull.repo.to_ascii_lowercase(),
+            number: pull.number,
+            head_sha: head_sha.to_ascii_lowercase(),
+        }
+    }
+}
+
+/// Cached revision-scoped review snapshot held strictly in memory (never in SQLite).
+#[derive(Debug, Clone)]
+pub struct CachedReviewSnapshot {
+    pub target: ReviewTarget,
+    pub head_sha: String,
+    pub fetched_at_unix: i64,
+    pub checks_pages: BTreeMap<u32, ChecksPage>,
+    pub discussion_pages: BTreeMap<u32, DiscussionPage>,
+    pub job_urls: BTreeMap<u64, String>,
+    pub job_logs: BTreeMap<(u64, u32, u64), JobLogExcerpt>,
+}
+
+/// Bounded in-memory cache of revision-specific GitHub review details.
+///
+/// Cleared immediately on account disconnect/forget, session deletion, or PR unlink.
+#[derive(Default)]
+pub struct ReviewCache {
+    entries: Mutex<BTreeMap<ReviewCacheKey, CachedReviewSnapshot>>,
+}
+
+impl ReviewCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn evict_if_needed(map: &mut BTreeMap<ReviewCacheKey, CachedReviewSnapshot>) {
+        while map.len() > MAX_REVIEW_CACHE_ENTRIES {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at_unix)
+                .map(|(k, _)| k.clone());
+            if let Some(key) = oldest {
+                map.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn record_checks_page(
+        &self,
+        target: &ReviewTarget,
+        head_sha: &str,
+        page: ChecksPage,
+        job_urls: BTreeMap<u64, String>,
+        fetched_at_unix: i64,
+    ) {
+        let key = ReviewCacheKey::new(
+            &target.session_id,
+            &target.account_id,
+            &target.pull,
+            head_sha,
+        );
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = map.entry(key).or_insert_with(|| CachedReviewSnapshot {
+            target: target.clone(),
+            head_sha: head_sha.to_ascii_lowercase(),
+            fetched_at_unix,
+            checks_pages: BTreeMap::new(),
+            discussion_pages: BTreeMap::new(),
+            job_urls: BTreeMap::new(),
+            job_logs: BTreeMap::new(),
+        });
+        entry.fetched_at_unix = fetched_at_unix;
+        entry.job_urls.extend(job_urls);
+        entry.checks_pages.insert(page.page, page);
+        Self::evict_if_needed(&mut map);
+    }
+
+    pub fn record_discussion_page(
+        &self,
+        target: &ReviewTarget,
+        head_sha: &str,
+        page: DiscussionPage,
+        fetched_at_unix: i64,
+    ) {
+        let key = ReviewCacheKey::new(
+            &target.session_id,
+            &target.account_id,
+            &target.pull,
+            head_sha,
+        );
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = map.entry(key).or_insert_with(|| CachedReviewSnapshot {
+            target: target.clone(),
+            head_sha: head_sha.to_ascii_lowercase(),
+            fetched_at_unix,
+            checks_pages: BTreeMap::new(),
+            discussion_pages: BTreeMap::new(),
+            job_urls: BTreeMap::new(),
+            job_logs: BTreeMap::new(),
+        });
+        entry.fetched_at_unix = fetched_at_unix;
+        entry.discussion_pages.insert(page.page, page);
+        Self::evict_if_needed(&mut map);
+    }
+
+    pub fn record_job_log(
+        &self,
+        target: &ReviewTarget,
+        head_sha: &str,
+        excerpt: JobLogExcerpt,
+        fetched_at_unix: i64,
+    ) {
+        let key = ReviewCacheKey::new(
+            &target.session_id,
+            &target.account_id,
+            &target.pull,
+            head_sha,
+        );
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = map.entry(key).or_insert_with(|| CachedReviewSnapshot {
+            target: target.clone(),
+            head_sha: head_sha.to_ascii_lowercase(),
+            fetched_at_unix,
+            checks_pages: BTreeMap::new(),
+            discussion_pages: BTreeMap::new(),
+            job_urls: BTreeMap::new(),
+            job_logs: BTreeMap::new(),
+        });
+        entry.fetched_at_unix = fetched_at_unix;
+        entry.job_logs.insert(
+            (excerpt.run_id, excerpt.run_attempt, excerpt.job_id),
+            excerpt,
+        );
+        Self::evict_if_needed(&mut map);
+    }
+
+    #[must_use]
+    pub fn get_job_url(
+        &self,
+        session_id: &str,
+        account_id: &str,
+        pull: &PullKey,
+        head_sha: &str,
+        job_id: u64,
+    ) -> Option<String> {
+        let key = ReviewCacheKey::new(session_id, account_id, pull, head_sha);
+        let map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(&key)?.job_urls.get(&job_id).cloned()
+    }
+
+    #[must_use]
+    pub fn has_page(
+        &self,
+        session_id: &str,
+        account_id: &str,
+        pull: &PullKey,
+        head_sha: &str,
+        section: ReviewSection,
+        page: u32,
+    ) -> bool {
+        let key = ReviewCacheKey::new(session_id, account_id, pull, head_sha);
+        let map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = map.get(&key) else {
+            return false;
+        };
+        match section {
+            ReviewSection::Checks => entry.checks_pages.contains_key(&page),
+            ReviewSection::Discussion => entry.discussion_pages.contains_key(&page),
+        }
+    }
+
+    #[must_use]
+    pub fn get_snapshot(
+        &self,
+        session_id: &str,
+        account_id: &str,
+        pull: &PullKey,
+        head_sha: &str,
+    ) -> Option<CachedReviewSnapshot> {
+        let key = ReviewCacheKey::new(session_id, account_id, pull, head_sha);
+        let map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(&key).cloned()
+    }
+
+    pub fn clear_account(&self, account_id: &str) {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|k, _| k.account_id != account_id);
+    }
+
+    pub fn clear_session_pull(&self, session_id: &str, pull: &PullKey) {
+        let owner_lower = pull.owner.to_ascii_lowercase();
+        let repo_lower = pull.repo.to_ascii_lowercase();
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|k, _| {
+            !(k.session_id == session_id
+                && k.owner_lower == owner_lower
+                && k.repo_lower == repo_lower
+                && k.number == pull.number)
+        });
+    }
+
+    pub fn clear_session(&self, session_id: &str) {
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|k, _| k.session_id != session_id);
     }
 }
 
@@ -1473,5 +3486,215 @@ write_repos = ["acme/app"]
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn review_log_bounds() {
+        // 1. Validate strict HTTPS Actions log download host allowlist.
+        for bad in [
+            "http://pipelines.actions.githubusercontent.com/logs/1?sig=secret",
+            "https://evil.example/log?sig=secret",
+            "https://user:pass@pipelines.actions.githubusercontent.com/logs/1",
+            "https://pipelines.actions.githubusercontent.com:8443/logs/1",
+            "https://pipelines.actions.githubusercontent.com.evil.example/logs/1",
+            "https://productionresultssa0.blob.core.windows.net.evil.com/logs/1",
+            "https://productionresultssa.extra.blob.core.windows.net/logs/1",
+            "https://objects.githubusercontent.com./logs/1",
+            "ftp://objects.githubusercontent.com/logs/1",
+        ] {
+            assert!(
+                validate_actions_log_download_url(bad).is_err(),
+                "expected download URL to be rejected: {bad}"
+            );
+        }
+        for good in [
+            "https://pipelines.actions.githubusercontent.com/abc/logs?sig=secret",
+            "https://pipelinesghubeus1.actions.githubusercontent.com/abc/logs?sig=secret",
+            "https://objects.githubusercontent.com/github-production-release-asset/1?sig=secret",
+            "https://productionresultssa12.blob.core.windows.net/actions-results/log?sv=2021&sig=secret",
+        ] {
+            assert!(
+                validate_actions_log_download_url(good).is_ok(),
+                "expected download URL to be accepted: {good}"
+            );
+        }
+
+        // 2. Unapproved redirect host is NEVER followed and falls back to validated GitHub job URL.
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(TrackingSecretStore::new());
+        let download_calls = Arc::new(Mutex::new(Vec::<(Url, usize)>::new()));
+        let download_calls_ref = Arc::clone(&download_calls);
+        let api_requests = Arc::new(Mutex::new(Vec::<GitHubRequest>::new()));
+        let api_requests_ref = Arc::clone(&api_requests);
+
+        struct LogTestTransport {
+            api_requests: Arc<Mutex<Vec<GitHubRequest>>>,
+            download_calls: Arc<Mutex<Vec<(Url, usize)>>>,
+            redirect_location: Mutex<String>,
+            download_body: Mutex<Vec<u8>>,
+        }
+
+        impl GitHubTransport for LogTestTransport {
+            fn send<'a>(
+                &'a self,
+                req: GitHubRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<GitHubResponse, GitHubError>> + Send + 'a>>
+            {
+                self.api_requests.lock().unwrap().push(req.clone());
+                let resp = if req.path_segments == ["user"] {
+                    json_response(200, serde_json::json!({ "login": "alice" }))
+                } else if req.path_segments.ends_with(&["logs".to_string()]) {
+                    let mut headers = BTreeMap::new();
+                    headers.insert(
+                        "location".to_string(),
+                        self.redirect_location.lock().unwrap().clone(),
+                    );
+                    GitHubResponse {
+                        status: 302,
+                        headers,
+                        body: Vec::new(),
+                        truncated: false,
+                    }
+                } else {
+                    json_response(404, serde_json::json!({ "message": "not found" }))
+                };
+                Box::pin(async move { Ok(resp) })
+            }
+
+            fn download_unauthenticated<'a>(
+                &'a self,
+                url: Url,
+                max_bytes: usize,
+                _timeout: Duration,
+            ) -> Pin<Box<dyn Future<Output = Result<GitHubResponse, GitHubError>> + Send + 'a>>
+            {
+                self.download_calls.lock().unwrap().push((url, max_bytes));
+                let raw = self.download_body.lock().unwrap().clone();
+                let truncated = raw.len() > max_bytes;
+                let body = raw.into_iter().take(max_bytes).collect();
+                Box::pin(async move {
+                    Ok(GitHubResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body,
+                        truncated,
+                    })
+                })
+            }
+        }
+
+        let transport = Arc::new(LogTestTransport {
+            api_requests: api_requests_ref,
+            download_calls: download_calls_ref,
+            redirect_location: Mutex::new(
+                "https://evil.example/log?sig=LEAKED_SIGNED_SIG".to_string(),
+            ),
+            download_body: Mutex::new(Vec::new()),
+        });
+
+        let manager = GitHubAccountManager::new(dir.path(), Arc::clone(&secrets) as _)
+            .with_transport(Arc::clone(&transport) as _);
+        manager
+            .configure_account(
+                "primary".to_string(),
+                None,
+                GitHubCredentialRole::Read,
+                GitHubTokenInput::new("ghp_read_alice"),
+            )
+            .await
+            .unwrap();
+        let reader = manager.read_client("primary").unwrap();
+        let pull = PullKey {
+            owner: "acme".to_string(),
+            repo: "app".to_string(),
+            number: 7,
+        };
+        let fallback_url = "https://github.com/acme/app/actions/runs/100/job/200".to_string();
+
+        let bad_outcome = reader
+            .fetch_job_log_excerpt(&pull, 100, 1, 200, Some(fallback_url.clone()))
+            .await;
+        assert!(
+            download_calls.lock().unwrap().is_empty(),
+            "unapproved redirect host must never be requested"
+        );
+        assert!(bad_outcome.excerpt.is_none());
+        assert_eq!(bad_outcome.failure, Some(ReviewFailureKind::Unavailable));
+        assert_eq!(bad_outcome.safe_url.as_deref(), Some(fallback_url.as_str()));
+        let bad_msg = bad_outcome.message.unwrap_or_default();
+        assert!(
+            !bad_msg.contains("LEAKED_SIGNED_SIG") && !bad_msg.contains("evil.example/log?"),
+            "redirect URL/query leaked in message: {bad_msg}"
+        );
+
+        // 3. Approved Actions download host gets unauthenticated request (no Authorization),
+        //    bounded at 1 MiB, ANSI/control stripped, secrets masked, and windowed around failure.
+        *transport.redirect_location.lock().unwrap() =
+            "https://pipelines.actions.githubusercontent.com/abc/logs?sig=TOP_SECRET_SIG"
+                .to_string();
+        let mut oversized = String::new();
+        for i in 0..350 {
+            if i == 180 {
+                oversized.push_str(
+                    "\x1b[31m##[error]\x1b[0m failed calling \"https://storage.example/blob?sig=BLOBSIG123\" with Bearer eyJhbGciOiJIUzI1NiJ9.secret and ghp_123456789012345678901234567890123456 and sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456\x07\x00\n",
+                );
+            } else {
+                oversized.push_str(&format!("info line {i}: ok\n"));
+            }
+        }
+        // Pad past 1 MiB to prove truncation cap.
+        while oversized.len() < GITHUB_MAX_LOG_BYTES + 4096 {
+            oversized.push_str("trailing filler line padding for oversized log check\n");
+        }
+        *transport.download_body.lock().unwrap() = oversized.into_bytes();
+
+        let ok_outcome = reader
+            .fetch_job_log_excerpt(&pull, 100, 1, 200, Some(fallback_url.clone()))
+            .await;
+        assert_eq!(download_calls.lock().unwrap().len(), 1);
+        assert_eq!(download_calls.lock().unwrap()[0].1, GITHUB_MAX_LOG_BYTES);
+        assert_eq!(secrets.write_secret_reads.load(Ordering::SeqCst), 0);
+
+        let excerpt = ok_outcome.excerpt.expect("expected sanitized excerpt");
+        assert!(excerpt.truncated, "oversized log must be marked truncated");
+        assert!(excerpt.redacted, "secrets must be marked redacted");
+        assert!(
+            excerpt.line_count as usize <= MAX_LOG_EXCERPT_LINES,
+            "excerpt exceeded line bound: {}",
+            excerpt.line_count
+        );
+        assert!(
+            excerpt.text.len() <= MAX_LOG_EXCERPT_BYTES,
+            "excerpt exceeded byte bound: {}",
+            excerpt.text.len()
+        );
+        assert!(
+            excerpt.text.contains("##[error]"),
+            "window should center on failure marker: {}",
+            excerpt.text
+        );
+        for leaked in [
+            "\x1b[",
+            "\x07",
+            "\x00",
+            "TOP_SECRET_SIG",
+            "BLOBSIG123",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "ghp_1234567890",
+            "sk-proj-ABCDEFGHIJKL",
+        ] {
+            assert!(
+                !excerpt.text.contains(leaked),
+                "excerpt leaked {leaked:?}: {}",
+                excerpt.text
+            );
+        }
+
+        // Also ensure sanitize_error_text strips query strings inside quotes/parens.
+        let quoted_err = sanitize_error_text(
+            "request failed (\"https://pipelines.actions.githubusercontent.com/x?sig=HIDDEN&se=1\")",
+        );
+        assert!(!quoted_err.contains("HIDDEN"), "{quoted_err}");
+        assert!(!quoted_err.contains("se=1"), "{quoted_err}");
     }
 }

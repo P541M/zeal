@@ -2,6 +2,8 @@
 
 use super::{CallerId, CommandOutcome, CoreEngine, blocking};
 use crate::CoreError;
+use crate::github::{map_github_error, validate_commit_sha};
+use crate::store::now_unix_secs;
 use crate::trust::WorkspaceTrust;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -93,6 +95,9 @@ pub(super) async fn handle_set_session_pull(
     let (links, discovery_enabled) =
         blocking(move || store.set_session_pull_link(&sid, &valid_key, linked, link_source))
             .await?;
+    if !linked {
+        engine.review_cache.clear_session_pull(&session_id, &key);
+    }
     broadcast_pulls_updated(engine, session_id.clone(), links, discovery_enabled);
     Ok(CommandOutcome::Accepted {
         session_id: Some(session_id),
@@ -290,74 +295,369 @@ pub(super) async fn handle_forget_github_account(
     }
 }
 
+async fn verify_linked_pull(engine: &CoreEngine, target: &ReviewTarget) -> Result<bool, CoreError> {
+    let store = Arc::clone(&engine.store);
+    let sid = target.session_id.clone();
+    let owner = target.pull.owner.clone();
+    let repo = target.pull.repo.clone();
+    let number = target.pull.number;
+    blocking(move || match store.list_session_pull_links(&sid) {
+        Ok(links) => Ok(links.iter().any(|l| {
+            l.key.number == number
+                && l.key.owner.eq_ignore_ascii_case(&owner)
+                && l.key.repo.eq_ignore_ascii_case(&repo)
+        })),
+        Err(CoreError::SessionNotFound(_)) => Ok(false),
+        Err(err) => Err(err),
+    })
+    .await
+}
+
 pub(super) async fn handle_get_pull_review_details(
+    engine: &CoreEngine,
     request_id: u64,
     generation: u64,
     target: ReviewTarget,
     section: ReviewSection,
-    _page: u32,
-    _per_page: u32,
+    page: u32,
+    per_page: u32,
 ) -> Result<CommandOutcome, CoreError> {
-    let valid = target.validated();
-    let (failure, message, safe_url) = match valid {
-        Some(ref t) => (
-            ReviewFailureKind::Unavailable,
-            Some("GitHub review details client is not configured yet.".to_string()),
-            Some(t.pull.canonical_url()),
-        ),
-        None => (
-            ReviewFailureKind::InvalidTarget,
-            Some("Invalid GitHub review target.".to_string()),
-            None,
-        ),
+    let fetched_at_unix = now_unix_secs();
+    let Some(valid_target) = target.validated() else {
+        return Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+            request_id,
+            generation,
+            target,
+            resolved_head_sha: None,
+            section,
+            checks: None,
+            discussion: None,
+            failure: Some(ReviewFailureKind::InvalidTarget),
+            message: Some("Invalid GitHub review target.".to_string()),
+            safe_url: None,
+            fetched_at_unix,
+        }));
     };
-    Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
-        request_id,
-        generation,
-        target,
-        resolved_head_sha: None,
-        section,
-        checks: None,
-        discussion: None,
-        failure: Some(failure),
-        message,
-        safe_url,
-        fetched_at_unix: 0,
-    }))
+    let canonical_url = valid_target.pull.canonical_url();
+
+    if !verify_linked_pull(engine, &valid_target).await? {
+        return Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+            request_id,
+            generation,
+            target: valid_target,
+            resolved_head_sha: None,
+            section,
+            checks: None,
+            discussion: None,
+            failure: Some(ReviewFailureKind::InvalidTarget),
+            message: Some("Pull request is not linked to this session.".to_string()),
+            safe_url: Some(canonical_url),
+            fetched_at_unix,
+        }));
+    }
+
+    let reader = match engine.github.read_client(&valid_target.account_id) {
+        Ok(r) => r,
+        Err(err) => {
+            let (failure, message) = map_github_error(&err);
+            return Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+                request_id,
+                generation,
+                target: valid_target,
+                resolved_head_sha: None,
+                section,
+                checks: None,
+                discussion: None,
+                failure: Some(failure),
+                message: Some(message),
+                safe_url: Some(canonical_url),
+                fetched_at_unix,
+            }));
+        }
+    };
+
+    let pr_meta = match reader.fetch_pull_summary(&valid_target.pull).await {
+        Ok(meta) => meta,
+        Err(err) => {
+            let (failure, message) = map_github_error(&err);
+            return Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+                request_id,
+                generation,
+                target: valid_target,
+                resolved_head_sha: None,
+                section,
+                checks: None,
+                discussion: None,
+                failure: Some(failure),
+                message: Some(message),
+                safe_url: Some(canonical_url),
+                fetched_at_unix,
+            }));
+        }
+    };
+    let safe_url = Some(pr_meta.html_url.clone());
+    let head_sha = pr_meta.head_sha.clone();
+
+    match section {
+        ReviewSection::Checks => match reader
+            .fetch_checks_page(&valid_target.pull, &head_sha, page, per_page)
+            .await
+        {
+            Ok(res) => {
+                let is_empty = res.page.check_runs.is_empty()
+                    && res.page.legacy_statuses.is_empty()
+                    && res.page.unmatched_jobs.is_empty();
+                let (failure, message) = if let Some(msg) = res.partial_error {
+                    (Some(ReviewFailureKind::Partial), Some(msg))
+                } else if is_empty {
+                    (Some(ReviewFailureKind::Empty), None)
+                } else {
+                    (None, None)
+                };
+                engine.review_cache.record_checks_page(
+                    &valid_target,
+                    &head_sha,
+                    res.page.clone(),
+                    res.job_urls,
+                    fetched_at_unix,
+                );
+                Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+                    request_id,
+                    generation,
+                    target: valid_target,
+                    resolved_head_sha: Some(head_sha),
+                    section,
+                    checks: Some(Box::new(res.page)),
+                    discussion: None,
+                    failure,
+                    message,
+                    safe_url,
+                    fetched_at_unix,
+                }))
+            }
+            Err(err) => {
+                let (failure, message) = map_github_error(&err);
+                Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+                    request_id,
+                    generation,
+                    target: valid_target,
+                    resolved_head_sha: Some(head_sha),
+                    section,
+                    checks: None,
+                    discussion: None,
+                    failure: Some(failure),
+                    message: Some(message),
+                    safe_url,
+                    fetched_at_unix,
+                }))
+            }
+        },
+        ReviewSection::Discussion => match reader
+            .fetch_discussion_page(
+                &valid_target.pull,
+                pr_meta.requested_reviewers,
+                page,
+                per_page,
+            )
+            .await
+        {
+            Ok(res) => {
+                let is_empty = res.page.requested_reviewers.is_empty()
+                    && res.page.reviews.is_empty()
+                    && res.page.issue_comments.is_empty()
+                    && res.page.threads.is_empty();
+                let (failure, message) = if let Some(msg) = res.partial_error {
+                    (Some(ReviewFailureKind::Partial), Some(msg))
+                } else if is_empty {
+                    (Some(ReviewFailureKind::Empty), None)
+                } else {
+                    (None, None)
+                };
+                engine.review_cache.record_discussion_page(
+                    &valid_target,
+                    &head_sha,
+                    res.page.clone(),
+                    fetched_at_unix,
+                );
+                Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+                    request_id,
+                    generation,
+                    target: valid_target,
+                    resolved_head_sha: Some(head_sha),
+                    section,
+                    checks: None,
+                    discussion: Some(Box::new(res.page)),
+                    failure,
+                    message,
+                    safe_url,
+                    fetched_at_unix,
+                }))
+            }
+            Err(err) => {
+                let (failure, message) = map_github_error(&err);
+                Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+                    request_id,
+                    generation,
+                    target: valid_target,
+                    resolved_head_sha: Some(head_sha),
+                    section,
+                    checks: None,
+                    discussion: None,
+                    failure: Some(failure),
+                    message: Some(message),
+                    safe_url,
+                    fetched_at_unix,
+                }))
+            }
+        },
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_get_pull_job_log_excerpt(
+    engine: &CoreEngine,
     request_id: u64,
     generation: u64,
     target: ReviewTarget,
     head_sha: String,
-    _run_id: u64,
-    _run_attempt: u32,
+    run_id: u64,
+    run_attempt: u32,
     job_id: u64,
 ) -> Result<CommandOutcome, CoreError> {
-    let valid = target.validated();
-    let (failure, message, safe_url) = match valid {
-        Some(ref t) => (
-            ReviewFailureKind::Unavailable,
-            Some("GitHub job log client is not configured yet.".to_string()),
-            Some(t.pull.canonical_url()),
-        ),
-        None => (
-            ReviewFailureKind::InvalidTarget,
-            Some("Invalid GitHub review target.".to_string()),
-            None,
-        ),
+    let Some(valid_target) = target.validated() else {
+        return Ok(CommandOutcome::Direct(ServerEvent::PullJobLogExcerpt {
+            request_id,
+            generation,
+            target,
+            head_sha,
+            job_id,
+            excerpt: None,
+            failure: Some(ReviewFailureKind::InvalidTarget),
+            message: Some("Invalid GitHub review target.".to_string()),
+            safe_url: None,
+        }));
     };
+    let canonical_url = valid_target.pull.canonical_url();
+    let Ok(expected_sha) = validate_commit_sha(&head_sha) else {
+        return Ok(CommandOutcome::Direct(ServerEvent::PullJobLogExcerpt {
+            request_id,
+            generation,
+            target: valid_target,
+            head_sha,
+            job_id,
+            excerpt: None,
+            failure: Some(ReviewFailureKind::InvalidTarget),
+            message: Some("Invalid commit SHA.".to_string()),
+            safe_url: Some(canonical_url),
+        }));
+    };
+
+    let cached_job_url = engine.review_cache.get_job_url(
+        &valid_target.session_id,
+        &valid_target.account_id,
+        &valid_target.pull,
+        &expected_sha,
+        job_id,
+    );
+    let fallback_url = cached_job_url
+        .clone()
+        .unwrap_or_else(|| canonical_url.clone());
+
+    if !verify_linked_pull(engine, &valid_target).await? {
+        return Ok(CommandOutcome::Direct(ServerEvent::PullJobLogExcerpt {
+            request_id,
+            generation,
+            target: valid_target,
+            head_sha: expected_sha,
+            job_id,
+            excerpt: None,
+            failure: Some(ReviewFailureKind::InvalidTarget),
+            message: Some("Pull request is not linked to this session.".to_string()),
+            safe_url: Some(fallback_url),
+        }));
+    }
+
+    let reader = match engine.github.read_client(&valid_target.account_id) {
+        Ok(r) => r,
+        Err(err) => {
+            let (failure, message) = map_github_error(&err);
+            return Ok(CommandOutcome::Direct(ServerEvent::PullJobLogExcerpt {
+                request_id,
+                generation,
+                target: valid_target,
+                head_sha: expected_sha,
+                job_id,
+                excerpt: None,
+                failure: Some(failure),
+                message: Some(message),
+                safe_url: Some(fallback_url),
+            }));
+        }
+    };
+
+    let pr_meta = match reader.fetch_pull_summary(&valid_target.pull).await {
+        Ok(meta) => meta,
+        Err(err) => {
+            let (failure, message) = map_github_error(&err);
+            return Ok(CommandOutcome::Direct(ServerEvent::PullJobLogExcerpt {
+                request_id,
+                generation,
+                target: valid_target,
+                head_sha: expected_sha,
+                job_id,
+                excerpt: None,
+                failure: Some(failure),
+                message: Some(message),
+                safe_url: Some(fallback_url),
+            }));
+        }
+    };
+
+    if !pr_meta.head_sha.eq_ignore_ascii_case(&expected_sha) {
+        return Ok(CommandOutcome::Direct(ServerEvent::PullJobLogExcerpt {
+            request_id,
+            generation,
+            target: valid_target,
+            head_sha: expected_sha,
+            job_id,
+            excerpt: None,
+            failure: Some(ReviewFailureKind::Stale),
+            message: Some(
+                "Pull request head changed; refresh checks before loading this job log."
+                    .to_string(),
+            ),
+            safe_url: Some(fallback_url),
+        }));
+    }
+
+    let outcome = reader
+        .fetch_job_log_excerpt(
+            &valid_target.pull,
+            run_id,
+            run_attempt,
+            job_id,
+            cached_job_url,
+        )
+        .await;
+    if let Some(ref excerpt) = outcome.excerpt {
+        engine.review_cache.record_job_log(
+            &valid_target,
+            &expected_sha,
+            excerpt.clone(),
+            now_unix_secs(),
+        );
+    }
+
     Ok(CommandOutcome::Direct(ServerEvent::PullJobLogExcerpt {
         request_id,
         generation,
-        target,
-        head_sha,
+        target: valid_target,
+        head_sha: expected_sha,
         job_id,
-        excerpt: None,
-        failure: Some(failure),
-        message,
-        safe_url,
+        excerpt: outcome.excerpt.map(Box::new),
+        failure: outcome.failure,
+        message: outcome.message,
+        safe_url: outcome.safe_url,
     }))
 }
 

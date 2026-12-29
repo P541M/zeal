@@ -23,7 +23,7 @@ use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
 use crate::config::{AcpSettings, LiveConfig, SandboxSettings, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
-use crate::github::{GitHubAccountManager, GitHubTransport};
+use crate::github::{GitHubAccountManager, GitHubTransport, ReviewCache};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::health::evaluate_provider_health;
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
@@ -1277,6 +1277,7 @@ pub struct CoreEngine {
     browser_turns: BrowserTurns,
     live_questions: LiveQuestions,
     github: Arc<GitHubAccountManager>,
+    review_cache: Arc<ReviewCache>,
     next_caller_id: Arc<std::sync::atomic::AtomicU64>,
     caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>>,
 }
@@ -1419,10 +1420,17 @@ impl CoreEngine {
             },
             Arc::new(NoopNotifier),
         ));
+        let review_cache = Arc::new(ReviewCache::new());
         let github = Arc::new(GitHubAccountManager::new(
             &state_dir,
             Arc::new(InMemorySecretStore::new()),
         ));
+        {
+            let cache = Arc::clone(&review_cache);
+            github.add_disconnect_hook(Arc::new(move |account_id| {
+                cache.clear_account(account_id);
+            }));
+        }
         Self {
             store,
             write_lock,
@@ -1465,6 +1473,7 @@ impl CoreEngine {
             browser_turns: BrowserTurns::default(),
             live_questions,
             github,
+            review_cache,
             next_caller_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             caller_revocation_hooks: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -1684,6 +1693,12 @@ impl CoreEngine {
             &self.state_dir,
             Arc::clone(&secrets),
         ));
+        {
+            let cache = Arc::clone(&self.review_cache);
+            self.github.add_disconnect_hook(Arc::new(move |account_id| {
+                cache.clear_account(account_id);
+            }));
+        }
         self.settings = Some(SettingsSource::new(config_dir.clone(), secrets, config));
         self.config_dir = Some(config_dir);
         self
@@ -1705,6 +1720,21 @@ impl CoreEngine {
     #[must_use]
     pub fn github(&self) -> &Arc<GitHubAccountManager> {
         &self.github
+    }
+
+    /// Returns whether a revision-scoped review page is currently held in memory.
+    #[must_use]
+    pub fn has_cached_review_page(
+        &self,
+        session_id: &str,
+        account_id: &str,
+        pull: &zeal_protocol::PullKey,
+        head_sha: &str,
+        section: zeal_protocol::ReviewSection,
+        page: u32,
+    ) -> bool {
+        self.review_cache
+            .has_page(session_id, account_id, pull, head_sha, section, page)
     }
 
     /// Callbacks for long-lived child processes. They use the hooks installed at the time
@@ -2627,7 +2657,7 @@ impl CoreEngine {
                 per_page,
             } => {
                 pull_requests::handle_get_pull_review_details(
-                    request_id, generation, target, section, page, per_page,
+                    self, request_id, generation, target, section, page, per_page,
                 )
                 .await
             }
@@ -2642,6 +2672,7 @@ impl CoreEngine {
                 job_id,
             } => {
                 pull_requests::handle_get_pull_job_log_excerpt(
+                    self,
                     request_id,
                     generation,
                     target,
@@ -4197,6 +4228,7 @@ impl CoreEngine {
         };
         self.session_turns.lock().await.remove(&session_id);
         self.checkout_states.lock().await.remove(&session_id);
+        self.review_cache.clear_session(&session_id);
 
         let store = Arc::clone(&self.store);
         let uses = Arc::clone(&self.worktree_uses);
