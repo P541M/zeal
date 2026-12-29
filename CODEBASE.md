@@ -114,6 +114,8 @@ Git and Session Activity covers local review, linked pull requests and the deskt
 
 GitHub review and PR management extends #95 with checks, discussion, feedback and confirmed writes. See the [design](docs/superpowers/specs/2026-12-29-github-review-and-pr-management-design.md) and [implementation plan](docs/superpowers/plans/2026-12-29-github-review-and-pr-management.md) for #116 (V2).
 
+Plugins & Connections moves discovery to a desktop popup and keeps linked items in Settings. See the proposed [design](docs/superpowers/specs/2026-12-29-plugins-and-connections-design.md) and [implementation plan](docs/superpowers/plans/2026-12-29-plugins-and-connections.md) for #21 (V2).
+
 See the [V1 launch checklist and V2 backlog](docs/LAUNCH_ROADMAP.md) for the delivery order, acceptance criteria and links to the milestone issues.
 
 The [roadmap in the architecture](docs/ARCHITECTURE_SPEC.md#12-phased-implementation-roadmap) and README mark phases complete. The phase plans are design history, and the production paths above establish which parts have wiring. Phase 0 supplies local IPC, replay and an in-process alternative. Phases 1A and 1B add the TUI, broker, headless execution, Claude and Codex adapters, native providers and tools. Phase 2 adds trust, checkpoints, hooks, code intelligence, context, memory, usage and extension discovery. Phase 3 adds ACP, worktrees, sandboxing, handoff, queue and review. Phase 4 adds GPUI and settings. Phase 5 adds browser control, network policy and release machinery. Each milestone depends on the TUI remaining usable.
@@ -1988,6 +1990,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `docs/superpowers/plans/2026-12-29-desktop-onboarding.md` | Desktop Onboarding Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-29-git-and-session-activity.md` | Git and Session Activity Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-29-github-review-and-pr-management.md` | GitHub Review and PR Management Implementation Plan | — | — |
+| `docs/superpowers/plans/2026-12-29-plugins-and-connections.md` | Plugins & Connections Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-29-right-pane-workflows.md` | Right Pane Workflows Implementation Plan | — | — |
 | `docs/superpowers/specs/2026-12-23-phase-1a-design.md` | Phase 1A Design — Daily-Driver TUI, Permission Broker & Claude Code Adapter | — | — |
 | `docs/superpowers/specs/2026-12-23-phase-1b-design.md` | Phase 1B Design — Native Rust Agent & Codex CLI Adapter | — | — |
@@ -2008,6 +2011,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `docs/superpowers/specs/2026-12-29-desktop-onboarding-design.md` | Desktop Onboarding Design | — | — |
 | `docs/superpowers/specs/2026-12-29-git-and-session-activity-design.md` | Git and Session Activity | — | — |
 | `docs/superpowers/specs/2026-12-29-github-review-and-pr-management-design.md` | GitHub review and PR management | — | — |
+| `docs/superpowers/specs/2026-12-29-plugins-and-connections-design.md` | Plugins & Connections | — | — |
 | `docs/superpowers/specs/2026-12-29-right-pane-workflows-design.md` | Right Pane Workflows Design | — | — |
 
 ### packaging
