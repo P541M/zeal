@@ -78,6 +78,22 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Verify lightweight zeal-cli excludes desktop dependencies
+        shell: pwsh
+        run: |
+          $tree = cargo tree -p zeal-cli --no-default-features --locked -e normal --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
+          $forbidden = $tree | Select-String -Pattern '^(zeal-gui|gpui) v'
+          if ($forbidden) {
+            throw "Lightweight zeal-cli build unexpectedly includes desktop dependencies:`n$($forbidden -join "`n")"
+          }
+
+      - name: Run clippy (zeal-cli without gui)
+        run: cargo clippy -p zeal-cli --no-default-features --all-targets --locked -- -D warnings
+
+      - name: Run lightweight GUI-disabled contract test
+        run: cargo test -p zeal-cli --no-default-features --locked --test cli_modes gui_subcommand_reports_missing_gui_feature_without_stdout
+
   check:
     name: Test ${{ matrix.group }} (windows-latest)
     strategy:
@@ -154,6 +170,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: cargo clippy --keep-going --workspace --all-targets -- -D warnings
+      - name: Run clippy (zeal-cli without gui)
+        run: cargo clippy -p zeal-cli --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test --workspace --no-fail-fast
 
   summary:

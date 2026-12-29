@@ -17,6 +17,7 @@ use zeal_core::{
     overlay_rate_limits,
 };
 use zeal_daemon::{DaemonClient, DaemonServer};
+#[cfg(feature = "gui")]
 use zeal_gui::{
     GuiError, GuiLaunchOptions, StartupErrorReport, SurfaceStyle, ThemeMode, run_gui,
     run_startup_error_window,
@@ -368,7 +369,7 @@ fn init_tracing(level: &str, file: Option<std::fs::File>) {
 
 /// The console window that Windows opens for this program when it is started without
 /// one, from the Start menu for example.
-#[cfg(windows)]
+#[cfg(all(feature = "gui", windows))]
 mod console {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -392,7 +393,7 @@ mod console {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "gui", not(windows)))]
 mod console {
     pub fn is_own() -> bool {
         false
@@ -1847,6 +1848,7 @@ async fn run_usage(
 /// Longest wait for blocking work after the command has finished.
 const SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[cfg(feature = "gui")]
 fn paths_refer_to_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     let key = |p: &std::path::Path| {
         let raw = zeal_core::workspace_key(p).unwrap_or_else(|_| p.to_string_lossy().into_owned());
@@ -1865,12 +1867,14 @@ fn paths_refer_to_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     key(a) == key(b)
 }
 
+#[cfg(feature = "gui")]
 fn canonical_workspace_string(path: &std::path::Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = resolved.to_string_lossy().into_owned();
     raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
 }
 
+#[cfg(feature = "gui")]
 fn resolve_gui_workspace_root(
     explicit_path: Option<&std::path::Path>,
     launcher: bool,
@@ -1904,6 +1908,7 @@ fn resolve_gui_workspace_root(
     Some(canonical_workspace_string(cwd))
 }
 
+#[cfg(feature = "gui")]
 fn open_gui_log(
     paths: &ZealPaths,
     dirs_ok: bool,
@@ -1920,6 +1925,7 @@ fn open_gui_log(
     }
 }
 
+#[cfg(feature = "gui")]
 fn append_gui_diagnostic(log_path: Option<&std::path::Path>, text: &str) {
     let Some(path) = log_path else {
         return;
@@ -1933,6 +1939,7 @@ fn append_gui_diagnostic(log_path: Option<&std::path::Path>, text: &str) {
     }
 }
 
+#[cfg(feature = "gui")]
 fn report_gui_startup_error(
     report: StartupErrorReport,
     paths: Option<ZealPaths>,
@@ -1950,6 +1957,70 @@ fn report_gui_startup_error(
         let _ = writeln!(std::io::stderr(), "{secondary}");
     }
     anyhow::anyhow!("zeal gui failed to start")
+}
+
+#[cfg(not(feature = "gui"))]
+fn format_config_startup_error(err: &CoreError, paths: &ZealPaths) -> String {
+    let sanitize = zeal_protocol::redact_secrets;
+    let detail = sanitize(&err.to_string());
+    let (label, title, summary, config_path, hint) = match err {
+        CoreError::ConfigParse { path, .. } => (
+            "Invalid configuration",
+            "Configuration could not be loaded",
+            format!(
+                "{detail}. Zeal left your configuration file unchanged and did not overwrite it."
+            ),
+            path.as_path(),
+            format!(
+                "Fix the error in {}, or move it aside to start with defaults.",
+                path.display()
+            ),
+        ),
+        CoreError::Io { path, .. } => {
+            let target = path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "a required directory or file".to_string());
+            (
+                "Inaccessible directory",
+                "Zeal could not access a required folder",
+                format!(
+                    "Could not access {target}: {detail}. Existing configuration files were not modified."
+                ),
+                paths.config_file.as_path(),
+                "Check that the config and state paths exist as writable directories.".to_string(),
+            )
+        }
+        CoreError::Acl(_) | CoreError::HomeDirUnavailable => (
+            "Inaccessible directory",
+            "Zeal could not access a required folder",
+            format!("{detail}. Existing configuration files were not modified."),
+            paths.config_file.as_path(),
+            "Check folder permissions or set ZEAL_CONFIG_DIR and ZEAL_STATE_DIR to writable directories.".to_string(),
+        ),
+        _ => (
+            "Startup error",
+            "Zeal could not start",
+            detail,
+            paths.config_file.as_path(),
+            "Fix the reported issue and restart Zeal.".to_string(),
+        ),
+    };
+    sanitize(&format!(
+        "Zeal Startup Error ({label}): {title}\n\n\
+         {summary}\n\n\
+         Paths:\n\
+         Config file: {}\n\
+         State directory: {}\n\
+         IPC endpoint: {}\n\n\
+         Recovery steps:\n\
+         1. {hint}\n\
+         2. If a background daemon is still running, run `zeal daemon stop` (works even with invalid config).\n\
+         3. Restart Zeal.",
+        config_path.display(),
+        paths.state_dir.display(),
+        paths.ipc_endpoint,
+    ))
 }
 
 fn run_with_runtime<F>(fut: F) -> Result<()>
@@ -2005,6 +2076,7 @@ fn main() -> Result<()> {
                 exit_with(update::update(&paths, check, force).await?)
             });
         }
+        #[cfg(feature = "gui")]
         Some(Commands::Gui {
             launcher: gui_launcher,
             workspace: gui_workspace,
@@ -2120,6 +2192,19 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
+        #[cfg(not(feature = "gui"))]
+        Some(Commands::Gui { .. }) => {
+            bail!(
+                "This `zeal` binary was built without desktop GUI support (Cargo feature `gui` is disabled).\n\n\
+                 Use the terminal UI or headless CLI instead:\n\
+                 - Terminal UI: `zeal`\n\
+                 - Headless CLI: `zeal run \"<prompt>\"`\n\n\
+                 To use `zeal gui`, build or install with desktop support enabled:\n\
+                 - From source: `cargo build --release -p zeal-cli` (default features include `gui`)\n\
+                 - With Cargo install: `cargo install --path crates/zeal-cli --features gui`\n\
+                 - Or download a prebuilt desktop release from https://github.com/P541M/zeal/releases"
+            );
+        }
         _ => {}
     }
 
@@ -2127,8 +2212,12 @@ fn main() -> Result<()> {
     let config = match ZealConfig::load_or_default(&paths.config_file) {
         Ok(config) => config,
         Err(err) => {
-            let report = StartupErrorReport::from_core_error(&err, Some(&paths), None);
-            bail!("{}", report.format_diagnostic_text());
+            #[cfg(feature = "gui")]
+            let diagnostic = StartupErrorReport::from_core_error(&err, Some(&paths), None)
+                .format_diagnostic_text();
+            #[cfg(not(feature = "gui"))]
+            let diagnostic = format_config_startup_error(&err, &paths);
+            bail!("{diagnostic}");
         }
     };
     init_tracing(&config.logging.level, None);
@@ -2547,6 +2636,7 @@ mod tests {
         assert!(select_hunks(&files, &["\\u{202e}a#0".to_string()]).is_err());
     }
 
+    #[cfg(feature = "gui")]
     #[test]
     fn resolve_gui_workspace_root_respects_launcher_and_unsafe_defaults() {
         let base = tempfile::TempDir::new().expect("tempdir");
