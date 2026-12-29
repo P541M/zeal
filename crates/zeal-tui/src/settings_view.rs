@@ -682,14 +682,14 @@ impl SettingsModalState {
         frame: &mut Frame,
         area: Rect,
         context: SettingsContext<'_>,
-        approval_waits: bool,
+        pending_approvals: usize,
         theme: Theme,
     ) {
         frame.render_widget(Clear, area);
-        let hint = if approval_waits {
-            "[APPROVAL] an approval is waiting | Esc: close"
-        } else {
-            "Tab: next | Esc: close"
+        let hint = match pending_approvals {
+            0 => "Tab: next | Esc: close".to_string(),
+            1 => "[APPROVAL] an approval is waiting | Esc: close".to_string(),
+            n => format!("[APPROVAL] {n} approvals waiting | Esc: close"),
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1272,7 +1272,7 @@ mod tests {
     fn draw(state: &SettingsModalState, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal
-            .draw(|frame| state.render(frame, frame.area(), CONTEXT, false, Theme::color()))
+            .draw(|frame| state.render(frame, frame.area(), CONTEXT, 0, Theme::color()))
             .expect("draw");
         let buffer = terminal.backend().buffer();
         (0..height)

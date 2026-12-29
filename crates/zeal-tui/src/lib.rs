@@ -553,7 +553,7 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 return UiAction::None;
             }
 
-            // Inline permission approval hotkeys (y / a / n) when a card is active.
+            // Inline permission approval hotkeys (y / a / n / Tab / arrows) when a card is active.
             if let Some(pending) = app.pending_approval()
                 && !key.modifiers.contains(KeyModifiers::CONTROL)
                 && !key.modifiers.contains(KeyModifiers::ALT)
@@ -561,6 +561,14 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 let request_id = pending.request_id.clone();
                 let is_memory = pending.is_memory_save();
                 match key.code {
+                    KeyCode::Tab | KeyCode::Right if app.pending_approval_count() > 1 => {
+                        app.select_next_approval();
+                        return UiAction::None;
+                    }
+                    KeyCode::BackTab | KeyCode::Left if app.pending_approval_count() > 1 => {
+                        app.select_prev_approval();
+                        return UiAction::None;
+                    }
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         if app.can_approve_pending() {
                             return UiAction::SendCommand(ClientCommand::ApprovePermission {
@@ -1811,5 +1819,369 @@ mod tests {
             UiAction::None
         );
         assert_eq!(app.active_modal(), &ActiveModal::None);
+    }
+
+    #[test]
+    fn approval_selection_keys_cycle_and_resolve_only_selected_request() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        for (seq, id, tool) in [
+            (1, "req-1", "Bash"),
+            (2, "req-2", "Write"),
+            (3, "req-3", "save_memory"),
+        ] {
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq,
+                event: ServerEvent::PermissionRequested {
+                    request_id: id.to_string(),
+                    session_id: "s1".to_string(),
+                    tool_name: tool.to_string(),
+                    summary: format!("Summary {id}"),
+                    detail: format!("Detail {id}"),
+                },
+            });
+        }
+
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-1")
+        );
+
+        // Tab and Right cycle forward; BackTab and Left cycle backward with wrap-around.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Tab, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-2")
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Right, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-3")
+        );
+        // save_memory requires a full render before y is accepted, and never accepts a.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            UiAction::None
+        );
+        let _ = draw_app(&app, 80, 24);
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::ApprovePermission {
+                request_id: "req-3".to_string(),
+                scope: PermissionScope::Once,
+            })
+        );
+
+        // Wrap forward to req-1, then backward to req-3 and req-2.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Tab, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-1")
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::BackTab, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-3")
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Left, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            app.pending_approval().map(|p| p.request_id.as_str()),
+            Some("req-2")
+        );
+
+        // y / a / n target only req-2.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::ApprovePermission {
+                request_id: "req-2".to_string(),
+                scope: PermissionScope::Once,
+            })
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::ApprovePermission {
+                request_id: "req-2".to_string(),
+                scope: PermissionScope::Session,
+            })
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE)),
+            UiAction::SendCommand(ClientCommand::DenyPermission {
+                request_id: "req-2".to_string(),
+                reason: Some("denied in TUI".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_to_daemon_restores_multiple_outstanding_approvals_and_resolves_out_of_order()
+    {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use tempfile::TempDir;
+        use tokio::time::timeout;
+        use tokio_util::sync::CancellationToken;
+        use uuid::Uuid;
+        use zeal_agents::{
+            AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
+            BackendTurnRequest, ChildPidCallback, PermissionCallback,
+        };
+        use zeal_core::{BackendRegistry, CoreEngine, EventStore, ZealConfig, ZealPaths};
+        use zeal_daemon::DaemonServer;
+        use zeal_protocol::ClientKind;
+
+        struct OverlappingPermissionBackend {
+            replies: Arc<Mutex<Vec<(String, BackendPermissionReply)>>>,
+        }
+
+        impl AgentBackend for OverlappingPermissionBackend {
+            fn kind(&self) -> BackendKind {
+                BackendKind::Echo
+            }
+
+            fn run_turn<'a>(
+                &'a self,
+                _req: BackendTurnRequest,
+                event_tx: mpsc::Sender<BackendEvent>,
+                on_permission: PermissionCallback,
+                _on_spawn: Option<ChildPidCallback>,
+                _cancel: CancellationToken,
+            ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+                Box::pin(async move {
+                    let q1 = on_permission(BackendPermissionQuery {
+                        request_id: "req-live-1".to_string(),
+                        tool_name: "Bash".to_string(),
+                        input: serde_json::json!({ "command": "echo first" }),
+                    });
+                    let q2 = on_permission(BackendPermissionQuery {
+                        request_id: "req-live-2".to_string(),
+                        tool_name: "Write".to_string(),
+                        input: serde_json::json!({ "path": "notes.txt", "content": "hi" }),
+                    });
+                    let (r1, r2) = tokio::join!(q1, q2);
+                    {
+                        let mut guard = self.replies.lock().expect("lock replies");
+                        guard.push(("req-live-1".to_string(), r1));
+                        guard.push(("req-live-2".to_string(), r2));
+                    }
+                    let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                    Ok(())
+                })
+            }
+        }
+
+        async fn recv_event(client: &mut DaemonClient) -> EventEnvelope {
+            timeout(Duration::from_secs(5), client.recv_event())
+                .await
+                .expect("timed out waiting for daemon event")
+                .expect("daemon recv_event error")
+                .expect("unexpected daemon EOF")
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let endpoint = if cfg!(windows) {
+            format!(r"\\.\pipe\zeal-tui-test-{}", Uuid::new_v4())
+        } else {
+            dir.path()
+                .join("daemon.sock")
+                .to_string_lossy()
+                .into_owned()
+        };
+        let paths = ZealPaths::from_dirs(
+            dir.path().join("config"),
+            dir.path().join("state"),
+            endpoint,
+        );
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(OverlappingPermissionBackend {
+            replies: Arc::clone(&replies),
+        }));
+        let store = EventStore::open(&paths.db_file).expect("open event store");
+        let engine = Arc::new(CoreEngine::with_backends(
+            store,
+            ZealConfig::default(),
+            paths.state_dir.clone(),
+            backends,
+            BackendKind::Echo,
+        ));
+        let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+        let shutdown = CancellationToken::new();
+        let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+        // Client 1 creates the session and triggers two overlapping permission requests.
+        let mut client1 = DaemonClient::connect(&paths, ClientKind::Tui)
+            .await
+            .expect("connect client1");
+        client1
+            .send_command(ClientCommand::CreateSession {
+                workspace_root: dir.path().to_string_lossy().into_owned(),
+                title: Some("Overlapping approvals".to_string()),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
+                reasoning_effort: None,
+            })
+            .await
+            .expect("create session");
+
+        let created = recv_event(&mut client1).await;
+        let session_id = match created.event {
+            ServerEvent::SessionCreated { session_id, .. } => session_id,
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+        client1
+            .send_command(ClientCommand::SubscribeSession {
+                session_id: session_id.clone(),
+                last_seen_seq: 0,
+            })
+            .await
+            .expect("subscribe client1");
+
+        let mut app1 = TuiApp::new(ConnectionMode::Daemon, Some(session_id.clone()));
+        loop {
+            let env = recv_event(&mut client1).await;
+            let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
+            app1.apply_event(env);
+            if done {
+                break;
+            }
+        }
+
+        client1
+            .send_command(ClientCommand::SendPrompt {
+                session_id: session_id.clone(),
+                content: "run two gated tools".to_string(),
+            })
+            .await
+            .expect("send prompt");
+
+        while app1.pending_approval_count() < 2 {
+            let env = recv_event(&mut client1).await;
+            app1.apply_event(env);
+        }
+        assert_eq!(app1.pending_approval_count(), 2);
+
+        // Disconnect Client 1 while both permissions are still pending.
+        drop(client1);
+
+        // Client 2 reconnects and replays the session into a fresh TuiApp.
+        let mut client2 = DaemonClient::connect(&paths, ClientKind::Tui)
+            .await
+            .expect("connect client2");
+        client2
+            .send_command(ClientCommand::SubscribeSession {
+                session_id: session_id.clone(),
+                last_seen_seq: 0,
+            })
+            .await
+            .expect("subscribe client2");
+
+        let mut app2 = TuiApp::new(ConnectionMode::Daemon, Some(session_id.clone()));
+        loop {
+            let env = recv_event(&mut client2).await;
+            let done = matches!(env.event, ServerEvent::ReplayComplete { .. });
+            app2.apply_event(env);
+            if done {
+                break;
+            }
+        }
+
+        assert_eq!(app2.pending_approval_count(), 2);
+        let first_pending = app2.pending_approval().expect("first pending approval");
+        let first_id = first_pending.request_id.clone();
+        let first_is_bash = first_pending.tool_name == "Bash";
+        let second_id = app2.pending_approvals()[1].request_id.clone();
+        assert_ne!(first_id, second_id);
+
+        // Cycle to the second request via Tab and deny it with 'n'.
+        assert_eq!(
+            handle_terminal_event(&mut app2, press(KeyCode::Tab, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(
+            app2.pending_approval().map(|p| p.request_id.as_str()),
+            Some(second_id.as_str())
+        );
+        match handle_terminal_event(&mut app2, press(KeyCode::Char('n'), KeyModifiers::NONE)) {
+            UiAction::SendCommand(cmd) => {
+                client2.send_command(cmd).await.expect("send deny");
+            }
+            other => panic!("expected DenyPermission command, got {other:?}"),
+        }
+
+        while app2.pending_approval_count() > 1 {
+            let env = recv_event(&mut client2).await;
+            app2.apply_event(env);
+        }
+        assert_eq!(
+            app2.pending_approval().map(|p| p.request_id.as_str()),
+            Some(first_id.as_str())
+        );
+
+        // Approve the remaining first request with 'y'.
+        match handle_terminal_event(&mut app2, press(KeyCode::Char('y'), KeyModifiers::NONE)) {
+            UiAction::SendCommand(cmd) => {
+                client2.send_command(cmd).await.expect("send approve");
+            }
+            other => panic!("expected ApprovePermission command, got {other:?}"),
+        }
+
+        loop {
+            let env = recv_event(&mut client2).await;
+            let is_idle = matches!(
+                &env.event,
+                ServerEvent::AgentStateChanged { state } if state == "idle"
+            );
+            app2.apply_event(env);
+            if is_idle {
+                break;
+            }
+        }
+        assert_eq!(app2.pending_approval_count(), 0);
+
+        let recorded = replies.lock().expect("lock replies").clone();
+        assert_eq!(recorded.len(), 2);
+        // Check by tool arrival order: the selected-second request was denied, the first allowed.
+        let (first_reply, second_reply) = if first_is_bash {
+            (&recorded[0].1, &recorded[1].1)
+        } else {
+            (&recorded[1].1, &recorded[0].1)
+        };
+        assert!(
+            matches!(first_reply, BackendPermissionReply::Allow { .. }),
+            "expected first request to be allowed, got {first_reply:?}"
+        );
+        assert!(
+            matches!(second_reply, BackendPermissionReply::Deny { .. }),
+            "expected second request to be denied, got {second_reply:?}"
+        );
+
+        drop(client2);
+        shutdown.cancel();
+        let _ = server_task.await;
     }
 }

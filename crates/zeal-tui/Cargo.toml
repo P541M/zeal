@@ -16,5 +16,12 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+zeal-agents.workspace = true
+
 [lints]
 workspace = true
