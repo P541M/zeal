@@ -35,9 +35,19 @@ die() {
   exit 1
 }
 
+reject_control_chars() {
+  local flag="$1"
+  local value="$2"
+  if [[ "$value" == *[[:cntrl:]]* ]]; then
+    die "$flag must not contain newlines or control characters"
+  fi
+}
+
 desktop_quote_exec() {
   local value="$1"
-  if [[ "$value" == *[[:space:]\"\'\`\$\\\;\>\<\~\|\&\*\?\#\(\)]* ]]; then
+  # Escape literal '%' as '%%' per freedesktop Desktop Entry Spec.
+  value="${value//%/%%}"
+  if [[ "$value" == *[[:space:]\"\'\`\$\\\;\>\<\~\|\&\*\?\#\(\)%]* ]]; then
     value="${value//\\/\\\\}"
     value="${value//\"/\\\"}"
     value="${value//\$/\\\$}"
@@ -78,6 +88,10 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+reject_control_chars "--bin-dir" "$bin_dir"
+reject_control_chars "--desktop-dir" "$desktop_dir"
+reject_control_chars "--source" "$source_bin"
 
 [[ -f "$source_bin" ]] || die "source binary not found: $source_bin"
 [[ -f "$source_desktop" ]] || die "desktop entry not found: $source_desktop"

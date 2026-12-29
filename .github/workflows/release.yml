@@ -445,6 +445,12 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-linux-nightly
+          save-if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push' }}
+
       - name: Install Linux GUI, sandbox, and Xvfb dependencies
         shell: bash
         run: |
@@ -819,6 +825,12 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-linux-stable
+          save-if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push' }}
 
       - name: Warn if update public key is missing
         if: vars.ZEAL_UPDATE_PUBLIC_KEY == ''

@@ -2060,6 +2060,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `docs/ARCHITECTURE_SPEC.md` | Zeal — Architecture & Feature Specification | — | — |
 | `docs/BUILD_OPTIONS.md` | Build Options & Cargo Install Guide | — | — |
 | `docs/LAUNCH_ROADMAP.md` | Zeal launch readiness and roadmap | — | — |
+| `docs/LINUX_DISTRIBUTION.md` | Linux Distribution Guide (`x86_64-unknown-linux-gnu`) | — | — |
 | `docs/PERFORMANCE.md` | Performance | — | — |
 | `docs/RELEASING.md` | Releasing Zeal | — | — |
 | `docs/UI_STYLE.md` | Zeal UI style guide | — | — |
@@ -2113,6 +2114,12 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 
 | Path | Responsibility | Symbols / cases | Related files |
 |---|---|---|---|
+| `packaging/linux/README-LINUX.txt` | README-LINUX | — | — |
+| `packaging/linux/build.sh` | build | — | — |
+| `packaging/linux/install-cli.sh` | install-cli | — | — |
+| `packaging/linux/install.sh` | install | — | — |
+| `packaging/linux/uninstall.sh` | uninstall | — | — |
+| `packaging/linux/zeal.desktop` | zeal | — | — |
 | `packaging/scoop/render-manifest.py` | render-manifest | — | — |
 | `packaging/scoop/zeal.json.template` | zeal.json | — | — |
 | `packaging/scripts/check-release.py` | check-release | — | — |
