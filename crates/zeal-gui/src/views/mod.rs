@@ -1921,24 +1921,35 @@ impl ZealGuiApp {
                 } else if key == "enter" && !event.is_held {
                     self.onboarding_continue(cx);
                 } else if key == "tab" {
-                    self.state.new_project_modal.focus = match self.state.new_project_modal.focus {
+                    let next_focus = match self.state.new_project_modal.focus {
                         NewProjectField::Name => NewProjectField::Folder,
                         NewProjectField::Folder => NewProjectField::Name,
                     };
+                    self.state.new_project_modal.set_focus(next_focus);
+                    cx.notify();
+                } else if key == "left" {
+                    self.state.new_project_modal.move_left();
+                    cx.notify();
+                } else if key == "right" {
+                    self.state.new_project_modal.move_right();
+                    cx.notify();
+                } else if key == "home" {
+                    self.state.new_project_modal.move_home();
+                    cx.notify();
+                } else if key == "end" {
+                    self.state.new_project_modal.move_end();
+                    cx.notify();
+                } else if key == "delete" {
+                    self.state.new_project_modal.delete();
                     cx.notify();
                 } else if key == "backspace" {
-                    self.state.new_project_modal.active_field_mut().pop();
-                    self.state.new_project_modal.error = None;
+                    self.state.new_project_modal.backspace();
                     cx.notify();
                 } else if key.eq_ignore_ascii_case("v") && primary_mod {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let clean: String =
                             text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
-                        self.state
-                            .new_project_modal
-                            .active_field_mut()
-                            .push_str(&clean);
-                        self.state.new_project_modal.error = None;
+                        self.state.new_project_modal.insert_str(&clean);
                         cx.notify();
                     }
                 } else if !primary_mod
@@ -1947,8 +1958,7 @@ impl ZealGuiApp {
                     && !ch.is_empty()
                     && !ch.chars().all(char::is_control)
                 {
-                    self.state.new_project_modal.active_field_mut().push_str(ch);
-                    self.state.new_project_modal.error = None;
+                    self.state.new_project_modal.insert_str(ch);
                     cx.notify();
                 }
             }
@@ -1984,7 +1994,12 @@ impl ZealGuiApp {
         } else {
             match mode {
                 NewProjectMode::OpenExisting => {
-                    let path = std::path::PathBuf::from(&folder);
+                    let Some(path) = self.state.new_project_modal.target_path() else {
+                        self.state.new_project_modal.error =
+                            Some("Please select or enter a folder path.".into());
+                        cx.notify();
+                        return;
+                    };
                     if !path.is_dir() {
                         self.state.new_project_modal.error = Some(
                             "That folder does not exist. Choose an existing folder or switch to Create New."
@@ -2016,7 +2031,12 @@ impl ZealGuiApp {
                         cx.notify();
                         return;
                     }
-                    let path = std::path::PathBuf::from(&folder).join(&name);
+                    let Some(path) = self.state.new_project_modal.target_path() else {
+                        self.state.new_project_modal.error =
+                            Some("Please select or enter a folder path.".into());
+                        cx.notify();
+                        return;
+                    };
                     if let Err(reason) = zeal_core::check_default_workspace(
                         &path,
                         Some(&self.reconnect_paths.state_dir),
@@ -2048,10 +2068,7 @@ impl ZealGuiApp {
 
         let resolved = std::fs::canonicalize(&target).unwrap_or(target);
         let raw_root = resolved.to_string_lossy().into_owned();
-        let workspace_root = raw_root
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&raw_root)
-            .to_string();
+        let workspace_root = crate::state::strip_windows_verbatim_prefix(&raw_root);
 
         if in_onboarding {
             self.state.setup.created_project_dir = Some(workspace_root.clone());
@@ -3740,24 +3757,35 @@ impl ZealGuiApp {
             } else if key == "enter" && !event.is_held {
                 self.submit_new_project(cx);
             } else if key == "tab" {
-                self.state.new_project_modal.focus = match self.state.new_project_modal.focus {
+                let next_focus = match self.state.new_project_modal.focus {
                     NewProjectField::Name => NewProjectField::Folder,
                     NewProjectField::Folder => NewProjectField::Name,
                 };
+                self.state.new_project_modal.set_focus(next_focus);
+                cx.notify();
+            } else if key == "left" {
+                self.state.new_project_modal.move_left();
+                cx.notify();
+            } else if key == "right" {
+                self.state.new_project_modal.move_right();
+                cx.notify();
+            } else if key == "home" {
+                self.state.new_project_modal.move_home();
+                cx.notify();
+            } else if key == "end" {
+                self.state.new_project_modal.move_end();
+                cx.notify();
+            } else if key == "delete" {
+                self.state.new_project_modal.delete();
                 cx.notify();
             } else if key == "backspace" {
-                self.state.new_project_modal.active_field_mut().pop();
-                self.state.new_project_modal.error = None;
+                self.state.new_project_modal.backspace();
                 cx.notify();
             } else if key.eq_ignore_ascii_case("v") && primary_mod {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     let clean: String =
                         text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
-                    self.state
-                        .new_project_modal
-                        .active_field_mut()
-                        .push_str(&clean);
-                    self.state.new_project_modal.error = None;
+                    self.state.new_project_modal.insert_str(&clean);
                     cx.notify();
                 }
             } else if !primary_mod
@@ -3766,8 +3794,7 @@ impl ZealGuiApp {
                 && !ch.is_empty()
                 && !ch.chars().all(char::is_control)
             {
-                self.state.new_project_modal.active_field_mut().push_str(ch);
-                self.state.new_project_modal.error = None;
+                self.state.new_project_modal.insert_str(ch);
                 cx.notify();
             }
             return;
