@@ -15,7 +15,7 @@ Zeal is a fast, local-first coding assistant workspace written in pure Rust. It 
 | :--- | :--- | :--- |
 | **Windows 10 (1903+) / 11** | `x86_64` | Prebuilt per-user installer (`zeal-<version>-setup.exe`) or standalone binary (`zeal-<version>-x86_64-pc-windows-msvc.exe`) from [Releases](https://github.com/P541M/zeal/releases), or build from source |
 | **Linux** | `x86_64` | Prebuilt desktop/CLI tarballs, standalone binary, or `.deb` from [Releases](https://github.com/P541M/zeal/releases) (see [Linux Distribution](docs/LINUX_DISTRIBUTION.md)), or build from source (`aarch64`: source only) |
-| **macOS** | Apple Silicon / Intel | Build from source (no prebuilt packages yet) |
+| **macOS** | Apple Silicon (`aarch64`) / Intel (`x86_64`) | Prebuilt Apple Silicon `.dmg`, `.app`, standalone binary, CLI tarball, and Homebrew cask template (see [macOS Distribution](docs/MACOS_DISTRIBUTION.md)); Intel builds from source |
 
 #### Supported Windows versions
 
