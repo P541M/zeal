@@ -1281,7 +1281,7 @@ async fn cleanup_keeps_worktrees_of_a_running_review_and_of_a_working_session() 
     let (removed, kept) = hub.clean_up(&repo.root).await;
     assert_eq!(removed, 0);
     assert!(
-        reason(&kept, "wt-review").contains("session is working"),
+        reason(&kept, "wt-review").contains("is using it"),
         "{kept:?}"
     );
     assert!(info.path.exists());

@@ -335,6 +335,15 @@ impl ContextGauge {
     }
 }
 
+/// Prompt waiting for isolated worktree creation before being sent to the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWorktreePrompt {
+    pub session_id: String,
+    pub content: String,
+    pub raw_input: String,
+    pub attached_files: Vec<AttachedFile>,
+}
+
 /// File attached to the chat composer awaiting submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachedFile {
@@ -513,7 +522,10 @@ pub struct GuiState {
     pub autonomy_mode: AutonomyMode,
     pub checkout_mode: CheckoutMode,
     pub active_worktree_id: Option<String>,
+    pub active_worktree_path: Option<String>,
+    pub active_worktree_branch: Option<String>,
     pub worktree_pending: bool,
+    pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
     pub streaming: bool,
     pub thinking_started_at: Option<Instant>,
@@ -593,7 +605,10 @@ impl GuiState {
             autonomy_mode: AutonomyMode::Supervised,
             checkout_mode: CheckoutMode::Local,
             active_worktree_id: None,
+            active_worktree_path: None,
+            active_worktree_branch: None,
             worktree_pending: false,
+            pending_worktree_prompt: None,
             blocks: Vec::new(),
             streaming: false,
             thinking_started_at: None,
@@ -667,7 +682,10 @@ impl GuiState {
         self.thinking_started_at = None;
         self.pending_approvals.clear();
         self.active_worktree_id = None;
+        self.active_worktree_path = None;
+        self.active_worktree_branch = None;
         self.worktree_pending = false;
+        self.pending_worktree_prompt = None;
         self.context_gauge = ContextGauge::default();
         self.sync_context_window_for_active_model();
         self.composer_text.clear();
@@ -899,7 +917,17 @@ impl GuiState {
         self.thinking_started_at = None;
         self.pending_confirmation = None;
         self.in_flight = None;
-        self.worktree_pending = false;
+        if std::mem::take(&mut self.worktree_pending)
+            && let Some(pending) = self.pending_worktree_prompt.take()
+        {
+            self.restore_pending_worktree_prompt(
+                pending,
+                "Disconnected while creating worktree; prompt was not sent to the local checkout."
+                    .to_string(),
+            );
+        } else {
+            self.pending_worktree_prompt = None;
+        }
         self.mention_query_in_flight = None;
         self.update_check_pending = false;
         self.settings.apply_disconnect();
@@ -932,8 +960,12 @@ impl GuiState {
         }
         self.active_session_id = Some(session_id);
         self.awaiting_session_create = false;
+        self.checkout_mode = CheckoutMode::Local;
         self.active_worktree_id = None;
+        self.active_worktree_path = None;
+        self.active_worktree_branch = None;
         self.worktree_pending = false;
+        self.pending_worktree_prompt = None;
         self.blocks.clear();
         self.streaming = false;
         self.thinking_started_at = None;
@@ -1357,8 +1389,76 @@ impl GuiState {
     }
 
     /// Updates the preferred checkout mode (`Local` or `Worktree`).
+    ///
+    /// Once a session is bound to an active worktree (or creating one), it cannot
+    /// be toggled back to the local checkout.
     pub fn set_checkout_mode(&mut self, mode: CheckoutMode) {
+        if self.is_worktree_locked() && mode == CheckoutMode::Local {
+            return;
+        }
         self.checkout_mode = mode;
+    }
+
+    /// Returns `true` when the active session is bound to a worktree or creating one.
+    #[must_use]
+    pub fn is_worktree_locked(&self) -> bool {
+        self.active_worktree_id.is_some() || self.worktree_pending
+    }
+
+    /// Label shown for the checkout mode control in the composer footer.
+    #[must_use]
+    pub fn checkout_label(&self) -> &'static str {
+        if self.worktree_pending {
+            "Creating worktree…"
+        } else {
+            match self.checkout_mode {
+                CheckoutMode::Local => "Local checkout",
+                CheckoutMode::Worktree => "Worktree",
+            }
+        }
+    }
+
+    /// Branch label matching the active execution location.
+    #[must_use]
+    pub fn displayed_branch_label(&self) -> String {
+        if let Some(branch) = &self.active_worktree_branch {
+            return branch.clone();
+        }
+        match self.workspace_info.as_ref() {
+            Some(info) if !info.is_git_repo => "no git".to_string(),
+            Some(info) => info
+                .git_branch
+                .clone()
+                .unwrap_or_else(|| "detached".to_string()),
+            None => "no git".to_string(),
+        }
+    }
+
+    /// Execution directory path for the active session (worktree when bound).
+    #[must_use]
+    pub fn execution_directory(&self) -> &str {
+        self.active_worktree_path
+            .as_deref()
+            .unwrap_or(&self.workspace_root)
+    }
+
+    /// Stores a prompt that will be sent once worktree creation succeeds.
+    pub fn queue_worktree_prompt(&mut self, pending: PendingWorktreePrompt) {
+        self.worktree_pending = true;
+        self.pending_worktree_prompt = Some(pending);
+    }
+
+    /// Restores a queued worktree prompt to the composer (when empty) and records a notice.
+    pub fn restore_pending_worktree_prompt(
+        &mut self,
+        pending: PendingWorktreePrompt,
+        notice: String,
+    ) {
+        if self.composer_text.is_empty() && self.attached_files.is_empty() {
+            self.composer_text = pending.raw_input;
+            self.attached_files = pending.attached_files;
+        }
+        self.blocks.push(ChatBlock::SystemNotice(notice));
     }
 
     /// Returns the active trailing `@` mention query token in `composer_text`,
@@ -1700,12 +1800,24 @@ impl GuiState {
             }
             ServerEvent::CommandRejected { reason } => {
                 self.in_flight = None;
-                self.worktree_pending = false;
+                let failed_worktree = std::mem::take(&mut self.worktree_pending);
                 self.settings.apply_rejection(&reason);
                 if std::mem::take(&mut self.update_check_pending) {
                     self.update_result = Some(format!("Rejected: {reason}"));
                 }
-                self.status_message = Some(format!("Rejected: {reason}"));
+                if failed_worktree {
+                    if let Some(pending) = self.pending_worktree_prompt.take() {
+                        self.restore_pending_worktree_prompt(
+                            pending,
+                            format!(
+                                "Worktree creation failed; prompt was not sent to the local checkout: {reason}"
+                            ),
+                        );
+                    }
+                    self.status_message = Some(format!("Worktree creation failed: {reason}"));
+                } else {
+                    self.status_message = Some(format!("Rejected: {reason}"));
+                }
             }
             ServerEvent::WorkspaceTrustStatus {
                 workspace_root,
@@ -1736,9 +1848,27 @@ impl GuiState {
                 self.worktree_pending = false;
                 if worktree.status == WorktreeStatus::Active {
                     self.active_worktree_id = Some(worktree.id);
+                    self.active_worktree_path = Some(worktree.path);
+                    self.active_worktree_branch = Some(worktree.branch);
+                    self.checkout_mode = CheckoutMode::Worktree;
                 } else {
                     if self.active_worktree_id.as_deref() == Some(worktree.id.as_str()) {
                         self.active_worktree_id = None;
+                        self.active_worktree_path = None;
+                        self.active_worktree_branch = None;
+                        self.checkout_mode = CheckoutMode::Local;
+                    }
+                    if self
+                        .pending_worktree_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.session_id == worktree.session_id)
+                        && let Some(pending) = self.pending_worktree_prompt.take()
+                    {
+                        self.restore_pending_worktree_prompt(
+                            pending,
+                            "Worktree is not active; prompt was not sent to the local checkout."
+                                .to_string(),
+                        );
                     }
                     if self.right_pane.diffs.worktree_id.as_deref() == Some(worktree.id.as_str()) {
                         self.right_pane.diffs.reset();
@@ -1752,11 +1882,23 @@ impl GuiState {
                 if !worktrees.is_empty() && !worktrees.iter().any(of_session) {
                     return;
                 }
-                self.active_worktree_id = worktrees
+                if let Some(wt) = worktrees
                     .iter()
                     .find(|w| of_session(w) && w.status == WorktreeStatus::Active)
-                    .map(|w| w.id.clone());
-                self.worktree_pending = false;
+                {
+                    self.active_worktree_id = Some(wt.id.clone());
+                    self.active_worktree_path = Some(wt.path.clone());
+                    self.active_worktree_branch = Some(wt.branch.clone());
+                    self.checkout_mode = CheckoutMode::Worktree;
+                    self.worktree_pending = false;
+                } else {
+                    self.active_worktree_id = None;
+                    self.active_worktree_path = None;
+                    self.active_worktree_branch = None;
+                    if !self.worktree_pending {
+                        self.checkout_mode = CheckoutMode::Local;
+                    }
+                }
                 let shown = &self.right_pane.diffs.worktree_id;
                 if shown.is_some() && *shown != self.active_worktree_id {
                     self.right_pane.diffs.reset();

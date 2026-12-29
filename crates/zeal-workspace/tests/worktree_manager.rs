@@ -1,6 +1,9 @@
 use std::path::Path;
 use tempfile::TempDir;
-use zeal_workspace::{CleanRemoval, WorkspaceError, WorktreeInfo, WorktreeManager, find_git};
+use zeal_workspace::{
+    CleanRemoval, WorkspaceError, WorktreeInfo, WorktreeManager, find_git,
+    resolve_worktree_execution_dir,
+};
 
 #[path = "support/git.rs"]
 mod git_support;
@@ -281,6 +284,62 @@ fn cleanup_leaves_other_folders_and_links_alone() {
     std::fs::rename(mgr.worktrees_dir(), &moved).expect("move");
     link_dir(&mgr.worktrees_dir(), &moved);
     assert_kept(&mgr, &info, "link");
+}
+
+#[test]
+fn worktree_execution_dir_handles_subdirectories_spaces_unicode_and_escapes() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo spaces café");
+    let sub = repo.join("sub dir café");
+    std::fs::create_dir_all(&sub).expect("create unicode subdir");
+    run_git(&repo, &["init"]);
+    std::fs::write(sub.join("app.txt"), "initial\n").expect("write app.txt");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    let git = find_git(None, &sub).expect("find git");
+    let mgr = WorktreeManager::new(git, sub.clone()).expect("manager from subdir");
+    let wt = mgr.create("sess-u", "wt-uni").expect("create worktree");
+
+    let listed = mgr.list().expect("list worktrees");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, wt.path);
+
+    let resolved = resolve_worktree_execution_dir(&sub, mgr.repo_root(), &wt.path);
+    assert_eq!(resolved, wt.path.join("sub dir café"));
+
+    // Sibling prefix sharing name must not match as a subdirectory.
+    let sibling = temp.path().join("repo spaces café-other").join("sub");
+    assert_eq!(
+        resolve_worktree_execution_dir(&sibling, mgr.repo_root(), &wt.path),
+        wt.path
+    );
+
+    // Non-existent subdir inside the worktree falls back to worktree root.
+    let missing_sub = repo.join("untracked-only-dir");
+    std::fs::create_dir_all(&missing_sub).expect("create untracked dir");
+    assert_eq!(
+        resolve_worktree_execution_dir(&missing_sub, mgr.repo_root(), &wt.path),
+        wt.path
+    );
+
+    // Parent traversal in session path must not escape the worktree.
+    let escaped = sub.join("..").join("..");
+    assert_eq!(
+        resolve_worktree_execution_dir(&escaped, mgr.repo_root(), &wt.path),
+        wt.path
+    );
+
+    // Symlink/junction inside the worktree pointing outside must fall back to worktree root.
+    let outside = TempDir::new().expect("outside");
+    let wt_link = wt.path.join("link-out");
+    let orig_link = repo.join("link-out");
+    std::fs::create_dir_all(&orig_link).expect("create orig dir");
+    link_dir(&wt_link, outside.path());
+    assert_eq!(
+        resolve_worktree_execution_dir(&orig_link, mgr.repo_root(), &wt.path),
+        wt.path
+    );
 }
 
 fn link_dir(link: &Path, target: &Path) {

@@ -185,6 +185,7 @@ impl GitBinary {
         for setting in [
             "core.longpaths=true",
             "core.fsmonitor=false",
+            "core.quotePath=false",
             "gc.auto=0",
             &format!("core.hooksPath={hooks_null}"),
         ] {
@@ -568,6 +569,7 @@ impl ShadowGit {
             "core.autocrlf=false",
             "core.safecrlf=false",
             "core.longpaths=true",
+            "core.quotePath=false",
             ignore_case_cfg,
             "core.fsmonitor=false",
             "core.untrackedCache=false",

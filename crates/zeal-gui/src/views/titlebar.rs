@@ -192,11 +192,21 @@ pub(crate) fn render_titlebar(
                         .window_control_area(WindowControlArea::Drag)
                         .child(
                             div()
+                                .id("titlebar-project")
                                 .flex_shrink_0()
                                 .max_w(px(200.0))
                                 .truncate()
                                 .text_size(px(font_size::BASE))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
+                                .tooltip(text_tooltip(
+                                    match &state.active_worktree_branch {
+                                        Some(branch) => {
+                                            format!("{} · {branch}", state.execution_directory())
+                                        }
+                                        None => state.execution_directory().to_string(),
+                                    },
+                                    tokens,
+                                ))
                                 .child(sanitize_single_line(&project_name)),
                         )
                         .child(

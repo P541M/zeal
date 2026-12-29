@@ -77,17 +77,16 @@ pub(crate) fn render_composer(
         AutonomyMode::AutoWorkspace => (Icon::ShieldExclamationPoint, "Auto", true),
         AutonomyMode::Yolo => (Icon::ShieldExclamationPoint, "Yolo", true),
     };
-    let checkout_label = match state.checkout_mode {
-        CheckoutMode::Local => "Local checkout",
-        CheckoutMode::Worktree => "Worktree",
-    };
-    let branch_label = match state.workspace_info.as_ref() {
-        Some(info) if !info.is_git_repo => "no git".to_string(),
-        Some(info) => info
-            .git_branch
-            .clone()
-            .unwrap_or_else(|| "detached".to_string()),
-        None => "no git".to_string(),
+    let checkout_label = state.checkout_label();
+    let worktree_locked = state.is_worktree_locked();
+    let branch_label = state.displayed_branch_label();
+    let execution_dir = state.execution_directory().to_string();
+    let checkout_tooltip = if state.worktree_pending {
+        "Creating isolated Git worktree…".to_string()
+    } else if worktree_locked {
+        format!("Session is bound to worktree {execution_dir} ({branch_label})")
+    } else {
+        "Toggle between local checkout and isolated Git worktree".to_string()
     };
     let ring_fill = app.context_ring_fill;
     let has_content = !state.composer_text.trim().is_empty() || !state.attached_files.is_empty();
@@ -422,29 +421,35 @@ pub(crate) fn render_composer(
                         .child(
                             div()
                                 .id("toggle-checkout")
-                                .cursor_pointer()
                                 .px_2()
                                 .py_1()
                                 .rounded(px(radius::TRIGGER))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(font_size::TRIGGER))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .when(!worktree_locked, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            let next = match app.state.checkout_mode {
+                                                CheckoutMode::Local => CheckoutMode::Worktree,
+                                                CheckoutMode::Worktree => CheckoutMode::Local,
+                                            };
+                                            app.state.set_checkout_mode(next);
+                                            cx.notify();
+                                        }))
+                                })
+                                .when(worktree_locked && !state.worktree_pending, |el| {
+                                    el.child(lucide_icon(Icon::Lock, 11.0, tokens.text_secondary))
+                                })
                                 .child(checkout_label)
-                                .tooltip(text_tooltip(
-                                    "Toggle between local checkout and isolated Git worktree",
-                                    tokens,
-                                ))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    let next = match app.state.checkout_mode {
-                                        CheckoutMode::Local => CheckoutMode::Worktree,
-                                        CheckoutMode::Worktree => CheckoutMode::Local,
-                                    };
-                                    app.state.set_checkout_mode(next);
-                                    cx.notify();
-                                })),
+                                .tooltip(text_tooltip(checkout_tooltip, tokens)),
                         )
                         .child(
                             div()
+                                .id("composer-branch")
                                 .px_1p5()
                                 .py_1()
                                 .flex()
@@ -452,6 +457,10 @@ pub(crate) fn render_composer(
                                 .gap_1()
                                 .text_size(px(font_size::TRIGGER))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
+                                .tooltip(text_tooltip(
+                                    format!("{execution_dir} · {branch_label}"),
+                                    tokens,
+                                ))
                                 .child(lucide_icon(Icon::GitBranch, 12.5, tokens.text_muted))
                                 .child(sanitize_single_line(&branch_label)),
                         ),
