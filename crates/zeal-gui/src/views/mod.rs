@@ -4128,7 +4128,6 @@ impl ZealGuiApp {
                 if target == KeyTarget::Composer {
                     self.delete_composer();
                     cx.notify();
-                    return;
                 }
             }
             "enter" | "tab" => {}
