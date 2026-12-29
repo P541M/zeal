@@ -431,6 +431,19 @@ preset = "vim"
 palette = "ctrl+shift+p"
 ```
 
+**TUI themes & shortcuts.** Under `[tui]` in `config.toml`, you can choose an optional terminal color preset (`default`, `ocean`, `forest`, `amber`, `high_contrast`, or `monochrome`) and remap the TUI's global actions (`help`, `sessions`, `model_mode`, `handoff`, `tool_tree`, `rewind`, `diff_review`, `queue`, `trust`, `settings`) using `ctrl+<key>` or `f1`–`f12`:
+
+```toml
+[tui]
+theme = "ocean"
+
+[tui.shortcuts]
+help = "f2"
+sessions = "ctrl+k"
+```
+
+`NO_COLOR` (any nonempty value) and `TERM=dumb` always take precedence over `[tui] theme`, emitting zero explicit ANSI colors while keeping bold, reversed, underlined, and italic emphasis. Reserved terminal controls (`ctrl+c`, `ctrl+s`, `ctrl+y`, `ctrl+m`, `ctrl+i`, `ctrl+[`), malformed keys, unknown actions, and conflicting bindings fall back to defaults and are reported in `F1` / `/help` and Settings. Use `/theme`, `/theme <preset>`, `/theme reset`, `/keys`, or `/keys reset` in the TUI, or press `t` (cycle theme) and `R` (reset TUI defaults) on the **Config** tab of `Ctrl+,`.
+
 **Workspace Trust.** A repository can carry its own `.zeal/config.toml`, `.zeal/hooks.toml`, and `.zeal/skills`, as well as external CLI configuration (`.claude/settings.json`, `.claude/settings.local.json`, `.claude/commands/**/*.md`, `.claude/skills/**/SKILL.md`, `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/**`, and `.mcp.json`). They stay inactive, and agents stay read-only, until you have reviewed and trusted them: `Ctrl+T` in the TUI, or `zeal trust status` and `zeal trust grant --sha256 <hash>`. Any change to the files needs a new review. Project `.zeal/config.toml` can only tighten your own settings.
 
 **Hooks.** Defined in `hooks.toml` in your Zeal config directory (all workspaces) or in a trusted repository's `.zeal/hooks.toml`:

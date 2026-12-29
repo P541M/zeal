@@ -19,6 +19,11 @@ pub(crate) enum SlashInput {
     OpenSettings(SettingsTab),
     OpenHelp,
     OpenModelMode,
+    ShowTheme,
+    SetTheme(String),
+    ResetTheme,
+    ShowShortcuts,
+    ResetShortcuts,
     SwitchBackend {
         backend: BackendKind,
         acp_agent: Option<String>,
@@ -291,6 +296,26 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                 })
             } else {
                 SlashInput::Usage("usage: /skills")
+            }
+        }
+        "/theme" => {
+            if rest.is_empty() {
+                SlashInput::ShowTheme
+            } else if rest == "reset" {
+                SlashInput::ResetTheme
+            } else if !rest.contains(char::is_whitespace) {
+                SlashInput::SetTheme(rest.to_string())
+            } else {
+                SlashInput::Usage("usage: /theme [<preset>|reset]")
+            }
+        }
+        "/keys" | "/shortcuts" => {
+            if rest.is_empty() {
+                SlashInput::ShowShortcuts
+            } else if rest == "reset" {
+                SlashInput::ResetShortcuts
+            } else {
+                SlashInput::Usage("usage: /keys [reset]")
             }
         }
         "/backend" => parse_backend(rest),

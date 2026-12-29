@@ -63,10 +63,91 @@ impl ColorMode {
     }
 }
 
+/// User-selectable color presets for `zeal-tui`.
+///
+/// When [`ColorMode::Monochrome`] is active (nonempty `NO_COLOR` or
+/// `TERM=dumb`), every preset emits zero explicit ANSI colors and preserves
+/// emphasis modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreset {
+    #[default]
+    Default,
+    Ocean,
+    Forest,
+    Amber,
+    HighContrast,
+    Monochrome,
+}
+
+impl ThemePreset {
+    /// All supported TUI theme presets in cycle order.
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Ocean,
+        Self::Forest,
+        Self::Amber,
+        Self::HighContrast,
+        Self::Monochrome,
+    ];
+
+    /// Parses a preset name from `[tui] theme`, falling back to [`Self::Default`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "ocean" => Self::Ocean,
+            "forest" => Self::Forest,
+            "amber" => Self::Amber,
+            "high_contrast" => Self::HighContrast,
+            "monochrome" => Self::Monochrome,
+            _ => Self::Default,
+        }
+    }
+
+    /// Config identifier for this preset.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Ocean => "ocean",
+            Self::Forest => "forest",
+            Self::Amber => "amber",
+            Self::HighContrast => "high_contrast",
+            Self::Monochrome => "monochrome",
+        }
+    }
+
+    /// Human-readable label for help and settings views.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Ocean => "Ocean",
+            Self::Forest => "Forest",
+            Self::Amber => "Amber",
+            Self::HighContrast => "High Contrast",
+            Self::Monochrome => "Monochrome",
+        }
+    }
+
+    /// Next preset in [`Self::ALL`] cycle order.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Ocean,
+            Self::Ocean => Self::Forest,
+            Self::Forest => Self::Amber,
+            Self::Amber => Self::HighContrast,
+            Self::HighContrast => Self::Monochrome,
+            Self::Monochrome => Self::Default,
+        }
+    }
+}
+
 /// Semantic style palette for all `zeal-tui` surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Theme {
     mode: ColorMode,
+    preset: ThemePreset,
 }
 
 impl Theme {
@@ -75,13 +156,26 @@ impl Theme {
     pub fn detect() -> Self {
         Self {
             mode: ColorMode::detect(),
+            preset: ThemePreset::Default,
         }
     }
 
     /// Creates a [`Theme`] for the given [`ColorMode`].
     #[must_use]
     pub const fn new(mode: ColorMode) -> Self {
-        Self { mode }
+        Self {
+            mode,
+            preset: ThemePreset::Default,
+        }
+    }
+
+    /// Returns a copy of this [`Theme`] with the given [`ThemePreset`], preserving [`ColorMode`].
+    #[must_use]
+    pub const fn with_preset(self, preset: ThemePreset) -> Self {
+        Self {
+            mode: self.mode,
+            preset,
+        }
     }
 
     /// Creates a [`Theme`] with ANSI colors enabled.
@@ -102,10 +196,16 @@ impl Theme {
         self.mode
     }
 
-    /// Returns `true` when explicit ANSI colors are disabled.
+    /// Returns the configured [`ThemePreset`].
+    #[must_use]
+    pub const fn preset(self) -> ThemePreset {
+        self.preset
+    }
+
+    /// Returns `true` when explicit ANSI colors are disabled by environment or preset.
     #[must_use]
     pub const fn is_monochrome(self) -> bool {
-        self.mode.is_monochrome()
+        self.mode.is_monochrome() || matches!(self.preset, ThemePreset::Monochrome)
     }
 
     /// Default body text inheriting the terminal's foreground and background.
@@ -130,51 +230,97 @@ impl Theme {
 
     /// De-emphasized chrome, hints, and thinking text. Uses `DIM` on the
     /// terminal's default foreground instead of fixed gray/dark-gray values.
+    /// `HighContrast` uses `ITALIC` so dimmed text stays legible.
     #[must_use]
     pub const fn muted(self) -> Style {
-        Style::new().add_modifier(Modifier::DIM)
+        if !self.is_monochrome() && matches!(self.preset, ThemePreset::HighContrast) {
+            Style::new().add_modifier(Modifier::ITALIC)
+        } else {
+            Style::new().add_modifier(Modifier::DIM)
+        }
     }
 
     /// Top status bar style.
     #[must_use]
     pub const fn status_bar(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new()
+        if self.is_monochrome() {
+            return Style::new()
+                .add_modifier(Modifier::REVERSED)
+                .add_modifier(Modifier::BOLD);
+        }
+        match self.preset {
+            ThemePreset::Default | ThemePreset::Monochrome => Style::new()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
-            ColorMode::Monochrome => Style::new()
-                .add_modifier(Modifier::REVERSED)
+            ThemePreset::Ocean => Style::new()
+                .fg(Color::Black)
+                .bg(Color::Blue)
                 .add_modifier(Modifier::BOLD),
+            ThemePreset::Forest => Style::new()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+            ThemePreset::Amber => Style::new()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
         }
     }
 
     /// Highlighted list item or active tab.
     #[must_use]
     pub const fn selected(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new()
+        if self.is_monochrome() {
+            return Style::new()
+                .add_modifier(Modifier::REVERSED)
+                .add_modifier(Modifier::BOLD);
+        }
+        match self.preset {
+            ThemePreset::Default | ThemePreset::Ocean | ThemePreset::Monochrome => Style::new()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
-            ColorMode::Monochrome => Style::new()
-                .add_modifier(Modifier::REVERSED)
+            ThemePreset::Forest => Style::new()
+                .fg(Color::Black)
+                .bg(Color::Green)
                 .add_modifier(Modifier::BOLD),
+            ThemePreset::Amber => Style::new()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
         }
     }
 
     /// Highlighted list item awaiting destructive confirmation (e.g. rewind).
     #[must_use]
     pub const fn selected_warning(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new()
+        if self.is_monochrome() {
+            return Style::new()
+                .add_modifier(Modifier::REVERSED)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED);
+        }
+        match self.preset {
+            ThemePreset::Amber | ThemePreset::HighContrast => Style::new()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+            _ => Style::new()
                 .fg(Color::Black)
                 .bg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
-            ColorMode::Monochrome => Style::new()
-                .add_modifier(Modifier::REVERSED)
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::UNDERLINED),
         }
     }
 
@@ -187,114 +333,184 @@ impl Theme {
     /// Focused panel or modal border.
     #[must_use]
     pub const fn border_focus(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Cyan),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::BOLD),
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::BOLD);
+        }
+        match self.preset {
+            ThemePreset::Default | ThemePreset::Monochrome => Style::new().fg(Color::Cyan),
+            ThemePreset::Ocean => Style::new().fg(Color::Blue),
+            ThemePreset::Forest => Style::new().fg(Color::Green),
+            ThemePreset::Amber => Style::new().fg(Color::Yellow),
+            ThemePreset::HighContrast => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         }
     }
 
     /// Warning, permission-approval, or workspace-trust border.
     #[must_use]
     pub const fn border_warning(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Yellow),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::BOLD),
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::BOLD);
+        }
+        match self.preset {
+            ThemePreset::Amber => Style::new().fg(Color::Red),
+            ThemePreset::HighContrast => {
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+            }
+            _ => Style::new().fg(Color::Yellow),
         }
     }
 
     /// Side-chat panel border.
     #[must_use]
     pub const fn border_side(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Magenta),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::BOLD),
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::BOLD);
+        }
+        match self.preset {
+            ThemePreset::Ocean | ThemePreset::Forest => Style::new().fg(Color::Cyan),
+            ThemePreset::HighContrast => {
+                Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+            }
+            _ => Style::new().fg(Color::Magenta),
         }
     }
 
     /// Positive status (completed tool, added diff line, active skill, set key).
     #[must_use]
     pub const fn success(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Green),
-            ColorMode::Monochrome => Style::new(),
+        if self.is_monochrome() {
+            return Style::new();
+        }
+        match self.preset {
+            ThemePreset::HighContrast => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+            _ => Style::new().fg(Color::Green),
         }
     }
 
     /// Emphasized positive label (`You:`, `Q:`, approval hotkeys).
     #[must_use]
     pub const fn success_bold(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::BOLD),
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::BOLD);
+        }
+        match self.preset {
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+            _ => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
         }
     }
 
     /// Error or failure status (failed tool, removed diff line, invalid skill).
     #[must_use]
     pub const fn error(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Red),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::BOLD),
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::BOLD);
+        }
+        match self.preset {
+            ThemePreset::HighContrast => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            _ => Style::new().fg(Color::Red),
         }
     }
 
     /// Critical review finding.
     #[must_use]
     pub const fn error_italic(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Red).add_modifier(Modifier::ITALIC),
-            ColorMode::Monochrome => Style::new()
+        if self.is_monochrome() {
+            return Style::new()
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::ITALIC);
+        }
+        match self.preset {
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Red)
                 .add_modifier(Modifier::BOLD)
                 .add_modifier(Modifier::ITALIC),
+            _ => Style::new().fg(Color::Red).add_modifier(Modifier::ITALIC),
         }
     }
 
     /// Warning, pending, or attention status.
     #[must_use]
     pub const fn warning(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Yellow),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::UNDERLINED),
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::UNDERLINED);
+        }
+        match self.preset {
+            ThemePreset::HighContrast => {
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+            }
+            _ => Style::new().fg(Color::Yellow),
         }
     }
 
     /// Emphasized warning or approval label (`System:`, pending tool name).
     #[must_use]
     pub const fn warning_bold(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            ColorMode::Monochrome => Style::new()
+        if self.is_monochrome() {
+            return Style::new()
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED);
+        }
+        match self.preset {
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD)
                 .add_modifier(Modifier::UNDERLINED),
+            _ => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         }
     }
 
     /// Warning review finding.
     #[must_use]
     pub const fn warning_italic(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new()
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::ITALIC);
+        }
+        match self.preset {
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::ITALIC),
+            _ => Style::new()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::ITALIC),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::ITALIC),
         }
     }
 
     /// Secondary accent (running task, list markers, usage bars).
     #[must_use]
     pub const fn accent(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Cyan),
-            ColorMode::Monochrome => Style::new(),
+        if self.is_monochrome() {
+            return Style::new();
+        }
+        match self.preset {
+            ThemePreset::Default | ThemePreset::Monochrome => Style::new().fg(Color::Cyan),
+            ThemePreset::Ocean => Style::new().fg(Color::Blue),
+            ThemePreset::Forest => Style::new().fg(Color::Green),
+            ThemePreset::Amber => Style::new().fg(Color::Yellow),
+            ThemePreset::HighContrast => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         }
     }
 
     /// Emphasized accent (`Zeal:`, section headings, diff file headers).
     #[must_use]
     pub const fn accent_bold(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ColorMode::Monochrome => Style::new()
+        if self.is_monochrome() {
+            return Style::new()
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED);
+        }
+        match self.preset {
+            ThemePreset::Default | ThemePreset::Monochrome => {
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            }
+            ThemePreset::Ocean => Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
+            ThemePreset::Forest => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+            ThemePreset::Amber => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD)
                 .add_modifier(Modifier::UNDERLINED),
         }
@@ -303,44 +519,105 @@ impl Theme {
     /// Informational review finding.
     #[must_use]
     pub const fn accent_italic(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Cyan).add_modifier(Modifier::ITALIC),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::ITALIC),
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::ITALIC);
+        }
+        match self.preset {
+            ThemePreset::Default | ThemePreset::Monochrome => {
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::ITALIC)
+            }
+            ThemePreset::Ocean => Style::new().fg(Color::Blue).add_modifier(Modifier::ITALIC),
+            ThemePreset::Forest => Style::new().fg(Color::Green).add_modifier(Modifier::ITALIC),
+            ThemePreset::Amber => Style::new()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::ITALIC),
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::ITALIC),
         }
     }
 
     /// Emphasized side-chat assistant label (`A:`).
     #[must_use]
     pub const fn side_accent_bold(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::BOLD),
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::BOLD);
+        }
+        match self.preset {
+            ThemePreset::Ocean | ThemePreset::Forest => {
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            }
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+            _ => Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
         }
     }
 
     /// Markdown heading style by level (`1..=6`).
     #[must_use]
     pub const fn heading(self, level: usize) -> Style {
-        match (self.mode, level) {
-            (ColorMode::Color, 1) => Style::new()
+        if self.is_monochrome() {
+            return if level == 1 {
+                Style::new()
+                    .add_modifier(Modifier::BOLD)
+                    .add_modifier(Modifier::UNDERLINED)
+            } else {
+                Style::new().add_modifier(Modifier::BOLD)
+            };
+        }
+        match (self.preset, level) {
+            (ThemePreset::Ocean, 1) => Style::new()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+            (ThemePreset::Ocean, 2) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            (ThemePreset::Forest, 1) => Style::new()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+            (ThemePreset::Forest, 2) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            (ThemePreset::Amber, 1) => Style::new()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+            (ThemePreset::Amber, 2) => Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            (ThemePreset::HighContrast, 1) => Style::new()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD)
                 .add_modifier(Modifier::UNDERLINED),
-            (ColorMode::Color, 2) => Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
-            (ColorMode::Color, _) => Style::new().add_modifier(Modifier::BOLD),
-            (ColorMode::Monochrome, 1) => Style::new()
+            (ThemePreset::HighContrast, 2) => Style::new()
+                .fg(Color::Blue)
                 .add_modifier(Modifier::BOLD)
                 .add_modifier(Modifier::UNDERLINED),
-            (ColorMode::Monochrome, _) => Style::new().add_modifier(Modifier::BOLD),
+            (ThemePreset::HighContrast, _) => Style::new()
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+            (_, 1) => Style::new()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+            (_, 2) => Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
+            (_, _) => Style::new().add_modifier(Modifier::BOLD),
         }
     }
 
     /// Inline Markdown code span.
     #[must_use]
     pub const fn inline_code(self) -> Style {
-        match self.mode {
-            ColorMode::Color => Style::new().fg(Color::Yellow),
-            ColorMode::Monochrome => Style::new().add_modifier(Modifier::UNDERLINED),
+        if self.is_monochrome() {
+            return Style::new().add_modifier(Modifier::UNDERLINED);
+        }
+        match self.preset {
+            ThemePreset::Ocean => Style::new().fg(Color::Cyan),
+            ThemePreset::Forest => Style::new().fg(Color::Green),
+            ThemePreset::Amber => Style::new().fg(Color::Magenta),
+            ThemePreset::HighContrast => Style::new()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::UNDERLINED),
+            ThemePreset::Default | ThemePreset::Monochrome => Style::new().fg(Color::Yellow),
         }
     }
 }
@@ -448,13 +725,19 @@ mod tests {
 
     #[test]
     fn color_theme_avoids_unreadable_foregrounds_on_light_and_dark_palettes() {
-        let theme = Theme::color();
-        assert!(!theme.is_monochrome());
+        for preset in ThemePreset::ALL {
+            let theme = Theme::color().with_preset(preset);
+            if preset == ThemePreset::Monochrome {
+                assert!(theme.is_monochrome());
+                continue;
+            }
+            assert!(!theme.is_monochrome(), "{preset:?}");
 
-        for (name, style) in all_theme_styles(theme) {
-            let has_explicit_bg = !matches!(style.bg, None | Some(Color::Reset));
-            if let Some(fg) = style.fg {
-                if !has_explicit_bg {
+            for (name, style) in all_theme_styles(theme) {
+                let has_explicit_bg = !matches!(style.bg, None | Some(Color::Reset));
+                if let Some(fg) = style.fg
+                    && !has_explicit_bg
+                {
                     assert!(
                         !matches!(
                             fg,
@@ -469,10 +752,97 @@ mod tests {
                                 | Color::LightMagenta
                                 | Color::LightCyan
                         ),
-                        "color style `{name}` uses unreadable fg {fg:?} on default background"
+                        "preset {preset:?} style `{name}` uses unreadable fg {fg:?} on default background"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_preset_respects_monochrome_and_preset_monochrome_emits_no_colors() {
+        for preset in ThemePreset::ALL {
+            let forced_mono = Theme::monochrome().with_preset(preset);
+            assert!(forced_mono.is_monochrome(), "{preset:?}");
+            for (name, style) in all_theme_styles(forced_mono) {
+                assert!(
+                    matches!(style.fg, None | Some(Color::Reset)),
+                    "mono+{preset:?} `{name}` leaked fg: {style:?}"
+                );
+                assert!(
+                    matches!(style.bg, None | Some(Color::Reset)),
+                    "mono+{preset:?} `{name}` leaked bg: {style:?}"
+                );
+            }
+            assert!(
+                forced_mono
+                    .selected()
+                    .add_modifier
+                    .contains(Modifier::REVERSED),
+                "{preset:?}"
+            );
+            assert!(
+                forced_mono
+                    .selected_warning()
+                    .add_modifier
+                    .contains(Modifier::REVERSED | Modifier::UNDERLINED),
+                "{preset:?}"
+            );
+            assert!(
+                forced_mono
+                    .border_focus()
+                    .add_modifier
+                    .contains(Modifier::BOLD),
+                "{preset:?}"
+            );
+        }
+
+        let preset_mono = Theme::color().with_preset(ThemePreset::Monochrome);
+        assert!(preset_mono.is_monochrome());
+        for (name, style) in all_theme_styles(preset_mono) {
+            assert!(
+                matches!(style.fg, None | Some(Color::Reset)),
+                "monochrome preset `{name}` leaked fg: {style:?}"
+            );
+            assert!(
+                matches!(style.bg, None | Some(Color::Reset)),
+                "monochrome preset `{name}` leaked bg: {style:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn color_presets_are_distinct_and_cycle_cleanly() {
+        let default = Theme::color();
+        for preset in [
+            ThemePreset::Ocean,
+            ThemePreset::Forest,
+            ThemePreset::Amber,
+            ThemePreset::HighContrast,
+        ] {
+            let themed = Theme::color().with_preset(preset);
+            assert_ne!(
+                all_theme_styles(themed),
+                all_theme_styles(default),
+                "{preset:?} must differ from Default"
+            );
+        }
+
+        let amber = Theme::color().with_preset(ThemePreset::Amber);
+        assert_ne!(amber.selected(), amber.selected_warning());
+
+        let high = Theme::color().with_preset(ThemePreset::HighContrast);
+        assert!(high.muted().add_modifier.contains(Modifier::ITALIC));
+        assert!(!high.muted().add_modifier.contains(Modifier::DIM));
+
+        // Unknown names fall back to Default; next() visits all 6 presets and wraps.
+        assert_eq!(ThemePreset::from_name("unknown"), ThemePreset::Default);
+        let mut current = ThemePreset::Default;
+        for expected in ThemePreset::ALL {
+            assert_eq!(current, expected);
+            assert_eq!(ThemePreset::from_name(current.as_str()), expected);
+            current = current.next();
+        }
+        assert_eq!(current, ThemePreset::Default);
     }
 }
