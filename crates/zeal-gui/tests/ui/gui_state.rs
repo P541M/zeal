@@ -679,6 +679,9 @@ fn the_channel_is_saved_as_off_or_stable() {
                 restart_required: Vec::new(),
                 problem: None,
                 sandbox_support: None,
+                setup_status: None,
+                has_prior_sessions: false,
+                provider_health: Vec::new(),
             },
         ));
         let command = state.settings.build_set_config_value_command(
@@ -724,6 +727,27 @@ fn fresh_launch_without_workspace_stays_on_project_picker() {
     assert!(!state.has_workspace());
     assert!(state.awaiting_initial_workspace);
 
+    // Dismissed profile stays on the normal project picker with no onboarding dialog.
+    state.setup.resolving = true;
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SettingsSnapshot {
+            raw_toml: "[desktop]\nsetup_status = \"dismissed\"\n".into(),
+            sha256: "dismissed-sha".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+            setup_status: Some(zeal_protocol::SetupStatus::Dismissed),
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
+        },
+    ));
+    assert!(!state.setup.open);
+    assert_eq!(state.setup.step, zeal_gui::state::SetupStep::Done);
+
     state.apply_event(env("", 0, ServerEvent::SessionList { sessions: vec![] }));
     assert!(!state.awaiting_initial_workspace);
     assert!(!state.has_workspace());
@@ -744,6 +768,174 @@ fn fresh_launch_without_workspace_stays_on_project_picker() {
             .iter()
             .any(|c| matches!(c, ClientCommand::GetWorkspaceInfo { .. }))
     );
+}
+
+#[test]
+fn setup_entry_precedence() {
+    use zeal_gui::state::{SetupInputs, SetupStep, setup_entry};
+    use zeal_protocol::SetupStatus;
+
+    // 1. Clean profile -> Welcome, no eager session creation.
+    let step = setup_entry(&SetupInputs {
+        explicit_session_attach: false,
+        setup_status: None,
+        has_prior_sessions: false,
+        explicit_usable_agent: false,
+        has_safe_launch_folder: false,
+        manual_reopen: false,
+    });
+    assert_eq!(step, Some(SetupStep::Welcome));
+
+    let mut clean = GuiState::new_without_workspace();
+    clean.setup.resolving = true;
+    clean.apply_event(env(
+        "",
+        0,
+        ServerEvent::SettingsSnapshot {
+            raw_toml: "".into(),
+            sha256: "h0".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
+        },
+    ));
+    let create_commands: Vec<ClientCommand> = if clean.setup.deferred_launch_ready {
+        vec![ClientCommand::CreateSession {
+            workspace_root: String::new(),
+            title: None,
+            backend: None,
+            model: None,
+            autonomy_mode: None,
+            acp_agent: None,
+            reasoning_effort: None,
+        }]
+    } else {
+        vec![]
+    };
+    assert_eq!(clean.setup.step, SetupStep::Welcome);
+    assert!(clean.setup.open);
+    assert!(create_commands.is_empty());
+
+    // 2. Explicit session attachment bypasses setup and subscribes exactly once.
+    assert_eq!(
+        setup_entry(&SetupInputs {
+            explicit_session_attach: true,
+            setup_status: None,
+            has_prior_sessions: false,
+            explicit_usable_agent: false,
+            has_safe_launch_folder: false,
+            manual_reopen: false,
+        }),
+        None
+    );
+    let mut attached = GuiState::new_without_workspace();
+    attached.awaiting_initial_workspace = false;
+    attached.setup.explicit_session_attach = true;
+    let attach_cmds = zeal_gui::actions::commands_for_session(&mut attached, "s-1", 24, 80);
+    let sub_count = attach_cmds
+        .iter()
+        .filter(|c| matches!(c, ClientCommand::ResyncSession { session_id } if session_id == "s-1"))
+        .count();
+    assert_eq!(sub_count, 1);
+    assert!(
+        !attach_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::CreateSession { .. }))
+    );
+
+    // 3. Missing marker with prior sessions is treated as returning use.
+    assert_eq!(
+        setup_entry(&SetupInputs {
+            explicit_session_attach: false,
+            setup_status: None,
+            has_prior_sessions: true,
+            explicit_usable_agent: false,
+            has_safe_launch_folder: false,
+            manual_reopen: false,
+        }),
+        None
+    );
+
+    // 4. Dismissed or Complete profile never redirects to onboarding.
+    for status in [SetupStatus::Dismissed, SetupStatus::Complete] {
+        assert_eq!(
+            setup_entry(&SetupInputs {
+                explicit_session_attach: false,
+                setup_status: Some(status),
+                has_prior_sessions: false,
+                explicit_usable_agent: false,
+                has_safe_launch_folder: false,
+                manual_reopen: false,
+            }),
+            None
+        );
+    }
+
+    // 5. New profile with usable explicit agent AND safe launch folder skips setup.
+    assert_eq!(
+        setup_entry(&SetupInputs {
+            explicit_session_attach: false,
+            setup_status: None,
+            has_prior_sessions: false,
+            explicit_usable_agent: true,
+            has_safe_launch_folder: true,
+            manual_reopen: false,
+        }),
+        None
+    );
+
+    // 6. Unsafe home/root folder without marker still shows Welcome.
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .expect("home dir");
+    let mut unsafe_state = GuiState::new(home.to_string_lossy().into_owned());
+    unsafe_state.setup.launch_folder = Some(home.to_string_lossy().into_owned());
+    unsafe_state.setup.launch_backend = Some(zeal_protocol::BackendKind::Claude);
+    unsafe_state.setup.resolving = true;
+    unsafe_state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SettingsSnapshot {
+            raw_toml: "".into(),
+            sha256: "h-home".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: vec![zeal_protocol::BackendAvailability {
+                backend: zeal_protocol::BackendKind::Claude,
+                acp_agent: None,
+                available: true,
+            }],
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
+        },
+    ));
+    assert!(unsafe_state.setup.open);
+    assert_eq!(unsafe_state.setup.step, SetupStep::Welcome);
+    assert!(!unsafe_state.setup.deferred_launch_ready);
+    assert!(unsafe_state.new_project_modal.folder.is_empty());
+
+    // 7. Manual reopen from Settings opens Welcome while keeping active session intact.
+    attached.active_session_id = Some("s-1".to_string());
+    attached.composer_text = "keep this draft".to_string();
+    attached.settings.open = true;
+    attached.open_setup_from_settings();
+    assert!(attached.setup.open);
+    assert_eq!(attached.setup.step, SetupStep::Welcome);
+    assert_eq!(attached.active_session_id.as_deref(), Some("s-1"));
+    assert_eq!(attached.composer_text, "keep this draft");
+    attached.close_setup_preserving_session();
+    assert!(!attached.setup.open);
+    assert!(attached.settings.open);
+    assert_eq!(attached.composer_text, "keep this draft");
 }
 
 #[test]

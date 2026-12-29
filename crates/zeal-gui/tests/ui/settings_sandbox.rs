@@ -25,6 +25,9 @@ fn snapshot(raw: &str, support: Option<SandboxSupport>) -> EventEnvelope {
         restart_required: Vec::new(),
         problem: None,
         sandbox_support: support,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     })
 }
 

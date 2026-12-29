@@ -1082,6 +1082,17 @@ impl EventStore {
         Ok(envelopes)
     }
 
+    /// Returns `true` when at least one non-deleted session exists in this profile.
+    pub fn has_any_sessions(&self) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE deleted_at IS NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// Lists all persisted sessions ordered by creation time.
     pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, CoreError> {
         let conn = self.lock_conn()?;

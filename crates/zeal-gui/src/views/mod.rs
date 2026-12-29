@@ -263,6 +263,17 @@ impl ZealGuiApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
+        state.setup.explicit_session_attach = opts.session_id.is_some();
+        state.setup.launch_backend = opts.backend;
+        state.setup.launch_model = opts.model.clone();
+        state.setup.launch_acp_agent = opts.acp_agent.clone();
+        state.setup.launch_folder = opts.workspace_root.clone();
+        if let Some(backend) = opts.backend {
+            state.setup.selected_backend = backend;
+        }
+        state.setup.selected_model = opts.model.clone();
+        state.setup.selected_acp_agent = opts.acp_agent.clone();
+
         let _ = bridge.send(ClientCommand::GetSettings);
 
         let initial_list_requested = if let Some(sid) = opts.session_id.clone() {
@@ -281,29 +292,14 @@ impl ZealGuiApp {
                 let _ = bridge.send(command);
             }
             true
-        } else if let Some(ws) = opts.workspace_root.clone() {
-            let _ = bridge.send(ClientCommand::GetWorkspaceInfo {
-                workspace_root: ws.clone(),
-            });
-            let _ = bridge.send(ClientCommand::GetWorkspaceTrust {
-                workspace: WorkspaceRef::Path {
-                    workspace_root: ws.clone(),
-                },
-            });
-            state.awaiting_session_create = true;
-            let _ = bridge.send(ClientCommand::CreateSession {
-                workspace_root: ws,
-                title: None,
-                backend: opts.backend,
-                model: opts.model.clone(),
-                autonomy_mode: opts.autonomy_mode,
-                acp_agent: opts.acp_agent.clone(),
-                reasoning_effort: None,
-            });
-            false
         } else {
-            // Start menu, home directory, filesystem root, or install directory launch:
-            // avoid indexing or creating a session until a valid project is chosen or restored.
+            // Defer eager CreateSession until the local profile snapshot resolves setup entry.
+            state.setup.resolving = true;
+            state.setup.pending_launch_workspace = opts.workspace_root.clone();
+            if opts.workspace_root.is_some() {
+                // Keep launch flags scoped to the session; do not overwrite saved defaults silently.
+                state.setup.save_as_default = false;
+            }
             let _ = bridge.send(ClientCommand::ListSessions);
             true
         };
@@ -552,6 +548,29 @@ impl ZealGuiApp {
         let previous_root = is_session_list.then(|| self.state.workspace_root.clone());
         let was_awaiting_initial = self.state.awaiting_initial_workspace;
         self.state.apply_event(envelope);
+        if self.state.setup.deferred_launch_ready {
+            self.state.setup.deferred_launch_ready = false;
+            if let Some(ws) = self.state.setup.pending_launch_workspace.take() {
+                self.send(ClientCommand::GetWorkspaceInfo {
+                    workspace_root: ws.clone(),
+                });
+                self.send(ClientCommand::GetWorkspaceTrust {
+                    workspace: WorkspaceRef::Path {
+                        workspace_root: ws.clone(),
+                    },
+                });
+                self.state.awaiting_session_create = true;
+                self.send(ClientCommand::CreateSession {
+                    workspace_root: ws,
+                    title: None,
+                    backend: self.launch_backend,
+                    model: self.launch_model.clone(),
+                    autonomy_mode: self.launch_mode,
+                    acp_agent: self.launch_acp_agent.clone(),
+                    reasoning_effort: None,
+                });
+            }
+        }
         let active = self.state.active_session_id.clone();
         if is_session_list
             && was_awaiting_initial
@@ -2183,6 +2202,7 @@ impl ZealGuiApp {
             KeyTarget::Settings => self.edit_settings_text(edit),
             // The URL bar and the page get their keys in `views/browser.rs`.
             KeyTarget::Confirmation
+            | KeyTarget::Onboarding
             | KeyTarget::NewProjectModal
             | KeyTarget::Terminal
             | KeyTarget::BrowserAddress

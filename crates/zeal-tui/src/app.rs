@@ -1855,6 +1855,7 @@ impl TuiApp {
                 restart_required,
                 problem,
                 sandbox_support,
+                ..
             } => {
                 self.apply_settings_state(
                     &raw_toml,
@@ -1881,6 +1882,7 @@ impl TuiApp {
                 restart_required,
                 problem,
                 sandbox_support,
+                ..
             } => {
                 self.apply_settings_state(
                     &raw_toml,
@@ -4998,6 +5000,9 @@ mod tests {
             restart_required: Vec::new(),
             problem: None,
             sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
         }));
         let rendered = render_to_string(&app, 100, 30);
         assert!(rendered.contains("Updates: no result yet"), "{rendered}");
@@ -5310,6 +5315,9 @@ mod tests {
                 restart_required: vec!["ipc".to_string()],
                 problem: Some("bad syntax".to_string()),
                 sandbox_support: None,
+                setup_status: None,
+                has_prior_sessions: false,
+                provider_health: Vec::new(),
             },
         ));
         app
@@ -5448,6 +5456,9 @@ mod tests {
             restart_required: vec!["ipc".to_string()],
             problem: Some("bad syntax".to_string()),
             sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
         }));
         let settings_buf = render_buffer(&app, 100, 30);
         assert_buffer_monochrome(&settings_buf, "settings modal");
@@ -6460,6 +6471,9 @@ mod tests {
             restart_required: Vec::new(),
             problem: None,
             sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
         })
     }
 
