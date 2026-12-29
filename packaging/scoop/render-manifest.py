@@ -44,18 +44,28 @@ def default_binary_url(version: str) -> str:
     )
 
 
-def validate_binary_url(url: str) -> str:
+def validate_binary_url(url: str, version: str) -> str:
     text = url.strip()
-    if not text.startswith("https://"):
-        raise ScoopManifestError(f"binary URL must use https://: {url!r}")
+    expected_prefix = f"https://github.com/P541M/zeal/releases/download/v{version}/"
     if any(ch.isspace() for ch in text):
         raise ScoopManifestError(f"binary URL must not contain whitespace: {url!r}")
+    if not text.startswith(expected_prefix):
+        raise ScoopManifestError(
+            f"binary URL must start with {expected_prefix!r}: {url!r}"
+        )
+    remainder = text[len(expected_prefix) :]
+    asset, sep, fragment = remainder.partition("#/")
+    if not asset or "/" in asset or "\\" in asset or ".." in asset:
+        raise ScoopManifestError(f"binary URL asset name is invalid: {url!r}")
+    if sep and (not fragment or "/" in fragment or "\\" in fragment or ".." in fragment):
+        raise ScoopManifestError(f"binary URL rename fragment is invalid: {url!r}")
     return text
 
 
 def read_sha256_from_sums(sums_path: Path, filename: str) -> str:
     if not sums_path.is_file():
         raise ScoopManifestError(f"SHA256SUMS file not found: {sums_path}")
+    seen: dict[str, str] = {}
     for line in sums_path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped:
@@ -64,9 +74,14 @@ def read_sha256_from_sums(sums_path: Path, filename: str) -> str:
         if not match:
             raise ScoopManifestError(f"malformed line in {sums_path}: {line!r}")
         digest, entry = match.groups()
-        if entry == filename:
-            return normalize_sha256(digest)
-    raise ScoopManifestError(f"entry {filename!r} not found in {sums_path}")
+        key = entry.casefold()
+        if key in seen:
+            raise ScoopManifestError(f"duplicate entry {entry!r} in {sums_path}")
+        seen[key] = normalize_sha256(digest)
+    target = filename.casefold()
+    if target not in seen:
+        raise ScoopManifestError(f"entry {filename!r} not found in {sums_path}")
+    return seen[target]
 
 
 def render_manifest(
@@ -80,7 +95,8 @@ def render_manifest(
     clean_version = normalize_version(version)
     clean_sha256 = normalize_sha256(sha256)
     clean_url = validate_binary_url(
-        default_binary_url(clean_version) if binary_url is None else binary_url
+        default_binary_url(clean_version) if binary_url is None else binary_url,
+        clean_version,
     )
     if not template_path.is_file():
         raise ScoopManifestError(f"template not found: {template_path}")

@@ -56,12 +56,18 @@ def normalize_release_date(raw: str) -> str:
     return text
 
 
-def validate_installer_url(url: str) -> str:
+def validate_installer_url(url: str, version: str) -> str:
     text = url.strip()
-    if not text.startswith("https://"):
-        raise ManifestError(f"installer URL must use https://: {url!r}")
+    expected_prefix = f"https://github.com/P541M/zeal/releases/download/v{version}/"
     if any(ch.isspace() for ch in text):
         raise ManifestError(f"installer URL must not contain whitespace: {url!r}")
+    if not text.startswith(expected_prefix):
+        raise ManifestError(
+            f"installer URL must start with {expected_prefix!r}: {url!r}"
+        )
+    remainder = text[len(expected_prefix) :]
+    if not remainder or "/" in remainder or "\\" in remainder or ".." in remainder:
+        raise ManifestError(f"installer URL asset name is invalid: {url!r}")
     return text
 
 
@@ -72,6 +78,7 @@ def default_installer_url(version: str) -> str:
 def read_sha256_from_sums(sums_path: Path, filename: str) -> str:
     if not sums_path.is_file():
         raise ManifestError(f"SHA256SUMS file not found: {sums_path}")
+    seen: dict[str, str] = {}
     for line in sums_path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped:
@@ -80,9 +87,14 @@ def read_sha256_from_sums(sums_path: Path, filename: str) -> str:
         if not match:
             raise ManifestError(f"malformed line in {sums_path}: {line!r}")
         digest, entry = match.groups()
-        if entry == filename:
-            return normalize_sha256(digest)
-    raise ManifestError(f"entry {filename!r} not found in {sums_path}")
+        key = entry.casefold()
+        if key in seen:
+            raise ManifestError(f"duplicate entry {entry!r} in {sums_path}")
+        seen[key] = normalize_sha256(digest)
+    target = filename.casefold()
+    if target not in seen:
+        raise ManifestError(f"entry {filename!r} not found in {sums_path}")
+    return seen[target]
 
 
 def render_manifests(
@@ -98,7 +110,8 @@ def render_manifests(
     clean_sha256 = normalize_sha256(sha256)
     clean_date = normalize_release_date(release_date)
     clean_url = validate_installer_url(
-        default_installer_url(clean_version) if installer_url is None else installer_url
+        default_installer_url(clean_version) if installer_url is None else installer_url,
+        clean_version,
     )
 
     replacements = {

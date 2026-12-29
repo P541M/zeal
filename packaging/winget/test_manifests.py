@@ -122,14 +122,28 @@ class WingetManifestTests(unittest.TestCase):
                     release_date="2027-02-30",
                     output_dir=out_dir,
                 )
+            for bad_url in (
+                "http://example.com/zeal-setup.exe",
+                "https://example.com/zeal-0.2.0-setup.exe",
+                "https://github.com/P541M/zeal/releases/download/v0.1.0/zeal-0.2.0-setup.exe",
+            ):
+                with self.assertRaises(winget_mod.ManifestError):
+                    winget_mod.render_manifests(
+                        version="0.2.0",
+                        sha256=SAMPLE_INSTALLER_SHA,
+                        release_date="2027-01-15",
+                        installer_url=bad_url,
+                        output_dir=out_dir,
+                    )
+
+            sums = Path(tmp) / "SHA256SUMS"
+            sums.write_text(
+                f"{SAMPLE_INSTALLER_SHA}  zeal-0.2.0-setup.exe\n"
+                f"{SAMPLE_BINARY_SHA}  zeal-0.2.0-setup.exe\n",
+                encoding="utf-8",
+            )
             with self.assertRaises(winget_mod.ManifestError):
-                winget_mod.render_manifests(
-                    version="0.2.0",
-                    sha256=SAMPLE_INSTALLER_SHA,
-                    release_date="2027-01-15",
-                    installer_url="http://example.com/zeal-setup.exe",
-                    output_dir=out_dir,
-                )
+                winget_mod.read_sha256_from_sums(sums, "zeal-0.2.0-setup.exe")
 
 
 class ScoopManifestTests(unittest.TestCase):
@@ -183,13 +197,27 @@ class ScoopManifestTests(unittest.TestCase):
                     sha256="short",
                     output_path=out_path,
                 )
+            for bad_url in (
+                "http://example.com/zeal.exe",
+                "https://example.com/zeal-0.2.0-x86_64-pc-windows-msvc.exe#/zeal.exe",
+                "https://github.com/P541M/zeal/releases/download/v0.1.0/zeal-0.2.0-x86_64-pc-windows-msvc.exe#/zeal.exe",
+            ):
+                with self.assertRaises(scoop_mod.ScoopManifestError):
+                    scoop_mod.render_manifest(
+                        version="0.2.0",
+                        sha256=SAMPLE_BINARY_SHA,
+                        binary_url=bad_url,
+                        output_path=out_path,
+                    )
+
+            sums = Path(tmp) / "SHA256SUMS"
+            sums.write_text(
+                f"{SAMPLE_BINARY_SHA}  zeal-0.2.0-x86_64-pc-windows-msvc.exe\n"
+                f"{SAMPLE_INSTALLER_SHA}  zeal-0.2.0-x86_64-pc-windows-msvc.exe\n",
+                encoding="utf-8",
+            )
             with self.assertRaises(scoop_mod.ScoopManifestError):
-                scoop_mod.render_manifest(
-                    version="0.2.0",
-                    sha256=SAMPLE_BINARY_SHA,
-                    binary_url="http://example.com/zeal.exe",
-                    output_path=out_path,
-                )
+                scoop_mod.read_sha256_from_sums(sums, "zeal-0.2.0-x86_64-pc-windows-msvc.exe")
 
 
 if __name__ == "__main__":

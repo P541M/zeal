@@ -42,7 +42,7 @@ To prevent `zeal update` from overwriting a package-manager-owned binary and dri
    - Upgrades without `/INSTALLSOURCE=` preserve the existing `.install-source` value (so manually re-running `setup.exe` over a Winget install keeps `winget`).
    - Uninstall deletes `{app}\.install-source` via `[UninstallDelete]`.
 2. **Scoop (`packaging/scoop/zeal.json.template`)** writes `scoop` to `$dir\.install-source` in `post_install`.
-3. **`zeal update` (`crates/zeal-cli/src/update.rs`)** reads `.install-source` (bounded to 64 bytes) beside the running executable:
+3. **`zeal update` (`crates/zeal-cli/src/update.rs`)** reads `.install-source` (bounded to 64 bytes) beside the running executable (and, for macOS `.app` bundles `*.app/Contents/MacOS/<exe>` only, also checks `state_dir/.install-source` for `homebrew`/`brew` so standalone installs are never falsely blocked):
    - `winget` -> blocks self-replace (even with `--force`), exits `1`, directs user to `winget upgrade P541M.Zeal`.
    - `scoop` -> blocks self-replace (even with `--force`), exits `1`, directs user to `scoop update zeal`.
    - `homebrew` / `brew` -> blocks self-replace (even with `--force`), exits `1`, directs user to `brew upgrade --cask zeal`.
@@ -90,8 +90,9 @@ python packaging/scoop/render-manifest.py `
 
 ## CI Workflow (`.github/workflows/windows-packages.yml`)
 
-- Runs automatically when a **non-draft, non-prerelease** GitHub Release is published, or manually via `workflow_dispatch` (with optional inline `installer_sha256` and `binary_sha256` for offline dry-runs).
-- Runs unit tests, renders both Winget and Scoop manifests, executes `winget validate --manifest`, verifies Scoop JSON validity, and uploads `winget-manifests` and `scoop-manifest` workflow artifacts.
+- Runs automatically when a **non-draft, non-prerelease** GitHub Release is published (manual UI publishes) or via `workflow_call` from `promote-stable` in `.github/workflows/release.yml` (since `GITHUB_TOKEN`-published releases suppress `release: [published]` triggers), or manually via `workflow_dispatch` (with optional inline `installer_sha256` and `binary_sha256` for offline dry-runs).
+- On release-backed runs, when `vars.ZEAL_UPDATE_PUBLIC_KEY` is configured, downloads and verifies `release.json` + `release.json.sig` with `release_tool` and cross-checks the standalone Windows executable SHA-256 against `SHA256SUMS`.
+- Runs unit tests, validates strict semver/date inputs, renders both Winget and Scoop manifests, executes `winget validate --manifest`, verifies Scoop JSON validity, and uploads `winget-manifests` and `scoop-manifest` workflow artifacts.
 - Uses `permissions: contents: read` only. It **never** opens pull requests to `microsoft/winget-pkgs` or any external Scoop bucket.
 
 ## External Submission Prerequisites (`microsoft/winget-pkgs`)

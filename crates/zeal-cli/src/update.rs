@@ -59,9 +59,34 @@ impl PackageManager {
 /// `.install-source` marker file beside the executable. Portable and direct manual installs
 /// return `None`.
 pub fn detect_package_manager(exe: &Path) -> Option<PackageManager> {
+    read_install_source_file(exe.parent()?)
+}
+
+/// Detects whether `exe` is managed by an external package manager.
+///
+/// Checks `exe.parent()/.install-source` first (Windows Winget/Scoop and non-bundle installs).
+/// For macOS `.app` bundles (`*.app/Contents/MacOS/<exe>`), where writing inside the signed
+/// bundle is avoided, also checks `state_dir/.install-source` for `homebrew`/`brew`.
+pub fn detect_package_manager_with_state(
+    exe: &Path,
+    state_dir: Option<&Path>,
+) -> Option<PackageManager> {
+    if let Some(pm) = detect_package_manager(exe) {
+        return Some(pm);
+    }
+    if is_macos_app_bundle(exe)
+        && let Some(state_dir) = state_dir
+        && let Some(pm @ PackageManager::Homebrew) = read_install_source_file(state_dir)
+    {
+        return Some(pm);
+    }
+    None
+}
+
+fn read_install_source_file(dir: &Path) -> Option<PackageManager> {
     use std::io::Read;
 
-    let path = exe.parent()?.join(INSTALL_SOURCE_FILE);
+    let path = dir.join(INSTALL_SOURCE_FILE);
     let file = std::fs::File::open(path).ok()?;
     let mut raw = String::new();
     file.take(MAX_INSTALL_SOURCE_BYTES)
@@ -70,11 +95,36 @@ pub fn detect_package_manager(exe: &Path) -> Option<PackageManager> {
     PackageManager::from_marker(&raw)
 }
 
+fn is_macos_app_bundle(exe: &Path) -> bool {
+    let Some(macos_dir) = exe.parent() else {
+        return false;
+    };
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    let Some(app_dir) = contents_dir.parent() else {
+        return false;
+    };
+    let name_eq = |p: &Path, expected: &str| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+    };
+    name_eq(macos_dir, "MacOS")
+        && name_eq(contents_dir, "Contents")
+        && app_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().ends_with(".app"))
+}
+
 /// What `zeal update` works on.
 pub struct Update<'a> {
     pub source: &'a dyn ReleaseSource,
     /// The program to replace.
     pub exe: &'a Path,
+    /// Zeal state directory, consulted for macOS `.app` bundle Homebrew markers.
+    pub state_dir: Option<&'a Path>,
     pub current: &'a Version,
     pub check_only: bool,
     pub force: bool,
@@ -128,7 +178,7 @@ where
     Stop: FnOnce(bool) -> StopDone,
     StopDone: Future<Output = Result<StopOutcome, DaemonError>>,
 {
-    let managed = detect_package_manager(update.exe);
+    let managed = detect_package_manager_with_state(update.exe, update.state_dir);
     if !update.check_only
         && let Some(pm) = managed
     {
@@ -227,6 +277,7 @@ pub async fn update(paths: &ZealPaths, check_only: bool, force: bool) -> anyhow:
         Update {
             source: &zeal_update::GithubReleases,
             exe: &exe,
+            state_dir: Some(&paths.state_dir),
             current: &current,
             check_only,
             force,
@@ -369,6 +420,7 @@ mod tests {
                 Update {
                     source: &release.fake,
                     exe: &release.exe,
+                    state_dir: None,
                     current: &current,
                     check_only,
                     force,
@@ -582,5 +634,30 @@ mod tests {
             assert_eq!(ran.code, 0, "marker={marker:?} err={}", ran.err);
             assert_eq!(std::fs::read(&release.exe).expect("program"), NEW);
         }
+    }
+
+    #[test]
+    fn homebrew_state_dir_marker_applies_only_to_macos_app_bundles() {
+        let state = TempDir::new().expect("state dir");
+        std::fs::write(state.path().join(INSTALL_SOURCE_FILE), "homebrew\n").expect("marker");
+
+        let app_exe = Path::new("/Applications/Zeal.app/Contents/MacOS/zeal");
+        assert_eq!(
+            detect_package_manager_with_state(app_exe, Some(state.path())),
+            Some(PackageManager::Homebrew)
+        );
+
+        let standalone_exe = Path::new("/usr/local/bin/zeal");
+        assert_eq!(
+            detect_package_manager_with_state(standalone_exe, Some(state.path())),
+            None
+        );
+
+        // Non-Homebrew markers in state_dir must never trigger for a macOS bundle.
+        std::fs::write(state.path().join(INSTALL_SOURCE_FILE), "winget\n").expect("marker");
+        assert_eq!(
+            detect_package_manager_with_state(app_exe, Some(state.path())),
+            None
+        );
     }
 }

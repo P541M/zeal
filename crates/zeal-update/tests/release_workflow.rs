@@ -148,6 +148,9 @@ fn actions_are_pinned() {
         let Some((_, action)) = line.split_once("uses:") else {
             continue;
         };
+        if action.trim().starts_with("./") {
+            continue;
+        }
         used += 1;
         let (name, version) = action
             .split_once('#')

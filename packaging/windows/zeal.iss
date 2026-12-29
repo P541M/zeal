@@ -165,10 +165,9 @@ var
 begin
   MarkerPath := ExpandConstant('{app}\' + InstallSourceFile);
   Requested := Trim(Lowercase(ExpandConstant('{param:INSTALLSOURCE|}')));
-  if Requested <> '' then
+  if (Requested <> '') and IsValidInstallSource(Requested) then
   begin
-    if IsValidInstallSource(Requested) then
-      SaveStringToFile(MarkerPath, AnsiString(Requested + #10), False);
+    SaveStringToFile(MarkerPath, AnsiString(Requested + #10), False);
     exit;
   end;
   if not FileExists(MarkerPath) then
