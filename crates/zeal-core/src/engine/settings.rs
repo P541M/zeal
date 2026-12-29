@@ -1,14 +1,19 @@
 //! Commands for the settings file, API keys, skills, and local storage.
 
-use super::{BackendRegistry, BrowserService, CommandOutcome, CoreEngine, blocking, lsp_idle_stop};
+use super::{
+    BackendRegistry, BrowserService, CommandOutcome, CoreEngine, blocking, lsp_idle_stop,
+    now_unix_secs,
+};
 use crate::CoreError;
 use crate::config::{LiveConfig, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
+use crate::health::evaluate_provider_health;
 use crate::instructions::{
     DisabledSkills, SkillSources, find_skill, save_global_skill, toggle_skill,
 };
 use crate::permissions::PermissionBroker;
 use crate::queue::TaskQueueScheduler;
+use crate::routing::RateLimitTracker;
 use crate::sandbox::SandboxNetwork;
 use crate::settings;
 use crate::storage::{clean_up_worktrees, disk_usage};
@@ -24,7 +29,8 @@ use zeal_agents::{builtin_acp_presets, process::resolve_cli};
 use zeal_llm::{SecretStore, SecretString};
 use zeal_protocol::{
     ApiKeySource, BackendAvailability, BackendKind, EventEnvelope, LlmProviderKind,
-    ProviderKeyStatus, SandboxSupport, SecretText, ServerEvent, SkillState,
+    ProviderHealthEntry, ProviderKeyStatus, SandboxSupport, SecretText, ServerEvent, SetupStatus,
+    SkillState,
 };
 use zeal_sandbox::SandboxRunner;
 use zeal_tools::lsp::LspManager;
@@ -86,6 +92,9 @@ impl SettingsSource {
 struct SettingsChange {
     source: SettingsSource,
     live: LiveConfig,
+    store: Arc<EventStore>,
+    rate_limits: Arc<RateLimitTracker>,
+    default_backend: BackendKind,
     tx: broadcast::Sender<EventEnvelope>,
     broker: Arc<PermissionBroker>,
     queue: Arc<TaskQueueScheduler>,
@@ -104,6 +113,9 @@ struct SettingsState {
     restart_required: Vec<String>,
     problem: Option<String>,
     sandbox_support: SandboxSupport,
+    setup_status: Option<SetupStatus>,
+    has_prior_sessions: bool,
+    provider_health: Vec<ProviderHealthEntry>,
 }
 
 impl SettingsState {
@@ -119,6 +131,9 @@ impl SettingsState {
                 restart_required: self.restart_required,
                 problem: self.problem,
                 sandbox_support: Some(self.sandbox_support),
+                setup_status: self.setup_status,
+                has_prior_sessions: self.has_prior_sessions,
+                provider_health: self.provider_health,
             },
         }
     }
@@ -231,6 +246,23 @@ impl SettingsChange {
             .collect();
         let current_cfg = self.live.current();
         let available_backends = probe_available_backends(&current_cfg, &self.source.config_dir);
+        let default_backend = current_cfg
+            .routing
+            .default_backend
+            .unwrap_or(self.default_backend);
+        let provider_health = evaluate_provider_health(
+            &current_cfg,
+            default_backend,
+            Some(self.source.secrets.as_ref()),
+            &self.rate_limits,
+            &self.source.config_dir,
+            now_unix_secs(),
+        );
+        let has_prior_sessions = self.store.has_any_sessions().unwrap_or_else(|err| {
+            warn!(error = %err, "could not check for existing sessions");
+            false
+        });
+        let setup_status = current_cfg.desktop.setup_status;
         // Finding out whether there are containers runs one. Callers are on a blocking thread.
         let capabilities = if current_cfg.sandbox.app_container {
             SandboxRunner::capabilities()
@@ -253,6 +285,9 @@ impl SettingsChange {
             available_backends,
             restart_required: settings::restart_required(&self.source.started, &current_cfg),
             problem,
+            setup_status,
+            has_prior_sessions,
+            provider_health,
         }
     }
 
@@ -340,6 +375,9 @@ impl CoreEngine {
         Some(SettingsChange {
             source: self.settings.clone()?,
             live: self.config.clone(),
+            store: Arc::clone(&self.store),
+            rate_limits: Arc::clone(&self.rate_limits),
+            default_backend: self.default_backend,
             tx: self.tx.clone(),
             broker: Arc::clone(&self.broker),
             queue: Arc::clone(&self.queue),
@@ -378,6 +416,9 @@ impl CoreEngine {
             restart_required: state.restart_required,
             problem: state.problem,
             sandbox_support: Some(state.sandbox_support),
+            setup_status: state.setup_status,
+            has_prior_sessions: state.has_prior_sessions,
+            provider_health: state.provider_health,
         }))
     }
 

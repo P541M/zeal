@@ -218,6 +218,9 @@ reduced_motion = true
         restart_required: vec![],
         problem: None,
         sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     }));
 
     assert_eq!(state.theme_preference, ThemePreference::Light);
@@ -250,6 +253,9 @@ surface_style = "solid"
         restart_required: vec![],
         problem: None,
         sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     }));
     assert_eq!(state.theme_preference, ThemePreference::System);
     state.set_system_dark(true);
@@ -565,6 +571,9 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         restart_required: vec![],
         problem: None,
         sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     }));
 
     state.settings.open_raw_editor();
@@ -599,6 +608,9 @@ fn settings_concurrency_unsaved_edits_rejection_and_disconnect() {
         restart_required: vec!["logging.level".to_string()],
         problem: None,
         sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     }));
     assert!(!state.settings.saving_config);
     assert!(state.settings.raw_editor_outdated);
@@ -667,6 +679,9 @@ fn api_key_entry_is_masked_never_logged_and_cleared_on_send_and_close() {
         restart_required: vec![],
         problem: None,
         sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     }));
 
     state.settings.begin_api_key_entry(LlmProviderKind::Gemini);
@@ -893,6 +908,9 @@ fn snapshot(raw: &str, sha: &str) -> EventEnvelope {
         restart_required: vec![],
         problem: None,
         sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     })
 }
 
@@ -969,6 +987,9 @@ fn unsaved_config_text_survives_other_pages_and_typing_while_saving() {
         restart_required: vec![],
         problem: None,
         sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     }));
     assert!(!state.settings.raw_editor_outdated);
     assert!(state.settings.raw_editor_dirty);
@@ -1324,6 +1345,9 @@ fn a_changed_preset_applies_at_once() {
         restart_required: Vec::new(),
         problem: None,
         sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     }));
     assert_eq!(state.shortcuts.label(ShortcutAction::Palette), "Ctrl+K");
     assert_eq!(state.key_target(), KeyTarget::Composer);

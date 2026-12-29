@@ -9,7 +9,15 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
+
+/// Completion state for desktop first-run setup (`[desktop] setup_status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupStatus {
+    Dismissed,
+    Complete,
+}
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2048,6 +2056,12 @@ pub enum ServerEvent {
         problem: Option<String>,
         #[serde(default)]
         sandbox_support: Option<SandboxSupport>,
+        #[serde(default)]
+        setup_status: Option<SetupStatus>,
+        #[serde(default)]
+        has_prior_sessions: bool,
+        #[serde(default)]
+        provider_health: Vec<ProviderHealthEntry>,
     },
     SettingsReloaded {
         raw_toml: SecretText,
@@ -2063,6 +2077,12 @@ pub enum ServerEvent {
         problem: Option<String>,
         #[serde(default)]
         sandbox_support: Option<SandboxSupport>,
+        #[serde(default)]
+        setup_status: Option<SetupStatus>,
+        #[serde(default)]
+        has_prior_sessions: bool,
+        #[serde(default)]
+        provider_health: Vec<ProviderHealthEntry>,
     },
     ProfileStatsReport {
         stats: ProfileStats,

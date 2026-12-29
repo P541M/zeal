@@ -18,11 +18,13 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::Instant;
 use zeal_core::AppearanceConfig;
+use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
 use zeal_protocol::{
-    AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode, CheckpointKind,
-    ClientCommand, EventEnvelope, HookStage, MemoryChange, MentionSuggestion,
-    MentionSuggestionKind, PermissionDecision, ProjectConfigFile, ServerEvent, SessionSearchMatch,
-    SessionSummary, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode,
+    CheckpointKind, ClientCommand, EventEnvelope, HookStage, LlmProviderKind, MemoryChange,
+    MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
+    ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch, SessionSummary,
+    SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Default context window budget assumed by the composer gauge ring before
@@ -435,6 +437,261 @@ pub enum NewProjectField {
     Folder,
 }
 
+/// Default starter prompt offered as a click-to-fill suggestion after onboarding finishes.
+pub const ONBOARDING_STARTER_PROMPT: &str =
+    "Explain how this project is organized without changing any files.";
+
+/// Active step of the desktop first-run onboarding flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetupStep {
+    Welcome,
+    Agent,
+    Project,
+    Pending,
+    #[default]
+    Done,
+}
+
+/// Connection path selected on the Connect an agent onboarding step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetupAgentMode {
+    #[default]
+    Cli,
+    ApiKey,
+}
+
+/// Keyboard focus target inside the onboarding modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetupFocus {
+    #[default]
+    Primary,
+    Skip,
+    Back,
+    Model,
+    ApiKey,
+    ProjectName,
+    ProjectFolder,
+    ProjectBrowse,
+}
+
+/// Inputs used to decide whether desktop first-run setup should appear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetupInputs {
+    pub explicit_session_attach: bool,
+    pub setup_status: Option<SetupStatus>,
+    pub has_prior_sessions: bool,
+    pub explicit_usable_agent: bool,
+    pub has_safe_launch_folder: bool,
+    pub manual_reopen: bool,
+}
+
+/// Evaluates first-run onboarding entry precedence rules without side effects.
+#[must_use]
+pub fn setup_entry(input: &SetupInputs) -> Option<SetupStep> {
+    if input.manual_reopen {
+        return Some(SetupStep::Welcome);
+    }
+    if input.explicit_session_attach {
+        return None;
+    }
+    if input.setup_status.is_some() || input.has_prior_sessions {
+        return None;
+    }
+    if input.explicit_usable_agent && input.has_safe_launch_folder {
+        return None;
+    }
+    Some(SetupStep::Welcome)
+}
+
+/// Evidence-based status label for an onboarding provider row.
+#[must_use]
+pub fn setup_provider_status_label(status: &ProviderHealthStatus, is_cli: bool) -> &'static str {
+    match status {
+        ProviderHealthStatus::ExecutableFound { .. } => "Sign-in unverified",
+        ProviderHealthStatus::Ready => {
+            if is_cli {
+                "Sign-in unverified"
+            } else {
+                "Key configured"
+            }
+        }
+        ProviderHealthStatus::RateLimited { .. } => "Rate limited",
+        ProviderHealthStatus::Unavailable { .. } => {
+            if is_cli {
+                "Not installed"
+            } else {
+                "Key missing"
+            }
+        }
+    }
+}
+
+/// Infers the direct LLM provider implied by a model identifier prefix or family name.
+#[must_use]
+pub fn model_provider_for_id(model: &str) -> LlmProviderKind {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini/") || lower.starts_with("gemini") {
+        LlmProviderKind::Gemini
+    } else if lower.starts_with("openai/")
+        || lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        LlmProviderKind::OpenAi
+    } else {
+        LlmProviderKind::Anthropic
+    }
+}
+
+/// Secret-free state for the desktop first-run onboarding flow.
+///
+/// Raw API key input is never stored here; it reuses `SettingsViewState::api_key_entry`
+/// so secrets stay masked and wiped on exit, change, submit, or failure.
+#[derive(Debug, Clone)]
+pub struct SetupState {
+    pub open: bool,
+    pub step: SetupStep,
+    pub resolving: bool,
+    pub manual_reopen: bool,
+    pub return_to_settings: bool,
+    pub status: Option<SetupStatus>,
+    pub has_prior_sessions: bool,
+    pub explicit_session_attach: bool,
+    pub launch_backend: Option<BackendKind>,
+    pub launch_model: Option<String>,
+    pub launch_acp_agent: Option<String>,
+    pub launch_folder: Option<String>,
+    pub pending_launch_workspace: Option<String>,
+    pub agent_mode: SetupAgentMode,
+    pub selected_backend: BackendKind,
+    pub selected_acp_agent: Option<String>,
+    pub selected_provider: LlmProviderKind,
+    pub selected_model: Option<String>,
+    pub save_as_default: bool,
+    pub awaiting_default_save: bool,
+    pub default_save_error: Option<String>,
+    pub awaiting_status_save: Option<SetupStatus>,
+    pub status_save_error: Option<String>,
+    pub api_key_error: Option<String>,
+    pub pending_project_root: Option<String>,
+    pub created_project_dir: Option<String>,
+    pub pending_request_id: u64,
+    pub active_request_id: Option<u64>,
+    pub session_create_error: Option<String>,
+    pub session_confirmed: bool,
+    pub show_starter_suggestion: bool,
+    pub provider_health: Vec<ProviderHealthEntry>,
+    pub skip_requested_while_resolving: bool,
+    pub focus: SetupFocus,
+    pub return_focus: InputFocus,
+    pub offline_notice: Option<String>,
+    pub default_saved: bool,
+    /// Pending explicit action to finish after saving defaults, if any.
+    pub pending_advance_to_project: bool,
+    /// True once the initial `SettingsSnapshot` resolved the launch decision.
+    pub resolved_once: bool,
+    /// True when the deferred launch workspace should now be created by the view layer.
+    pub deferred_launch_ready: bool,
+}
+
+impl Default for SetupState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            step: SetupStep::Done,
+            resolving: false,
+            manual_reopen: false,
+            return_to_settings: false,
+            status: None,
+            has_prior_sessions: false,
+            explicit_session_attach: false,
+            launch_backend: None,
+            launch_model: None,
+            launch_acp_agent: None,
+            launch_folder: None,
+            pending_launch_workspace: None,
+            agent_mode: SetupAgentMode::Cli,
+            selected_backend: BackendKind::Claude,
+            selected_acp_agent: None,
+            selected_provider: LlmProviderKind::Anthropic,
+            selected_model: None,
+            save_as_default: true,
+            awaiting_default_save: false,
+            default_save_error: None,
+            awaiting_status_save: None,
+            status_save_error: None,
+            api_key_error: None,
+            pending_project_root: None,
+            created_project_dir: None,
+            pending_request_id: 0,
+            active_request_id: None,
+            session_create_error: None,
+            session_confirmed: false,
+            show_starter_suggestion: false,
+            provider_health: Vec::new(),
+            skip_requested_while_resolving: false,
+            focus: SetupFocus::Primary,
+            return_focus: InputFocus::Composer,
+            offline_notice: None,
+            default_saved: false,
+            pending_advance_to_project: false,
+            resolved_once: false,
+            deferred_launch_ready: false,
+        }
+    }
+}
+
+impl SetupState {
+    /// Returns the provider health entry for a CLI/ACP backend, if known.
+    #[must_use]
+    pub fn cli_health(
+        &self,
+        backend: BackendKind,
+        acp_agent: Option<&str>,
+    ) -> Option<&ProviderHealthEntry> {
+        self.provider_health.iter().find(|entry| {
+            entry.backend == backend
+                && entry.llm_provider.is_none()
+                && if backend == BackendKind::Acp {
+                    entry.acp_agent.as_deref() == acp_agent
+                } else {
+                    entry.acp_agent.is_none()
+                }
+        })
+    }
+
+    /// Returns the provider health entry for a direct-API native provider, if known.
+    #[must_use]
+    pub fn native_health(&self, provider: LlmProviderKind) -> Option<&ProviderHealthEntry> {
+        self.provider_health.iter().find(|entry| {
+            entry.backend == BackendKind::Native && entry.llm_provider == Some(provider)
+        })
+    }
+
+    /// Allocates and stores the next request ID for onboarding session creation.
+    pub fn begin_session_request(&mut self, workspace_root: String) -> u64 {
+        self.pending_request_id = self.pending_request_id.wrapping_add(1);
+        let id = self.pending_request_id;
+        self.active_request_id = Some(id);
+        self.pending_project_root = Some(workspace_root);
+        self.session_create_error = None;
+        self.session_confirmed = false;
+        self.step = SetupStep::Pending;
+        id
+    }
+
+    /// Returns the provider-specific env var name shown in recovery hints.
+    #[must_use]
+    pub fn env_var_name(provider: LlmProviderKind) -> &'static str {
+        match provider {
+            LlmProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+            LlmProviderKind::OpenAi => "OPENAI_API_KEY",
+            LlmProviderKind::Gemini => "GEMINI_API_KEY",
+        }
+    }
+}
+
 /// State for the centered New Project / Add Project modal popup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewProjectModalState {
@@ -827,6 +1084,7 @@ pub struct GuiState {
     /// Confirmed action whose result is not known yet.
     pub in_flight: Option<PendingConfirmation>,
     pub new_project_modal: NewProjectModalState,
+    pub setup: SetupState,
     pub settings: SettingsViewState,
     pub theme_preference: ThemePreference,
     pub system_dark: bool,
@@ -931,6 +1189,12 @@ impl GuiState {
             pending_confirmation: None,
             in_flight: None,
             new_project_modal: NewProjectModalState::default(),
+            setup: SetupState {
+                selected_backend: BackendKind::Claude,
+                selected_provider: LlmProviderKind::Anthropic,
+                save_as_default: true,
+                ..SetupState::default()
+            },
             settings: SettingsViewState::default(),
             theme_preference: ThemePreference::Dark,
             system_dark: true,
@@ -1194,6 +1458,9 @@ impl GuiState {
         if self.pending_confirmation.is_some() {
             return KeyTarget::Confirmation;
         }
+        if self.setup.open {
+            return KeyTarget::Onboarding;
+        }
         if self.new_project_modal.open {
             return KeyTarget::NewProjectModal;
         }
@@ -1233,6 +1500,376 @@ impl GuiState {
             InputFocus::ActivityPanel if self.activity.is_expanded() => KeyTarget::ActivityPanel,
             InputFocus::ActivityTrigger => KeyTarget::ActivityTrigger,
             _ => KeyTarget::Composer,
+        }
+    }
+
+    /// Computes whether the active launch options supply a usable agent backend.
+    #[must_use]
+    pub fn has_explicit_usable_agent(&self) -> bool {
+        let Some(backend) = self.setup.launch_backend else {
+            return false;
+        };
+        match backend {
+            BackendKind::Native => {
+                let model = self
+                    .setup
+                    .launch_model
+                    .as_deref()
+                    .unwrap_or(self.settings.parsed_config.llm.default_model.as_str());
+                let provider = model_provider_for_id(model);
+                self.native_provider_configured(provider)
+            }
+            BackendKind::Claude | BackendKind::Codex => self.cli_backend_launchable(backend, None),
+            BackendKind::Acp => {
+                let agent = self
+                    .setup
+                    .launch_acp_agent
+                    .as_deref()
+                    .unwrap_or(self.settings.parsed_config.acp.default_agent.as_str());
+                self.cli_backend_launchable(BackendKind::Acp, Some(agent))
+            }
+            BackendKind::Echo => true,
+        }
+    }
+
+    /// Returns `true` if a CLI/ACP backend is locally executable/launchable
+    /// (even if authentication is unverified).
+    #[must_use]
+    pub fn cli_backend_launchable(&self, backend: BackendKind, acp_agent: Option<&str>) -> bool {
+        if let Some(entry) = self.setup.cli_health(backend, acp_agent) {
+            return !matches!(entry.status, ProviderHealthStatus::Unavailable { .. });
+        }
+        self.available_backends.iter().any(|b| {
+            b.available
+                && b.backend == backend
+                && if backend == BackendKind::Acp {
+                    b.acp_agent.as_deref() == acp_agent
+                } else {
+                    b.acp_agent.is_none()
+                }
+        })
+    }
+
+    /// Returns `true` if the direct-API provider has a configured key source.
+    #[must_use]
+    pub fn native_provider_configured(&self, provider: LlmProviderKind) -> bool {
+        if self
+            .settings
+            .provider_keys
+            .iter()
+            .any(|k| k.provider == provider && k.source != ApiKeySource::None)
+        {
+            return true;
+        }
+        self.setup.native_health(provider).is_some_and(|e| {
+            matches!(
+                e.status,
+                ProviderHealthStatus::Ready | ProviderHealthStatus::RateLimited { .. }
+            )
+        })
+    }
+
+    /// Returns `true` if the selected onboarding model is compatible with `provider`.
+    #[must_use]
+    pub fn setup_model_matches_provider(&self, provider: LlmProviderKind) -> bool {
+        let Some(model) = self
+            .setup
+            .selected_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return true;
+        };
+        let parsed = model_provider_for_id(model);
+        parsed == provider
+    }
+
+    /// Returns `true` when the primary Continue / Finish button in onboarding should be enabled.
+    #[must_use]
+    pub fn setup_continue_enabled(&self) -> bool {
+        if !self.setup.open {
+            return false;
+        }
+        match self.setup.step {
+            SetupStep::Welcome => true,
+            SetupStep::Agent => {
+                if self.settings.saving_api_key || self.setup.awaiting_default_save {
+                    return false;
+                }
+                match self.setup.agent_mode {
+                    SetupAgentMode::Cli => self.cli_backend_launchable(
+                        self.setup.selected_backend,
+                        self.setup.selected_acp_agent.as_deref(),
+                    ),
+                    SetupAgentMode::ApiKey => {
+                        self.native_provider_configured(self.setup.selected_provider)
+                            && self.setup_model_matches_provider(self.setup.selected_provider)
+                    }
+                }
+            }
+            SetupStep::Project => {
+                if self.new_project_modal.folder.trim().is_empty() {
+                    return false;
+                }
+                if self.new_project_modal.mode == NewProjectMode::CreateNew
+                    && self.new_project_modal.name.trim().is_empty()
+                {
+                    return false;
+                }
+                true
+            }
+            SetupStep::Pending | SetupStep::Done => false,
+        }
+    }
+
+    /// Opens the onboarding dialog from Settings without touching the active session or draft.
+    pub fn open_setup_from_settings(&mut self) {
+        self.setup.open = true;
+        self.setup.step = SetupStep::Welcome;
+        self.setup.resolving = false;
+        self.setup.manual_reopen = true;
+        self.setup.return_to_settings = self.settings.open;
+        self.setup.return_focus = self.input_focus;
+        self.setup.api_key_error = None;
+        self.setup.default_save_error = None;
+        self.setup.status_save_error = None;
+        self.setup.session_create_error = None;
+        self.setup.session_confirmed = false;
+        self.setup.pending_advance_to_project = false;
+        self.setup.focus = SetupFocus::Primary;
+        // Never keep an unsubmitted secret across open/close transitions.
+        self.settings.cancel_api_key_entry();
+        if self.has_workspace() && self.new_project_modal.folder.trim().is_empty() {
+            self.new_project_modal.open_for(&self.workspace_root);
+            self.new_project_modal.open = false;
+        }
+    }
+
+    /// Clears any unsubmitted API key draft held while onboarding is active.
+    pub fn clear_setup_secret_draft(&mut self) {
+        if self.settings.api_key_entry.is_some() {
+            self.settings.cancel_api_key_entry();
+        }
+    }
+
+    /// Switches the onboarding step and clears unsubmitted secret drafts.
+    pub fn set_setup_step(&mut self, step: SetupStep) {
+        if step != SetupStep::Agent {
+            self.clear_setup_secret_draft();
+            self.setup.api_key_error = None;
+        }
+        self.setup.step = step;
+        self.setup.focus = SetupFocus::Primary;
+    }
+
+    /// Closes onboarding without modifying persisted `setup_status` (used when
+    /// closing a manual reopen from Settings).
+    pub fn close_setup_preserving_session(&mut self) {
+        self.clear_setup_secret_draft();
+        self.setup.open = false;
+        self.setup.step = SetupStep::Done;
+        self.setup.manual_reopen = false;
+        self.setup.awaiting_default_save = false;
+        self.setup.pending_advance_to_project = false;
+        self.setup.api_key_error = None;
+        self.setup.default_save_error = None;
+        self.setup.session_create_error = None;
+        if self.setup.return_to_settings {
+            self.settings.open = true;
+            self.setup.return_to_settings = false;
+        } else {
+            self.input_focus = self.setup.return_focus;
+        }
+    }
+
+    /// Builds a version-checked `UpdateSettings` command to save `[desktop] setup_status`.
+    pub fn build_save_setup_status_command(
+        &mut self,
+        status: SetupStatus,
+    ) -> Option<ClientCommand> {
+        if !self.settings.config_loaded || self.settings.config_problem.is_some() {
+            return None;
+        }
+        let updated = match set_setup_status_toml(self.settings.config_toml.expose(), status) {
+            Ok(toml) => toml,
+            Err(err) => {
+                self.setup.status_save_error = Some(err);
+                return None;
+            }
+        };
+        self.setup.awaiting_status_save = Some(status);
+        self.setup.status_save_error = None;
+        Some(ClientCommand::UpdateSettings {
+            raw_toml: zeal_protocol::SecretText::new(updated),
+            expected_sha256: Some(self.settings.config_sha256.clone()),
+        })
+    }
+
+    /// Builds a version-checked `UpdateSettings` command for the selected default backend/model.
+    pub fn build_save_setup_default_command(&mut self) -> Option<ClientCommand> {
+        if !self.settings.config_loaded || self.settings.config_problem.is_some() {
+            self.setup.default_save_error = Some(
+                "config.toml has syntax errors; fix it in Settings before saving defaults."
+                    .to_string(),
+            );
+            return None;
+        }
+        let (backend, model, acp_agent) = match self.setup.agent_mode {
+            SetupAgentMode::Cli => (
+                self.setup.selected_backend,
+                self.setup.selected_model.as_deref(),
+                if self.setup.selected_backend == BackendKind::Acp {
+                    self.setup.selected_acp_agent.as_deref()
+                } else {
+                    None
+                },
+            ),
+            SetupAgentMode::ApiKey => {
+                let model = self
+                    .setup
+                    .selected_model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(match self.setup.selected_provider {
+                        LlmProviderKind::Anthropic => "anthropic/claude-sonnet-4-6",
+                        LlmProviderKind::OpenAi => "openai/gpt-4o",
+                        LlmProviderKind::Gemini => "gemini/gemini-2.5-pro",
+                    });
+                (BackendKind::Native, Some(model), None)
+            }
+        };
+        let updated = match set_default_backend_toml(
+            self.settings.config_toml.expose(),
+            backend,
+            model,
+            acp_agent,
+        ) {
+            Ok(toml) => toml,
+            Err(err) => {
+                self.setup.default_save_error = Some(err);
+                return None;
+            }
+        };
+        self.setup.awaiting_default_save = true;
+        self.setup.default_save_error = None;
+        Some(ClientCommand::UpdateSettings {
+            raw_toml: zeal_protocol::SecretText::new(updated),
+            expected_sha256: Some(self.settings.config_sha256.clone()),
+        })
+    }
+
+    /// Evaluates the launch-time onboarding entry decision once settings have arrived.
+    pub fn resolve_setup_on_settings(&mut self) -> Option<ClientCommand> {
+        if self.setup.resolved_once {
+            return None;
+        }
+        self.setup.resolved_once = true;
+        self.setup.resolving = false;
+
+        if self.setup.skip_requested_while_resolving {
+            self.setup.skip_requested_while_resolving = false;
+            self.setup.open = false;
+            self.setup.step = SetupStep::Done;
+            return self.build_save_setup_status_command(SetupStatus::Dismissed);
+        }
+
+        let has_safe_launch_folder = self.setup.launch_folder.as_deref().is_some_and(|ws| {
+            zeal_core::check_default_workspace(std::path::Path::new(ws), self.state_dir.as_deref())
+                .is_ok()
+        });
+        let inputs = SetupInputs {
+            explicit_session_attach: self.setup.explicit_session_attach,
+            setup_status: self.setup.status,
+            has_prior_sessions: self.setup.has_prior_sessions,
+            explicit_usable_agent: self.has_explicit_usable_agent(),
+            has_safe_launch_folder,
+            manual_reopen: self.setup.manual_reopen,
+        };
+        match setup_entry(&inputs) {
+            Some(step) => {
+                self.setup.open = true;
+                self.setup.step = step;
+                self.setup.focus = SetupFocus::Primary;
+                self.awaiting_initial_workspace = false;
+                if has_safe_launch_folder && let Some(folder) = self.setup.launch_folder.clone() {
+                    self.new_project_modal.mode = NewProjectMode::OpenExisting;
+                    self.new_project_modal.folder = folder;
+                    self.new_project_modal.error = None;
+                }
+            }
+            None => {
+                self.setup.open = false;
+                self.setup.step = SetupStep::Done;
+                if self.setup.pending_launch_workspace.is_some()
+                    && !self.setup.explicit_session_attach
+                {
+                    self.setup.deferred_launch_ready = true;
+                }
+            }
+        }
+        None
+    }
+
+    /// Fills the onboarding starter prompt only if the composer draft is empty.
+    /// Never sends the prompt automatically.
+    pub fn apply_starter_prompt_suggestion(&mut self) -> bool {
+        if self.composer_text.trim().is_empty() {
+            self.composer_text = ONBOARDING_STARTER_PROMPT.to_string();
+            self.setup.show_starter_suggestion = false;
+            self.input_focus = InputFocus::Composer;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_setup_acks(&mut self, problem: Option<&str>) {
+        if problem.is_some() {
+            return;
+        }
+        if self.setup.awaiting_default_save {
+            self.setup.awaiting_default_save = false;
+            self.setup.default_saved = true;
+            self.setup.default_save_error = None;
+            if self.setup.pending_advance_to_project {
+                self.setup.pending_advance_to_project = false;
+                if self.setup.open && self.setup.step == SetupStep::Agent {
+                    self.set_setup_step(SetupStep::Project);
+                }
+            }
+        }
+        if let Some(expected) = self.setup.awaiting_status_save
+            && self.setup.status == Some(expected)
+        {
+            self.setup.awaiting_status_save = None;
+            self.setup.status_save_error = None;
+            match expected {
+                SetupStatus::Complete => {
+                    self.setup.open = false;
+                    self.setup.step = SetupStep::Done;
+                    self.setup.manual_reopen = false;
+                    self.setup.show_starter_suggestion = true;
+                    if self.setup.return_to_settings {
+                        self.settings.open = true;
+                        self.setup.return_to_settings = false;
+                    } else {
+                        self.input_focus = InputFocus::Composer;
+                    }
+                }
+                SetupStatus::Dismissed => {
+                    self.clear_setup_secret_draft();
+                    self.setup.open = false;
+                    self.setup.step = SetupStep::Done;
+                    self.setup.manual_reopen = false;
+                    if self.setup.return_to_settings {
+                        self.settings.open = true;
+                        self.setup.return_to_settings = false;
+                    } else {
+                        self.input_focus = InputFocus::Composer;
+                    }
+                }
+            }
         }
     }
 
@@ -2694,6 +3331,19 @@ impl GuiState {
         let blocks_before = self.blocks.len();
         match envelope.event {
             ServerEvent::SessionCreated { session_id, title } => {
+                if self.setup.open && self.setup.step == SetupStep::Pending {
+                    // Correlate strictly with the originating request and project identity.
+                    let expected_root = self.setup.pending_project_root.as_deref();
+                    let list_matches =
+                        expected_root.is_none_or(|root| same_workspace(&self.workspace_root, root));
+                    if !list_matches || self.setup.active_request_id.is_none() {
+                        return;
+                    }
+                    self.setup.session_confirmed = true;
+                    self.setup.active_request_id = None;
+                    self.setup.pending_project_root = None;
+                    self.setup.created_project_dir = None;
+                }
                 let matches_active = self.active_session_id.as_deref() == Some(session_id.as_str());
                 let should_adopt = self.awaiting_session_create || self.active_session_id.is_none();
                 if matches_active || should_adopt {
@@ -2754,7 +3404,7 @@ impl GuiState {
                     self.sync_context_window_for_active_model();
                 }
                 self.sessions = sessions;
-                if self.awaiting_initial_workspace {
+                if self.awaiting_initial_workspace && !self.setup.open && !self.setup.resolving {
                     self.awaiting_initial_workspace = false;
                     if self.active_session_id.is_none() {
                         let _ = self.select_initial_valid_workspace();
@@ -2957,7 +3607,29 @@ impl GuiState {
             ServerEvent::CommandRejected { reason } => {
                 self.in_flight = None;
                 let failed_worktree = std::mem::take(&mut self.worktree_pending);
+                let was_saving_api_key = self.settings.saving_api_key;
                 self.settings.apply_rejection(&reason);
+                if self.setup.open {
+                    if was_saving_api_key {
+                        self.setup.api_key_error = Some(reason.clone());
+                        self.settings.cancel_api_key_entry();
+                    }
+                    if self.setup.awaiting_default_save {
+                        self.setup.awaiting_default_save = false;
+                        self.setup.pending_advance_to_project = false;
+                        self.setup.default_save_error = Some(reason.clone());
+                    }
+                    if self.setup.awaiting_status_save.take().is_some() {
+                        self.setup.status_save_error = Some(reason.clone());
+                    }
+                    if self.setup.step == SetupStep::Pending && !self.setup.session_confirmed {
+                        self.setup.session_create_error = Some(reason.clone());
+                        self.setup.active_request_id = None;
+                        self.setup.pending_project_root = None;
+                        self.setup.step = SetupStep::Project;
+                        self.awaiting_session_create = false;
+                    }
+                }
                 if std::mem::take(&mut self.update_check_pending) {
                     self.update_result = Some(format!("Rejected: {reason}"));
                 }
@@ -3382,6 +4054,7 @@ impl GuiState {
                 self.left_pane.upsert_subagent(agent);
             }
             ServerEvent::ProviderHealthUpdated { providers } => {
+                self.setup.provider_health = providers.clone();
                 self.left_pane.set_providers(providers);
             }
             ServerEvent::SettingsSnapshot {
@@ -3392,9 +4065,17 @@ impl GuiState {
                 restart_required,
                 problem,
                 sandbox_support,
+                setup_status,
+                has_prior_sessions,
+                provider_health,
             } => {
                 self.settings.sandbox_support = sandbox_support;
                 self.available_backends = available_backends;
+                self.setup.status = setup_status;
+                self.setup.has_prior_sessions = has_prior_sessions;
+                if !provider_health.is_empty() {
+                    self.setup.provider_health = provider_health;
+                }
                 let has_appearance_section = toml::from_str::<toml::Table>(raw_toml.expose())
                     .ok()
                     .is_some_and(|tbl| tbl.contains_key("appearance"));
@@ -3403,7 +4084,7 @@ impl GuiState {
                     sha256,
                     provider_keys,
                     restart_required,
-                    problem,
+                    problem.clone(),
                     false,
                 ) {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
@@ -3414,7 +4095,14 @@ impl GuiState {
                     if has_appearance_section {
                         self.apply_appearance_config(&cfg.appearance);
                     }
+                    if self.setup.status.is_none() {
+                        self.setup.status = cfg.desktop.setup_status;
+                    }
                 }
+                if self.setup.resolving {
+                    let _ = self.resolve_setup_on_settings();
+                }
+                self.sync_setup_acks(problem.as_deref());
                 self.sync_context_window_for_active_model();
             }
             ServerEvent::SettingsReloaded {
@@ -3425,15 +4113,23 @@ impl GuiState {
                 restart_required,
                 problem,
                 sandbox_support,
+                setup_status,
+                has_prior_sessions,
+                provider_health,
             } => {
                 self.settings.sandbox_support = sandbox_support;
                 self.available_backends = available_backends;
+                self.setup.status = setup_status;
+                self.setup.has_prior_sessions = has_prior_sessions;
+                if !provider_health.is_empty() {
+                    self.setup.provider_health = provider_health;
+                }
                 if let Some(cfg) = self.settings.apply_settings_update(
                     raw_toml,
                     sha256,
                     provider_keys,
                     restart_required,
-                    problem,
+                    problem.clone(),
                     true,
                 ) {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
@@ -3442,7 +4138,14 @@ impl GuiState {
                         &cfg.keybindings.bindings,
                     );
                     self.apply_appearance_config(&cfg.appearance);
+                    if self.setup.status.is_none() {
+                        self.setup.status = cfg.desktop.setup_status;
+                    }
                 }
+                if self.setup.open && self.setup.step == SetupStep::Agent {
+                    self.setup.api_key_error = None;
+                }
+                self.sync_setup_acks(problem.as_deref());
                 self.sync_context_window_for_active_model();
             }
             ServerEvent::ProfileStatsReport { stats } => {

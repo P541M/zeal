@@ -3,10 +3,12 @@
 
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
-use crate::state::NewProjectMode;
+use crate::models::has_any_connected_provider;
+use crate::state::{NewProjectMode, ONBOARDING_STARTER_PROMPT, SetupStep};
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, composer};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use zeal_protocol::ClientCommand;
 
 pub(crate) fn render_launchpad(
     app: &ZealGuiApp,
@@ -16,6 +18,12 @@ pub(crate) fn render_launchpad(
     if !app.state.has_workspace() {
         return render_project_picker(app, tokens, cx).into_any_element();
     }
+    let show_starter =
+        app.state.setup.show_starter_suggestion && app.state.composer_text.trim().is_empty();
+    let needs_agent = !has_any_connected_provider(
+        &app.state.settings.provider_keys,
+        &app.state.available_backends,
+    );
 
     div()
         .size_full()
@@ -31,7 +39,61 @@ pub(crate) fn render_launchpad(
                 .max_w(px(720.0))
                 .flex()
                 .flex_col()
-                .child(composer::render_composer(app, tokens, cx)),
+                .gap_3()
+                .child(composer::render_composer(app, tokens, cx))
+                .when(show_starter || needs_agent, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .when(show_starter, |row| {
+                                row.child(
+                                    div()
+                                        .id("onboarding-starter-prompt")
+                                        .cursor_pointer()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(radius::CONTROL))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                        .text_size(px(font_size::TRIGGER))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(ONBOARDING_STARTER_PROMPT)
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.state.apply_starter_prompt_suggestion();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(needs_agent, |row| {
+                                row.child(
+                                    div()
+                                        .id("launchpad-connect-agent")
+                                        .cursor_pointer()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(radius::CONTROL))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                        .text_size(px(font_size::TRIGGER))
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .child("Connect an agent")
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.state.open_setup_from_settings();
+                                            app.state.set_setup_step(SetupStep::Agent);
+                                            app.send(ClientCommand::CheckProviderHealth);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -41,6 +103,10 @@ fn render_project_picker(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let needs_agent = !has_any_connected_provider(
+        &app.state.settings.provider_keys,
+        &app.state.available_backends,
+    );
     let recent: Vec<(String, String, String)> = app
         .state
         .recent_valid_project_sessions(5)
@@ -164,7 +230,38 @@ fn render_project_picker(
                                         cx,
                                     );
                                 })),
-                        ),
+                        )
+                        .when(needs_agent, |row| {
+                            row.child(
+                                div()
+                                    .id("picker-connect-agent-btn")
+                                    .cursor_pointer()
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(radius::CONTROL))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                    .focus(|s| {
+                                        s.border_color(ThemeTokens::color(tokens.border_focus))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(font_size::BUTTON))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(lucide_icon(Icon::Sparkles, 14.0, tokens.accent))
+                                    .child("Connect an agent")
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.state.open_setup_from_settings();
+                                        app.state.set_setup_step(SetupStep::Agent);
+                                        app.send(ClientCommand::CheckProviderHealth);
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
                 .when(!recent.is_empty(), |col| {
                     col.child(

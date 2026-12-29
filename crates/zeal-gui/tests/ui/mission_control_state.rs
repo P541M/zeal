@@ -1584,6 +1584,9 @@ fn settings_snapshot_hydrates_available_backends_and_model_groups() {
         restart_required: Vec::new(),
         problem: None,
         sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
     }));
 
     let groups = state.visible_model_groups();

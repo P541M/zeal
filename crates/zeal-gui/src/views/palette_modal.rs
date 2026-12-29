@@ -406,15 +406,14 @@ pub(crate) fn render_confirmation_modal(
     )
 }
 
-pub(crate) fn render_new_project_modal(
+/// Shared Open Folder / Create New project form fields reused by both the
+/// standalone Add Project modal and the desktop onboarding dialog.
+pub(crate) fn render_new_project_form_fields(
     app: &ZealGuiApp,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
-) -> Option<impl IntoElement> {
+) -> impl IntoElement {
     let modal = &app.state.new_project_modal;
-    if !modal.open {
-        return None;
-    }
     let mode = modal.mode;
     let focus = modal.focus;
     let name_display = if modal.name.is_empty() {
@@ -435,15 +434,308 @@ pub(crate) fn render_new_project_modal(
     } else {
         sanitize_single_line(&modal.folder)
     };
-    let preview_path = if mode == NewProjectMode::CreateNew {
-        modal
-            .target_path()
-            .map(|p| sanitize_single_line(&p.to_string_lossy()))
-    } else {
-        None
-    };
+    let preview_path = modal.target_path().map(|p| {
+        let label = if mode == NewProjectMode::CreateNew {
+            "Creates"
+        } else {
+            "Opens"
+        };
+        format!("{label}: {}", sanitize_single_line(&p.to_string_lossy()))
+    });
     let init_git = modal.init_git;
     let error_msg = modal.error.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        // Mode switcher: Open Folder vs Create New
+        .child(
+            div()
+                .w_full()
+                .p_0p5()
+                .rounded_xl()
+                .bg(ThemeTokens::color(tokens.bg_canvas))
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    div()
+                        .id("new-project-mode-open")
+                        .cursor_pointer()
+                        .flex_1()
+                        .py_1p5()
+                        .rounded_lg()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .when(mode == NewProjectMode::OpenExisting, |el| {
+                            el.bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                        })
+                        .text_color(ThemeTokens::color(
+                            if mode == NewProjectMode::OpenExisting {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            },
+                        ))
+                        .child("Open existing folder")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.new_project_modal.mode = NewProjectMode::OpenExisting;
+                            app.state.new_project_modal.focus = NewProjectField::Folder;
+                            app.state.new_project_modal.error = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("new-project-mode-create")
+                        .cursor_pointer()
+                        .flex_1()
+                        .py_1p5()
+                        .rounded_lg()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .when(mode == NewProjectMode::CreateNew, |el| {
+                            el.bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                        })
+                        .text_color(ThemeTokens::color(if mode == NewProjectMode::CreateNew {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .child("Create new project")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.new_project_modal.mode = NewProjectMode::CreateNew;
+                            app.state.new_project_modal.focus = NewProjectField::Name;
+                            app.state.new_project_modal.error = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+        // Project Name field
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(if mode == NewProjectMode::CreateNew {
+                            "Project Name"
+                        } else {
+                            "Project Name (optional)"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("new-project-name-input")
+                        .cursor_text()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(ThemeTokens::color(if focus == NewProjectField::Name {
+                            tokens.border_focus
+                        } else {
+                            tokens.border_hairline
+                        }))
+                        .bg(ThemeTokens::color(tokens.bg_canvas))
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(if modal.name.is_empty() {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_primary
+                        }))
+                        .when(
+                            focus == NewProjectField::Name && modal.name.is_empty(),
+                            |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                        )
+                        .child(div().min_w_0().truncate().child(name_display))
+                        .when(
+                            focus == NewProjectField::Name && !modal.name.is_empty(),
+                            |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.new_project_modal.focus = NewProjectField::Name;
+                            cx.notify();
+                        })),
+                ),
+        )
+        // Folder selector row
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(if mode == NewProjectMode::CreateNew {
+                            "Parent Location"
+                        } else {
+                            "Project Folder"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("new-project-folder-input")
+                                .cursor_text()
+                                .flex_1()
+                                .min_w_0()
+                                .px_3()
+                                .py_2()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(ThemeTokens::color(
+                                    if focus == NewProjectField::Folder {
+                                        tokens.border_focus
+                                    } else {
+                                        tokens.border_hairline
+                                    },
+                                ))
+                                .bg(ThemeTokens::color(tokens.bg_canvas))
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(if modal.folder.is_empty() {
+                                    tokens.text_secondary
+                                } else {
+                                    tokens.text_primary
+                                }))
+                                .when(
+                                    focus == NewProjectField::Folder && modal.folder.is_empty(),
+                                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                                )
+                                .child(div().min_w_0().truncate().child(folder_display))
+                                .when(
+                                    focus == NewProjectField::Folder && !modal.folder.is_empty(),
+                                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
+                                )
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.state.new_project_modal.focus = NewProjectField::Folder;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("new-project-browse-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .px_3()
+                                .py_2()
+                                .rounded_xl()
+                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(lucide_icon(Icon::FolderOpen, 13.0, tokens.text_secondary))
+                                .child("Browse…")
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.browse_new_project_folder(cx);
+                                })),
+                        ),
+                )
+                .when_some(preview_path, |col, path| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .truncate()
+                            .child(path),
+                    )
+                }),
+        )
+        // Git init option in Create New mode
+        .when(mode == NewProjectMode::CreateNew, |dlg| {
+            dlg.child(
+                div()
+                    .id("new-project-git-toggle")
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded_xl()
+                    .bg(ThemeTokens::color(tokens.bg_canvas))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(lucide_icon(Icon::GitBranch, 13.0, tokens.text_secondary))
+                            .child("Initialize Git repository"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(ThemeTokens::color(if init_git {
+                                tokens.accent_soft
+                            } else {
+                                tokens.bg_pill
+                            }))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(if init_git {
+                                tokens.accent_text
+                            } else {
+                                tokens.text_secondary
+                            }))
+                            .child(if init_git { "On" } else { "Off" }),
+                    )
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.state.new_project_modal.init_git =
+                            !app.state.new_project_modal.init_git;
+                        cx.notify();
+                    })),
+            )
+        })
+        // Error banner
+        .when_some(error_msg, |dlg, err| {
+            dlg.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_xl()
+                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(sanitize_single_line(&err)),
+            )
+        })
+}
+
+pub(crate) fn render_new_project_modal(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> Option<impl IntoElement> {
+    let modal = &app.state.new_project_modal;
+    if !modal.open {
+        return None;
+    }
+    let mode = modal.mode;
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
     Some(
@@ -516,302 +808,7 @@ pub(crate) fn render_new_project_modal(
                                     })),
                             ),
                     )
-                    // Mode switcher: Open Folder vs Create New
-                    .child(
-                        div()
-                            .w_full()
-                            .p_0p5()
-                            .rounded_xl()
-                            .bg(ThemeTokens::color(tokens.bg_canvas))
-                            .flex()
-                            .items_center()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .id("new-project-mode-open")
-                                    .cursor_pointer()
-                                    .flex_1()
-                                    .py_1p5()
-                                    .rounded_lg()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .when(mode == NewProjectMode::OpenExisting, |el| {
-                                        el.bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                    })
-                                    .text_color(ThemeTokens::color(
-                                        if mode == NewProjectMode::OpenExisting {
-                                            tokens.text_primary
-                                        } else {
-                                            tokens.text_muted
-                                        },
-                                    ))
-                                    .child("Open Folder")
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        app.state.new_project_modal.mode =
-                                            NewProjectMode::OpenExisting;
-                                        app.state.new_project_modal.focus = NewProjectField::Folder;
-                                        app.state.new_project_modal.error = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("new-project-mode-create")
-                                    .cursor_pointer()
-                                    .flex_1()
-                                    .py_1p5()
-                                    .rounded_lg()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .when(mode == NewProjectMode::CreateNew, |el| {
-                                        el.bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                    })
-                                    .text_color(ThemeTokens::color(
-                                        if mode == NewProjectMode::CreateNew {
-                                            tokens.text_primary
-                                        } else {
-                                            tokens.text_muted
-                                        },
-                                    ))
-                                    .child("Create New")
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        app.state.new_project_modal.mode =
-                                            NewProjectMode::CreateNew;
-                                        app.state.new_project_modal.focus = NewProjectField::Name;
-                                        app.state.new_project_modal.error = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    // Project Name field
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(if mode == NewProjectMode::CreateNew {
-                                        "Project Name"
-                                    } else {
-                                        "Project Name (optional)"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("new-project-name-input")
-                                    .cursor_text()
-                                    .w_full()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_xl()
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border_hairline))
-                                    .bg(ThemeTokens::color(tokens.bg_canvas))
-                                    .flex()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(if modal.name.is_empty() {
-                                        tokens.text_muted
-                                    } else {
-                                        tokens.text_primary
-                                    }))
-                                    .when(
-                                        focus == NewProjectField::Name && modal.name.is_empty(),
-                                        |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                                    )
-                                    .child(div().min_w_0().truncate().child(name_display))
-                                    .when(
-                                        focus == NewProjectField::Name && !modal.name.is_empty(),
-                                        |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                                    )
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        app.state.new_project_modal.focus = NewProjectField::Name;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    // Folder selector row
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(if mode == NewProjectMode::CreateNew {
-                                        "Parent Location"
-                                    } else {
-                                        "Project Folder"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("new-project-folder-input")
-                                            .cursor_text()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_xl()
-                                            .border_1()
-                                            .border_color(ThemeTokens::color(
-                                                tokens.border_hairline,
-                                            ))
-                                            .bg(ThemeTokens::color(tokens.bg_canvas))
-                                            .flex()
-                                            .items_center()
-                                            .text_xs()
-                                            .text_color(ThemeTokens::color(
-                                                if modal.folder.is_empty() {
-                                                    tokens.text_muted
-                                                } else {
-                                                    tokens.text_primary
-                                                },
-                                            ))
-                                            .when(
-                                                focus == NewProjectField::Folder
-                                                    && modal.folder.is_empty(),
-                                                |row| {
-                                                    row.child(caret_bar(
-                                                        app.caret_visible,
-                                                        13.0,
-                                                        tokens,
-                                                    ))
-                                                },
-                                            )
-                                            .child(div().min_w_0().truncate().child(folder_display))
-                                            .when(
-                                                focus == NewProjectField::Folder
-                                                    && !modal.folder.is_empty(),
-                                                |row| {
-                                                    row.child(caret_bar(
-                                                        app.caret_visible,
-                                                        13.0,
-                                                        tokens,
-                                                    ))
-                                                },
-                                            )
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                                app.state.new_project_modal.focus =
-                                                    NewProjectField::Folder;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("new-project-browse-btn")
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_xl()
-                                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .text_xs()
-                                            .text_color(ThemeTokens::color(tokens.text_primary))
-                                            .child(lucide_icon(
-                                                Icon::FolderOpen,
-                                                13.0,
-                                                tokens.text_secondary,
-                                            ))
-                                            .child("Browse…")
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                                app.browse_new_project_folder(cx);
-                                            })),
-                                    ),
-                            )
-                            .when_some(preview_path, |col, path| {
-                                col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .truncate()
-                                        .child(format!("Creates: {path}")),
-                                )
-                            }),
-                    )
-                    // Git init option in Create New mode
-                    .when(mode == NewProjectMode::CreateNew, |dlg| {
-                        dlg.child(
-                            div()
-                                .id("new-project-git-toggle")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_3()
-                                .py_2()
-                                .rounded_xl()
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(lucide_icon(
-                                            Icon::GitBranch,
-                                            13.0,
-                                            tokens.text_muted,
-                                        ))
-                                        .child("Initialize Git repository"),
-                                )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .bg(ThemeTokens::color(if init_git {
-                                            tokens.accent_soft
-                                        } else {
-                                            tokens.bg_pill
-                                        }))
-                                        .text_xs()
-                                        .text_color(ThemeTokens::color(if init_git {
-                                            tokens.accent_text
-                                        } else {
-                                            tokens.text_muted
-                                        }))
-                                        .child(if init_git { "On" } else { "Off" }),
-                                )
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.state.new_project_modal.init_git =
-                                        !app.state.new_project_modal.init_git;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    // Error banner
-                    .when_some(error_msg, |dlg, err| {
-                        dlg.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded_xl()
-                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.danger))
-                                .child(sanitize_single_line(&err)),
-                        )
-                    })
+                    .child(render_new_project_form_fields(app, tokens, cx))
                     // Footer buttons
                     .child(
                         div()

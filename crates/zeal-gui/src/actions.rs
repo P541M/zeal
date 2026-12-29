@@ -58,6 +58,7 @@ impl InputFocus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyTarget {
     Confirmation,
+    Onboarding,
     NewProjectModal,
     Settings,
     Palette,

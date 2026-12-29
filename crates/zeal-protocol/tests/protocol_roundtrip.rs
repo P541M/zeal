@@ -1815,6 +1815,9 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                 restart_required: vec!["ipc_endpoint".to_string()],
                 problem: None,
                 sandbox_support: None,
+                setup_status: None,
+                has_prior_sessions: false,
+                provider_health: Vec::new(),
             },
             true,
         ),
@@ -1830,6 +1833,9 @@ async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
                 restart_required: vec![],
                 problem: Some("line 3: invalid type".to_string()),
                 sandbox_support: None,
+                setup_status: None,
+                has_prior_sessions: false,
+                provider_health: Vec::new(),
             },
             true,
         ),
@@ -2028,6 +2034,9 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
             restart_required: Vec::new(),
             problem: None,
             sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
         },
         ServerEvent::SettingsReloaded {
             raw_toml: SecretText::from(""),
@@ -2037,6 +2046,9 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
             restart_required: Vec::new(),
             problem: None,
             sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
         },
     ];
     for (idx, event) in evs.into_iter().enumerate() {
@@ -2065,8 +2077,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_15() {
-    assert_eq!(PROTOCOL_VERSION, 16);
+fn protocol_version_is_17() {
+    assert_eq!(PROTOCOL_VERSION, 17);
 }
 
 #[tokio::test]
@@ -2420,8 +2432,11 @@ fn settings_events_without_sandbox_support_still_parse() {
         event,
         ServerEvent::SettingsSnapshot {
             sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health,
             ..
-        }
+        } if provider_health.is_empty()
     ));
 }
 

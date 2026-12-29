@@ -323,6 +323,9 @@ async fn update_settings_validates_rejects_secrets_and_broadcasts_reloaded() {
         restart_required,
         problem: None,
         sandbox_support: _,
+        setup_status: _,
+        has_prior_sessions: _,
+        provider_health: _,
     } = hub.direct(ClientCommand::GetSettings).await
     else {
         panic!("expected SettingsSnapshot");
@@ -1410,4 +1413,116 @@ async fn settings_and_audit_log_are_refused_to_child_processes() {
         }
         other => panic!("expected AuditLogReport, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn setup_status_persists_preserves_keys_and_ignores_project_override() {
+    use zeal_core::config::{SetupStatus, ZealConfig, set_setup_status_toml};
+    use zeal_core::trust::WorkspaceTrust;
+
+    let hub = Hub::new();
+    let config_path = hub.config_dir.join("config.toml");
+
+    // 1. Absent key means undecided (None) and has_prior_sessions == false.
+    let ServerEvent::SettingsSnapshot {
+        raw_toml,
+        sha256: initial_sha,
+        setup_status,
+        has_prior_sessions,
+        provider_health,
+        ..
+    } = hub.direct(ClientCommand::GetSettings).await
+    else {
+        panic!("expected SettingsSnapshot");
+    };
+    assert_eq!(setup_status, None);
+    assert!(!has_prior_sessions);
+    assert!(!provider_health.is_empty());
+    assert!(
+        provider_health
+            .iter()
+            .filter(|e| e.backend != zeal_protocol::BackendKind::Native)
+            .all(|e| !matches!(e.status, zeal_protocol::ProviderHealthStatus::Ready)),
+        "CLI executable presence must never report Ready"
+    );
+
+    // 2. Saving setup_status preserves unrelated keys and comments.
+    let base = "# user comment\n[logging]\nlevel = \"warn\"\n";
+    let with_status = set_setup_status_toml(base, SetupStatus::Dismissed).expect("set status");
+    assert!(with_status.contains("# user comment"));
+    assert!(with_status.contains("level = \"warn\""));
+    assert!(with_status.contains("setup_status = \"dismissed\""));
+    hub.accept(update(raw_toml.expose(), Some(initial_sha.clone())))
+        .await;
+    let saved_raw = set_setup_status_toml(base, SetupStatus::Complete).expect("complete");
+    hub.accept(update(&saved_raw, Some(initial_sha.clone())))
+        .await;
+    let ServerEvent::SettingsSnapshot {
+        sha256: updated_sha,
+        setup_status,
+        ..
+    } = hub.direct(ClientCommand::GetSettings).await
+    else {
+        panic!("expected SettingsSnapshot");
+    };
+    assert_eq!(setup_status, Some(SetupStatus::Complete));
+
+    // 3. Stale write is rejected without overwriting persisted status.
+    let outcome = hub
+        .engine
+        .handle_command(update(&with_status, Some(initial_sha)), true)
+        .await
+        .expect("stale update");
+    assert!(matches!(outcome, CommandOutcome::Rejected { .. }));
+    let persisted = std::fs::read_to_string(&config_path).expect("read config");
+    assert!(persisted.contains("setup_status = \"complete\""));
+    assert!(ZealConfig::parse(&config_path, &persisted).is_ok());
+
+    // 4. Malformed config on disk is reported as a problem and not overwritten.
+    let broken = "[desktop]\nsetup_status = \"invalid_value\"\n";
+    std::fs::write(&config_path, broken).expect("write broken");
+    let ServerEvent::SettingsSnapshot {
+        raw_toml, problem, ..
+    } = hub.direct(ClientCommand::GetSettings).await
+    else {
+        panic!("expected SettingsSnapshot");
+    };
+    assert!(problem.is_some());
+    assert_eq!(raw_toml.expose(), broken);
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read broken"),
+        broken
+    );
+    assert!(set_setup_status_toml("[desktop\nbroken", SetupStatus::Complete).is_err());
+
+    // 5. Creating a session flips has_prior_sessions to true.
+    let ws = hub.dir.path().join("proj");
+    std::fs::create_dir_all(&ws).expect("mkdir proj");
+    hub.session(&ws, AutonomyMode::Supervised).await;
+    let ServerEvent::SettingsSnapshot {
+        has_prior_sessions, ..
+    } = hub.direct(ClientCommand::GetSettings).await
+    else {
+        panic!("expected SettingsSnapshot");
+    };
+    assert!(has_prior_sessions);
+
+    // 6. Project .zeal/config.toml cannot override [desktop] setup_status.
+    std::fs::create_dir_all(ws.join(".zeal")).expect("mkdir .zeal");
+    std::fs::write(
+        ws.join(".zeal/config.toml"),
+        "[desktop]\nsetup_status = \"dismissed\"\n",
+    )
+    .expect("write project config");
+    let review = WorkspaceTrust::evaluate(&hub.store, &ws.to_string_lossy());
+    assert!(
+        review
+            .notices
+            .iter()
+            .any(|n| n.contains("[desktop]") && n.contains("ignored")),
+        "expected project [desktop] override to be ignored: {:?}",
+        review.notices
+    );
+    // And updated_sha is valid for normal config saves.
+    assert!(!updated_sha.is_empty());
 }

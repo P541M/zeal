@@ -1974,6 +1974,9 @@ mod tests {
             restart_required: Vec::new(),
             problem: None,
             sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
         }));
         let screen = draw_app(&app, 80, 24);
         assert!(screen.contains("# from another client"), "{screen}");
@@ -2718,6 +2721,9 @@ mod tests {
                 restart_required: Vec::new(),
                 problem: None,
                 sandbox_support: None,
+                setup_status: None,
+                has_prior_sessions: false,
+                provider_health: Vec::new(),
             },
         });
 

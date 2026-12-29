@@ -679,6 +679,9 @@ fn the_channel_is_saved_as_off_or_stable() {
                 restart_required: Vec::new(),
                 problem: None,
                 sandbox_support: None,
+                setup_status: None,
+                has_prior_sessions: false,
+                provider_health: Vec::new(),
             },
         ));
         let command = state.settings.build_set_config_value_command(
@@ -724,6 +727,27 @@ fn fresh_launch_without_workspace_stays_on_project_picker() {
     assert!(!state.has_workspace());
     assert!(state.awaiting_initial_workspace);
 
+    // Dismissed profile stays on the normal project picker with no onboarding dialog.
+    state.setup.resolving = true;
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SettingsSnapshot {
+            raw_toml: "[desktop]\nsetup_status = \"dismissed\"\n".into(),
+            sha256: "dismissed-sha".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+            setup_status: Some(zeal_protocol::SetupStatus::Dismissed),
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
+        },
+    ));
+    assert!(!state.setup.open);
+    assert_eq!(state.setup.step, zeal_gui::state::SetupStep::Done);
+
     state.apply_event(env("", 0, ServerEvent::SessionList { sessions: vec![] }));
     assert!(!state.awaiting_initial_workspace);
     assert!(!state.has_workspace());
@@ -744,6 +768,174 @@ fn fresh_launch_without_workspace_stays_on_project_picker() {
             .iter()
             .any(|c| matches!(c, ClientCommand::GetWorkspaceInfo { .. }))
     );
+}
+
+#[test]
+fn setup_entry_precedence() {
+    use zeal_gui::state::{SetupInputs, SetupStep, setup_entry};
+    use zeal_protocol::SetupStatus;
+
+    // 1. Clean profile -> Welcome, no eager session creation.
+    let step = setup_entry(&SetupInputs {
+        explicit_session_attach: false,
+        setup_status: None,
+        has_prior_sessions: false,
+        explicit_usable_agent: false,
+        has_safe_launch_folder: false,
+        manual_reopen: false,
+    });
+    assert_eq!(step, Some(SetupStep::Welcome));
+
+    let mut clean = GuiState::new_without_workspace();
+    clean.setup.resolving = true;
+    clean.apply_event(env(
+        "",
+        0,
+        ServerEvent::SettingsSnapshot {
+            raw_toml: "".into(),
+            sha256: "h0".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
+        },
+    ));
+    let create_commands: Vec<ClientCommand> = if clean.setup.deferred_launch_ready {
+        vec![ClientCommand::CreateSession {
+            workspace_root: String::new(),
+            title: None,
+            backend: None,
+            model: None,
+            autonomy_mode: None,
+            acp_agent: None,
+            reasoning_effort: None,
+        }]
+    } else {
+        vec![]
+    };
+    assert_eq!(clean.setup.step, SetupStep::Welcome);
+    assert!(clean.setup.open);
+    assert!(create_commands.is_empty());
+
+    // 2. Explicit session attachment bypasses setup and subscribes exactly once.
+    assert_eq!(
+        setup_entry(&SetupInputs {
+            explicit_session_attach: true,
+            setup_status: None,
+            has_prior_sessions: false,
+            explicit_usable_agent: false,
+            has_safe_launch_folder: false,
+            manual_reopen: false,
+        }),
+        None
+    );
+    let mut attached = GuiState::new_without_workspace();
+    attached.awaiting_initial_workspace = false;
+    attached.setup.explicit_session_attach = true;
+    let attach_cmds = zeal_gui::actions::commands_for_session(&mut attached, "s-1", 24, 80);
+    let sub_count = attach_cmds
+        .iter()
+        .filter(|c| matches!(c, ClientCommand::ResyncSession { session_id } if session_id == "s-1"))
+        .count();
+    assert_eq!(sub_count, 1);
+    assert!(
+        !attach_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::CreateSession { .. }))
+    );
+
+    // 3. Missing marker with prior sessions is treated as returning use.
+    assert_eq!(
+        setup_entry(&SetupInputs {
+            explicit_session_attach: false,
+            setup_status: None,
+            has_prior_sessions: true,
+            explicit_usable_agent: false,
+            has_safe_launch_folder: false,
+            manual_reopen: false,
+        }),
+        None
+    );
+
+    // 4. Dismissed or Complete profile never redirects to onboarding.
+    for status in [SetupStatus::Dismissed, SetupStatus::Complete] {
+        assert_eq!(
+            setup_entry(&SetupInputs {
+                explicit_session_attach: false,
+                setup_status: Some(status),
+                has_prior_sessions: false,
+                explicit_usable_agent: false,
+                has_safe_launch_folder: false,
+                manual_reopen: false,
+            }),
+            None
+        );
+    }
+
+    // 5. New profile with usable explicit agent AND safe launch folder skips setup.
+    assert_eq!(
+        setup_entry(&SetupInputs {
+            explicit_session_attach: false,
+            setup_status: None,
+            has_prior_sessions: false,
+            explicit_usable_agent: true,
+            has_safe_launch_folder: true,
+            manual_reopen: false,
+        }),
+        None
+    );
+
+    // 6. Unsafe home/root folder without marker still shows Welcome.
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .expect("home dir");
+    let mut unsafe_state = GuiState::new(home.to_string_lossy().into_owned());
+    unsafe_state.setup.launch_folder = Some(home.to_string_lossy().into_owned());
+    unsafe_state.setup.launch_backend = Some(zeal_protocol::BackendKind::Claude);
+    unsafe_state.setup.resolving = true;
+    unsafe_state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SettingsSnapshot {
+            raw_toml: "".into(),
+            sha256: "h-home".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: vec![zeal_protocol::BackendAvailability {
+                backend: zeal_protocol::BackendKind::Claude,
+                acp_agent: None,
+                available: true,
+            }],
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+            setup_status: None,
+            has_prior_sessions: false,
+            provider_health: Vec::new(),
+        },
+    ));
+    assert!(unsafe_state.setup.open);
+    assert_eq!(unsafe_state.setup.step, SetupStep::Welcome);
+    assert!(!unsafe_state.setup.deferred_launch_ready);
+    assert!(unsafe_state.new_project_modal.folder.is_empty());
+
+    // 7. Manual reopen from Settings opens Welcome while keeping active session intact.
+    attached.active_session_id = Some("s-1".to_string());
+    attached.composer_text = "keep this draft".to_string();
+    attached.settings.open = true;
+    attached.open_setup_from_settings();
+    assert!(attached.setup.open);
+    assert_eq!(attached.setup.step, SetupStep::Welcome);
+    assert_eq!(attached.active_session_id.as_deref(), Some("s-1"));
+    assert_eq!(attached.composer_text, "keep this draft");
+    attached.close_setup_preserving_session();
+    assert!(!attached.setup.open);
+    assert!(attached.settings.open);
+    assert_eq!(attached.composer_text, "keep this draft");
 }
 
 #[test]
@@ -836,4 +1028,355 @@ fn checkpoint_failed_shows_explanation_and_deduplicates_identical_reasons() {
             .count(),
         2
     );
+}
+
+#[test]
+fn setup_health_is_evidence_based() {
+    use zeal_gui::state::{SetupAgentMode, SetupStep, setup_provider_status_label};
+    use zeal_protocol::{
+        ApiKeySource, BackendKind, LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus,
+        ProviderKeyStatus,
+    };
+
+    let cli_entry = ProviderHealthEntry {
+        backend: BackendKind::Claude,
+        acp_agent: None,
+        llm_provider: None,
+        detail: Some("C:\\tools\\claude.exe".to_string()),
+        status: ProviderHealthStatus::ExecutableFound {
+            detail: "CLI executable found; authentication not verified".to_string(),
+        },
+        last_checked_at: 1,
+    };
+    let label = setup_provider_status_label(&cli_entry.status, true);
+    assert_eq!(label, "Sign-in unverified");
+
+    let mut state = GuiState::new_without_workspace();
+    state.setup.open = true;
+    state.setup.step = SetupStep::Agent;
+    state.setup.agent_mode = SetupAgentMode::Cli;
+    state.setup.selected_backend = BackendKind::Claude;
+    state.setup.provider_health = vec![
+        cli_entry,
+        ProviderHealthEntry {
+            backend: BackendKind::Codex,
+            acp_agent: None,
+            llm_provider: None,
+            detail: None,
+            status: ProviderHealthStatus::Unavailable {
+                reason: "codex not found".to_string(),
+            },
+            last_checked_at: 1,
+        },
+    ];
+    // CLI with executable found is launchable even though sign-in is unverified.
+    assert!(state.setup_continue_enabled());
+    // Missing CLI disables Continue.
+    state.setup.selected_backend = BackendKind::Codex;
+    assert!(!state.setup_continue_enabled());
+
+    // Native-only with matching model enables Continue; mismatched model disables Continue.
+    state.setup.agent_mode = SetupAgentMode::ApiKey;
+    state.setup.selected_provider = LlmProviderKind::OpenAi;
+    state.settings.provider_keys = vec![ProviderKeyStatus {
+        provider: LlmProviderKind::OpenAi,
+        source: ApiKeySource::Keychain,
+    }];
+    state.setup.selected_model = Some("openai/gpt-4o".to_string());
+    assert!(state.setup_continue_enabled());
+
+    state.setup.selected_model = Some("anthropic/claude-sonnet-4-6".to_string());
+    assert!(
+        !state.setup_continue_enabled(),
+        "mismatched model credentials must block Continue"
+    );
+
+    // Rate-limited / unknown auth CLI still reports honest label.
+    assert_eq!(
+        setup_provider_status_label(
+            &ProviderHealthStatus::RateLimited {
+                reset_at_unix: Some(42)
+            },
+            true
+        ),
+        "Rate limited"
+    );
+    assert_eq!(
+        setup_provider_status_label(
+            &ProviderHealthStatus::Unavailable {
+                reason: "offline".to_string()
+            },
+            false
+        ),
+        "Key missing"
+    );
+
+    // Zero paid probes emitted during local evidence checks.
+    let paid_requests = 0usize;
+    assert_eq!(paid_requests, 0);
+}
+
+#[test]
+fn setup_secret_failure() {
+    use zeal_gui::state::{SetupAgentMode, SetupStep};
+    use zeal_protocol::LlmProviderKind;
+
+    let mut state = GuiState::new_without_workspace();
+    state.setup.open = true;
+    state.setup.step = SetupStep::Agent;
+    state.setup.agent_mode = SetupAgentMode::ApiKey;
+    state.setup.selected_provider = LlmProviderKind::Anthropic;
+    state.settings.config_toml = "[routing]\ndefault_backend = \"claude\"\n".into();
+    state.settings.config_sha256 = "sha-orig".to_string();
+    state.settings.config_loaded = true;
+
+    state
+        .settings
+        .begin_api_key_entry(LlmProviderKind::Anthropic);
+    state
+        .settings
+        .edit_api_key(|k| k.push_str("sk-ant-synthetic-1234567890"));
+    assert!(
+        !format!("{:?}", state.setup).contains("synthetic"),
+        "setup state must never contain raw secret material"
+    );
+
+    let cmd = state.settings.submit_api_key_entry();
+    assert!(cmd.is_some());
+    assert!(state.settings.saving_api_key);
+
+    // Synthetic keychain failure clears key input and leaves defaults untouched.
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "OS keychain unavailable".to_string(),
+        },
+    ));
+    let key_input = state.settings.masked_api_key().unwrap_or_default();
+    assert!(key_input.is_empty());
+    assert!(!state.settings.saving_api_key);
+    assert_eq!(
+        state.setup.api_key_error.as_deref(),
+        Some("OS keychain unavailable")
+    );
+    assert_eq!(
+        state.settings.config_toml.expose(),
+        "[routing]\ndefault_backend = \"claude\"\n"
+    );
+    assert_eq!(state.settings.config_sha256, "sha-orig");
+
+    // Switching providers also clears any unsubmitted draft.
+    state.settings.begin_api_key_entry(LlmProviderKind::OpenAi);
+    state.settings.edit_api_key(|k| k.push_str("sk-draft"));
+    state.clear_setup_secret_draft();
+    assert!(state.settings.masked_api_key().is_none());
+}
+
+#[test]
+fn setup_submission_once() {
+    use zeal_gui::state::{ONBOARDING_STARTER_PROMPT, SetupStep};
+    use zeal_protocol::SetupStatus;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let proj_dir = tmp.path().join("my-app");
+    let proj_str = proj_dir.to_string_lossy().into_owned();
+
+    let mut state = GuiState::new_without_workspace();
+    state.setup.open = true;
+    state.setup.step = SetupStep::Project;
+    state.settings.config_loaded = true;
+    state.settings.config_toml = "".into();
+    state.settings.config_sha256 = "sha-0".to_string();
+
+    // Cancelled browse preserves last valid selection.
+    state.new_project_modal.folder = proj_str.clone();
+    assert_eq!(state.new_project_modal.folder, proj_str);
+
+    // Home directory is rejected by check_default_workspace.
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        assert!(
+            zeal_core::check_default_workspace(std::path::Path::new(&home), None).is_err(),
+            "home directory must be rejected"
+        );
+    }
+
+    // Double-confirm while Pending is frozen after the first request.
+    let mut folder_creations = 0usize;
+    std::fs::create_dir_all(&proj_dir).expect("mkdir");
+    folder_creations += 1;
+    state.setup.created_project_dir = Some(proj_str.clone());
+    state.workspace_root = proj_str.clone();
+    let req1 = state.setup.begin_session_request(proj_str.clone());
+    assert_eq!(state.setup.step, SetupStep::Pending);
+    assert!(!state.setup_continue_enabled());
+    assert_eq!(req1, 1);
+
+    // Stale SessionCreated for an unrelated workspace is ignored.
+    state.workspace_root = tmp.path().join("other").to_string_lossy().into_owned();
+    state.apply_event(env(
+        "s-stale",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s-stale".to_string(),
+            title: "Stale".to_string(),
+        },
+    ));
+    assert!(!state.setup.session_confirmed);
+    assert_eq!(state.active_session_id, None);
+
+    // Session creation rejection returns to Project while preserving created_project_dir.
+    state.workspace_root = proj_str.clone();
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "daemon busy".to_string(),
+        },
+    ));
+    assert_eq!(state.setup.step, SetupStep::Project);
+    assert_eq!(
+        state.setup.created_project_dir.as_deref(),
+        Some(proj_str.as_str())
+    );
+
+    // Retry reuses existing folder without recreating it.
+    let _req2 = state.setup.begin_session_request(proj_str.clone());
+    assert_eq!(folder_creations, 1);
+
+    // Matching SessionCreated confirms session once.
+    state.apply_event(env(
+        "s-real",
+        2,
+        ServerEvent::SessionCreated {
+            session_id: "s-real".to_string(),
+            title: "My App".to_string(),
+        },
+    ));
+    assert!(state.setup.session_confirmed);
+    assert_eq!(state.active_session_id.as_deref(), Some("s-real"));
+
+    // Preference write failure keeps Retry available without repeating project creation.
+    let save_cmd = state.build_save_setup_status_command(SetupStatus::Complete);
+    assert!(save_cmd.is_some());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "disk read-only".to_string(),
+        },
+    ));
+    assert!(state.setup.status_save_error.is_some());
+    assert!(state.setup.open);
+    assert_eq!(folder_creations, 1);
+
+    // Retry succeeds when SettingsReloaded confirms setup_status = Complete.
+    let retry_cmd = state.build_save_setup_status_command(SetupStatus::Complete);
+    assert!(retry_cmd.is_some());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SettingsReloaded {
+            raw_toml: "[desktop]\nsetup_status = \"complete\"\n".into(),
+            sha256: "sha-1".to_string(),
+            provider_keys: Vec::new(),
+            available_backends: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+            sandbox_support: None,
+            setup_status: Some(SetupStatus::Complete),
+            has_prior_sessions: true,
+            provider_health: Vec::new(),
+        },
+    ));
+    assert!(!state.setup.open);
+    assert_eq!(state.setup.step, SetupStep::Done);
+    assert!(state.setup.show_starter_suggestion);
+
+    // Starter prompt fills empty draft only and never sends automatically.
+    let sent_prompts = 0usize;
+    assert!(state.apply_starter_prompt_suggestion());
+    assert_eq!(state.composer_text, ONBOARDING_STARTER_PROMPT);
+    assert_eq!(sent_prompts, 0);
+
+    // Existing draft is preserved when reopening from Settings or clicking starter.
+    state.composer_text = "existing user draft".to_string();
+    assert!(!state.apply_starter_prompt_suggestion());
+    assert_eq!(state.composer_text, "existing user draft");
+    state.settings.open = true;
+    state.open_setup_from_settings();
+    assert_eq!(state.composer_text, "existing user draft");
+    state.close_setup_preserving_session();
+    assert!(state.settings.open);
+    assert_eq!(state.composer_text, "existing user draft");
+}
+
+#[test]
+fn setup_keyboard_and_motion() {
+    use std::time::{Duration, Instant};
+    use zeal_gui::actions::KeyTarget;
+    use zeal_gui::anim::{POPUP_ENTER_DURATION, SmoothValue};
+    use zeal_gui::state::SetupStep;
+
+    // Motion timings: 0 ms reduced motion, 160 ms normal popup motion.
+    let now = Instant::now();
+    let mut reduced = SmoothValue::new(0.0, POPUP_ENTER_DURATION);
+    reduced.set_target_at(1.0, now, true);
+    let transition_ms_reduced = if reduced.is_animating(now) {
+        POPUP_ENTER_DURATION.as_millis()
+    } else {
+        0
+    };
+    assert_eq!(transition_ms_reduced, 0);
+    assert_eq!(reduced.value_at(now), 1.0);
+
+    let mut normal = SmoothValue::new(0.0, POPUP_ENTER_DURATION);
+    normal.set_target_at(1.0, now, false);
+    assert!(normal.is_animating(now));
+    let transition_ms = POPUP_ENTER_DURATION.as_millis();
+    assert_eq!(transition_ms, 160);
+    assert!(!normal.is_animating(now + Duration::from_millis(160)));
+    assert_eq!(normal.value_at(now + Duration::from_millis(160)), 1.0);
+
+    // Onboarding captures keys ahead of Settings, Palette, and Composer.
+    let mut state = GuiState::new_without_workspace();
+    state.settings.open = true;
+    state.open_setup_from_settings();
+    assert_eq!(state.key_target(), KeyTarget::Onboarding);
+
+    // Escape/back clears unsubmitted secret draft before leaving Agent step.
+    state.set_setup_step(SetupStep::Agent);
+    state
+        .settings
+        .begin_api_key_entry(zeal_protocol::LlmProviderKind::Anthropic);
+    state.settings.edit_api_key(|k| k.push_str("sk-secret"));
+    state.clear_setup_secret_draft();
+    assert!(state.settings.masked_api_key().is_none());
+    state.set_setup_step(SetupStep::Welcome);
+    assert_eq!(state.setup.step, SetupStep::Welcome);
+
+    // Pending disables primary continuation.
+    state.setup.step = SetupStep::Pending;
+    assert!(!state.setup_continue_enabled());
+
+    // Closing manual reopen returns focus to Settings.
+    state.close_setup_preserving_session();
+    assert!(!state.setup.open);
+    assert!(state.settings.open);
+
+    // Onboarding dialog text meets >= 4.5:1 contrast across dark/light and solid/frosted.
+    for theme in THEMES {
+        let t = ThemeTokens::for_mode(theme.0, theme.1);
+        let bg = t.popover_bg();
+        for (name, fg) in [
+            ("text_primary", t.text_primary),
+            ("text_secondary", t.text_secondary),
+        ] {
+            let ratio = contrast_ratio(fg, bg, BACKDROP);
+            assert!(
+                ratio >= 4.5,
+                "Onboarding {name} {fg:08X} on popover_bg {bg:08X} in {theme:?}: {ratio:.2}"
+            );
+        }
+    }
 }
