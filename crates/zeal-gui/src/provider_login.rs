@@ -1,0 +1,441 @@
+//! Pure desktop state and reducer for guided Codex and Claude Code sign-in.
+
+use zeal_protocol::{
+    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, ProviderHealthEntry,
+    ProviderHealthStatus, ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod,
+    ProviderLoginPhase, ProviderLoginStatus, SecretText,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptAction {
+    OpenUrl,
+    CopyUrl,
+    FetchDeviceCode,
+}
+
+/// Per-backend desktop sign-in UI state.
+#[derive(Debug, Default)]
+pub struct BackendLoginState {
+    pub status: Option<ProviderLoginStatus>,
+    pub started_here: bool,
+    pub opened_once: bool,
+    pending_prompt_action: Option<PromptAction>,
+    pub host: Option<String>,
+    pub user_code: Option<SecretText>,
+    pub confirm_sign_out: bool,
+    pub expanded: bool,
+}
+
+impl BackendLoginState {
+    /// Returns `true` if a login or sign-out is currently in progress.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| is_active_phase(s.phase))
+    }
+}
+
+/// Pure reducer managing Claude Code and Codex sign-in flows across onboarding,
+/// Settings -> Agents, and Auth recovery cards.
+#[derive(Debug, Default)]
+pub struct ProviderLoginState {
+    pub claude: BackendLoginState,
+    pub codex: BackendLoginState,
+    pending_commands: Vec<ClientCommand>,
+    pending_open_url: Option<SecretText>,
+    pending_copy_text: Option<SecretText>,
+}
+
+impl ProviderLoginState {
+    /// Returns the state slot for `backend` (`Claude` or `Codex`).
+    #[must_use]
+    pub fn slot(&self, backend: BackendKind) -> Option<&BackendLoginState> {
+        match backend {
+            BackendKind::Claude => Some(&self.claude),
+            BackendKind::Codex => Some(&self.codex),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable state slot for `backend` (`Claude` or `Codex`).
+    pub fn slot_mut(&mut self, backend: BackendKind) -> Option<&mut BackendLoginState> {
+        match backend {
+            BackendKind::Claude => Some(&mut self.claude),
+            BackendKind::Codex => Some(&mut self.codex),
+            _ => None,
+        }
+    }
+
+    /// Toggles the inline expansion for `backend` in Settings -> Agents.
+    pub fn toggle_expanded(&mut self, backend: BackendKind) {
+        if let Some(slot) = self.slot_mut(backend) {
+            slot.expanded = !slot.expanded;
+            if !slot.expanded {
+                slot.confirm_sign_out = false;
+            }
+        }
+    }
+
+    /// Expands `backend` in Settings -> Agents without starting a login.
+    pub fn expand(&mut self, backend: BackendKind) {
+        if let Some(slot) = self.slot_mut(backend) {
+            slot.expanded = true;
+        }
+    }
+
+    /// Starts a sign-in flow for `backend` and queues `StartProviderLogin`.
+    pub fn start_login(
+        &mut self,
+        backend: BackendKind,
+        method: ProviderLoginMethod,
+        session_id: Option<String>,
+    ) {
+        let Some(slot) = self.slot_mut(backend) else {
+            return;
+        };
+        slot.started_here = true;
+        slot.opened_once = false;
+        slot.pending_prompt_action = None;
+        slot.host = None;
+        slot.user_code = None;
+        slot.confirm_sign_out = false;
+        slot.expanded = true;
+        self.pending_commands
+            .push(ClientCommand::StartProviderLogin {
+                backend,
+                method,
+                session_id,
+            });
+    }
+
+    /// Opens the inline sign-out confirmation for `backend`.
+    pub fn request_sign_out_confirm(&mut self, backend: BackendKind) {
+        if let Some(slot) = self.slot_mut(backend) {
+            slot.confirm_sign_out = true;
+            slot.expanded = true;
+        }
+    }
+
+    /// Closes the inline sign-out confirmation for `backend`.
+    pub fn cancel_sign_out_confirm(&mut self, backend: BackendKind) {
+        if let Some(slot) = self.slot_mut(backend) {
+            slot.confirm_sign_out = false;
+        }
+    }
+
+    /// Dismisses any open sign-out confirmation (for Escape). Returns `true` if one was open.
+    pub fn dismiss_sign_out_confirmation(&mut self) -> bool {
+        let mut dismissed = false;
+        if self.claude.confirm_sign_out {
+            self.claude.confirm_sign_out = false;
+            dismissed = true;
+        }
+        if self.codex.confirm_sign_out {
+            self.codex.confirm_sign_out = false;
+            dismissed = true;
+        }
+        dismissed
+    }
+
+    /// Confirms sign-out for `backend` and queues `SignOutProvider`.
+    pub fn confirm_sign_out(&mut self, backend: BackendKind, session_id: Option<String>) {
+        let Some(slot) = self.slot_mut(backend) else {
+            return;
+        };
+        if !slot.confirm_sign_out {
+            return;
+        }
+        slot.confirm_sign_out = false;
+        slot.started_here = true;
+        slot.user_code = None;
+        slot.host = None;
+        self.pending_commands.push(ClientCommand::SignOutProvider {
+            backend,
+            session_id,
+        });
+    }
+
+    /// Fetches the sign-in URL again to open it in the browser.
+    pub fn request_open_again(&mut self, backend: BackendKind) {
+        let Some(slot) = self.slot_mut(backend) else {
+            return;
+        };
+        if !slot.started_here {
+            return;
+        }
+        let Some(status) = &slot.status else {
+            return;
+        };
+        if matches!(
+            status.phase,
+            ProviderLoginPhase::WaitingForBrowser { prompt_ready: true }
+                | ProviderLoginPhase::WaitingForDeviceCode
+        ) {
+            let login_id = status.login_id.clone();
+            slot.pending_prompt_action = Some(PromptAction::OpenUrl);
+            self.pending_commands
+                .push(ClientCommand::GetProviderLoginPrompt { login_id });
+        }
+    }
+
+    /// Fetches the sign-in URL again to copy it to the clipboard.
+    pub fn request_copy_link(&mut self, backend: BackendKind) {
+        let Some(slot) = self.slot_mut(backend) else {
+            return;
+        };
+        if !slot.started_here {
+            return;
+        }
+        let Some(status) = &slot.status else {
+            return;
+        };
+        if matches!(
+            status.phase,
+            ProviderLoginPhase::WaitingForBrowser { prompt_ready: true }
+                | ProviderLoginPhase::WaitingForDeviceCode
+        ) {
+            let login_id = status.login_id.clone();
+            slot.pending_prompt_action = Some(PromptAction::CopyUrl);
+            self.pending_commands
+                .push(ClientCommand::GetProviderLoginPrompt { login_id });
+        }
+    }
+
+    /// Queues copying the active device code to the clipboard.
+    pub fn request_copy_code(&mut self, backend: BackendKind) {
+        if let Some(code) = self
+            .slot(backend)
+            .and_then(|slot| slot.user_code.as_ref())
+            .cloned()
+        {
+            self.pending_copy_text = Some(code);
+        }
+    }
+
+    /// Cancels an active login for `backend`.
+    pub fn request_cancel(&mut self, backend: BackendKind) {
+        let Some(login_id) = self
+            .slot(backend)
+            .and_then(|slot| slot.status.as_ref())
+            .filter(|s| is_active_phase(s.phase))
+            .map(|s| s.login_id.clone())
+        else {
+            return;
+        };
+        self.pending_commands
+            .push(ClientCommand::CancelProviderLogin { login_id });
+    }
+
+    /// Applies an incoming `ServerEvent::ProviderLoginUpdated`.
+    pub fn apply_status(&mut self, status: ProviderLoginStatus) {
+        let backend = status.backend;
+        let Some(slot) = self.slot_mut(backend) else {
+            return;
+        };
+
+        let mut fetch_cmd = None;
+        if !is_active_phase(status.phase) {
+            slot.user_code = None;
+            slot.pending_prompt_action = None;
+            slot.started_here = false;
+        } else if slot.started_here {
+            match status.phase {
+                ProviderLoginPhase::WaitingForBrowser { prompt_ready: true }
+                    if !slot.opened_once =>
+                {
+                    slot.opened_once = true;
+                    slot.pending_prompt_action = Some(PromptAction::OpenUrl);
+                    fetch_cmd = Some(ClientCommand::GetProviderLoginPrompt {
+                        login_id: status.login_id.clone(),
+                    });
+                }
+                ProviderLoginPhase::WaitingForDeviceCode if slot.user_code.is_none() => {
+                    slot.pending_prompt_action = Some(PromptAction::FetchDeviceCode);
+                    fetch_cmd = Some(ClientCommand::GetProviderLoginPrompt {
+                        login_id: status.login_id.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        slot.status = Some(status);
+        if let Some(cmd) = fetch_cmd {
+            self.pending_commands.push(cmd);
+        }
+    }
+
+    /// Applies an incoming `ServerEvent::ProviderLoginPrompt`.
+    pub fn apply_prompt(&mut self, login_id: &str, url: SecretText, user_code: Option<SecretText>) {
+        let target = if self
+            .claude
+            .status
+            .as_ref()
+            .is_some_and(|s| s.login_id == login_id && is_active_phase(s.phase))
+        {
+            Some(&mut self.claude)
+        } else if self
+            .codex
+            .status
+            .as_ref()
+            .is_some_and(|s| s.login_id == login_id && is_active_phase(s.phase))
+        {
+            Some(&mut self.codex)
+        } else {
+            None
+        };
+        let Some(slot) = target else {
+            return;
+        };
+
+        slot.host = extract_https_host(url.expose());
+        if let Some(code) = user_code {
+            slot.user_code = Some(code);
+        }
+        match slot.pending_prompt_action.take() {
+            Some(PromptAction::OpenUrl) => {
+                self.pending_open_url = Some(url);
+            }
+            Some(PromptAction::CopyUrl) => {
+                self.pending_copy_text = Some(url);
+            }
+            Some(PromptAction::FetchDeviceCode) | None => {
+                // Device login does not open the browser automatically; drop URL now.
+            }
+        }
+    }
+
+    /// Drains commands to send to the daemon.
+    pub fn take_commands(&mut self) -> Vec<ClientCommand> {
+        std::mem::take(&mut self.pending_commands)
+    }
+
+    /// Takes a queued URL to open via `cx.open_url`, dropping it from state.
+    pub fn take_open_url(&mut self) -> Option<SecretText> {
+        self.pending_open_url.take()
+    }
+
+    /// Takes a queued text value to copy to the clipboard, dropping it from state.
+    pub fn take_copy_text(&mut self) -> Option<SecretText> {
+        self.pending_copy_text.take()
+    }
+}
+
+/// Returns `true` if `phase` is still in progress.
+#[must_use]
+pub const fn is_active_phase(phase: ProviderLoginPhase) -> bool {
+    matches!(
+        phase,
+        ProviderLoginPhase::Starting
+            | ProviderLoginPhase::WaitingForBrowser { .. }
+            | ProviderLoginPhase::WaitingForDeviceCode
+            | ProviderLoginPhase::Checking
+    )
+}
+
+/// Human-readable sign-in status label for a Claude Code or Codex health entry.
+#[must_use]
+pub fn cli_sign_in_label(entry: &ProviderHealthEntry) -> &'static str {
+    if matches!(entry.status, ProviderHealthStatus::Unavailable { .. }) {
+        return "Not installed";
+    }
+    match entry.sign_in {
+        Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription,
+        }) => "Signed in with subscription",
+        Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::ApiKey,
+        }) => "Uses an API key",
+        Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::Other,
+        }) => "Signed in",
+        Some(CliSignIn::SignedOut) => "Signed out",
+        Some(CliSignIn::Expired) => "Sign-in needed again",
+        Some(CliSignIn::Unknown) | None => "Sign-in not verified",
+    }
+}
+
+/// Short display name for a CLI provider.
+#[must_use]
+pub const fn provider_display_name(backend: BackendKind) -> &'static str {
+    match backend {
+        BackendKind::Claude => "Claude Code",
+        BackendKind::Codex => "Codex",
+        _ => "Provider",
+    }
+}
+
+/// One-sentence description for a login failure reason.
+#[must_use]
+pub const fn failure_sentence(reason: ProviderLoginFailure, backend: BackendKind) -> &'static str {
+    match reason {
+        ProviderLoginFailure::NotInstalled => match backend {
+            BackendKind::Claude => "Claude Code CLI was not found on PATH.",
+            BackendKind::Codex => "Codex CLI was not found on PATH.",
+            _ => "Provider CLI was not found.",
+        },
+        ProviderLoginFailure::Unsupported => {
+            "This sign-in method is not supported by the installed CLI."
+        }
+        ProviderLoginFailure::TimedOut => "Sign-in timed out before completion.",
+        ProviderLoginFailure::CliFailed => "The CLI sign-in did not complete.",
+    }
+}
+
+/// Sign-out confirmation body copy explaining machine-wide impact.
+#[must_use]
+pub fn sign_out_confirmation_text(backend: BackendKind) -> String {
+    let name = provider_display_name(backend);
+    format!(
+        "Sign out of {name} on this computer? Terminals, editors and other apps that use this {name} account will be signed out too. Running {name} work may fail. Your Zeal chats stay."
+    )
+}
+
+/// Status summary line for an active or recently finished login.
+#[must_use]
+pub fn phase_summary_text(status: &ProviderLoginStatus) -> &'static str {
+    let is_sign_out = status.action == ProviderLoginAction::SignOut;
+    match status.phase {
+        ProviderLoginPhase::Starting => {
+            if is_sign_out {
+                "Signing out…"
+            } else {
+                "Starting sign-in…"
+            }
+        }
+        ProviderLoginPhase::WaitingForBrowser { .. } => "Finish signing in in your browser.",
+        ProviderLoginPhase::WaitingForDeviceCode => {
+            "Enter this code only if you started this sign-in."
+        }
+        ProviderLoginPhase::Checking => "Checking sign-in…",
+        ProviderLoginPhase::Succeeded => {
+            if is_sign_out {
+                "Signed out."
+            } else {
+                "Signed in. No restart needed."
+            }
+        }
+        ProviderLoginPhase::Unconfirmed => {
+            "The CLI finished, but Zeal could not confirm the sign-in."
+        }
+        ProviderLoginPhase::Cancelled => "Sign-in cancelled.",
+        ProviderLoginPhase::Failed { reason } => failure_sentence(reason, status.backend),
+    }
+}
+
+fn extract_https_host(raw: &str) -> Option<String> {
+    if raw.len() < 8 || !raw[..8].eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &raw[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_string())
+}

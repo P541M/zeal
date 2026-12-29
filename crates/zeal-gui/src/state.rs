@@ -11,6 +11,7 @@ use crate::models::{
     visible_provider_groups,
 };
 use crate::palette::CommandPaletteState;
+use crate::provider_login::{ProviderLoginState, cli_sign_in_label};
 use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts};
 use crate::settings_model::{SettingsFocus, SettingsSection, SettingsViewState};
 use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
@@ -1001,10 +1002,10 @@ pub fn setup_entry(input: &SetupInputs) -> Option<SetupStep> {
 #[must_use]
 pub fn setup_provider_status_label(status: &ProviderHealthStatus, is_cli: bool) -> &'static str {
     match status {
-        ProviderHealthStatus::ExecutableFound { .. } => "Sign-in unverified",
+        ProviderHealthStatus::ExecutableFound { .. } => "Sign-in not verified",
         ProviderHealthStatus::Ready => {
             if is_cli {
-                "Sign-in unverified"
+                "Sign-in not verified"
             } else {
                 "Key configured"
             }
@@ -1018,6 +1019,22 @@ pub fn setup_provider_status_label(status: &ProviderHealthStatus, is_cli: bool) 
             }
         }
     }
+}
+
+/// Evidence-based status label for an onboarding or Settings health entry,
+/// preferring the probed CLI sign-in state when available.
+#[must_use]
+pub fn setup_provider_entry_status_label(
+    entry: &ProviderHealthEntry,
+    is_cli: bool,
+) -> &'static str {
+    if is_cli
+        && entry.acp_agent.is_none()
+        && matches!(entry.backend, BackendKind::Claude | BackendKind::Codex)
+    {
+        return cli_sign_in_label(entry);
+    }
+    setup_provider_status_label(&entry.status, is_cli)
 }
 
 /// Infers the direct LLM provider implied by a model identifier prefix or family name.
@@ -1873,6 +1890,7 @@ pub struct GuiState {
     pub setup: SetupState,
     pub settings: SettingsViewState,
     pub connections: ConnectionsHubState,
+    pub provider_login: ProviderLoginState,
     pending_connection_commands: Vec<ClientCommand>,
     pub theme_preference: ThemePreference,
     pub system_dark: bool,
@@ -2014,6 +2032,7 @@ impl GuiState {
             },
             settings: SettingsViewState::default(),
             connections: ConnectionsHubState::new(),
+            provider_login: ProviderLoginState::default(),
             pending_connection_commands: Vec::new(),
             theme_preference: ThemePreference::Dark,
             system_dark: true,
@@ -6365,6 +6384,8 @@ impl GuiState {
                 | ServerEvent::CommandRejected { .. }
                 | ServerEvent::DaemonStopping { .. }
                 | ServerEvent::ProviderHealthUpdated { .. }
+                | ServerEvent::ProviderLoginUpdated { .. }
+                | ServerEvent::ProviderLoginPrompt { .. }
                 | ServerEvent::TaskQueueUpdated { .. }
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::SubagentList { .. }
@@ -7436,6 +7457,16 @@ impl GuiState {
                 self.setup.provider_health = providers.clone();
                 self.left_pane.set_providers(providers);
             }
+            ServerEvent::ProviderLoginUpdated { status } => {
+                self.provider_login.apply_status(status);
+            }
+            ServerEvent::ProviderLoginPrompt {
+                login_id,
+                url,
+                user_code,
+            } => {
+                self.provider_login.apply_prompt(&login_id, url, user_code);
+            }
             ServerEvent::SettingsSnapshot {
                 raw_toml,
                 sha256,
@@ -7453,7 +7484,8 @@ impl GuiState {
                 self.setup.status = setup_status;
                 self.setup.has_prior_sessions = has_prior_sessions;
                 if !provider_health.is_empty() {
-                    self.setup.provider_health = provider_health;
+                    self.setup.provider_health = provider_health.clone();
+                    self.left_pane.set_providers(provider_health);
                 }
                 let has_appearance_section = toml::from_str::<toml::Table>(raw_toml.expose())
                     .ok()
@@ -7501,7 +7533,8 @@ impl GuiState {
                 self.setup.status = setup_status;
                 self.setup.has_prior_sessions = has_prior_sessions;
                 if !provider_health.is_empty() {
-                    self.setup.provider_health = provider_health;
+                    self.setup.provider_health = provider_health.clone();
+                    self.left_pane.set_providers(provider_health);
                 }
                 if let Some(cfg) = self.settings.apply_settings_update(
                     raw_toml,

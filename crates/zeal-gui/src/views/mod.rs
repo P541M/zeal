@@ -11,6 +11,7 @@ mod onboarding;
 mod palette_modal;
 mod permission_modal;
 mod profile;
+mod provider_login;
 mod pull_review;
 mod right_pane;
 mod settings;
@@ -518,10 +519,26 @@ impl ZealGuiApp {
                 BridgeEvent::Envelope(envelope) => self.apply_envelope(*envelope),
             }
         };
+        self.flush_provider_login_effects(cx);
         if changed || self.state.thinking_started_at.is_some() {
             cx.notify();
         }
         left
+    }
+
+    pub(crate) fn flush_provider_login_commands(&mut self) {
+        for cmd in self.state.provider_login.take_commands() {
+            self.send(cmd);
+        }
+    }
+
+    pub(crate) fn flush_provider_login_effects(&mut self, cx: &mut Context<Self>) {
+        if let Some(url) = self.state.provider_login.take_open_url() {
+            cx.open_url(url.expose());
+        }
+        if let Some(text) = self.state.provider_login.take_copy_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.into_inner()));
+        }
     }
 
     fn apply_envelope(&mut self, envelope: EventEnvelope) {
@@ -569,6 +586,7 @@ impl ZealGuiApp {
                 self.state.connections.apply_send_failure();
             }
         }
+        self.flush_provider_login_commands();
         if self.state.setup.deferred_launch_ready {
             self.state.setup.deferred_launch_ready = false;
             if let Some(ws) = self.state.setup.pending_launch_workspace.take() {
@@ -1736,7 +1754,9 @@ impl ZealGuiApp {
             }
             SetupStep::Agent => {
                 if key == "escape" {
-                    if self
+                    if self.state.provider_login.dismiss_sign_out_confirmation() {
+                        cx.notify();
+                    } else if self
                         .state
                         .settings
                         .masked_api_key()
@@ -3456,7 +3476,9 @@ impl ZealGuiApp {
 
         match key {
             "escape" => {
-                if self.state.settings.focus == SettingsFocus::SectionSearch
+                if self.state.provider_login.dismiss_sign_out_confirmation() {
+                    cx.notify();
+                } else if self.state.settings.focus == SettingsFocus::SectionSearch
                     && !self.state.settings.section_search.is_empty()
                 {
                     self.state.settings.section_search.clear();
