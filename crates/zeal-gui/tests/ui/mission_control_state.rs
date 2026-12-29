@@ -3081,3 +3081,456 @@ fn live_task_plan_subagent_cards_and_activity_priority() {
     );
     assert_eq!(state.focused_agent_id.as_deref(), Some("ag-1"));
 }
+
+#[test]
+fn review_ignores_old_generation() {
+    use zeal_gui::state::ActivityAction;
+    use zeal_protocol::{
+        CheckRunDetail, ChecksPage, GitHubAccountSummary, JobLogExcerpt, PullChecksState, PullKey,
+        PullLink, PullLookupOutcome, PullMetadata, PullRecord, PullSource, PullState,
+        ReviewSection, ReviewTarget,
+    };
+
+    let mut state = GuiState::new("C:/repo".to_string());
+    state.select_session("s1".to_string());
+    state.composer_text = "keep my composer draft".to_string();
+
+    // Configure a connected GitHub account with read access.
+    state.apply_event(global_env(ServerEvent::GitHubAccounts {
+        accounts: vec![GitHubAccountSummary {
+            account_id: "acct-1".to_string(),
+            label: "octocat".to_string(),
+            read_configured: true,
+            read_login: Some("octocat".to_string()),
+            read_verified_at_unix: Some(1_700_000_000),
+            write_configured: false,
+            write_login: None,
+            write_verified_at_unix: None,
+            write_repos: Vec::new(),
+            identity_matched: false,
+            disconnected: false,
+            last_error: None,
+        }],
+        error: None,
+    }));
+
+    // Link two repos that share PR #7.
+    let key_a = PullKey {
+        owner: "A".to_string(),
+        repo: "repo".to_string(),
+        number: 7,
+    };
+    let key_b = PullKey {
+        owner: "B".to_string(),
+        repo: "repo".to_string(),
+        number: 7,
+    };
+    let ClientCommand::GetSessionPulls {
+        generation: pulls_gen,
+        ..
+    } = state.request_pulls(false)
+    else {
+        panic!("expected GetSessionPulls");
+    };
+    state.apply_event(global_env(ServerEvent::SessionPulls {
+        session_id: "s1".to_string(),
+        generation: pulls_gen,
+        discovery_enabled: false,
+        origin: Some(("A".to_string(), "repo".to_string())),
+        branch: Some("feat/review".to_string()),
+        pulls: vec![
+            PullRecord {
+                link: PullLink {
+                    key: key_a.clone(),
+                    first_seq: 1,
+                    source: PullSource::Manual,
+                },
+                metadata: Some(PullMetadata {
+                    title: "Repo A PR".to_string(),
+                    head_branch: "feat/a".to_string(),
+                    base_branch: "main".to_string(),
+                    state: PullState::Open,
+                    checks: PullChecksState::Failed,
+                    checked_at_unix: 1_700_000_010,
+                    stale: false,
+                }),
+                outcome: Some(PullLookupOutcome::Ok),
+                url: key_a.canonical_url(),
+            },
+            PullRecord {
+                link: PullLink {
+                    key: key_b.clone(),
+                    first_seq: 2,
+                    source: PullSource::Manual,
+                },
+                metadata: Some(PullMetadata {
+                    title: "Repo B PR".to_string(),
+                    head_branch: "feat/b".to_string(),
+                    base_branch: "main".to_string(),
+                    state: PullState::Open,
+                    checks: PullChecksState::Passed,
+                    checked_at_unix: 1_700_000_020,
+                    stale: false,
+                }),
+                outcome: Some(PullLookupOutcome::Ok),
+                url: key_b.canonical_url(),
+            },
+        ],
+        suggestions: Vec::new(),
+        discovery_outcome: None,
+    }));
+
+    // Establish prior #24 right-pane state (two tabs split, Diffs active with local selection).
+    state.right_pane_open = true;
+    let files_tab_id = state.right_pane.open_new_tab(RightPaneTab::Files);
+    let diffs_tab_id = state.right_pane.open_new_tab(RightPaneTab::Diffs);
+    state.right_pane.split_with(files_tab_id);
+    state.right_pane.activate_tab_id(diffs_tab_id);
+    state
+        .right_pane
+        .active_diffs_mut()
+        .apply_diff("wt-1".to_string(), sample_diff_files("h1", "h2"));
+    state
+        .right_pane
+        .active_diffs_mut()
+        .set_hunk_accepted("h2", false);
+    state.input_focus = InputFocus::SideChatInput;
+
+    let prior_tab_id = state.right_pane.active_tab_id;
+    let prior_split = state.right_pane.split_pair;
+    let prior_focus = state.input_focus;
+
+    // 1. Open repo A/repo#7, switch to B/repo#7, deliver A's late response -> ignored.
+    let cmds_a = state.open_pull_review(key_a.clone());
+    let (req_a, gen_a, target_a) = match cmds_a.first() {
+        Some(ClientCommand::GetPullReviewDetails {
+            request_id,
+            generation,
+            target,
+            ..
+        }) => (*request_id, *generation, target.clone()),
+        other => panic!("expected GetPullReviewDetails for A, got {other:?}"),
+    };
+    assert_eq!(target_a.pull, key_a);
+
+    let cmds_b = state.open_pull_review(key_b.clone());
+    let (req_b, gen_b, target_b) = match cmds_b.first() {
+        Some(ClientCommand::GetPullReviewDetails {
+            request_id,
+            generation,
+            target,
+            ..
+        }) => (*request_id, *generation, target.clone()),
+        other => panic!("expected GetPullReviewDetails for B, got {other:?}"),
+    };
+    assert_ne!(gen_a, gen_b);
+    assert_eq!(target_b.pull, key_b);
+
+    let before_reply = state.active_review().cloned();
+    assert!(before_reply.is_some());
+
+    // Deliver A's late response (wrong generation and wrong repo).
+    state.apply_event(global_env(ServerEvent::PullReviewDetails {
+        request_id: req_a,
+        generation: gen_a,
+        target: target_a.clone(),
+        resolved_head_sha: Some("sha-a-111".to_string()),
+        section: ReviewSection::Checks,
+        checks: Some(Box::new(ChecksPage {
+            page: 1,
+            per_page: 50,
+            has_more: false,
+            truncated: false,
+            check_runs: vec![CheckRunDetail {
+                id: 10,
+                name: "ci-a".to_string(),
+                provider: Some("GitHub Actions".to_string()),
+                status: "completed".to_string(),
+                conclusion: Some("failure".to_string()),
+                summary: Some("A failed".to_string()),
+                annotations: Vec::new(),
+                workflow_name: Some("CI".to_string()),
+                run_id: Some(100),
+                run_attempt: Some(1),
+                job_id: Some(200),
+                failed_step: Some("test".to_string()),
+                log_available: true,
+                safe_url: Some("https://github.com/A/repo/runs/10".to_string()),
+            }],
+            legacy_statuses: Vec::new(),
+            unmatched_jobs: Vec::new(),
+        })),
+        discussion: None,
+        failure: None,
+        message: None,
+        safe_url: Some(key_a.canonical_url()),
+        fetched_at_unix: 1_700_000_050,
+    }));
+    assert_eq!(state.active_review(), before_reply.as_ref());
+
+    // Deliver B's valid response on head sha-b-111.
+    state.apply_event(global_env(ServerEvent::PullReviewDetails {
+        request_id: req_b,
+        generation: gen_b,
+        target: target_b.clone(),
+        resolved_head_sha: Some("sha-b-111".to_string()),
+        section: ReviewSection::Checks,
+        checks: Some(Box::new(ChecksPage {
+            page: 1,
+            per_page: 50,
+            has_more: false,
+            truncated: false,
+            check_runs: vec![CheckRunDetail {
+                id: 20,
+                name: "ci-b".to_string(),
+                provider: Some("GitHub Actions".to_string()),
+                status: "completed".to_string(),
+                conclusion: Some("failure".to_string()),
+                summary: Some("B failed".to_string()),
+                annotations: Vec::new(),
+                workflow_name: Some("CI".to_string()),
+                run_id: Some(300),
+                run_attempt: Some(1),
+                job_id: Some(400),
+                failed_step: Some("lint".to_string()),
+                log_available: true,
+                safe_url: Some("https://github.com/B/repo/runs/20".to_string()),
+            }],
+            legacy_statuses: Vec::new(),
+            unmatched_jobs: Vec::new(),
+        })),
+        discussion: None,
+        failure: None,
+        message: None,
+        safe_url: Some(key_b.canonical_url()),
+        fetched_at_unix: 1_700_000_060,
+    }));
+    assert_eq!(
+        state
+            .active_review()
+            .and_then(|r| r.resolved_head_sha.as_deref()),
+        Some("sha-b-111")
+    );
+
+    // 2. Head SHA change: stale log excerpt for old head SHA must be ignored.
+    let log_cmd = state
+        .request_job_log_excerpt(300, 1, 400)
+        .expect("should request job log");
+    let ClientCommand::GetPullJobLogExcerpt {
+        request_id: log_req,
+        generation: log_gen,
+        ..
+    } = log_cmd
+    else {
+        panic!("expected GetPullJobLogExcerpt");
+    };
+
+    // Refresh delivers a newer head SHA sha-b-222.
+    let refresh_cmd = state.refresh_pull_review().expect("should refresh");
+    let ClientCommand::GetPullReviewDetails {
+        request_id: req_b2,
+        generation: gen_b2,
+        ..
+    } = refresh_cmd
+    else {
+        panic!("expected GetPullReviewDetails");
+    };
+    state.apply_event(global_env(ServerEvent::PullReviewDetails {
+        request_id: req_b2,
+        generation: gen_b2,
+        target: target_b.clone(),
+        resolved_head_sha: Some("sha-b-222".to_string()),
+        section: ReviewSection::Checks,
+        checks: Some(Box::new(ChecksPage {
+            page: 1,
+            per_page: 50,
+            has_more: false,
+            truncated: false,
+            check_runs: Vec::new(),
+            legacy_statuses: Vec::new(),
+            unmatched_jobs: Vec::new(),
+        })),
+        discussion: None,
+        failure: None,
+        message: None,
+        safe_url: Some(key_b.canonical_url()),
+        fetched_at_unix: 1_700_000_070,
+    }));
+    let after_head_change = state.active_review().cloned();
+
+    // Deliver late log excerpt for old SHA sha-b-111 (even matching target & old gen).
+    state.apply_event(global_env(ServerEvent::PullJobLogExcerpt {
+        request_id: log_req,
+        generation: log_gen,
+        target: target_b.clone(),
+        head_sha: "sha-b-111".to_string(),
+        job_id: 400,
+        excerpt: Some(Box::new(JobLogExcerpt {
+            run_id: 300,
+            run_attempt: 1,
+            job_id: 400,
+            text: "stale old-head log".to_string(),
+            line_count: 1,
+            truncated: false,
+            redacted: false,
+        })),
+        failure: None,
+        message: None,
+        safe_url: None,
+    }));
+    assert_eq!(state.active_review(), after_head_change.as_ref());
+
+    // Even if a reply carries the new generation but the old head SHA, drop it!
+    state.apply_event(global_env(ServerEvent::PullJobLogExcerpt {
+        request_id: 999,
+        generation: gen_b2,
+        target: target_b.clone(),
+        head_sha: "sha-b-111".to_string(),
+        job_id: 400,
+        excerpt: Some(Box::new(JobLogExcerpt {
+            run_id: 300,
+            run_attempt: 1,
+            job_id: 400,
+            text: "wrong head log".to_string(),
+            line_count: 1,
+            truncated: false,
+            redacted: false,
+        })),
+        failure: None,
+        message: None,
+        safe_url: None,
+    }));
+    assert_eq!(state.active_review(), after_head_change.as_ref());
+
+    // 3. Account disconnect clears private details/logs, shows Reconnect state, preserves #95 links.
+    state.apply_event(global_env(ServerEvent::GitHubAccounts {
+        accounts: vec![GitHubAccountSummary {
+            account_id: "acct-1".to_string(),
+            label: "octocat".to_string(),
+            read_configured: false,
+            read_login: None,
+            read_verified_at_unix: None,
+            write_configured: false,
+            write_login: None,
+            write_verified_at_unix: None,
+            write_repos: Vec::new(),
+            identity_matched: false,
+            disconnected: true,
+            last_error: Some("token revoked".to_string()),
+        }],
+        error: None,
+    }));
+    let disconnected_state = state
+        .active_review()
+        .cloned()
+        .expect("review remains open with reconnect");
+    assert!(disconnected_state.disconnected);
+    assert!(disconnected_state.checks.page.is_none());
+    assert!(disconnected_state.discussion.page.is_none());
+    assert!(disconnected_state.job_logs.is_empty());
+    assert!(disconnected_state.resolved_head_sha.is_none());
+    assert_eq!(
+        state.pulls.len(),
+        2,
+        "durable #95 PullKey links must stay intact"
+    );
+
+    // Late reply after disconnect is ignored.
+    state.apply_event(global_env(ServerEvent::PullReviewDetails {
+        request_id: req_b2,
+        generation: gen_b2,
+        target: target_b.clone(),
+        resolved_head_sha: Some("sha-b-333".to_string()),
+        section: ReviewSection::Checks,
+        checks: None,
+        discussion: None,
+        failure: None,
+        message: Some("late after disconnect".to_string()),
+        safe_url: None,
+        fetched_at_unix: 1_700_000_080,
+    }));
+    assert_eq!(state.active_review(), Some(&disconnected_state));
+
+    // Reconnect account and re-open via ActivityAction::ReviewPull.
+    state.apply_event(global_env(ServerEvent::GitHubAccounts {
+        accounts: vec![GitHubAccountSummary {
+            account_id: "acct-1".to_string(),
+            label: "octocat".to_string(),
+            read_configured: true,
+            read_login: Some("octocat".to_string()),
+            read_verified_at_unix: Some(1_700_000_090),
+            write_configured: false,
+            write_login: None,
+            write_verified_at_unix: None,
+            write_repos: Vec::new(),
+            identity_matched: false,
+            disconnected: false,
+            last_error: None,
+        }],
+        error: None,
+    }));
+    let cmd_via_activity = state
+        .apply_activity_action(ActivityAction::ReviewPull(key_b.clone()))
+        .expect("ReviewPull should request details");
+    let ClientCommand::GetPullReviewDetails {
+        request_id: req_b3,
+        generation: gen_b3,
+        target: target_b3,
+        ..
+    } = cmd_via_activity
+    else {
+        panic!("expected GetPullReviewDetails from ReviewPull");
+    };
+    assert_eq!(
+        target_b3,
+        ReviewTarget {
+            session_id: "s1".to_string(),
+            account_id: "acct-1".to_string(),
+            pull: key_b.clone(),
+        }
+    );
+
+    // 4. Unlink PR -> private data cleared, marked unlinked, late reply ignored.
+    state.apply_event(global_env(ServerEvent::SessionPullsUpdated {
+        session_id: "s1".to_string(),
+        links: vec![PullLink {
+            key: key_a.clone(),
+            first_seq: 1,
+            source: PullSource::Manual,
+        }],
+        discovery_enabled: false,
+    }));
+    let unlinked_state = state
+        .active_review()
+        .cloned()
+        .expect("review remains open as unlinked");
+    assert!(unlinked_state.unlinked);
+    assert!(unlinked_state.checks.page.is_none());
+    assert!(unlinked_state.discussion.page.is_none());
+    assert!(unlinked_state.job_logs.is_empty());
+
+    state.apply_event(global_env(ServerEvent::PullReviewDetails {
+        request_id: req_b3,
+        generation: gen_b3,
+        target: target_b3,
+        resolved_head_sha: Some("sha-b-444".to_string()),
+        section: ReviewSection::Checks,
+        checks: None,
+        discussion: None,
+        failure: None,
+        message: Some("late after unlink".to_string()),
+        safe_url: None,
+        fetched_at_unix: 1_700_000_100,
+    }));
+    assert_eq!(state.active_review(), Some(&unlinked_state));
+
+    // 5. Escape closes Review and restores prior #24 tab, split, diff selection, focus & composer.
+    assert!(state.handle_pull_review_escape());
+    assert!(state.active_review().is_none());
+    assert_eq!(state.right_pane.active_tab_id, prior_tab_id);
+    assert_eq!(state.right_pane.split_pair, prior_split);
+    assert_eq!(state.input_focus, prior_focus);
+    assert!(state.right_pane.active_diffs().is_hunk_accepted("h1"));
+    assert!(!state.right_pane.active_diffs().is_hunk_accepted("h2"));
+    assert_eq!(state.composer_text, "keep my composer draft");
+}

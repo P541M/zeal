@@ -2257,6 +2257,24 @@ fn render_pull_controls(
         )
         .child(
             div()
+                .id("chat-prepare-pr-trigger")
+                .cursor_pointer()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child("Prepare PR")
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.open_prepare_pr(cx);
+                })),
+        )
+        .child(
+            div()
                 .id("chat-pull-discovery-toggle")
                 .cursor_pointer()
                 .px_2p5()
@@ -2477,6 +2495,7 @@ fn render_pull_card(
     let url = key.canonical_url();
     let open_url = url.clone();
     let copy_url = url.clone();
+    let review_key = key.clone();
     let unlink_key = key.clone();
 
     let (state_label, state_bg, state_fg) = match rec.metadata.as_ref().map(|m| m.state) {
@@ -2603,6 +2622,24 @@ fn render_pull_card(
             .items_center()
             .flex_wrap()
             .gap_2()
+            .child(
+                div()
+                    .id(("pr-review", idx))
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(ThemeTokens::color(tokens.accent_soft))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.accent))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.accent_text))
+                    .child("Review")
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.open_pull_review(review_key.clone(), cx);
+                    })),
+            )
             .child(
                 div()
                     .id(("pr-open", idx))

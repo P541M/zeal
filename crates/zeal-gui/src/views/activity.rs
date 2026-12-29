@@ -419,6 +419,7 @@ fn render_activity_row(
         }
         ActivityRow::PullRequest(pr) => {
             let url = pr.url.clone();
+            let review_key = pr.key.clone();
             let title = middle_elide(&sanitize_single_line(&pr.title), 28);
             div()
                 .id(("activity-pr", idx))
@@ -441,6 +442,7 @@ fn render_activity_row(
                         .items_center()
                         .gap(px(space::XS))
                         .min_w_0()
+                        .flex_1()
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -467,6 +469,28 @@ fn render_activity_row(
                         .text_size(px(font_size::CAPTION))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(sanitize_single_line(&pr.status_label))
+                        .child(
+                            div()
+                                .id(("activity-pr-review", idx))
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(radius::CONTROL))
+                                .bg(ThemeTokens::color(tokens.bg_pill))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                                .text_size(px(font_size::CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .tooltip(text_tooltip("Open PR review in Zeal", tokens))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    app.dispatch_activity_action(
+                                        ActivityAction::ReviewPull(review_key.clone()),
+                                        cx,
+                                    );
+                                }))
+                                .child("Review"),
+                        )
                         .child(lucide_icon(Icon::ChevronRight, 12.0, tokens.text_secondary)),
                 )
                 .into_any_element()

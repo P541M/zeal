@@ -1,0 +1,1961 @@
+//! Right-pane GitHub Pull Request Review view (Checks, Discussion, Prepare PR placeholder).
+//!
+//! Renders untrusted remote text strictly as plain sanitized text and opens only
+//! validated `https://github.com/` URLs.
+
+use crate::actions::{sanitize_single_line, sanitize_untrusted_text};
+use crate::icons::{Icon, lucide_icon};
+use crate::settings_model::SettingsSection;
+use crate::state::{PullReviewState, ReviewChecksPageState, ReviewDiscussionPageState};
+use crate::theme::{ThemeTokens, font_size, radius, space};
+use crate::views::right_pane::middle_elide;
+use crate::views::{ZealGuiApp, text_tooltip};
+use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use zeal_protocol::{
+    CheckRunDetail, IssueComment, LegacyStatusDetail, RequestedReviewer, ReviewComment,
+    ReviewFailureKind, ReviewSection, ReviewThread, SubmittedReview, WorkflowJobDetail,
+};
+
+fn safe_github_url(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://github.com/")
+        && !trimmed.chars().any(char::is_control)
+        && !trimmed.contains(char::is_whitespace)
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+fn failure_label(kind: &ReviewFailureKind) -> String {
+    match kind {
+        ReviewFailureKind::Empty => "No items yet".to_string(),
+        ReviewFailureKind::Partial => "Partial results".to_string(),
+        ReviewFailureKind::Stale => "Stale data".to_string(),
+        ReviewFailureKind::RateLimited {
+            retry_after_unix: Some(ts),
+        } => format!("Rate limited · retry after unix {ts}"),
+        ReviewFailureKind::RateLimited {
+            retry_after_unix: None,
+        } => "Rate limited".to_string(),
+        ReviewFailureKind::Unavailable => "Unavailable".to_string(),
+        ReviewFailureKind::SignedOut => "Signed out".to_string(),
+        ReviewFailureKind::PermissionDenied => "Permission denied".to_string(),
+        ReviewFailureKind::InvalidTarget => "Invalid pull request target".to_string(),
+    }
+}
+
+fn check_status_presentation(
+    status: &str,
+    conclusion: Option<&str>,
+    tokens: &ThemeTokens,
+) -> (Icon, String, u32) {
+    match (status, conclusion) {
+        (_, Some("success")) => (Icon::Check, "Passed".to_string(), tokens.status_ready_text),
+        (_, Some("failure" | "timed_out" | "action_required" | "startup_failure")) => (
+            Icon::TriangleExclamationPoint,
+            sanitize_single_line(conclusion.unwrap_or("Failed")),
+            tokens.danger,
+        ),
+        (_, Some("cancelled")) => (Icon::X, "Cancelled".to_string(), tokens.text_secondary),
+        (_, Some("skipped" | "neutral")) => (
+            Icon::Minus,
+            sanitize_single_line(conclusion.unwrap_or("Skipped")),
+            tokens.text_secondary,
+        ),
+        ("queued" | "in_progress" | "waiting" | "pending" | "requested", _) => {
+            (Icon::Clock, "Running".to_string(), tokens.warning)
+        }
+        _ => {
+            let label = conclusion.filter(|s| !s.is_empty()).unwrap_or(status);
+            let label = if label.is_empty() {
+                "Unknown".to_string()
+            } else {
+                sanitize_single_line(label)
+            };
+            (Icon::Activity, label, tokens.text_secondary)
+        }
+    }
+}
+
+fn legacy_status_presentation(state: &str, tokens: &ThemeTokens) -> (Icon, &'static str, u32) {
+    match state {
+        "success" => (Icon::Check, "Passed", tokens.status_ready_text),
+        "failure" | "error" => (Icon::TriangleExclamationPoint, "Failed", tokens.danger),
+        "pending" => (Icon::Clock, "Pending", tokens.warning),
+        _ => (Icon::Activity, "Unknown", tokens.text_secondary),
+    }
+}
+
+fn review_decision_presentation(
+    state: &str,
+    dismissed: bool,
+    tokens: &ThemeTokens,
+) -> (Icon, String, u32) {
+    if dismissed || state.eq_ignore_ascii_case("DISMISSED") {
+        return (Icon::X, "Dismissed".to_string(), tokens.text_secondary);
+    }
+    match state.to_ascii_uppercase().as_str() {
+        "APPROVED" => (
+            Icon::Check,
+            "Approved".to_string(),
+            tokens.status_ready_text,
+        ),
+        "CHANGES_REQUESTED" => (
+            Icon::TriangleExclamationPoint,
+            "Changes requested".to_string(),
+            tokens.danger,
+        ),
+        "COMMENTED" => (
+            Icon::FileText,
+            "Commented".to_string(),
+            tokens.text_secondary,
+        ),
+        "PENDING" => (Icon::Clock, "Pending".to_string(), tokens.warning),
+        _ => (
+            Icon::FileText,
+            sanitize_single_line(state),
+            tokens.text_secondary,
+        ),
+    }
+}
+
+fn action_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    primary: bool,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(space::SM))
+        .py(px(space::XS))
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(ThemeTokens::color(if primary {
+            tokens.accent
+        } else {
+            tokens.border_subtle
+        }))
+        .bg(ThemeTokens::color(if primary {
+            tokens.accent_soft
+        } else {
+            tokens.surface_button_secondary
+        }))
+        .hover(|s| {
+            s.bg(ThemeTokens::color(if primary {
+                tokens.accent_soft
+            } else {
+                tokens.surface_button_secondary_hover
+            }))
+        })
+        .text_size(px(font_size::TRIGGER))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ThemeTokens::color(if primary {
+            tokens.accent_text
+        } else {
+            tokens.text_primary
+        }))
+        .child(label)
+}
+
+fn open_github_link_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    url: &str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> Option<gpui::AnyElement> {
+    let safe = safe_github_url(url)?.to_string();
+    let tip = safe.clone();
+    Some(
+        action_button(id, label, false, tokens)
+            .tooltip(text_tooltip(tip, tokens))
+            .on_click(cx.listener(move |_app, _ev, _w, cx| {
+                cx.open_url(&safe);
+            }))
+            .into_any_element(),
+    )
+}
+
+fn section_heading(label: &'static str, tokens: &ThemeTokens) -> gpui::Div {
+    div()
+        .text_size(px(font_size::SECTION_HEADER))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .child(label)
+}
+
+/// Renders the GitHub Pull Request Review view inside the existing Right Pane.
+pub(crate) fn render_pull_review(
+    app: &ZealGuiApp,
+    _width: f32,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let Some(review) = app.state.active_review().cloned() else {
+        return div().flex_1().into_any_element();
+    };
+    let mono_family = app.state.appearance.mono_font_family();
+
+    let branch_pair = review.target.as_ref().and_then(|t| {
+        app.state
+            .pulls
+            .iter()
+            .find(|r| r.link.key.identity_key() == t.pull.identity_key())
+            .and_then(|r| r.metadata.as_ref())
+            .filter(|m| !m.head_branch.is_empty() || !m.base_branch.is_empty())
+            .map(|m| {
+                format!(
+                    "{} → {}",
+                    sanitize_single_line(&m.head_branch),
+                    sanitize_single_line(&m.base_branch)
+                )
+            })
+    });
+    let fallback_url = review
+        .target
+        .as_ref()
+        .map(|t| t.pull.canonical_url())
+        .or_else(|| match review.active_section {
+            ReviewSection::Checks => review.checks.safe_url.clone(),
+            ReviewSection::Discussion => review.discussion.safe_url.clone(),
+        });
+
+    let header = render_header(
+        &review,
+        branch_pair.as_deref(),
+        fallback_url.as_deref(),
+        mono_family,
+        tokens,
+        cx,
+    );
+
+    if review.draft_mode {
+        return div()
+            .id("pull-review-pane")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(render_draft_placeholder(&review, mono_family, tokens, cx))
+            .into_any_element();
+    }
+
+    let tabs = render_section_tabs(&review, tokens, cx);
+    let body_content = if review.disconnected {
+        render_disconnected_state(&review, fallback_url.as_deref(), tokens, cx).into_any_element()
+    } else if review.unlinked {
+        render_unlinked_state(fallback_url.as_deref(), tokens, cx).into_any_element()
+    } else if review.account_id.is_none() {
+        render_no_account_state(fallback_url.as_deref(), tokens, cx).into_any_element()
+    } else {
+        match review.active_section {
+            ReviewSection::Checks => {
+                render_checks_section(&review, &review.checks, mono_family, tokens, cx)
+                    .into_any_element()
+            }
+            ReviewSection::Discussion => {
+                render_discussion_section(&review, &review.discussion, mono_family, tokens, cx)
+                    .into_any_element()
+            }
+        }
+    };
+
+    let body = div()
+        .id("pull-review-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p(px(space::MD))
+        .flex()
+        .flex_col()
+        .gap(px(space::MD))
+        .child(body_content);
+
+    div()
+        .id("pull-review-pane")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(header)
+        .child(tabs)
+        .child(body)
+        .into_any_element()
+}
+
+fn render_header(
+    review: &PullReviewState,
+    branch_pair: Option<&str>,
+    fallback_url: Option<&str>,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let title = if review.draft_mode {
+        "Prepare PR".to_string()
+    } else if let Some(target) = &review.target {
+        format!(
+            "{}/{} #{}",
+            sanitize_single_line(&target.pull.owner),
+            sanitize_single_line(&target.pull.repo),
+            target.pull.number
+        )
+    } else {
+        "Pull Request Review".to_string()
+    };
+    let full_title = title.clone();
+
+    let account_label = if review.disconnected {
+        review
+            .account_label
+            .as_deref()
+            .map(|l| format!("{} · Disconnected", sanitize_single_line(l)))
+            .unwrap_or_else(|| "Disconnected".to_string())
+    } else {
+        review
+            .account_label
+            .as_deref()
+            .map(sanitize_single_line)
+            .unwrap_or_else(|| "No account".to_string())
+    };
+
+    let freshness = if review.draft_mode {
+        "Draft".to_string()
+    } else if review.disconnected {
+        "Reconnect required".to_string()
+    } else if review.unlinked {
+        "Unlinked".to_string()
+    } else {
+        let active_loading = match review.active_section {
+            ReviewSection::Checks => review.checks.loading,
+            ReviewSection::Discussion => review.discussion.loading,
+        };
+        let active_fetched = match review.active_section {
+            ReviewSection::Checks => review.checks.fetched_at_unix,
+            ReviewSection::Discussion => review.discussion.fetched_at_unix,
+        };
+        let active_failure = match review.active_section {
+            ReviewSection::Checks => review.checks.failure.as_ref(),
+            ReviewSection::Discussion => review.discussion.failure.as_ref(),
+        };
+        if active_loading {
+            "Loading…".to_string()
+        } else if matches!(active_failure, Some(ReviewFailureKind::Stale)) {
+            "Stale".to_string()
+        } else if let Some(ts) = active_fetched {
+            format!("Updated unix {ts}")
+        } else {
+            "Not loaded".to_string()
+        }
+    };
+
+    div()
+        .id("pull-review-header")
+        .flex_shrink_0()
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .id("pull-review-back")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .size(px(26.0))
+                                .rounded(px(radius::CONTROL))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(text_tooltip("Back (Esc)", tokens))
+                                .child(lucide_icon(Icon::ArrowLeft, 14.0, tokens.text_primary))
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.close_pull_review(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("pull-review-title")
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono_family)
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .tooltip(text_tooltip(full_title, tokens))
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .when(
+                            !review.draft_mode && !review.unlinked && review.account_id.is_some(),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("pull-review-refresh")
+                                        .cursor_pointer()
+                                        .size(px(26.0))
+                                        .rounded(px(radius::CONTROL))
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(text_tooltip("Refresh review details", tokens))
+                                        .child(lucide_icon(
+                                            Icon::RotateCcw,
+                                            13.0,
+                                            tokens.text_secondary,
+                                        ))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.refresh_pull_review(cx);
+                                        })),
+                                )
+                            },
+                        )
+                        .when_some(fallback_url, |el, url| {
+                            el.when_some(
+                                open_github_link_button(
+                                    "pull-review-open-github",
+                                    "GitHub",
+                                    url,
+                                    tokens,
+                                    cx,
+                                ),
+                                |el, btn| el.child(btn),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(space::SM))
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .when_some(branch_pair, |el, pair| {
+                    let full = pair.to_string();
+                    el.child(
+                        div()
+                            .id("pull-review-branch-pair")
+                            .min_w_0()
+                            .max_w(px(240.0))
+                            .truncate()
+                            .font_family(mono_family)
+                            .tooltip(text_tooltip(full, tokens))
+                            .child(pair.to_string()),
+                    )
+                })
+                .when_some(review.resolved_head_sha.as_deref(), |el, sha| {
+                    let full = sanitize_single_line(sha);
+                    el.child(
+                        div()
+                            .id("pull-review-head-sha")
+                            .font_family(mono_family)
+                            .tooltip(text_tooltip(full.clone(), tokens))
+                            .child(format!("head {}", short_sha(&full))),
+                    )
+                })
+                .child(account_label)
+                .child(freshness),
+        )
+}
+
+fn render_section_tabs(
+    review: &PullReviewState,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let checks_active = review.active_section == ReviewSection::Checks;
+    let discussion_active = review.active_section == ReviewSection::Discussion;
+
+    let tab_btn = |id: &'static str,
+                   label: &'static str,
+                   active: bool,
+                   section: ReviewSection,
+                   cx: &mut Context<ZealGuiApp>| {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .px(px(space::MD))
+            .py(px(space::XS))
+            .rounded(px(radius::ROW))
+            .when(active, |el| {
+                el.bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_b_2()
+                    .border_color(ThemeTokens::color(tokens.accent))
+            })
+            .when(!active, |el| {
+                el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+            })
+            .text_size(px(font_size::BUTTON))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(ThemeTokens::color(if active {
+                tokens.text_primary
+            } else {
+                tokens.text_secondary
+            }))
+            .child(label)
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                app.set_review_section(section, cx);
+            }))
+    };
+
+    div()
+        .id("pull-review-tabs")
+        .flex_shrink_0()
+        .px(px(space::MD))
+        .py(px(space::XS))
+        .border_b_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .flex()
+        .items_center()
+        .gap(px(space::XS))
+        .child(tab_btn(
+            "pull-review-tab-checks",
+            "Checks",
+            checks_active,
+            ReviewSection::Checks,
+            cx,
+        ))
+        .child(tab_btn(
+            "pull-review-tab-discussion",
+            "Discussion",
+            discussion_active,
+            ReviewSection::Discussion,
+            cx,
+        ))
+}
+
+fn render_recovery_banner(
+    title: impl Into<String>,
+    detail: Option<&str>,
+    url: Option<&str>,
+    show_retry: bool,
+    settings_label: Option<&'static str>,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::AnyElement {
+    div()
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .p(px(space::MD))
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .child(lucide_icon(
+                    Icon::TriangleExclamationPoint,
+                    14.0,
+                    tokens.warning,
+                ))
+                .child(
+                    div()
+                        .text_size(px(font_size::BASE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(title.into()),
+                ),
+        )
+        .when_some(detail, |el, msg| {
+            el.child(
+                div()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(sanitize_untrusted_text(msg)),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(space::SM))
+                .when(show_retry, |el| {
+                    el.child(
+                        action_button("pull-review-retry", "Retry", true, tokens).on_click(
+                            cx.listener(|app, _ev, _w, cx| {
+                                app.review_retry(cx);
+                            }),
+                        ),
+                    )
+                })
+                .when_some(settings_label, |el, label| {
+                    el.child(
+                        action_button("pull-review-settings", label, true, tokens).on_click(
+                            cx.listener(|app, _ev, _w, cx| {
+                                app.open_settings(SettingsSection::Plugins, cx);
+                            }),
+                        ),
+                    )
+                })
+                .when_some(url, |el, u| {
+                    el.when_some(
+                        open_github_link_button(
+                            "pull-review-recovery-github",
+                            "Open on GitHub",
+                            u,
+                            tokens,
+                            cx,
+                        ),
+                        |el, btn| el.child(btn),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_disconnected_state(
+    review: &PullReviewState,
+    fallback_url: Option<&str>,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let msg = review
+        .account_label
+        .as_deref()
+        .map(|l| {
+            format!(
+                "Private review details for {} were cleared. Durable PR links remain intact.",
+                sanitize_single_line(l)
+            )
+        })
+        .unwrap_or_else(|| {
+            "Private review details were cleared after disconnect. Durable PR links remain intact."
+                .to_string()
+        });
+    render_recovery_banner(
+        "GitHub account disconnected",
+        Some(&msg),
+        fallback_url,
+        false,
+        Some("Reconnect"),
+        tokens,
+        cx,
+    )
+}
+
+fn render_unlinked_state(
+    fallback_url: Option<&str>,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    render_recovery_banner(
+        "Pull request unlinked",
+        Some(
+            "This pull request is no longer linked to the current conversation. Private details were cleared.",
+        ),
+        fallback_url,
+        false,
+        None,
+        tokens,
+        cx,
+    )
+}
+
+fn render_no_account_state(
+    fallback_url: Option<&str>,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    render_recovery_banner(
+        "No GitHub account configured",
+        Some(
+            "Add a read-only GitHub token in Settings → Plugins & Connections to inspect checks and discussion. PR cards still work without one.",
+        ),
+        fallback_url,
+        false,
+        Some("Open Settings"),
+        tokens,
+        cx,
+    )
+}
+
+fn render_draft_placeholder(
+    review: &PullReviewState,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let repo_info = review
+        .draft_origin
+        .as_ref()
+        .map(|(o, r)| format!("{}/{}", sanitize_single_line(o), sanitize_single_line(r)));
+    let branch_info = review.draft_branch.as_deref().map(sanitize_single_line);
+
+    div()
+        .flex_1()
+        .p(px(space::MD))
+        .flex()
+        .flex_col()
+        .gap(px(space::MD))
+        .child(
+            div()
+                .rounded(px(radius::ROW))
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .p(px(space::MD))
+                .flex()
+                .flex_col()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .text_size(px(font_size::BASE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child("Prepare pull request draft"),
+                )
+                .when_some(repo_info, |el, repo| {
+                    el.child(
+                        div()
+                            .font_family(mono_family)
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!("Repository: {repo}")),
+                    )
+                })
+                .when_some(branch_info, |el, branch| {
+                    el.child(
+                        div()
+                            .font_family(mono_family)
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!("Branch: {branch}")),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("Draft generation from session changes and verification evidence will appear here. No changes are published automatically."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .child(
+                            action_button("pull-draft-back", "Back", false, tokens).on_click(
+                                cx.listener(|app, _ev, _w, cx| {
+                                    app.close_pull_review(cx);
+                                }),
+                            ),
+                        ),
+                ),
+        )
+}
+
+fn render_checks_section(
+    review: &PullReviewState,
+    state: &ReviewChecksPageState,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let mut col = div().flex().flex_col().gap(px(space::MD));
+
+    if let Some(failure) = &state.failure {
+        col = col.child(render_recovery_banner(
+            failure_label(failure),
+            state.message.as_deref(),
+            state.safe_url.as_deref(),
+            true,
+            matches!(
+                failure,
+                ReviewFailureKind::SignedOut | ReviewFailureKind::PermissionDenied
+            )
+            .then_some("Open Settings"),
+            tokens,
+            cx,
+        ));
+    }
+
+    if state.loading && state.page.is_none() {
+        return col.child(
+            div()
+                .text_size(px(font_size::BASE))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("Loading checks…"),
+        );
+    }
+
+    let Some(page) = &state.page else {
+        if state.failure.is_none() {
+            return col.child(
+                div()
+                    .text_size(px(font_size::BASE))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("No checks reported yet."),
+            );
+        }
+        return col;
+    };
+
+    if page.truncated {
+        col = col.child(
+            div()
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.warning))
+                .child("Results truncated by size limit. Open on GitHub for the full list."),
+        );
+    }
+
+    if page.check_runs.is_empty()
+        && page.legacy_statuses.is_empty()
+        && page.unmatched_jobs.is_empty()
+    {
+        return col.child(
+            div()
+                .text_size(px(font_size::BASE))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("No checks reported for this revision."),
+        );
+    }
+
+    if !page.check_runs.is_empty() {
+        let mut runs_col = div().flex().flex_col().gap(px(space::XS));
+        runs_col = runs_col.child(section_heading("Check runs", tokens));
+        for check in &page.check_runs {
+            let expanded = review.expanded_check_ids.contains(&check.id);
+            let log_state = review.resolved_head_sha.as_ref().and_then(|sha| {
+                check
+                    .job_id
+                    .and_then(|job_id| review.job_logs.get(&(sha.clone(), job_id)))
+            });
+            runs_col = runs_col.child(render_check_run_row(
+                check,
+                expanded,
+                review.resolved_head_sha.is_some(),
+                log_state,
+                mono_family,
+                tokens,
+                cx,
+            ));
+        }
+        col = col.child(runs_col);
+    }
+
+    if !page.legacy_statuses.is_empty() {
+        let mut legacy_col = div().flex().flex_col().gap(px(space::XS));
+        legacy_col = legacy_col.child(section_heading("Legacy commit statuses", tokens));
+        for status in &page.legacy_statuses {
+            legacy_col =
+                legacy_col.child(render_legacy_status_row(status, mono_family, tokens, cx));
+        }
+        col = col.child(legacy_col);
+    }
+
+    if !page.unmatched_jobs.is_empty() {
+        let mut jobs_col = div().flex().flex_col().gap(px(space::XS));
+        jobs_col = jobs_col.child(section_heading("Unmatched Actions jobs", tokens));
+        for job in &page.unmatched_jobs {
+            let log_state = review
+                .resolved_head_sha
+                .as_ref()
+                .and_then(|sha| review.job_logs.get(&(sha.clone(), job.job_id)));
+            jobs_col = jobs_col.child(render_unmatched_job_row(
+                job,
+                review.resolved_head_sha.is_some(),
+                log_state,
+                mono_family,
+                tokens,
+                cx,
+            ));
+        }
+        col = col.child(jobs_col);
+    }
+
+    if page.has_more {
+        col = col.child(
+            div().pt(px(space::XS)).child(
+                action_button(
+                    "pull-review-checks-load-more",
+                    if state.loading_more {
+                        "Loading…"
+                    } else {
+                        "Load more"
+                    },
+                    false,
+                    tokens,
+                )
+                .when(!state.loading_more, |el| {
+                    el.on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.load_more_review_page(cx);
+                    }))
+                }),
+            ),
+        );
+    }
+
+    col
+}
+
+fn render_check_run_row(
+    check: &CheckRunDetail,
+    expanded: bool,
+    has_head_sha: bool,
+    log_state: Option<&crate::state::ReviewJobLogState>,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let check_id = check.id;
+    let (icon, label, color) =
+        check_status_presentation(&check.status, check.conclusion.as_deref(), tokens);
+    let full_name = sanitize_single_line(&check.name);
+    let mut meta_parts = Vec::new();
+    if let Some(p) = check.provider.as_deref().filter(|s| !s.is_empty()) {
+        meta_parts.push(sanitize_single_line(p));
+    }
+    if let Some(wf) = check.workflow_name.as_deref().filter(|s| !s.is_empty()) {
+        meta_parts.push(sanitize_single_line(wf));
+    }
+    if let Some(attempt) = check.run_attempt {
+        meta_parts.push(format!("attempt {attempt}"));
+    }
+    if let Some(job_id) = check.job_id {
+        meta_parts.push(format!("job {job_id}"));
+    }
+    let meta = meta_parts.join(" · ");
+
+    let mut card = div()
+        .id(("pull-check-row", check_id))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(if expanded {
+            tokens.border_focus
+        } else {
+            tokens.border_subtle
+        }))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(("pull-check-toggle", check_id))
+                .cursor_pointer()
+                .p(px(space::SM))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.toggle_check_expanded(check_id);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .flex_1()
+                        .child(lucide_icon(icon, 13.5, color))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .id(("pull-check-name", check_id))
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(font_size::BASE))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .tooltip(text_tooltip(full_name.clone(), tokens))
+                                        .child(full_name),
+                                )
+                                .when(!meta.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(font_size::CAPTION))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(meta),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .child(
+                            div()
+                                .text_size(px(font_size::CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(color))
+                                .child(label),
+                        )
+                        .child(lucide_icon(
+                            if expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            12.0,
+                            tokens.text_secondary,
+                        )),
+                ),
+        );
+
+    if expanded {
+        let mut details = div()
+            .px(px(space::SM))
+            .pb(px(space::SM))
+            .pt(px(space::XS))
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .flex()
+            .flex_col()
+            .gap(px(space::SM));
+
+        if let Some(step) = check.failed_step.as_deref().filter(|s| !s.is_empty()) {
+            details = details.child(
+                div()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(format!("Failed step: {}", sanitize_single_line(step))),
+            );
+        }
+
+        if let Some(summary) = check.summary.as_deref().filter(|s| !s.is_empty()) {
+            details = details.child(
+                div()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(sanitize_untrusted_text(summary)),
+            );
+        }
+
+        if !check.annotations.is_empty() {
+            let mut ann_col = div().flex().flex_col().gap(px(space::XS));
+            for (i, ann) in check.annotations.iter().enumerate() {
+                let loc = ann.path.as_deref().map(|p| {
+                    let clean = sanitize_single_line(p);
+                    match ann.start_line {
+                        Some(line) => format!("{clean}:{line}"),
+                        None => clean,
+                    }
+                });
+                let full_loc = loc.clone();
+                ann_col = ann_col.child(
+                    div()
+                        .id(("pull-check-ann", check_id.wrapping_mul(1000) + i as u64))
+                        .p(px(space::XS))
+                        .rounded(px(radius::CONTROL))
+                        .bg(ThemeTokens::color(tokens.surface_canvas))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .when_some(loc, |el, l| {
+                            el.child(
+                                div()
+                                    .id((
+                                        "pull-check-ann-loc",
+                                        check_id.wrapping_mul(1000) + i as u64,
+                                    ))
+                                    .font_family(mono_family)
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .truncate()
+                                    .tooltip(text_tooltip(full_loc.unwrap_or_default(), tokens))
+                                    .child(middle_elide(&l, 48)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(sanitize_untrusted_text(&ann.message)),
+                        ),
+                );
+            }
+            details = details.child(ann_col);
+        }
+
+        let mut actions = div().flex().items_center().flex_wrap().gap(px(space::SM));
+
+        if check.log_available
+            && has_head_sha
+            && let (Some(run_id), Some(run_attempt), Some(job_id)) =
+                (check.run_id, check.run_attempt, check.job_id)
+        {
+            actions = actions.child(
+                action_button(
+                    ("pull-check-load-log", check_id),
+                    if log_state.is_some_and(|l| l.loading) {
+                        "Loading log…"
+                    } else {
+                        "Load log excerpt"
+                    },
+                    true,
+                    tokens,
+                )
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.request_job_log_excerpt(run_id, run_attempt, job_id, cx);
+                })),
+            );
+        }
+
+        if let Some(url) = check.safe_url.as_deref()
+            && let Some(btn) = open_github_link_button(
+                ("pull-check-open-url", check_id),
+                "Open on GitHub",
+                url,
+                tokens,
+                cx,
+            )
+        {
+            actions = actions.child(btn);
+        }
+
+        details = details.child(actions);
+
+        if let Some(ls) = log_state {
+            details = details.child(render_job_log_state(ls, mono_family, tokens, cx));
+        }
+
+        card = card.child(details);
+    }
+
+    card
+}
+
+fn render_legacy_status_row(
+    status: &LegacyStatusDetail,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let (icon, label, color) = legacy_status_presentation(&status.state, tokens);
+    let context = sanitize_single_line(&status.context);
+    div()
+        .id(("pull-legacy-status", status.id))
+        .p(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .min_w_0()
+                .flex_1()
+                .child(lucide_icon(icon, 13.0, color))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .id(("pull-legacy-ctx", status.id))
+                                .font_family(mono_family)
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .truncate()
+                                .tooltip(text_tooltip(context.clone(), tokens))
+                                .child(context),
+                        )
+                        .when_some(
+                            status.description.as_deref().filter(|s| !s.is_empty()),
+                            |el, desc| {
+                                el.child(
+                                    div()
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .truncate()
+                                        .child(sanitize_single_line(desc)),
+                                )
+                            },
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .child(
+                    div()
+                        .text_size(px(font_size::CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(color))
+                        .child(label),
+                )
+                .when_some(status.safe_url.as_deref(), |el, url| {
+                    el.when_some(
+                        open_github_link_button(
+                            ("pull-legacy-open", status.id),
+                            "Link",
+                            url,
+                            tokens,
+                            cx,
+                        ),
+                        |el, btn| el.child(btn),
+                    )
+                }),
+        )
+}
+
+fn render_unmatched_job_row(
+    job: &WorkflowJobDetail,
+    has_head_sha: bool,
+    log_state: Option<&crate::state::ReviewJobLogState>,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let (icon, label, color) =
+        check_status_presentation(&job.status, job.conclusion.as_deref(), tokens);
+    let run_id = job.run_id;
+    let run_attempt = job.run_attempt;
+    let job_id = job.job_id;
+    let name = sanitize_single_line(&job.name);
+    let mut card = div()
+        .id(("pull-unmatched-job", job_id))
+        .p(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .flex_1()
+                        .child(lucide_icon(icon, 13.0, color))
+                        .child(
+                            div()
+                                .id(("pull-unmatched-name", job_id))
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .truncate()
+                                .tooltip(text_tooltip(name.clone(), tokens))
+                                .child(name),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(color))
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(format!(
+                    "run {run_id} · attempt {run_attempt} · job {job_id}"
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(space::SM))
+                .when(job.log_available && has_head_sha, |el| {
+                    el.child(
+                        action_button(
+                            ("pull-unmatched-load-log", job_id),
+                            if log_state.is_some_and(|l| l.loading) {
+                                "Loading log…"
+                            } else {
+                                "Load log excerpt"
+                            },
+                            true,
+                            tokens,
+                        )
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.request_job_log_excerpt(run_id, run_attempt, job_id, cx);
+                        })),
+                    )
+                })
+                .when_some(job.safe_url.as_deref(), |el, url| {
+                    el.when_some(
+                        open_github_link_button(
+                            ("pull-unmatched-open", job_id),
+                            "Open on GitHub",
+                            url,
+                            tokens,
+                            cx,
+                        ),
+                        |el, btn| el.child(btn),
+                    )
+                }),
+        );
+
+    if let Some(ls) = log_state {
+        card = card.child(render_job_log_state(ls, mono_family, tokens, cx));
+    }
+    card
+}
+
+fn render_job_log_state(
+    ls: &crate::state::ReviewJobLogState,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    if ls.loading {
+        return div()
+            .text_size(px(font_size::CAPTION))
+            .text_color(ThemeTokens::color(tokens.text_secondary))
+            .child("Loading bounded log excerpt…")
+            .into_any_element();
+    }
+    if let Some(excerpt) = &ls.excerpt {
+        let mut notes = vec![format!("{} line(s)", excerpt.line_count)];
+        if excerpt.truncated {
+            notes.push("Truncated".to_string());
+        }
+        if excerpt.redacted {
+            notes.push("Secrets redacted".to_string());
+        }
+        return div()
+            .rounded(px(radius::CONTROL))
+            .bg(ThemeTokens::color(tokens.surface_canvas))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .p(px(space::SM))
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::SM))
+                    .child(
+                        div()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(notes.join(" · ")),
+                    )
+                    .when_some(ls.safe_url.as_deref(), |el, url| {
+                        el.when_some(
+                            open_github_link_button(
+                                ("pull-log-open", ls.job_id),
+                                "Full log",
+                                url,
+                                tokens,
+                                cx,
+                            ),
+                            |el, btn| el.child(btn),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .font_family(mono_family)
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.terminal_fg))
+                    .child(sanitize_untrusted_text(&excerpt.text)),
+            )
+            .into_any_element();
+    }
+    if let Some(failure) = &ls.failure {
+        return div()
+            .rounded(px(radius::CONTROL))
+            .bg(ThemeTokens::color(tokens.surface_canvas))
+            .p(px(space::SM))
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.warning))
+                    .child(failure_label(failure)),
+            )
+            .when_some(ls.message.as_deref(), |el, m| {
+                el.child(
+                    div()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(sanitize_untrusted_text(m)),
+                )
+            })
+            .when_some(ls.safe_url.as_deref(), |el, url| {
+                el.when_some(
+                    open_github_link_button(
+                        ("pull-log-fallback", ls.job_id),
+                        "Open job on GitHub",
+                        url,
+                        tokens,
+                        cx,
+                    ),
+                    |el, btn| el.child(btn),
+                )
+            })
+            .into_any_element();
+    }
+    div().into_any_element()
+}
+
+fn render_discussion_section(
+    _review: &PullReviewState,
+    state: &ReviewDiscussionPageState,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let mut col = div().flex().flex_col().gap(px(space::MD));
+
+    if let Some(failure) = &state.failure {
+        col = col.child(render_recovery_banner(
+            failure_label(failure),
+            state.message.as_deref(),
+            state.safe_url.as_deref(),
+            true,
+            matches!(
+                failure,
+                ReviewFailureKind::SignedOut | ReviewFailureKind::PermissionDenied
+            )
+            .then_some("Open Settings"),
+            tokens,
+            cx,
+        ));
+    }
+
+    if state.loading && state.page.is_none() {
+        return col.child(
+            div()
+                .text_size(px(font_size::BASE))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("Loading discussion…"),
+        );
+    }
+
+    let Some(page) = &state.page else {
+        if state.failure.is_none() {
+            return col.child(
+                div()
+                    .text_size(px(font_size::BASE))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("No discussion loaded yet."),
+            );
+        }
+        return col;
+    };
+
+    if page.truncated {
+        col = col.child(
+            div()
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.warning))
+                .child("Results truncated by size limit. Open on GitHub for the full discussion."),
+        );
+    }
+
+    if page.requested_reviewers.is_empty()
+        && page.reviews.is_empty()
+        && page.issue_comments.is_empty()
+        && page.threads.is_empty()
+    {
+        return col.child(
+            div()
+                .text_size(px(font_size::BASE))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("No reviewers or comments yet."),
+        );
+    }
+
+    if !page.requested_reviewers.is_empty() {
+        let mut req_col = div().flex().flex_col().gap(px(space::XS));
+        req_col = req_col.child(section_heading("Requested reviewers", tokens));
+        for (idx, req) in page.requested_reviewers.iter().enumerate() {
+            req_col = req_col.child(render_requested_reviewer(idx, req, tokens, cx));
+        }
+        col = col.child(req_col);
+    }
+
+    if !page.reviews.is_empty() {
+        let mut rev_col = div().flex().flex_col().gap(px(space::XS));
+        rev_col = rev_col.child(section_heading("Submitted reviews", tokens));
+        for rev in &page.reviews {
+            rev_col = rev_col.child(render_submitted_review(rev, tokens, cx));
+        }
+        col = col.child(rev_col);
+    }
+
+    if !page.issue_comments.is_empty() {
+        let mut msg_col = div().flex().flex_col().gap(px(space::XS));
+        msg_col = msg_col.child(section_heading("Conversation", tokens));
+        for comment in &page.issue_comments {
+            msg_col = msg_col.child(render_issue_comment(comment, tokens, cx));
+        }
+        col = col.child(msg_col);
+    }
+
+    if !page.threads.is_empty() {
+        let mut thread_col = div().flex().flex_col().gap(px(space::SM));
+        thread_col = thread_col.child(section_heading("Inline file threads", tokens));
+        for thread in &page.threads {
+            thread_col = thread_col.child(render_review_thread(thread, mono_family, tokens, cx));
+        }
+        col = col.child(thread_col);
+    }
+
+    if page.has_more {
+        col = col.child(
+            div().pt(px(space::XS)).child(
+                action_button(
+                    "pull-review-discussion-load-more",
+                    if state.loading_more {
+                        "Loading…"
+                    } else {
+                        "Load more"
+                    },
+                    false,
+                    tokens,
+                )
+                .when(!state.loading_more, |el| {
+                    el.on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.load_more_review_page(cx);
+                    }))
+                }),
+            ),
+        );
+    }
+
+    col
+}
+
+fn render_requested_reviewer(
+    idx: usize,
+    req: &RequestedReviewer,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let (label, kind, url) = match req {
+        RequestedReviewer::User { login, safe_url } => (
+            sanitize_single_line(login),
+            "User · Awaiting review",
+            safe_url.as_deref(),
+        ),
+        RequestedReviewer::Team {
+            name,
+            slug,
+            safe_url,
+        } => {
+            let display = if name.is_empty() { slug } else { name };
+            (
+                sanitize_single_line(display),
+                "Team · Awaiting review",
+                safe_url.as_deref(),
+            )
+        }
+    };
+    div()
+        .id(("pull-requested-reviewer", idx))
+        .p(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .min_w_0()
+                .child(lucide_icon(Icon::Clock, 13.0, tokens.warning))
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .truncate()
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .child(
+                    div()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(kind),
+                )
+                .when_some(url, |el, u| {
+                    el.when_some(
+                        open_github_link_button(("pull-req-open", idx), "Link", u, tokens, cx),
+                        |el, btn| el.child(btn),
+                    )
+                }),
+        )
+}
+
+fn render_submitted_review(
+    review: &SubmittedReview,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let (icon, decision, color) =
+        review_decision_presentation(&review.state, review.dismissed, tokens);
+    div()
+        .id(("pull-submitted-review", review.id))
+        .p(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .child(lucide_icon(icon, 13.0, color))
+                        .child(
+                            div()
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .truncate()
+                                .child(sanitize_single_line(&review.author)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(font_size::CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(color))
+                                .child(decision),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .when_some(review.submitted_at.as_deref(), |el, ts| {
+                            el.child(
+                                div()
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(sanitize_single_line(ts)),
+                            )
+                        })
+                        .when_some(review.safe_url.as_deref(), |el, url| {
+                            el.when_some(
+                                open_github_link_button(
+                                    ("pull-review-item-open", review.id),
+                                    "Link",
+                                    url,
+                                    tokens,
+                                    cx,
+                                ),
+                                |el, btn| el.child(btn),
+                            )
+                        }),
+                ),
+        )
+        .when(!review.body.trim().is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(font_size::BASE))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(sanitize_untrusted_text(&review.body)),
+            )
+        })
+}
+
+fn render_issue_comment(
+    comment: &IssueComment,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    div()
+        .id(("pull-issue-comment", comment.id))
+        .p(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .truncate()
+                        .child(sanitize_single_line(&comment.author)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .when_some(
+                            comment
+                                .updated_at
+                                .as_deref()
+                                .or(comment.created_at.as_deref()),
+                            |el, ts| {
+                                el.child(
+                                    div()
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(sanitize_single_line(ts)),
+                                )
+                            },
+                        )
+                        .when_some(comment.safe_url.as_deref(), |el, url| {
+                            el.when_some(
+                                open_github_link_button(
+                                    ("pull-issue-open", comment.id),
+                                    "Link",
+                                    url,
+                                    tokens,
+                                    cx,
+                                ),
+                                |el, btn| el.child(btn),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(font_size::BASE))
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(sanitize_untrusted_text(&comment.body)),
+        )
+}
+
+fn render_inline_comment(
+    comment: &ReviewComment,
+    is_reply: bool,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    div()
+        .id(("pull-inline-comment", comment.id))
+        .when(is_reply, |el| {
+            el.pl(px(space::MD))
+                .border_l_2()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+        })
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .truncate()
+                        .child(sanitize_single_line(&comment.author)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .when_some(comment.created_at.as_deref(), |el, ts| {
+                            el.child(
+                                div()
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(sanitize_single_line(ts)),
+                            )
+                        })
+                        .when_some(comment.safe_url.as_deref(), |el, url| {
+                            el.when_some(
+                                open_github_link_button(
+                                    ("pull-inline-open", comment.id),
+                                    "Link",
+                                    url,
+                                    tokens,
+                                    cx,
+                                ),
+                                |el, btn| el.child(btn),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(font_size::BASE))
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(sanitize_untrusted_text(&comment.body)),
+        )
+}
+
+fn render_review_thread(
+    thread: &ReviewThread,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let root = &thread.root;
+    let path = sanitize_single_line(&root.path);
+    let line_label = match (root.line, root.original_line) {
+        (Some(line), _) => format!("L{line}"),
+        (None, Some(orig)) => format!("was L{orig}"),
+        (None, None) => "file".to_string(),
+    };
+    let full_loc = format!("{path} · {line_label}");
+    let elided_path = middle_elide(&path, 40);
+
+    let mut card = div()
+        .id(("pull-thread", root.id))
+        .p(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .id(("pull-thread-loc", root.id))
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .font_family(mono_family)
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .tooltip(text_tooltip(full_loc, tokens))
+                        .child(format!("{elided_path} · {line_label}")),
+                )
+                .when(root.outdated, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(space::XS))
+                            .py(px(1.0))
+                            .rounded(px(radius::KEYCAP))
+                            .bg(ThemeTokens::color(tokens.status_warning_bg))
+                            .text_size(px(font_size::CAPTION))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .child("Outdated"),
+                    )
+                }),
+        )
+        .child(render_inline_comment(root, false, tokens, cx));
+
+    for reply in &thread.replies {
+        card = card.child(render_inline_comment(reply, true, tokens, cx));
+    }
+    card
+}

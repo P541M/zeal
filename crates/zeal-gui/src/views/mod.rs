@@ -10,6 +10,7 @@ mod onboarding;
 mod palette_modal;
 mod permission_modal;
 mod profile;
+mod pull_review;
 mod right_pane;
 mod settings;
 mod titlebar;
@@ -2252,6 +2253,72 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn open_pull_review(&mut self, key: zeal_protocol::PullKey, cx: &mut Context<Self>) {
+        let cmds = self.state.open_pull_review(key);
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn open_prepare_pr(&mut self, cx: &mut Context<Self>) {
+        let cmds = self.state.open_prepare_pr();
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
+    pub(crate) fn close_pull_review(&mut self, cx: &mut Context<Self>) {
+        if self.state.close_pull_review() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_review_section(
+        &mut self,
+        section: zeal_protocol::ReviewSection,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.state.set_review_section(section) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_pull_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.refresh_pull_review() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn review_retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.review_retry() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_more_review_page(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.load_more_review_page() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn request_job_log_excerpt(
+        &mut self,
+        run_id: u64,
+        run_attempt: u32,
+        job_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self
+            .state
+            .request_job_log_excerpt(run_id, run_attempt, job_id)
+        {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn dispatch_activity_action(
         &mut self,
         action: ActivityAction,
@@ -2263,6 +2330,14 @@ impl ZealGuiApp {
             }
             _ => None,
         };
+        if let ActivityAction::ReviewPull(key) = action {
+            if !self.state.activity.pinned {
+                self.state.activity.open = false;
+                self.state.activity.collapsed = false;
+            }
+            self.open_pull_review(key, cx);
+            return;
+        }
         let is_refresh = matches!(action, ActivityAction::Refresh);
         let prev_session = self.state.active_session_id.clone();
         if let Some(cmd) = self.state.apply_activity_action(action) {
@@ -2621,6 +2696,7 @@ impl ZealGuiApp {
             | KeyTarget::BrowserPage
             | KeyTarget::ActivityTrigger
             | KeyTarget::ActivityPanel
+            | KeyTarget::PullReview
             | KeyTarget::Conversation => return,
         }
         cx.notify();
@@ -3026,6 +3102,10 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
+        if key == "escape" && self.state.handle_pull_review_escape() {
+            cx.notify();
+            return;
+        }
         if target == KeyTarget::ActivityTrigger {
             if matches!(key, "enter" | "space") && !event.is_held {
                 self.toggle_activity(cx);
@@ -3035,7 +3115,7 @@ impl ZealGuiApp {
             }
             return;
         }
-        if target == KeyTarget::ActivityPanel {
+        if target == KeyTarget::ActivityPanel || target == KeyTarget::PullReview {
             return;
         }
 

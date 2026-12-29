@@ -41,6 +41,7 @@ pub enum InputFocus {
     BrowserPage,
     ActivityTrigger,
     ActivityPanel,
+    PullReview,
 }
 
 impl InputFocus {
@@ -49,7 +50,11 @@ impl InputFocus {
     pub const fn is_in_right_pane(self) -> bool {
         matches!(
             self,
-            Self::SideChatInput | Self::Terminal | Self::BrowserAddress | Self::BrowserPage
+            Self::SideChatInput
+                | Self::Terminal
+                | Self::BrowserAddress
+                | Self::BrowserPage
+                | Self::PullReview
         )
     }
 }
@@ -76,6 +81,7 @@ pub enum KeyTarget {
     BrowserPage,
     ActivityTrigger,
     ActivityPanel,
+    PullReview,
     Conversation,
     Composer,
 }
