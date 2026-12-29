@@ -12,7 +12,7 @@ use tokio::time::{Instant, timeout};
 use zeal_browser::BrowserError;
 use zeal_browser::manager::{BrowserManager, BrowserOptions, PageAction, PageEvent};
 use zeal_browser::url_policy::{Origin, PageUrl, parse_page_url};
-use zeal_protocol::{BrowserInput, BrowserPhase, SecretText};
+use zeal_protocol::{BrowserInput, BrowserMouseKind, BrowserPhase, SecretText};
 
 /// Only guards against hanging.
 const WAIT: Duration = Duration::from_secs(60);
@@ -191,6 +191,129 @@ async fn pages_are_set_up_before_the_first_navigation() {
             "{pair:?}: {methods:?}"
         );
     }
+}
+
+const METRICS: &str = "Emulation.setDeviceMetricsOverride";
+
+fn zoomed(f: &Fixture, zoom_percent: u16) -> BrowserOptions {
+    BrowserOptions {
+        executable: Some(f.dir.path().join("fake-browser")),
+        zoom_percent,
+        ..BrowserOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn zoom_applies_to_new_and_open_pages() {
+    let f = Fixture::new();
+    f.manager.set_options(zoomed(&f, 200));
+    f.open("s1", PUBLIC).await;
+    let browser = f.browser();
+    let metrics = |browser: &FakeBrowser| {
+        browser
+            .calls()
+            .into_iter()
+            .filter(|call| call.method == METRICS)
+            .map(|call| call.params)
+            .collect::<Vec<_>>()
+    };
+    let first = &metrics(&browser)[0];
+    assert_eq!(first["width"], 640);
+    assert_eq!(first["height"], 400);
+    assert_eq!(first["deviceScaleFactor"], 2.0);
+
+    // A scroll without an element goes to the middle of the zoomed page.
+    let scroll = PageAction::Scroll {
+        dy: 100,
+        r#ref: None,
+    };
+    f.act(PUBLIC, scroll).await.expect("scroll");
+    let wheel = browser
+        .calls()
+        .into_iter()
+        .rfind(|call| call.params["type"] == "mouseWheel")
+        .expect("wheel");
+    assert_eq!((&wheel.params["x"], &wheel.params["y"]), (&json!(320), &json!(200)));
+
+    f.manager.set_options(zoomed(&f, 100));
+    browser.wait_count(METRICS, 2).await;
+    assert_eq!(metrics(&browser)[1]["width"], 1280);
+
+    // A change waits for the click of the agent that is running.
+    f.act(PUBLIC, PageAction::Snapshot).await.expect("snapshot");
+    browser.hold("DOM.getBoxModel");
+    let manager = f.manager.clone();
+    let click = tokio::spawn(async move {
+        manager
+            .act("s1", &origin(PUBLIC), PageAction::Click { r#ref: 7 })
+            .await
+    });
+    browser.wait_count("DOM.getBoxModel", 1).await;
+    // The same value again changes nothing.
+    f.manager.set_options(zoomed(&f, 100));
+    f.manager.set_options(zoomed(&f, 150));
+    browser.release("DOM.getBoxModel");
+    timeout(WAIT, click)
+        .await
+        .expect("click timeout")
+        .expect("join")
+        .expect("click");
+    browser.wait_count(METRICS, 3).await;
+    assert_eq!(browser.count(METRICS), 3);
+    let calls = browser.calls();
+    let released = calls
+        .iter()
+        .position(|call| call.params["type"] == "mouseReleased")
+        .expect("released");
+    let zoom = calls
+        .iter()
+        .rposition(|call| call.method == METRICS)
+        .expect("metrics");
+    assert!(released < zoom, "{released} < {zoom}");
+}
+
+async fn open_first(f: &Fixture, url: &str) -> bool {
+    let (ws, target) = (f.ws(), page(url));
+    let ticket = f.manager.ticket("s1");
+    timeout(WAIT, f.manager.open_first("s1", &ws, &target, ticket))
+        .await
+        .expect("open timeout")
+        .expect("open")
+}
+
+#[tokio::test]
+async fn a_start_page_opens_only_without_a_page() {
+    let f = Fixture::new();
+    assert!(open_first(&f, PUBLIC).await);
+    assert!(!open_first(&f, "http://b.test/").await);
+    assert_eq!(f.browser().count("Page.navigate"), 1);
+    // The user asked for it, so the agent has no approval.
+    assert!(!f.manager.is_approved("s1", &origin(PUBLIC)));
+
+    // A page that the agent is opening at the same time keeps its address.
+    let f = Arc::new(Fixture::new());
+    f.open("s2", LOCAL).await;
+    let browser = f.browser();
+    browser.hold("Target.createTarget");
+    let agent = {
+        let f = Arc::clone(&f);
+        tokio::spawn(async move { f.open("s1", LOCAL).await })
+    };
+    browser.wait_count("Target.createTarget", 2).await;
+    let start = {
+        let f = Arc::clone(&f);
+        tokio::spawn(async move { open_first(&f, PUBLIC).await })
+    };
+    tokio::task::yield_now().await;
+    browser.release("Target.createTarget");
+    agent.await.expect("agent");
+    assert!(!start.await.expect("start page"));
+    assert!(
+        browser
+            .calls()
+            .iter()
+            .all(|call| call.params["url"] != PUBLIC)
+    );
 }
 
 #[tokio::test]
@@ -1171,6 +1294,55 @@ async fn real_browser_smoke() {
     })
     .await
     .expect("a frame");
+
+    // Zoom: the frames take the zoomed size, and a click near the edge still hits.
+    let edge = PageAction::Eval {
+        expression: "const b = document.createElement('button'); \
+                     b.style = 'position:fixed;right:2px;bottom:2px;width:20px;height:20px'; \
+                     b.onclick = () => document.title = 'Hit'; document.body.append(b); 1"
+            .into(),
+    };
+    timeout(WAIT, manager.act("s1", &target.origin, edge))
+        .await
+        .expect("timeout")
+        .expect("add a button");
+    manager.set_options(BrowserOptions {
+        zoom_percent: 150,
+        ..BrowserOptions::default()
+    });
+    timeout(WAIT, async {
+        loop {
+            if let Some(PageEvent::Frame { width, height, .. }) = events.recv().await
+                && (width, height) == (853, 533)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a zoomed frame");
+    manager.set_takeover("s1", true).await.expect("take");
+    for kind in [BrowserMouseKind::Down, BrowserMouseKind::Up] {
+        let input = BrowserInput::Mouse {
+            kind,
+            x: 853 - 12,
+            y: 533 - 12,
+            click_count: 1,
+        };
+        timeout(WAIT, manager.user_input("s1", input))
+            .await
+            .expect("timeout")
+            .expect("input");
+    }
+    manager.set_takeover("s1", false).await.expect("give");
+    let script = PageAction::Eval {
+        expression: "document.title".into(),
+    };
+    let value = timeout(WAIT, manager.act("s1", &target.origin, script))
+        .await
+        .expect("timeout")
+        .expect("eval");
+    assert_eq!(value.text, "\"Hit\"");
     timeout(WAIT, manager.close_all()).await.expect("close");
 }
 
