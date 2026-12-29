@@ -130,22 +130,47 @@ pub(super) async fn handle_get_session_pulls(
     .await?;
 
     let git_bin = engine.config().checkpoints.git_binary.clone();
-    let ws_root = PathBuf::from(&session.workspace_root);
-    let (origin, branch) = blocking(move || {
-        if !ws_root.is_dir() {
-            return Ok((None, None));
+    let (origin, branch) = match engine.resolve_session_worktree(&session).await {
+        Ok(Some((effective_dir, wt_use))) => {
+            blocking(move || {
+                let _hold = wt_use;
+                if !effective_dir.is_dir() {
+                    return Ok((None, None));
+                }
+                let Ok(git) = find_git(git_bin.as_deref(), &effective_dir) else {
+                    return Ok((None, None));
+                };
+                let (is_repo, branch) = workspace_git_info(&git, &effective_dir);
+                if !is_repo {
+                    return Ok((None, None));
+                }
+                let origin = github_origin(&git, &effective_dir).ok().flatten();
+                Ok((origin, branch))
+            })
+            .await?
         }
-        let Ok(git) = find_git(git_bin.as_deref(), &ws_root) else {
-            return Ok((None, None));
-        };
-        let (is_repo, branch) = workspace_git_info(&git, &ws_root);
-        if !is_repo {
-            return Ok((None, None));
+        Ok(None) => {
+            let ws_root = PathBuf::from(&session.workspace_root);
+            blocking(move || {
+                if !ws_root.is_dir() {
+                    return Ok((None, None));
+                }
+                let Ok(git) = find_git(git_bin.as_deref(), &ws_root) else {
+                    return Ok((None, None));
+                };
+                let (is_repo, branch) = workspace_git_info(&git, &ws_root);
+                if !is_repo {
+                    return Ok((None, None));
+                }
+                let origin = github_origin(&git, &ws_root).ok().flatten();
+                Ok((origin, branch))
+            })
+            .await?
         }
-        let origin = github_origin(&git, &ws_root).ok().flatten();
-        Ok((origin, branch))
-    })
-    .await?;
+        // Fail closed when an active worktree is missing or being removed so we never
+        // discover PRs against the local checkout's branch instead.
+        Err(_) => (None, None),
+    };
 
     let (pulls, suggestions, discovery_outcome) = if let Some(extensions) = &engine.extensions {
         let cancel = CancellationToken::new();
