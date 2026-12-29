@@ -77,6 +77,8 @@ Do not edit `release.json` or replace assets of a published stable release: inst
 
 ## Building & Scanning Locally
 
+Local runs of `packaging/scripts/check-release.py` require **Python 3.11+** (for stdlib `tomllib`).
+
 ```powershell
 # Build Windows artifacts (pass -Channel nightly for nightly metadata)
 ./packaging/windows/build.ps1 -Version <version> -SkipInstaller

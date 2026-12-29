@@ -334,6 +334,69 @@ class ChecksumAndNotesTests(unittest.TestCase):
             self.assertIn("<!-- zeal-nightly-sha: 1234567890abcdef -->", nightly_notes)
             self.assertIn("not** marked as Latest", nightly_notes)
 
+            self.assertNotIn("macOS code signing", unsigned_notes)
+            macos_notes = check_release.build_release_notes(
+                channel="stable",
+                version="0.2.0",
+                commit_sha="1234567890abcdef",
+                build_date="2026-12-29",
+                signed=True,
+                defender_report=report,
+                changes=["- Add feature (1234567)"],
+                macos_signed=True,
+            )
+            self.assertIn("Developer ID signed and notarized", macos_notes)
+
+    def test_sha_matches_rejects_short_prefixes_and_mismatched_full_shas(self) -> None:
+        full_a = "a" * 40
+        full_b = "a" * 39 + "b"
+        self.assertTrue(check_release.sha_matches(full_a, full_a))
+        self.assertFalse(check_release.sha_matches(full_a, full_b))
+        self.assertTrue(check_release.sha_matches(full_a, "aaaaaaa"))
+        self.assertFalse(check_release.sha_matches(full_a, "a"))
+        self.assertFalse(check_release.sha_matches(full_a, "aaaaaa"))
+        self.assertFalse(check_release.sha_matches("zzzzzzz", "zzzzzzz"))
+
+    def test_verify_checksums_rejects_duplicates_colons_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_path = root / "zeal-0.2.0-x86_64-pc-windows-msvc.exe"
+            bin_path.write_bytes(b"ok")
+            digest = hashlib.sha256(b"ok").hexdigest()
+
+            (root / "SHA256SUMS").write_text(
+                f"{digest}  {bin_path.name}\n{digest}  {bin_path.name}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(check_release.ReleaseCheckError, "duplicate"):
+                check_release.verify_checksums(root, [bin_path.name])
+
+            (root / "SHA256SUMS").write_text(
+                f"{digest}  C:evil.exe\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(check_release.ReleaseCheckError, "unsafe filename"):
+                check_release.verify_checksums(root)
+
+            outside = Path(tmp) / "outside.exe"
+            outside.write_bytes(b"ok")
+            link = root / "link.exe"
+            try:
+                link.symlink_to(outside)
+            except OSError:
+                # Windows without Developer Mode / symlink privilege skips symlink creation.
+                return
+            (root / "SHA256SUMS").write_text(f"{digest}  link.exe\n", encoding="utf-8")
+            with self.assertRaisesRegex(check_release.ReleaseCheckError, "symlink"):
+                check_release.verify_checksums(root)
+
+    def test_collect_git_changes_rejects_leading_dash_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(check_release.ReleaseCheckError, "--since-ref"):
+                check_release.collect_git_changes(Path(tmp), "--exec=evil", "HEAD")
+            with self.assertRaisesRegex(check_release.ReleaseCheckError, "--to-ref"):
+                check_release.collect_git_changes(Path(tmp), "", "--all")
+
 
 if __name__ == "__main__":
     unittest.main()

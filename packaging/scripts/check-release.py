@@ -121,7 +121,14 @@ def sha_matches(a: str, b: str) -> bool:
     right = b.strip().lower()
     if not left or not right:
         return False
-    return left == right or left.startswith(right) or right.startswith(left)
+    hex_chars = set("0123456789abcdef")
+    if not set(left) <= hex_chars or not set(right) <= hex_chars:
+        return False
+    if len(left) == 40 and len(right) == 40:
+        return left == right
+    if min(len(left), len(right)) < 7:
+        return False
+    return left.startswith(right) or right.startswith(left)
 
 
 def inspect_release(
@@ -296,6 +303,7 @@ def verify_checksums(directory: Path, required_files: list[str] | None = None) -
     if not sums_path.is_file():
         raise ReleaseCheckError(f"SHA256SUMS not found in {directory}")
 
+    base_dir = directory.resolve()
     seen: dict[str, str] = {}
     for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
@@ -305,11 +313,17 @@ def verify_checksums(directory: Path, required_files: list[str] | None = None) -
         if not match:
             raise ReleaseCheckError(f"invalid SHA256SUMS line: {raw_line!r}")
         expected_hash, name = match.group(1).lower(), match.group(2)
-        if "/" in name or "\\" in name or ".." in name:
+        if "/" in name or "\\" in name or ".." in name or ":" in name:
             raise ReleaseCheckError(f"unsafe filename in SHA256SUMS: {name!r}")
+        if name in seen:
+            raise ReleaseCheckError(f"duplicate filename in SHA256SUMS: {name!r}")
         target = directory / name
+        if target.is_symlink():
+            raise ReleaseCheckError(f"symlink refused in SHA256SUMS: {name!r}")
         if not target.is_file():
             raise ReleaseCheckError(f"missing file listed in SHA256SUMS: {name}")
+        if target.resolve().parent != base_dir:
+            raise ReleaseCheckError(f"file resolves outside target directory: {name!r}")
         digest = hashlib.sha256()
         with target.open("rb") as fh:
             for chunk in iter(lambda: fh.read(65536), b""):
@@ -358,11 +372,17 @@ def format_defender_summary(report_path: Path) -> list[str]:
 
 
 def collect_git_changes(repo: Path, since_ref: str, to_ref: str) -> list[str]:
-    if since_ref:
-        rev_range = f"{since_ref}..{to_ref}"
+    since = since_ref.strip()
+    to = to_ref.strip()
+    if since.startswith("-"):
+        raise ReleaseCheckError(f"invalid --since-ref starting with '-': {since!r}")
+    if to.startswith("-"):
+        raise ReleaseCheckError(f"invalid --to-ref starting with '-': {to!r}")
+    if since:
+        rev_range = f"{since}..{to}"
         args = ["git", "-C", str(repo), "log", rev_range, "--no-merges", "--pretty=format:- %s (%h)", "-n", "100"]
     else:
-        args = ["git", "-C", str(repo), "log", to_ref, "--no-merges", "--pretty=format:- %s (%h)", "-n", "30"]
+        args = ["git", "-C", str(repo), "log", to, "--no-merges", "--pretty=format:- %s (%h)", "-n", "30"]
     proc = subprocess.run(args, check=False, capture_output=True, text=True, encoding="utf-8")
     if proc.returncode != 0:
         return []
@@ -379,6 +399,7 @@ def build_release_notes(
     defender_report: Path | None,
     changes: list[str],
     since_ref: str = "",
+    macos_signed: bool | None = None,
 ) -> str:
     short_sha = commit_sha[:7] if commit_sha else "unknown"
     lines: list[str] = []
@@ -411,6 +432,11 @@ def build_release_notes(
             lines.append(
                 "- **Windows code signing:** **Unsigned** (no Authenticode certificate configured; Windows SmartScreen may warn — verify `SHA256SUMS` before running)."
             )
+        if macos_signed is not None:
+            if macos_signed:
+                lines.append("- **macOS code signing:** Developer ID signed and notarized.")
+            else:
+                lines.append("- **macOS code signing:** **Unsigned / unnotarized** (Gatekeeper may warn).")
         lines.extend(
             [
                 "- **Signed update manifest:** `release.json` + `release.json.sig` (Ed25519) verified during workflow execution.",
@@ -488,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
     p_notes.add_argument("--commit", required=True)
     p_notes.add_argument("--build-date", required=True)
     p_notes.add_argument("--signed", default="false")
+    p_notes.add_argument("--macos-signed", default=None)
     p_notes.add_argument("--defender-report", type=Path)
     p_notes.add_argument("--since-ref", default="")
     p_notes.add_argument("--to-ref", default="HEAD")
@@ -524,6 +551,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"verified": verified}, indent=2))
         elif args.command == "release-notes":
             changes = collect_git_changes(args.repo, args.since_ref, args.to_ref)
+            macos_signed = (
+                None if args.macos_signed is None else parse_bool(args.macos_signed)
+            )
             notes = build_release_notes(
                 channel=args.channel,
                 version=args.version,
@@ -533,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
                 defender_report=args.defender_report,
                 changes=changes,
                 since_ref=args.since_ref,
+                macos_signed=macos_signed,
             )
             args.output.write_text(notes, encoding="utf-8", newline="\n")
     except ReleaseCheckError as exc:

@@ -42,10 +42,16 @@ function Find-MpCmdRun {
         $platformRoot = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
         if (Test-Path $platformRoot) {
             $latest = Get-ChildItem -Path $platformRoot -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object { Join-Path $_.FullName 'MpCmdRun.exe' } |
-                Where-Object { Test-Path $_ } |
-                Select-Object -First 1
+                ForEach-Object {
+                    $parsed = $null
+                    $verText = $_.Name -replace '-.*$', ''
+                    if ([version]::TryParse($verText, [ref]$parsed)) {
+                        [pscustomobject]@{ Version = $parsed; Path = (Join-Path $_.FullName 'MpCmdRun.exe') }
+                    }
+                } |
+                Where-Object { $_ -and (Test-Path -LiteralPath $_.Path -PathType Leaf) } |
+                Sort-Object Version -Descending |
+                Select-Object -First 1 -ExpandProperty Path
             if ($latest) {
                 $candidates += $latest
             }
