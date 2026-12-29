@@ -531,7 +531,67 @@ jobs:
           if-no-files-found: error
   # --- End Linux nightly (#114) ---
 
-  # Wave 2 (#113): add `build-macos-nightly` (macos-latest) uploading `macos-nightly-files`.
+  build-macos-nightly:
+    name: Build macOS Apple Silicon (nightly)
+    needs: plan
+    if: needs.plan.outputs.build_nightly == 'true'
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Ensure GPUI can compile Metal shaders
+        shell: bash
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Build unsigned nightly macOS files
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          BUILD_DATE: ${{ needs.plan.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          ./packaging/macos/build.sh \
+            --version "$VERSION" \
+            --channel nightly \
+            --commit-sha "$SHORT_SHA" \
+            --build-date "$BUILD_DATE" \
+            --target aarch64-apple-darwin \
+            --clean-app-dir
+
+      - name: Verify nightly macOS bundle, CLI, IPC, and checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          BUILD_DATE: ${{ needs.plan.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          ./packaging/macos/build.sh \
+            --version "$VERSION" \
+            --channel nightly \
+            --commit-sha "$SHORT_SHA" \
+            --build-date "$BUILD_DATE" \
+            --target aarch64-apple-darwin \
+            --verify-only
+
+      - name: Upload macOS nightly files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-nightly-files
+          path: target/release-files/
+          if-no-files-found: error
 
   publish-nightly:
     name: Publish nightly prerelease
@@ -910,9 +970,115 @@ jobs:
           if-no-files-found: error
   # --- End Linux stable (#114) ---
 
-  # Wave 2 (#113): add `build-macos-stable` (macos-latest) uploading `macos-release-files`.
-  # Wave 2 (#112): update `sign` to download `macos-release-files`
-  # and include it in `release.json` and the draft release assets.
+  build-macos-stable:
+    name: Build macOS Apple Silicon (stable)
+    needs: plan
+    if: needs.plan.outputs.build_stable == 'true' || (needs.plan.outputs.dry_run == 'true' && needs.plan.outputs.dry_run_channel == 'stable')
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Warn if update public key is missing
+        if: vars.ZEAL_UPDATE_PUBLIC_KEY == ''
+        shell: bash
+        run: echo '::warning::ZEAL_UPDATE_PUBLIC_KEY is not set; this binary will not embed an update verification key.'
+
+      - name: Ensure GPUI can compile Metal shaders
+        shell: bash
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Build stable macOS files
+        shell: bash
+        env:
+          ZEAL_UPDATE_PUBLIC_KEY: ${{ vars.ZEAL_UPDATE_PUBLIC_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./packaging/macos/build.sh \
+            --version "$VERSION" \
+            --channel stable \
+            --target aarch64-apple-darwin \
+            --clean-app-dir
+
+      - name: Verify stable macOS bundle, CLI, IPC, and checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./packaging/macos/build.sh \
+            --version "$VERSION" \
+            --channel stable \
+            --target aarch64-apple-darwin \
+            --verify-only
+
+      - name: Upload macOS release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-release-files
+          path: target/release-files/
+          if-no-files-found: error
+
+  sign-macos:
+    name: Sign and notarize macOS (stable)
+    needs: [plan, build-macos-stable]
+    # Only verified non-dry-run stable releases enter the protected `release` environment.
+    if: needs.plan.outputs.build_stable == 'true' && needs.plan.outputs.dry_run != 'true' && needs.plan.outputs.paused != 'true'
+    runs-on: macos-latest
+    environment: release
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      REQUIRE_MACOS_SIGNING: ${{ vars.REQUIRE_MACOS_SIGNING || 'false' }}
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Download macOS release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-release-files
+          path: target/release-files
+
+      - name: Sign, notarize, and re-checksum macOS artifacts
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_PRIVATE_KEY: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          ./packaging/macos/build.sh \
+            --version "$VERSION" \
+            --channel stable \
+            --target aarch64-apple-darwin \
+            --sign-only \
+            --clean-app-dir
+
+      - name: Upload signed macOS release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-signed-release-files
+          path: target/release-files/
+          if-no-files-found: error
 
   sign:
     name: Sign and draft
