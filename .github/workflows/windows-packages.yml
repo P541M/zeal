@@ -1,0 +1,145 @@
+# Renders and validates Windows package-manager manifests (Winget and Scoop) as
+# workflow artifacts. Never opens pull requests or writes to external repositories.
+
+name: Windows package manifests
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable version (x.y.z) to render manifests for'
+        required: true
+        type: string
+      release_date:
+        description: 'Release date YYYY-MM-DD (defaults to UTC today)'
+        required: false
+        default: ''
+        type: string
+      installer_sha256:
+        description: 'Optional setup.exe SHA-256 (dry-run without downloading release assets)'
+        required: false
+        default: ''
+        type: string
+      binary_sha256:
+        description: 'Optional standalone exe SHA-256 (dry-run without downloading release assets)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  render-and-validate:
+    name: Render & validate Winget + Scoop manifests
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.prerelease && !github.event.release.draft)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run manifest generator unit tests
+        shell: pwsh
+        run: |
+          python packaging/winget/test_manifests.py
+          if ($LASTEXITCODE -ne 0) { throw 'manifest unit tests failed' }
+
+      - name: Render Winget and Scoop manifests
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
+          RELEASE_PUBLISHED_AT: ${{ github.event.release.published_at || '' }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
+          INPUT_RELEASE_DATE: ${{ inputs.release_date || '' }}
+          INPUT_INSTALLER_SHA256: ${{ inputs.installer_sha256 || '' }}
+          INPUT_BINARY_SHA256: ${{ inputs.binary_sha256 || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -eq 'release') {
+            $version = $env:RELEASE_TAG -replace '^v', ''
+            $releaseDate = $env:RELEASE_PUBLISHED_AT.Substring(0, 10)
+            $tag = $env:RELEASE_TAG
+          } else {
+            $version = $env:INPUT_VERSION -replace '^v', ''
+            $releaseDate = if ($env:INPUT_RELEASE_DATE) { $env:INPUT_RELEASE_DATE } else { (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd') }
+            $tag = "v$version"
+          }
+
+          $outWinget = Join-Path $env:RUNNER_TEMP "windows-packages\winget\$version"
+          $outScoop = Join-Path $env:RUNNER_TEMP "windows-packages\scoop\zeal.json"
+
+          if ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:INPUT_INSTALLER_SHA256 -and $env:INPUT_BINARY_SHA256) {
+            python packaging/winget/render-manifests.py `
+              --version $version `
+              --sha256 $env:INPUT_INSTALLER_SHA256 `
+              --release-date $releaseDate `
+              --output-dir $outWinget
+            if ($LASTEXITCODE -ne 0) { throw 'Winget manifest rendering failed' }
+
+            python packaging/scoop/render-manifest.py `
+              --version $version `
+              --sha256 $env:INPUT_BINARY_SHA256 `
+              --output $outScoop
+            if ($LASTEXITCODE -ne 0) { throw 'Scoop manifest rendering failed' }
+          } else {
+            if ($env:EVENT_NAME -eq 'workflow_dispatch' -and ($env:INPUT_INSTALLER_SHA256 -or $env:INPUT_BINARY_SHA256)) {
+              throw 'Provide both installer_sha256 and binary_sha256 for an offline dry-run, or omit both to fetch SHA256SUMS from the release.'
+            }
+            $sumsDir = Join-Path $env:RUNNER_TEMP 'release-sums'
+            New-Item -ItemType Directory -Force -Path $sumsDir | Out-Null
+            gh release download $tag --repo $env:GH_REPO --pattern SHA256SUMS --dir $sumsDir --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download SHA256SUMS from release $tag" }
+            $sumsPath = Join-Path $sumsDir 'SHA256SUMS'
+
+            python packaging/winget/render-manifests.py `
+              --version $version `
+              --sha256sums $sumsPath `
+              --release-date $releaseDate `
+              --output-dir $outWinget
+            if ($LASTEXITCODE -ne 0) { throw 'Winget manifest rendering failed' }
+
+            python packaging/scoop/render-manifest.py `
+              --version $version `
+              --sha256sums $sumsPath `
+              --output $outScoop
+            if ($LASTEXITCODE -ne 0) { throw 'Scoop manifest rendering failed' }
+          }
+
+          "WINGET_DIR=$outWinget" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCOOP_MANIFEST=$outScoop" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Validate Winget manifests
+        shell: pwsh
+        run: |
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            throw 'winget CLI is not available on this runner'
+          }
+          winget validate --manifest $env:WINGET_DIR
+          if ($LASTEXITCODE -ne 0) { throw 'winget validate failed' }
+
+      - name: Validate Scoop manifest JSON
+        shell: pwsh
+        run: |
+          $null = Get-Content -LiteralPath $env:SCOOP_MANIFEST -Raw | ConvertFrom-Json
+          Write-Output "Validated Scoop manifest: $env:SCOOP_MANIFEST"
+
+      - name: Upload Winget manifest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-manifests
+          path: ${{ env.WINGET_DIR }}
+          if-no-files-found: error
+
+      - name: Upload Scoop manifest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scoop-manifest
+          path: ${{ env.SCOOP_MANIFEST }}
+          if-no-files-found: error
