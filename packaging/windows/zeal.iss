@@ -22,6 +22,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 ChangesEnvironment=yes
+SetupIconFile=..\..\assets\brand\zeal.ico
 UninstallDisplayIcon={app}\zeal.exe
 OutputBaseFilename=zeal-{#AppVersion}-setup
 Compression=lzma2
@@ -162,16 +163,21 @@ end;
 procedure WriteInstallSource();
 var
   MarkerPath, Requested: String;
+  Marker: AnsiString;
 begin
   MarkerPath := ExpandConstant('{app}\' + InstallSourceFile);
   Requested := Trim(Lowercase(ExpandConstant('{param:INSTALLSOURCE|}')));
   if (Requested <> '') and IsValidInstallSource(Requested) then
   begin
-    SaveStringToFile(MarkerPath, AnsiString(Requested + #10), False);
+    Marker := AnsiString(Requested) + #10;
+    SaveStringToFile(MarkerPath, Marker, False);
     exit;
   end;
   if not FileExists(MarkerPath) then
-    SaveStringToFile(MarkerPath, AnsiString('manual' + #10), False);
+  begin
+    Marker := 'manual' + #10;
+    SaveStringToFile(MarkerPath, Marker, False);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

@@ -459,7 +459,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bubblewrap libdbus-1-dev libasound2-dev libfontconfig1-dev libwayland-dev \
             libxkbcommon-x11-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libvulkan-dev xvfb xauth dpkg-dev
+            libvulkan-dev mesa-vulkan-drivers xvfb xauth dpkg-dev
 
       - name: Build nightly Linux files
         shell: bash
@@ -934,7 +934,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bubblewrap libdbus-1-dev libasound2-dev libfontconfig1-dev libwayland-dev \
             libxkbcommon-x11-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libvulkan-dev xvfb xauth dpkg-dev
+            libvulkan-dev mesa-vulkan-drivers xvfb xauth dpkg-dev
 
       - name: Build stable Linux files
         shell: bash

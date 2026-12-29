@@ -10,7 +10,7 @@ Always consult [docs/ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md) for system
 
 ## 1. Core Principles
 
-Before designing, changing or reviewing any new or existing desktop or terminal UI, read the [Zeal UI style guide](docs/UI_STYLE.md). Use its review checklist for the affected surface.
+Before designing, changing or reviewing any new or existing desktop or terminal UI, read the [Zeal UI style guide](docs/UI_STYLE.md). Apply the relevant surface pattern and [review checklist](docs/UI_STYLE.md#review-checklist). Inspect the rendered result, fix visible defects in scope and report which states you saw. If rendering is blocked, identify the unverified states.
 
 - **Pure Rust, zero Node/Electron runtime.** Keep dependencies lean and avoid C/C++ build chains where pure Rust or bundled crates exist (e.g., `rusqlite` with `bundled`, `similar` for diffs).
 - **Headless core, thin frontends.** Business logic, permissions, persistence, and orchestration belong in `zeal-core` / `zeal-daemon`, never in `zeal-tui` or `zeal-gui`.

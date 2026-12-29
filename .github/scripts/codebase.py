@@ -176,6 +176,14 @@ def reference(paths):
 
 
 ROLES = {
+    "assets/brand/zeal-icon-512.png": "App icon raster installed by the Linux packages",
+    "assets/brand/zeal-icon-small.svg": "App icon variant for 32 px and below",
+    "assets/brand/zeal-icon.svg": "App icon source: white mark on a violet tile",
+    "assets/brand/zeal-mark-light.svg": "Light mark for dark backgrounds",
+    "assets/brand/zeal-mark.svg": "Dark mark, the logo source embedded by the desktop app",
+    "assets/brand/zeal.icns": "macOS app bundle icon",
+    "assets/brand/zeal.ico": "Windows executable and installer icon",
+    "cli/zeal.rc": "Windows resource that embeds the icon in zeal.exe",
     ".claude/rules/zeal.md": "Claude Code orientation rule",
     ".github/ISSUE_TEMPLATE/bug_report.yml": "Structured GitHub issue form for bug reports",
     ".github/ISSUE_TEMPLATE/config.yml": "Issue chooser config directing security reports to private advisories",

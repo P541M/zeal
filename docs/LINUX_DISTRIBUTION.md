@@ -7,9 +7,9 @@ Zeal ships prebuilt Linux `x86_64` packages built by `.github/workflows/release.
 | Artifact | Purpose | Self-update (`zeal update`) |
 | :--- | :--- | :--- |
 | `zeal-<version>-x86_64-unknown-linux-gnu` | Standalone full desktop binary (`zeal gui`, `zeal`, `zeal run`, daemon) | Yes (verified via `release.json` + `release.json.sig` when writable) |
-| `zeal-<version>-x86_64-unknown-linux-gnu.tar.gz` | Full desktop archive (`zeal`, `zeal.desktop`, `install.sh`, `uninstall.sh`, licenses, `README-LINUX.txt`) | Yes (per-user install into `~/.local/bin/zeal`) |
+| `zeal-<version>-x86_64-unknown-linux-gnu.tar.gz` | Full desktop archive (`zeal`, `zeal.desktop`, `zeal.png`, `install.sh`, `uninstall.sh`, licenses, `README-LINUX.txt`) | Yes (per-user install into `~/.local/bin/zeal`) |
 | `zeal-<version>-x86_64-unknown-linux-gnu-cli.tar.gz` | Lightweight `--no-default-features` CLI/TUI/daemon archive (zero X11/Wayland/Vulkan/GPUI deps) | No (do not run `zeal update` to avoid replacing it with a full desktop binary if you need a GUI-free binary; reinstall the `-cli` tarball) |
-| `zeal_<version>_amd64.deb` | System-wide Debian/Ubuntu package (`/usr/bin/zeal`, `/usr/share/applications/zeal.desktop`) | No (`/usr/bin/zeal` is root-owned; upgrade via `apt`/`dpkg`) |
+| `zeal_<version>_amd64.deb` | System-wide Debian/Ubuntu package (`/usr/bin/zeal`, `/usr/share/applications/zeal.desktop`, hicolor icon) | No (`/usr/bin/zeal` is root-owned; upgrade via `apt`/`dpkg`) |
 | `SHA256SUMS` | Combined lowercase SHA-256 checksums for all release artifacts | — |
 
 > **Note:** Local Linux packaging builds produce `SHA256SUMS.linux` so shared output directories do not overwrite Windows `SHA256SUMS`. The release workflow merges `SHA256SUMS.linux` into the published `SHA256SUMS`.
@@ -128,10 +128,10 @@ cd zeal-<version>-x86_64-unknown-linux-gnu
 ./install.sh
 ```
 
-- Installs `~/.local/bin/zeal` and `~/.local/share/applications/zeal.desktop`.
+- Installs `~/.local/bin/zeal`, `~/.local/share/applications/zeal.desktop` and `~/.local/share/icons/hicolor/512x512/apps/zeal.png`.
 - Sets `Exec=` and `TryExec=` to the installed binary path so desktop launchers work even when `~/.local/bin` is not yet in the session `PATH`.
 - **Upgrade:** Run `./install.sh` from a newer release tarball (or run `zeal update`). Stops a running daemon gracefully (fails cleanly if work is busy unless `--force` is passed) and atomically replaces the binary. **Preserves** `~/.config/zeal`, `~/.local/state/zeal`, and Secret Service keyring entries.
-- **Uninstall:** Run `./uninstall.sh` (from the tarball or keep a copy). Removes only `~/.local/bin/zeal`, updater leftover files in the same folder, and `~/.local/share/applications/zeal.desktop`. Preserves all config, sessions, and keyring entries.
+- **Uninstall:** Run `./uninstall.sh` (from the tarball or keep a copy). Removes only `~/.local/bin/zeal`, updater leftover files in the same folder, `~/.local/share/applications/zeal.desktop` and the icon. Preserves all config, sessions, and keyring entries.
 
 ### 2. Lightweight CLI / TUI Tarball (Per-User, No Root)
 
@@ -151,7 +151,7 @@ cd zeal-<version>-x86_64-unknown-linux-gnu-cli
 sudo apt install ./zeal_<version>_amd64.deb
 ```
 
-- Installs `/usr/bin/zeal`, `/usr/share/applications/zeal.desktop`, and license/readme files under `/usr/share/doc/zeal/`.
+- Installs `/usr/bin/zeal`, `/usr/share/applications/zeal.desktop`, `/usr/share/icons/hicolor/512x512/apps/zeal.png`, and license/readme files under `/usr/share/doc/zeal/`.
 - Declares runtime dependencies (including `libasound2t64 | libasound2`) and recommends `bubblewrap`, `git (>= 1:2.32)`, `libsecret-1-0`, and a Secret Service provider.
 - **Upgrade:** Install the newer `.deb` with `sudo apt install ./zeal_<new-version>_amd64.deb`. (Because `/usr/bin/zeal` is root-owned, `zeal update` reports that the directory is not writable.)
 - **Uninstall:** `sudo apt remove zeal` (leaves `~/.config/zeal`, `~/.local/state/zeal`, and keyring entries untouched).

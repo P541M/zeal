@@ -1,0 +1,2 @@
+// Resource 1 is the icon that Explorer shows and that gpui loads for its windows.
+1 ICON "../../assets/brand/zeal.ico"

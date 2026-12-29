@@ -5,7 +5,7 @@
 //! footer, and secret-free provider health evidence.
 
 use crate::actions::sanitize_single_line;
-use crate::icons::{Icon, lucide_icon};
+use crate::icons::{Icon, brand_mark, lucide_icon};
 use crate::models::{ProviderBrand, curated_catalog};
 use crate::state::{
     GuiState, NewProjectField, NewProjectMode, SetupAgentMode, SetupFocus, SetupStep,
@@ -139,6 +139,7 @@ fn render_resolving(tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>) -> impl 
         .flex_col()
         .items_center()
         .gap_4()
+        .child(brand_mark(48.0, tokens.text_primary))
         .child(
             div()
                 .text_size(px(28.0))
@@ -188,6 +189,7 @@ fn render_welcome(tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>) -> impl In
                 .flex_col()
                 .items_center()
                 .gap_2()
+                .child(brand_mark(64.0, tokens.text_primary))
                 .child(
                     div()
                         .text_size(px(32.0))

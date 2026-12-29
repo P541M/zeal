@@ -5,6 +5,7 @@ GenericName=AI Coding Workspace
 Comment=Local-first AI coding assistant workspace
 Exec=zeal gui --launcher
 TryExec=zeal
+Icon=zeal
 Terminal=false
 Categories=Development;IDE;
 StartupWMClass=zeal
