@@ -643,12 +643,75 @@ async fn the_terminal_is_not_available_with_app_container() {
         panic!("expected a refusal: {outcome:?}");
     };
     let expected = if cfg!(windows) {
-        "The terminal is not available with app_container"
+        "The terminal is not available with app_container; set sandbox.app_container = false"
     } else {
         "app_container"
     };
     assert!(reason.contains(expected), "{reason}");
     harness.shutdown().await;
+}
+
+#[test]
+fn zero_sandbox_quotas_are_rejected_at_config_parse() {
+    let err = ZealConfig::parse(Path::new("config.toml"), "[sandbox]\nmax_processes = 0\n")
+        .expect_err("max_processes = 0 must be rejected");
+    assert!(
+        err.to_string().contains("max_processes"),
+        "unexpected error: {err}"
+    );
+
+    let err = ZealConfig::parse(Path::new("config.toml"), "[sandbox]\nmax_memory_mb = 0\n")
+        .expect_err("max_memory_mb = 0 must be rejected");
+    assert!(
+        err.to_string().contains("max_memory_mb"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unsupported_policy_combinations_fail_closed_with_actionable_hints() {
+    let dir = TempDir::new().expect("tempdir");
+    let base = || {
+        SandboxPolicy::for_workspace(
+            zeal_protocol::SandboxMode::WorkspaceWrite,
+            dir.path().to_path_buf(),
+            dir.path().join("tmp"),
+        )
+    };
+
+    let mut read_only = base();
+    read_only.mode = zeal_protocol::SandboxMode::ReadOnly;
+    let err = SandboxRunner::validate_policy(&read_only)
+        .expect_err("read_only must fail closed on Windows")
+        .to_string();
+    assert!(
+        err.contains("sandbox mode 'read_only' cannot be enforced on this system; "),
+        "{err}"
+    );
+    assert!(err.contains("workspace_write"), "{err}");
+
+    let mut no_net = base();
+    no_net.allow_network = false;
+    let err = SandboxRunner::validate_policy(&no_net)
+        .expect_err("allow_network = false without app_container must fail closed on Windows")
+        .to_string();
+    assert!(
+        err.contains("sandbox setting 'allow_network = false' cannot be enforced on this system; "),
+        "{err}"
+    );
+    assert!(err.contains("sandbox.allow_network = true"), "{err}");
+
+    let mut syscall = base();
+    syscall.syscall_filter = Some(true);
+    let err = SandboxRunner::validate_policy(&syscall)
+        .expect_err("syscall_filter = true must fail closed on Windows")
+        .to_string();
+    assert!(
+        err.contains("sandbox setting 'syscall_filter' cannot be enforced on this system; "),
+        "{err}"
+    );
+    assert!(err.contains("sandbox.syscall_filter"), "{err}");
 }
 
 /// Frontends show it next to the settings.
@@ -665,6 +728,9 @@ async fn the_settings_say_what_the_system_can_enforce() {
     assert_eq!(
         sandbox_support,
         Some(SandboxSupport {
+            process_tree_kill: capabilities.process_tree_kill,
+            resource_quotas: capabilities.resource_quotas,
+            fs_write_isolation: capabilities.fs_write_isolation,
             network_block: capabilities.network_block,
             network_allowlist: capabilities.network_allowlist,
             syscall_filter: capabilities.syscall_filter,

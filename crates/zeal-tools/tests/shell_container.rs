@@ -160,4 +160,18 @@ async fn scenario() {
     assert_eq!(output.exit_code, Some(7), "{}", output.output);
     assert!(folders.path("ws").join("inside.txt").is_file());
     assert!(!folders.path("outside.txt").exists(), "{}", output.output);
+
+    #[cfg(windows)]
+    {
+        let mut ledger = zeal_sandbox::GrantLedger::open(&folders.path("state").join("sandbox"))
+            .expect("open grant ledger");
+        let revoked = ledger.revoke_all();
+        assert!(
+            !revoked.is_empty(),
+            "expected recorded container grants in ledger"
+        );
+        for (path, result) in revoked {
+            result.unwrap_or_else(|err| panic!("revoke {}: {err}", path.display()));
+        }
+    }
 }

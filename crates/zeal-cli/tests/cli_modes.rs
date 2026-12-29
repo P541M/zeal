@@ -997,3 +997,46 @@ fn invalid_config_and_inaccessible_dirs_fail_with_sanitized_diagnostics() {
         "must not panic:\n{state_stderr}"
     );
 }
+
+#[test]
+fn cli_health_human_output_explains_capabilities_and_default_limits() {
+    let state_dir = TempDir::new().expect("create state temp dir");
+    let config_dir = TempDir::new().expect("create config temp dir");
+
+    let output = Command::new(zeal_bin())
+        .args(["health", "--no-daemon"])
+        .env("ZEAL_STATE_DIR", state_dir.path())
+        .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .output()
+        .expect("run zeal health --no-daemon");
+
+    assert!(
+        output.status.success(),
+        "zeal health --no-daemon failed: status={:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Enforced capabilities:"),
+        "expected capabilities summary in:\n{stdout}"
+    );
+    if cfg!(windows) {
+        assert!(
+            stdout.contains("Default limits:"),
+            "expected default FS/network limitation notice on Windows:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("NUL device in a container:"),
+            "expected NUL device status on Windows:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("Windows "),
+            "expected Windows version/build context on Windows:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("experimental") && stdout.contains("unverified"),
+            "expected AppContainer experimental/unverified notice on Windows:\n{stdout}"
+        );
+    }
+}

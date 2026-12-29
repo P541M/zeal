@@ -26,26 +26,37 @@ pub fn check_host_entry(entry: &str) -> Result<(), &'static str> {
     }
 }
 
-/// What the network settings really do on the daemon's system.
+/// What the sandbox and network settings really do on the daemon's system.
 #[must_use]
 pub fn network_note(support: &SandboxSupport, settings: &SandboxSettings) -> &'static str {
     if settings.mode == SandboxMode::Off {
-        "The sandbox is off, so nothing limits the network."
+        "The sandbox is off, so nothing limits filesystem writes or the network."
     } else if settings.app_container && !support.app_container {
-        "AppContainer is not available on this system, so sandboxed processes are refused."
+        "AppContainer (experimental) is not available on this system, so sandboxed processes are \
+         refused."
     } else if settings.app_container {
-        "AppContainer: sandboxed processes reach the network only through Zeal's proxy. Without \
-         a host list it allows every public host and no private address. The terminal and read \
-         only mode are refused."
+        "AppContainer (experimental; external agents unverified): sandboxed processes reach the \
+         network only through Zeal's proxy. Without a host list it allows every public host and \
+         no private address. The terminal and read only mode are refused."
     } else if support.network_allowlist && support.syscall_filter {
         "Enforced by a network namespace: with a host list, the only way out is Zeal's proxy. \
-         A system call filter applies too."
+         Filesystem write isolation and a system call filter apply too."
     } else if support.network_allowlist {
         "Enforced by the system sandbox: with a host list, only Zeal's ports on localhost can \
-         be reached."
+         be reached. Filesystem write isolation applies too."
     } else if support.network_block {
         "This system can block the network but not limit it to hosts: with a host list, \
          sandboxed processes are refused."
+    } else if !support.fs_write_isolation {
+        if support.resource_quotas {
+            "Default mode enforces process-tree kill and resource quotas, not OS filesystem write \
+             isolation or network limits. With a host list, read_only, or network access off, \
+             sandboxed processes are refused."
+        } else {
+            "Default mode enforces process-tree kill, not OS filesystem write isolation or \
+             network limits. With a host list, read_only, or network access off, sandboxed \
+             processes are refused."
+        }
     } else {
         "This system cannot limit the network. With a host list, or with network access off, \
          sandboxed processes are refused."

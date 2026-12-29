@@ -1854,7 +1854,7 @@ impl TuiApp {
                 available_backends,
                 restart_required,
                 problem,
-                ..
+                sandbox_support,
             } => {
                 self.apply_settings_state(
                     &raw_toml,
@@ -1869,6 +1869,7 @@ impl TuiApp {
                     provider_keys,
                     restart_required,
                     problem,
+                    sandbox_support,
                     false,
                 );
             }
@@ -1879,7 +1880,7 @@ impl TuiApp {
                 available_backends,
                 restart_required,
                 problem,
-                ..
+                sandbox_support,
             } => {
                 self.apply_settings_state(
                     &raw_toml,
@@ -1894,6 +1895,7 @@ impl TuiApp {
                     provider_keys,
                     restart_required,
                     problem,
+                    sandbox_support,
                     true,
                 );
             }

@@ -42,7 +42,7 @@ pub use relay::{relay, serve_relay};
 pub use seccomp::apply_to_current_thread;
 pub use seccomp::{BpfInstruction, FilterArch, FilterRules, filter_program, native_arch};
 #[cfg(windows)]
-pub use windows::{JobObjectGuard, attach_pid_to_sandbox_job};
+pub use windows::{JobObjectGuard, attach_pid_to_sandbox_job, windows_version_label};
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};

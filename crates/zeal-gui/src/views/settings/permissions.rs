@@ -419,8 +419,8 @@ fn sandbox_rows(
         let contained = sandbox.app_container;
         rows.push(
             setting_row(
-                "Windows AppContainer",
-                Some("Limits network and writes. Git and Git Bash do not work in it on Windows 10, and the terminal is refused. Changes file permissions; `zeal sandbox revoke` removes them."),
+                "Windows AppContainer (experimental)",
+                Some("Experimental (external-agent combinations are unverified). Limits network and writes. Git and Git Bash do not work in it on Windows 10, and the terminal is refused. Changes file permissions; `zeal sandbox revoke` removes them."),
                 toggle_switch(("sb-container", 0), contained, tokens).on_click(cx.listener(
                     move |app, _ev, _w, cx| {
                         let next = if contained { "false" } else { "true" };

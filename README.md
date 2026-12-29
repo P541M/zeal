@@ -13,9 +13,17 @@ Zeal is a fast, local-first coding assistant workspace written in pure Rust. It 
 
 | Platform | Architecture | Installation method |
 | :--- | :--- | :--- |
-| **Windows 10 / 11** | `x86_64` | Prebuilt per-user installer (`zeal-<version>-setup.exe`) or standalone binary (`zeal-<version>-x86_64-pc-windows-msvc.exe`) from [Releases](https://github.com/P541M/zeal/releases), or build from source |
+| **Windows 10 (1903+) / 11** | `x86_64` | Prebuilt per-user installer (`zeal-<version>-setup.exe`) or standalone binary (`zeal-<version>-x86_64-pc-windows-msvc.exe`) from [Releases](https://github.com/P541M/zeal/releases), or build from source |
 | **Linux** | `x86_64`, `aarch64` | Build from source (no prebuilt packages yet) |
 | **macOS** | Apple Silicon / Intel | Build from source (no prebuilt packages yet) |
+
+#### Supported Windows versions
+
+| Windows version | Architecture | Status & sandbox notes |
+| :--- | :--- | :--- |
+| **Windows 11** | `x86_64` | Primary target. ConPTY, Job Object process-tree cleanup & quotas, named pipe IPC, and long/Unicode paths supported. Optional `app_container = true` is **experimental** (`NUL` device works for Git/Git Bash; external-agent combinations are unverified). |
+| **Windows 10 (1903+)** | `x86_64` | Supported for default mode (ConPTY, Job Objects, named pipe IPC). **Experimental** `app_container = true` lacks the `NUL` device (Git and Git Bash do not work inside an AppContainer on Windows 10); external-agent combinations are unverified. |
+| **Windows Server 2022 / 2025** | `x86_64` | Verified continuously in GitHub Actions CI (`windows-latest`). |
 
 **Prerequisites:**
 
@@ -320,7 +328,7 @@ Known limits:
 
 A setting that the system cannot enforce is **refused**: the process does not start, and the message names the setting. `zeal health` and the desktop settings show what your system can enforce. A project's configuration cannot set any of the network or container keys.
 
-| | Linux with `bwrap` | macOS | Windows, default | Windows, `app_container` |
+| | Linux with `bwrap` | macOS | Windows, default | Windows, `app_container` (experimental) |
 | :--- | :--- | :--- | :--- | :--- |
 | `allow_network = false` | Yes (network namespace, no Unix sockets) | Direct connections only (Seatbelt) | **Refused** | Yes (no network capability) |
 | `network_allowlist` | Yes: only a socket to Zeal's proxy leads out | Direct connections only: Zeal's ports on `localhost` | **Refused** | Yes: only a pipe to Zeal's proxy leads out |
@@ -350,17 +358,17 @@ Linux without `bwrap` behaves like "Windows, default". `mode = "off"` together w
 
 Sandboxed processes cannot trace other processes, mount, create namespaces, or load kernel code, among other calls. Debuggers, and browsers with a sandbox of their own, need `syscall_filter = false`. `true` refuses to start a process where the filter is not possible.
 
-### AppContainer (Windows)
+### AppContainer (Windows, experimental)
 
-`app_container = true` runs sandboxed processes in a Windows AppContainer, which limits network and writes without administrator rights. Read this before you turn it on:
+`app_container = true` runs sandboxed processes in a Windows AppContainer, which limits network and writes without administrator rights. **Windows AppContainer and all AppContainer + external-agent combinations are experimental (unverified).** Read this before you turn it on:
 
-- **Git and Git Bash do not work in it on Windows 10**, because the container cannot open the `NUL` device. `zeal health` shows whether your system can.
+- **Git and Git Bash do not work in it on Windows 10**, because the container cannot open the `NUL` device. `zeal health` shows whether your system can, alongside your Windows version/build.
 - The terminal is refused, and so is `read_only`.
 - A container has no network of its own. Without a list it still uses Zeal's proxy, which then allows every public host and no private address.
 - Apart from Windows' own files, it reads only what it was given: the workspace and other writable folders, and `app_container_read_roots` for toolchains and agent programs. A drive, your user folder, `%WINDIR%`, and Zeal's state directory are not accepted.
 - Zeal **changes the file permissions** of the granted folders and records each change. `zeal sandbox revoke` removes them again, and names files and folders that were replaced in the meantime, which it does not touch. The first preparation of a large folder can take a while.
 - The container's own app data folder is deleted after each run.
-- No external agent has been tested in a container yet.
+- All AppContainer + external-agent combinations (`claude`, `codex`, `acp`) are experimental and unverified.
 
 ## Orchestration, Background Queue & Cross-Agent Review
 

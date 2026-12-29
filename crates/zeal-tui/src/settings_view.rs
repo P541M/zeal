@@ -16,8 +16,8 @@ use std::path::Path;
 use zeal_core::config::{BrowserViewport, ZealConfig};
 use zeal_protocol::{
     ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
-    NamedCount, ProfileStats, ProviderKeyStatus, SecretText, SkillInfo, SkillState, UsageRow,
-    redact_secrets,
+    NamedCount, ProfileStats, ProviderKeyStatus, SandboxMode, SandboxSupport, SecretText,
+    SkillInfo, SkillState, UsageRow, redact_secrets,
 };
 
 /// Heatmap glyphs from no activity to the most.
@@ -76,6 +76,7 @@ struct Config {
     restart_required: Vec<String>,
     /// Why the text is not in effect.
     problem: Option<String>,
+    sandbox_support: Option<SandboxSupport>,
 }
 
 #[derive(Debug)]
@@ -624,6 +625,7 @@ impl SettingsModalState {
     }
 
     /// Shows settings from the daemon, asked for or changed by any client.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_config(
         &mut self,
         text: SecretText,
@@ -631,6 +633,7 @@ impl SettingsModalState {
         provider_keys: Vec<ProviderKeyStatus>,
         restart_required: Vec<String>,
         problem: Option<String>,
+        sandbox_support: Option<SandboxSupport>,
         reloaded: bool,
     ) {
         if let Some(editor) = &mut self.editor
@@ -656,6 +659,7 @@ impl SettingsModalState {
             provider_keys,
             restart_required,
             problem,
+            sandbox_support,
         });
     }
 
@@ -942,6 +946,11 @@ impl SettingsModalState {
             None => Line::from("Updates: no result yet (see [updates] channel in config.toml)"),
         });
         if config.problem.is_none() {
+            lines.extend(sandbox_lines(
+                config.text.expose(),
+                config.sandbox_support,
+                theme,
+            ));
             lines.extend(browser_lines(config.text.expose(), theme));
         }
         lines.push(heading("config.toml", theme));
@@ -1012,6 +1021,69 @@ const fn provider_label(provider: LlmProviderKind) -> &'static str {
         LlmProviderKind::OpenAi => "OpenAI",
         LlmProviderKind::Gemini => "Gemini",
     }
+}
+
+/// The `[sandbox]` settings and enforced capabilities on the daemon's system.
+fn sandbox_lines(raw: &str, support: Option<SandboxSupport>, theme: Theme) -> Vec<Line<'static>> {
+    let Ok(config) = ZealConfig::parse(Path::new("config.toml"), raw) else {
+        return Vec::new();
+    };
+    let sandbox = config.sandbox;
+    let mode = match sandbox.mode {
+        SandboxMode::Off => "off",
+        SandboxMode::WorkspaceWrite => "workspace_write",
+        SandboxMode::ReadOnly => "read_only",
+    };
+    let mut lines = vec![heading("Sandbox", theme)];
+    lines.push(Line::from(format!(
+        "  mode: {mode}  allow_network: {}  app_container: {}",
+        sandbox.allow_network, sandbox.app_container
+    )));
+    if let Some(support) = support {
+        let mut enforced = Vec::new();
+        if sandbox.mode != SandboxMode::Off {
+            if support.process_tree_kill {
+                enforced.push("process_tree_kill");
+            }
+            if support.resource_quotas {
+                enforced.push("resource_quotas");
+            }
+            if support.fs_write_isolation {
+                enforced.push("fs_write_isolation");
+            }
+            if support.network_block {
+                enforced.push("network_block");
+            }
+            if support.network_allowlist {
+                enforced.push("network_allowlist");
+            }
+            if support.syscall_filter {
+                enforced.push("syscall_filter");
+            }
+            if sandbox.app_container && support.app_container {
+                enforced.push("app_container (experimental)");
+            }
+        }
+        let summary = if enforced.is_empty() {
+            "none".to_string()
+        } else {
+            enforced.join(", ")
+        };
+        lines.push(Line::from(format!("  enforced: {summary}")));
+        if sandbox.mode != SandboxMode::Off && !support.fs_write_isolation && !sandbox.app_container
+        {
+            lines.push(Line::styled(
+                "  note: default mode does not enforce OS filesystem write isolation or network blocking on this system.",
+                theme.warning(),
+            ));
+        }
+        if sandbox.app_container || support.app_container || cfg!(windows) {
+            lines.push(Line::from(
+                "  app_container: experimental (external-agent combinations are unverified).",
+            ));
+        }
+    }
+    lines
 }
 
 /// The `[browser]` settings in effect; nothing if the text cannot be read.
@@ -1365,6 +1437,7 @@ mod tests {
                 source: ApiKeySource::Environment,
             }],
             vec!["logging.level".to_string()],
+            None,
             None,
             false,
         );
@@ -1748,6 +1821,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 None,
+                None,
                 true,
             );
         };
@@ -1799,9 +1873,62 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Some("this file is not in effect: line 1".to_string()),
+            None,
             false,
         );
         assert!(draw(&state, 80, 24).contains("not in effect: line 1"));
+    }
+
+    #[test]
+    fn config_tab_shows_sandbox_capabilities_and_default_limits() {
+        let mut state = open(SettingsTab::Config);
+        state.set_config(
+            SecretText::new("[sandbox]\nmode = \"workspace_write\"\n".to_string()),
+            "hash".to_string(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(SandboxSupport {
+                process_tree_kill: true,
+                resource_quotas: true,
+                fs_write_isolation: false,
+                network_block: false,
+                network_allowlist: false,
+                syscall_filter: false,
+                app_container: false,
+            }),
+            false,
+        );
+        let screen = draw(&state, 120, 32);
+        assert!(screen.contains("Sandbox"), "{screen}");
+        assert!(screen.contains("process_tree_kill"), "{screen}");
+        assert!(screen.contains("resource_quotas"), "{screen}");
+        assert!(
+            screen.contains("does not enforce OS filesystem write isolation"),
+            "{screen}"
+        );
+        assert!(!screen.contains("app_container (experimental)"), "{screen}");
+
+        // When sandbox.mode = "off", enforced capabilities must report "none".
+        state.set_config(
+            SecretText::new("[sandbox]\nmode = \"off\"\n".to_string()),
+            "hash-off".to_string(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(SandboxSupport {
+                process_tree_kill: true,
+                resource_quotas: true,
+                fs_write_isolation: false,
+                network_block: false,
+                network_allowlist: false,
+                syscall_filter: false,
+                app_container: true,
+            }),
+            false,
+        );
+        let off_screen = draw(&state, 120, 32);
+        assert!(off_screen.contains("enforced: none"), "{off_screen}");
     }
 
     #[test]

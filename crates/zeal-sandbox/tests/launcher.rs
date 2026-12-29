@@ -383,9 +383,11 @@ fn without_a_launcher_the_capabilities_are_false() {
     );
     policy.syscall_filter = Some(true);
     let error = SandboxRunner::validate_policy(&policy).expect_err("refused");
-    assert_eq!(
-        error.to_string(),
-        "sandbox setup failed: sandbox setting 'syscall_filter' cannot be enforced on this system"
+    let message = error.to_string();
+    let prefix = "sandbox setup failed: sandbox setting 'syscall_filter' cannot be enforced on this system; ";
+    assert!(
+        message.starts_with(prefix) && message.len() > prefix.len(),
+        "expected prefix + actionable hint, got {message:?}"
     );
 }
 
