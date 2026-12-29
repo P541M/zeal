@@ -32,7 +32,7 @@ use crate::anim::{
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::connections::{HubConfirmation, HubFocus, HubOrigin};
 use crate::icons::{Icon, lucide_icon};
-use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel, clamp_reasoning_for_switch};
+use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
@@ -918,35 +918,15 @@ impl ZealGuiApp {
             self.open_new_project_modal(cx);
             return;
         }
-        // Prefer the user's current active session settings, falling back to CLI launch flags.
-        let backend = Some(self.state.active_backend).or(self.launch_backend);
-        let model = self
-            .state
-            .model
-            .clone()
-            .or_else(|| self.launch_model.clone());
-        let autonomy_mode = Some(self.state.autonomy_mode).or(self.launch_mode);
-        let acp_agent = self
-            .state
-            .acp_agent
-            .clone()
-            .or_else(|| self.launch_acp_agent.clone());
+        let create_cmd = self.state.new_session_command(workspace_root.clone());
 
         self.state.workspace_root = workspace_root.clone();
         self.state.begin_new_session();
         self.initial_list_requested = false;
         self.send(ClientCommand::GetWorkspaceInfo {
-            workspace_root: workspace_root.clone(),
-        });
-        self.send(ClientCommand::CreateSession {
             workspace_root,
-            title: None,
-            backend,
-            model,
-            autonomy_mode,
-            acp_agent,
-            reasoning_effort: None,
         });
+        self.send(create_cmd);
         cx.notify();
     }
 
@@ -1219,10 +1199,10 @@ impl ZealGuiApp {
         if self.state.streaming {
             return;
         }
-        let current_spec = self.state.active_model_spec();
-        if current_spec.backend == spec.backend
-            && current_spec.id == spec.id
-            && current_spec.acp_agent == spec.acp_agent
+        let stored_model = zeal_protocol::explicit_model(self.state.model.as_deref()).unwrap_or("");
+        if self.state.active_backend == spec.backend
+            && stored_model == spec.id
+            && self.state.acp_agent == spec.acp_agent
         {
             self.state.model_menu_open = false;
             self.side_model_menu_open = false;
@@ -1235,7 +1215,10 @@ impl ZealGuiApp {
 
         let prev_backend = self.state.active_backend;
         self.state.snapshot_backend();
-        let clamped = clamp_reasoning_for_switch(spec, self.state.active_reasoning_level());
+        let clamped = crate::models::reasoning_for_selection(
+            spec,
+            self.state.active_reasoning_level(),
+        );
         let wire_effort = clamped.map(|lvl| lvl.as_wire_str().to_string());
         let wire_model = if spec.id.is_empty() {
             None

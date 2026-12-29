@@ -789,6 +789,14 @@ impl WorkspaceInfoState {
     }
 }
 
+/// Pure display model for the composer model trigger button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelTrigger {
+    pub name: String,
+    pub note: Option<String>,
+    pub tooltip: String,
+}
+
 /// Compact token usage state powering the composer `◔` context window gauge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextGauge {
@@ -1805,6 +1813,8 @@ pub struct GuiState {
     pub forward_stack: Vec<String>,
     pub active_backend: BackendKind,
     pub model: Option<String>,
+    /// Most recent provider-reported model for this session (kept separate from `model`).
+    pub model_report: Option<zeal_protocol::ModelReport>,
     pub acp_agent: Option<String>,
     pub reasoning_effort: Option<String>,
     pub available_backends: Vec<BackendAvailability>,
@@ -1946,6 +1956,7 @@ impl GuiState {
             forward_stack: Vec::new(),
             active_backend: BackendKind::Claude,
             model: None,
+            model_report: None,
             acp_agent: None,
             reasoning_effort: None,
             available_backends: Vec::new(),
@@ -2341,6 +2352,7 @@ impl GuiState {
         self.replaying = false;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.model_report = None;
         self.invalidate_pulls();
         self.clear_active_review_for_session_switch();
     }
@@ -2398,6 +2410,34 @@ impl GuiState {
         self.left_pane.cancel_rename();
     }
 
+    /// Effective model requested for the next turn.
+    ///
+    /// Returns the explicit session selection if non-blank; otherwise, for `Native`,
+    /// returns `[llm] default_model` once `config.toml` has loaded without errors.
+    #[must_use]
+    pub fn requested_model(&self) -> Option<&str> {
+        if let Some(m) = zeal_protocol::explicit_model(self.model.as_deref()) {
+            return Some(m);
+        }
+        if self.active_backend == BackendKind::Native
+            && self.settings.config_loaded
+            && self.settings.config_problem.is_none()
+        {
+            return zeal_protocol::explicit_model(Some(&self.settings.parsed_config.llm.default_model));
+        }
+        None
+    }
+
+    /// Truthful model identity for the active session, combining selection and report.
+    #[must_use]
+    pub fn model_identity(&self) -> zeal_protocol::ModelIdentity<'_> {
+        zeal_protocol::identify_model(
+            self.active_backend,
+            self.requested_model(),
+            self.model_report.as_ref(),
+        )
+    }
+
     /// Returns the provider-grouped models visible in the composer model selector popup.
     #[must_use]
     pub fn visible_model_groups(&self) -> Vec<ProviderGroup> {
@@ -2405,7 +2445,7 @@ impl GuiState {
             &self.settings.provider_keys,
             &self.available_backends,
             self.active_backend,
-            self.model.as_deref(),
+            self.requested_model(),
             self.acp_agent.as_deref(),
         )
     }
@@ -2414,12 +2454,149 @@ impl GuiState {
     #[must_use]
     pub fn active_model_spec(&self) -> ModelSpec {
         let groups = self.visible_model_groups();
-        resolve_active_model(
+        let mut spec = resolve_active_model(
             &groups,
             self.active_backend,
-            self.model.as_deref(),
+            self.requested_model(),
             self.acp_agent.as_deref(),
-        )
+        );
+        if spec.is_provider_default()
+            && let zeal_protocol::ModelIdentity::DefaultConfirmed { model } = self.model_identity()
+        {
+            let catalog = crate::models::curated_catalog(&self.available_backends);
+            if let Some(matched) = catalog
+                .iter()
+                .find(|entry| {
+                    entry.backend == self.active_backend
+                        && zeal_protocol::same_model(&entry.id, model)
+                })
+            {
+                spec.supported_reasoning = matched.supported_reasoning.clone();
+                spec.unset_display_reasoning = matched.unset_display_reasoning;
+                spec.context_window_tokens = matched.context_window_tokens;
+            }
+        }
+        spec
+    }
+
+    /// Pure presentation model for the composer model trigger button.
+    #[must_use]
+    pub fn model_trigger(&self) -> ModelTrigger {
+        if self.active_backend == BackendKind::Acp {
+            let spec = self.active_model_spec();
+            return ModelTrigger {
+                name: spec.display_name,
+                note: None,
+                tooltip: "Select model & reasoning mode".to_string(),
+            };
+        }
+        let catalog = crate::models::curated_catalog(&self.available_backends);
+        let display_for = |id: &str| -> String {
+            catalog
+                .iter()
+                .find(|entry| {
+                    entry.backend == self.active_backend
+                        && zeal_protocol::same_model(&entry.id, id)
+                })
+                .map_or_else(|| id.to_string(), |entry| entry.display_name.clone())
+        };
+        let is_native_config_default = self.active_backend == BackendKind::Native
+            && zeal_protocol::explicit_model(self.model.as_deref()).is_none()
+            && self.requested_model().is_some();
+        let prefix = if is_native_config_default {
+            "Default from config.toml. "
+        } else {
+            ""
+        };
+        match self.model_identity() {
+            zeal_protocol::ModelIdentity::Default => ModelTrigger {
+                name: self.active_model_spec().display_name,
+                note: None,
+                tooltip: format!(
+                    "{prefix}Provider default. The provider has not reported a model yet."
+                ),
+            },
+            zeal_protocol::ModelIdentity::DefaultConfirmed { model } => ModelTrigger {
+                name: display_for(model),
+                note: Some("default".to_string()),
+                tooltip: format!("{prefix}Provider default. Last answered by `{model}`."),
+            },
+            zeal_protocol::ModelIdentity::Requested { model } => ModelTrigger {
+                name: display_for(model),
+                note: None,
+                tooltip: format!("{prefix}Requested `{model}`. Not confirmed yet."),
+            },
+            zeal_protocol::ModelIdentity::Confirmed { model } => ModelTrigger {
+                name: display_for(model),
+                note: None,
+                tooltip: format!("{prefix}Last answered by `{model}`."),
+            },
+            zeal_protocol::ModelIdentity::AnsweredBy { requested, model } => ModelTrigger {
+                name: display_for(requested),
+                note: Some(format!("→ {model}")),
+                tooltip: format!(
+                    "{prefix}Requested `{requested}`. Last answered by `{model}`. The next turn requests `{requested}`."
+                ),
+            },
+        }
+    }
+
+    /// Presentation model for the side-chat model trigger (selection only; side chat turns
+    /// are not confirmed by main-session reports).
+    #[must_use]
+    pub fn side_chat_model_trigger(&self) -> ModelTrigger {
+        let spec = self.active_model_spec();
+        if self.active_backend == BackendKind::Acp {
+            return ModelTrigger {
+                name: spec.display_name,
+                note: None,
+                tooltip: "Select model & reasoning mode".to_string(),
+            };
+        }
+        let is_native_config_default = self.active_backend == BackendKind::Native
+            && zeal_protocol::explicit_model(self.model.as_deref()).is_none()
+            && self.requested_model().is_some();
+        let prefix = if is_native_config_default {
+            "Default from config.toml. "
+        } else {
+            ""
+        };
+        match self.requested_model() {
+            None => ModelTrigger {
+                name: spec.display_name,
+                note: None,
+                tooltip: format!("{prefix}Provider default."),
+            },
+            Some(requested) => {
+                let catalog = crate::models::curated_catalog(&self.available_backends);
+                let name = catalog
+                    .iter()
+                    .find(|entry| {
+                        entry.backend == self.active_backend
+                            && zeal_protocol::same_model(&entry.id, requested)
+                    })
+                    .map_or_else(|| requested.to_string(), |entry| entry.display_name.clone());
+                ModelTrigger {
+                    name,
+                    note: None,
+                    tooltip: format!("{prefix}Requested `{requested}`."),
+                }
+            }
+        }
+    }
+
+    /// Builds `CreateSession` using only the current UI selection (never launch flags).
+    #[must_use]
+    pub fn new_session_command(&self, workspace_root: String) -> ClientCommand {
+        ClientCommand::CreateSession {
+            workspace_root,
+            title: None,
+            backend: Some(self.active_backend),
+            model: zeal_protocol::explicit_model(self.model.as_deref()).map(ToString::to_string),
+            autonomy_mode: Some(self.autonomy_mode),
+            acp_agent: self.acp_agent.clone(),
+            reasoning_effort: None,
+        }
     }
 
     /// Returns the effective [`ReasoningLevel`] displayed for the active model.
@@ -2434,6 +2611,8 @@ impl GuiState {
         let spec = self.active_model_spec();
         if spec.context_window_tokens > 0 {
             self.context_gauge.window_tokens = spec.context_window_tokens;
+        } else {
+            self.context_gauge.window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS;
         }
     }
 
@@ -4856,6 +5035,7 @@ impl GuiState {
             self.trust_banner = None;
         }
         self.active_session_id = Some(session_id);
+        self.model_report = None;
         self.awaiting_session_create = false;
         self.awaiting_initial_workspace = false;
         self.checkout_mode = CheckoutMode::Local;
@@ -6434,6 +6614,7 @@ impl GuiState {
                 let should_adopt = self.awaiting_session_create || self.active_session_id.is_none();
                 if matches_active || should_adopt {
                     self.active_session_id = Some(session_id);
+                    self.model_report = None;
                     self.awaiting_session_create = false;
                     self.blocks.clear();
                     self.streaming = false;
@@ -6845,6 +7026,10 @@ impl GuiState {
                 if let Some(v) = cost_micros {
                     self.context_gauge.cost_micros = v;
                 }
+            }
+            ServerEvent::ModelReported { report } => {
+                self.model_report = Some(report);
+                self.sync_context_window_for_active_model();
             }
             ServerEvent::RateLimitHit {
                 backend, message, ..

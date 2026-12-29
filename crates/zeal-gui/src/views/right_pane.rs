@@ -1291,21 +1291,29 @@ fn render_side_chat_tab(
                         13.0,
                         tokens.text_secondary,
                     ))
-                    .child(
+                    .child({
+                        let trigger = state.side_chat_model_trigger();
                         div()
+                            .min_w_0()
+                            .max_w(px(180.0))
+                            .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(sanitize_single_line(&active_spec.display_name)),
-                    )
+                            .child(sanitize_single_line(&trigger.name))
+                    })
                     .when_some(inline_reasoning, |btn, lvl| {
                         btn.child(
                             div()
+                                .flex_shrink_0()
                                 .pl_0p5()
                                 .text_size(px(font_size::TRIGGER))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(lvl.tick_label()),
                         )
                     })
-                    .tooltip(text_tooltip("Select model & reasoning mode", tokens))
+                    .tooltip(text_tooltip(
+                        sanitize_single_line(&state.side_chat_model_trigger().tooltip),
+                        tokens,
+                    ))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
