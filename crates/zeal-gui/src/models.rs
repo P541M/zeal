@@ -427,7 +427,7 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
             models.push(ModelSpec {
                 id: agent_name.to_string(),
                 display_name: acp_agent_display_name(agent_name),
-                description: "External ACP-compatible coding agent.".to_string(),
+                description: acp_agent_description(agent_name).to_string(),
                 provider: ProviderBrand::Acp,
                 backend: BackendKind::Acp,
                 acp_agent: Some(agent_name.to_string()),
@@ -447,9 +447,16 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
 fn acp_agent_display_name(agent: &str) -> String {
     match agent {
         "agy" => "Antigravity (agy)".to_string(),
-        "gemini" => "Gemini CLI".to_string(),
-        "opencode" => "OpenCode".to_string(),
+        "gemini" => "Gemini CLI (Experimental)".to_string(),
+        "opencode" => "OpenCode (Experimental)".to_string(),
         other => other.to_string(),
+    }
+}
+
+fn acp_agent_description(agent: &str) -> &'static str {
+    match agent {
+        "gemini" | "opencode" => "Experimental ACP preset; not yet live-verified.",
+        _ => "External ACP-compatible coding agent.",
     }
 }
 
@@ -934,6 +941,34 @@ mod tests {
                 .iter()
                 .all(|m| m.supported_reasoning.is_empty())
         );
+
+        let exp_clis = vec![
+            cli(BackendKind::Acp, Some("gemini"), true),
+            cli(BackendKind::Acp, Some("opencode"), true),
+            cli(BackendKind::Acp, Some("agy"), true),
+        ];
+        let exp_groups =
+            visible_provider_groups(&[], &exp_clis, BackendKind::Acp, None, Some("gemini"));
+        let exp_models = &exp_groups
+            .iter()
+            .find(|g| g.brand == ProviderBrand::Acp)
+            .expect("ACP group")
+            .models;
+        let gemini = exp_models
+            .iter()
+            .find(|m| m.id == "gemini")
+            .expect("gemini");
+        let opencode = exp_models
+            .iter()
+            .find(|m| m.id == "opencode")
+            .expect("opencode");
+        let agy = exp_models.iter().find(|m| m.id == "agy").expect("agy");
+        assert_eq!(gemini.display_name, "Gemini CLI (Experimental)");
+        assert_eq!(opencode.display_name, "OpenCode (Experimental)");
+        assert!(gemini.description.contains("Experimental"));
+        assert!(opencode.description.contains("Experimental"));
+        assert_eq!(agy.display_name, "Antigravity (agy)");
+        assert!(!agy.description.contains("Experimental"));
     }
 
     #[test]

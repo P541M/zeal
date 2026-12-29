@@ -1097,3 +1097,34 @@ async fn cancellation_interrupts_retry_after() {
         .unwrap();
     assert!(matches!(result, Err(LlmError::Cancelled)));
 }
+
+#[tokio::test]
+async fn http_401_fails_without_retry_and_redacts_secret() {
+    let (url, _, server) = spawn_mock_server(MockResponse {
+        status: "401 Unauthorized".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: r#"{"error":{"message":"invalid api key sk-ant-api03-expiredkey123456"}}"#.into(),
+    })
+    .await;
+    let (tx, _rx) = mpsc::channel(8);
+    let err = AnthropicProvider::new(SecretString::new("k".into()), Some(url))
+        .stream(
+            sample_request("claude-sonnet-4-6", false),
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expected HTTP 401 error");
+    server.await.unwrap();
+    match err {
+        LlmError::ApiStatus { status, body } => {
+            assert_eq!(status, 401);
+            assert!(body.contains("[REDACTED]"), "expected redaction: {body}");
+            assert!(
+                !body.contains("expiredkey123456"),
+                "secret leaked in error body: {body}"
+            );
+        }
+        other => panic!("expected ApiStatus(401), got {other:?}"),
+    }
+}
