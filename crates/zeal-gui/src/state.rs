@@ -4958,6 +4958,42 @@ impl GuiState {
         self.invalidate_pulls();
     }
 
+    /// Index of the block whose reasoning is arriving now. Answering, a permission
+    /// prompt, a stop request and the end of the turn all leave no live block.
+    #[must_use]
+    pub fn live_thinking_block(&self) -> Option<usize> {
+        self.thinking_started_at?;
+        if !self.streaming || self.cancelling || !self.pending_approvals.is_empty() {
+            return None;
+        }
+        self.blocks.iter().rposition(|block| {
+            matches!(
+                block,
+                ChatBlock::Assistant {
+                    streaming: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Start of the wait for a side chat answer, while that answer can still arrive.
+    #[must_use]
+    pub fn side_thinking_since(
+        &self,
+        side: &crate::right_pane::SideChatPanelState,
+        question_seq: u64,
+    ) -> Option<Instant> {
+        let latest = side.entries.last()?;
+        if self.disconnected.is_some()
+            || latest.question_seq != question_seq
+            || latest.answer.is_some()
+        {
+            return None;
+        }
+        side.asked_at
+    }
+
     /// Returns the recorded elapsed seconds for the active streaming turn.
     #[must_use]
     pub fn active_elapsed_secs(&self, now: Instant) -> Option<u64> {
