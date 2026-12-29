@@ -8,6 +8,7 @@ pub mod queue_view;
 pub mod settings_view;
 pub mod side_view;
 pub(crate) mod slash;
+pub mod theme;
 pub mod trust_view;
 
 pub use app::{
@@ -17,6 +18,7 @@ pub use app::{
 pub use diff_view::DiffReviewState;
 pub use queue_view::QueueDrawerState;
 pub use settings_view::{SettingsModalState, SettingsTab};
+pub use theme::{ColorMode, Theme};
 pub use trust_view::{TrustReview, escape_untrusted};
 pub use zeal_protocol::PROTOCOL_VERSION;
 

@@ -1,6 +1,7 @@
 //! Workspace-trust review shown before repo-local configuration takes effect (D19).
 
-use ratatui::style::{Color, Modifier, Style};
+use crate::theme::Theme;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use zeal_protocol::{ProjectConfigFile, WorkspaceTrustState};
 
@@ -25,7 +26,7 @@ impl TrustReview {
 
     /// Lines of the review, each at most `width` columns wide. Wrapping happens here
     /// so that the number of lines is exact and none can stay off screen unnoticed.
-    pub(crate) fn lines(&self, width: usize) -> Vec<Line<'static>> {
+    pub(crate) fn lines(&self, width: usize, theme: Theme) -> Vec<Line<'static>> {
         let headline = match self.state {
             WorkspaceTrustState::Untrusted => {
                 "Project configuration found (.zeal, .claude, .codex, .agent, .agents, .gemini, \
@@ -44,23 +45,22 @@ impl TrustReview {
             WorkspaceTrustState::Trusted => "You trust this project configuration.",
             WorkspaceTrustState::NotRequired => "This repository has no project configuration.",
         };
-        let bold = Style::default().add_modifier(Modifier::BOLD);
         let mut lines = Vec::new();
         let mut push = |text: &str, style: Style| {
             for part in wrap(&escape_untrusted(text), width) {
                 lines.push(Line::from(Span::styled(part, style)));
             }
         };
-        push(headline, bold);
-        push(&self.workspace_root, Style::default());
+        push(headline, theme.bold());
+        push(&self.workspace_root, theme.text());
         for notice in &self.notices {
-            push(&format!("! {notice}"), Style::default().fg(Color::Yellow));
+            push(&format!("! {notice}"), theme.warning());
         }
         for file in &self.files {
-            push("", Style::default());
-            push(&format!("--- {}", file.path), bold.fg(Color::Cyan));
+            push("", theme.text());
+            push(&format!("--- {}", file.path), theme.accent_bold());
             for line in file.content.split('\n') {
-                push(line.trim_end_matches('\r'), Style::default());
+                push(line.trim_end_matches('\r'), theme.text());
             }
         }
         lines
@@ -150,7 +150,7 @@ mod tests {
                 notices: Vec::new(),
             };
             review
-                .lines(200)
+                .lines(200, Theme::color())
                 .into_iter()
                 .map(|line| line.to_string())
                 .collect::<Vec<_>>()

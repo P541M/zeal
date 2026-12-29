@@ -3,11 +3,11 @@
 //!
 //! The daemon does all of the work. This module only shows its answers and builds commands.
 
+use crate::theme::Theme;
 use crate::trust_view::escape_untrusted;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::cell::Cell;
@@ -683,16 +683,17 @@ impl SettingsModalState {
         area: Rect,
         context: SettingsContext<'_>,
         approval_waits: bool,
+        theme: Theme,
     ) {
         frame.render_widget(Clear, area);
         let hint = if approval_waits {
-            "an approval is waiting | Esc: close"
+            "[APPROVAL] an approval is waiting | Esc: close"
         } else {
             "Tab: next | Esc: close"
         };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
+            .border_style(theme.border_focus())
             .title(format!("Settings ({hint})"));
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -700,9 +701,9 @@ impl SettingsModalState {
             return;
         }
         let row = |y: u16| Rect::new(inner.x, y, inner.width, 1);
-        frame.render_widget(Paragraph::new(self.tab_line()), row(inner.y));
+        frame.render_widget(Paragraph::new(self.tab_line(theme)), row(inner.y));
         frame.render_widget(
-            Paragraph::new(self.status_line()),
+            Paragraph::new(self.status_line(theme)),
             row(inner.y + inner.height - 1),
         );
         let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 2);
@@ -714,10 +715,10 @@ impl SettingsModalState {
         let width = usize::from(body.width);
         let height = usize::from(body.height);
         let (lines, focus) = match self.tab {
-            SettingsTab::Profile => (self.profile_lines(width), None),
-            SettingsTab::Skills => self.skill_lines(width, context),
-            SettingsTab::Config => (self.config_lines(), None),
-            SettingsTab::Storage => (self.storage_lines(context), None),
+            SettingsTab::Profile => (self.profile_lines(width, theme), None),
+            SettingsTab::Skills => self.skill_lines(width, context, theme),
+            SettingsTab::Config => (self.config_lines(theme), None),
+            SettingsTab::Storage => (self.storage_lines(context, theme), None),
         };
         let max_scroll = lines.len().saturating_sub(height);
         self.max_scroll.set(max_scroll);
@@ -733,26 +734,23 @@ impl SettingsModalState {
         frame.render_widget(Paragraph::new(visible), body);
     }
 
-    fn tab_line(&self) -> Line<'static> {
+    fn tab_line(&self, theme: Theme) -> Line<'static> {
         let mut spans = Vec::new();
         for tab in SettingsTab::ALL {
-            let style = if tab == self.tab {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+            let (label, style) = if tab == self.tab {
+                (format!("[{}]", tab.label()), theme.selected())
             } else {
-                Style::default().fg(Color::Gray)
+                (format!(" {} ", tab.label()), theme.inactive_tab())
             };
-            spans.push(Span::styled(format!(" {} ", tab.label()), style));
+            spans.push(Span::styled(label, style));
             spans.push(Span::raw(" "));
         }
         Line::from(spans)
     }
 
     /// The last line: a question, the last result, or the keys of the tab.
-    fn status_line(&self) -> Line<'static> {
-        let ask = Style::default().fg(Color::Yellow);
+    fn status_line(&self, theme: Theme) -> Line<'static> {
+        let ask = theme.warning();
         if let Some(entry) = &self.key_entry {
             let count = entry.value.0.chars().count();
             let dots = "•".repeat(count.min(24));
@@ -782,7 +780,7 @@ impl SettingsModalState {
             }
             if editor.outdated {
                 return Line::styled(
-                    "The file changed elsewhere and cannot be saved over | Esc: discard",
+                    "[WARN] The file changed elsewhere and cannot be saved over | Esc: discard",
                     ask,
                 );
             }
@@ -799,10 +797,10 @@ impl SettingsModalState {
             }
             SettingsTab::Storage => "c: clean up worktrees | r: refresh",
         };
-        Line::styled(keys, Style::default().fg(Color::DarkGray))
+        Line::styled(keys, theme.muted())
     }
 
-    fn profile_lines(&self, width: usize) -> Vec<Line<'static>> {
+    fn profile_lines(&self, width: usize, theme: Theme) -> Vec<Line<'static>> {
         let Some(stats) = &self.stats else {
             return vec![Line::from("Loading...")];
         };
@@ -811,29 +809,35 @@ impl SettingsModalState {
             days => format!("Last {days} days"),
         };
         let mut lines = vec![
-            fields(&[
-                ("Tokens Used", compact(stats.total_tokens)),
-                ("Turns", stats.total_turns.to_string()),
-                ("Cost", cost(stats.total_cost_micros)),
-                ("Streak", days_label(stats.streak_days)),
-            ]),
-            fields(&[
-                ("Skill Calls", stats.skill_calls.to_string()),
-                ("Subagent Calls", stats.subagent_calls.to_string()),
-                ("MCP Tool Calls", stats.mcp_calls.to_string()),
-            ]),
-            heading(&range),
+            fields(
+                &[
+                    ("Tokens Used", compact(stats.total_tokens)),
+                    ("Turns", stats.total_turns.to_string()),
+                    ("Cost", cost(stats.total_cost_micros)),
+                    ("Streak", days_label(stats.streak_days)),
+                ],
+                theme,
+            ),
+            fields(
+                &[
+                    ("Skill Calls", stats.skill_calls.to_string()),
+                    ("Subagent Calls", stats.subagent_calls.to_string()),
+                    ("MCP Tool Calls", stats.mcp_calls.to_string()),
+                ],
+                theme,
+            ),
+            heading(&range, theme),
         ];
-        lines.extend(heatmap(stats, width));
+        lines.extend(heatmap(stats, width, theme));
         if !stats.by_backend.is_empty() {
-            lines.push(heading("By Backend"));
-            lines.extend(usage_bars(&stats.by_backend, width, |row| {
+            lines.push(heading("By Backend", theme));
+            lines.extend(usage_bars(&stats.by_backend, width, theme, |row| {
                 row.backend.as_str().to_string()
             }));
         }
         if !stats.by_model.is_empty() {
-            lines.push(heading("By Model"));
-            lines.extend(usage_bars(&stats.by_model, width, |row| {
+            lines.push(heading("By Model", theme));
+            lines.extend(usage_bars(&stats.by_model, width, theme, |row| {
                 row.model.clone().unwrap_or_else(|| "unknown".to_string())
             }));
         }
@@ -842,7 +846,7 @@ impl SettingsModalState {
             ("Top MCP Tools", &stats.top_mcp),
         ] {
             if !counts.is_empty() {
-                lines.push(heading(title));
+                lines.push(heading(title, theme));
                 lines.extend(counts.iter().take(TOP_ROWS).map(count_line));
             }
         }
@@ -854,6 +858,7 @@ impl SettingsModalState {
         &self,
         width: usize,
         context: SettingsContext<'_>,
+        theme: Theme,
     ) -> (Vec<Line<'static>>, Option<usize>) {
         if context.session_id.is_none() {
             return (vec![Line::from("Skills need a session.")], None);
@@ -869,12 +874,12 @@ impl SettingsModalState {
             .enumerate()
             .map(|(index, skill)| {
                 let selected = index == self.skill_cursor;
-                let (mark, color) = match skill.state {
-                    SkillState::Active => ("[x]", Color::Green),
-                    SkillState::Disabled => ("[ ]", Color::Gray),
-                    SkillState::Shadowed => ("shadowed", Color::DarkGray),
-                    SkillState::Untrusted => ("untrusted", Color::Yellow),
-                    SkillState::Invalid => ("invalid", Color::Red),
+                let (mark, state_style) = match skill.state {
+                    SkillState::Active => ("[x]", theme.success()),
+                    SkillState::Disabled => ("[ ]", theme.detail()),
+                    SkillState::Shadowed => ("shadowed", theme.muted()),
+                    SkillState::Untrusted => ("untrusted", theme.warning()),
+                    SkillState::Invalid => ("invalid", theme.error()),
                 };
                 let scope = match skill.scope {
                     ExtensionScope::Global => "global",
@@ -894,9 +899,9 @@ impl SettingsModalState {
                     escape_untrusted(detail)
                 );
                 let style = if selected {
-                    Style::default().fg(Color::Black).bg(Color::Cyan)
+                    theme.selected()
                 } else {
-                    Style::default().fg(color)
+                    state_style
                 };
                 Line::styled(cut(&text, 0, width), style)
             })
@@ -904,32 +909,32 @@ impl SettingsModalState {
         (lines, Some(self.skill_cursor))
     }
 
-    fn config_lines(&self) -> Vec<Line<'static>> {
+    fn config_lines(&self, theme: Theme) -> Vec<Line<'static>> {
         let Some(config) = &self.config else {
             return vec![Line::from("Loading...")];
         };
-        let mut lines = vec![heading("API Keys")];
+        let mut lines = vec![heading("API Keys", theme)];
         for key in &config.provider_keys {
-            let (source, color) = match key.source {
-                ApiKeySource::None => ("not set", Color::DarkGray),
+            let (source, style) = match key.source {
+                ApiKeySource::None => ("not set", theme.muted()),
                 ApiKeySource::Environment => (
                     "set, from the environment, which wins over a stored key",
-                    Color::Green,
+                    theme.success(),
                 ),
-                ApiKeySource::Keychain => ("set, in the keychain", Color::Green),
+                ApiKeySource::Keychain => ("set, in the keychain", theme.success()),
             };
             lines.push(Line::from(vec![
                 Span::raw(format!("  {:<10} ", provider_label(key.provider))),
-                Span::styled(source, Style::default().fg(color)),
+                Span::styled(source, style),
             ]));
         }
         if !config.restart_required.is_empty() {
             lines.push(Line::styled(
                 format!(
-                    "Takes effect after a restart of Zeal: {}",
+                    "[WARN] Takes effect after a restart of Zeal: {}",
                     escape_untrusted(&config.restart_required.join(", "))
                 ),
-                Style::default().fg(Color::Yellow),
+                theme.warning(),
             ));
         }
         lines.push(match &self.update_result {
@@ -937,13 +942,13 @@ impl SettingsModalState {
             None => Line::from("Updates: no result yet (see [updates] channel in config.toml)"),
         });
         if config.problem.is_none() {
-            lines.extend(browser_lines(config.text.expose()));
+            lines.extend(browser_lines(config.text.expose(), theme));
         }
-        lines.push(heading("config.toml"));
+        lines.push(heading("config.toml", theme));
         if let Some(problem) = &config.problem {
             lines.push(Line::styled(
-                format!("  {}", escape_untrusted(problem)),
-                Style::default().fg(Color::Red),
+                format!("  [ERR] {}", escape_untrusted(problem)),
+                theme.error(),
             ));
         }
         if config.text.is_empty() {
@@ -959,27 +964,30 @@ impl SettingsModalState {
         lines
     }
 
-    fn storage_lines(&self, context: SettingsContext<'_>) -> Vec<Line<'static>> {
+    fn storage_lines(&self, context: SettingsContext<'_>, theme: Theme) -> Vec<Line<'static>> {
         if context.workspace_root.is_none() {
             return vec![Line::from("The workspace is not known yet.")];
         }
         let mut lines = Vec::new();
         match &self.storage {
             Some(report) => {
-                lines.push(fields(&[("Database", bytes(report.db_bytes))]));
-                lines.push(fields(&[("Checkpoints", bytes(report.shadow_bytes))]));
-                lines.push(fields(&[(
-                    "Worktrees here",
-                    report.worktree_count.to_string(),
-                )]));
+                lines.push(fields(&[("Database", bytes(report.db_bytes))], theme));
+                lines.push(fields(
+                    &[("Checkpoints", bytes(report.shadow_bytes))],
+                    theme,
+                ));
+                lines.push(fields(
+                    &[("Worktrees here", report.worktree_count.to_string())],
+                    theme,
+                ));
             }
             None => lines.push(Line::from("Loading...")),
         }
         if let Some((removed, kept)) = &self.cleaned {
-            lines.push(heading(&format!(
-                "Cleanup: {removed} removed, {} kept",
-                kept.len()
-            )));
+            lines.push(heading(
+                &format!("Cleanup: {removed} removed, {} kept", kept.len()),
+                theme,
+            ));
             for worktree in kept {
                 lines.push(Line::from(format!(
                     "  {}: {}",
@@ -1007,7 +1015,7 @@ const fn provider_label(provider: LlmProviderKind) -> &'static str {
 }
 
 /// The `[browser]` settings in effect; nothing if the text cannot be read.
-fn browser_lines(raw: &str) -> Vec<Line<'static>> {
+fn browser_lines(raw: &str, theme: Theme) -> Vec<Line<'static>> {
     let Ok(config) = ZealConfig::parse(Path::new("config.toml"), raw) else {
         return Vec::new();
     };
@@ -1028,7 +1036,7 @@ fn browser_lines(raw: &str) -> Vec<Line<'static>> {
         BrowserViewport::Desktop => "desktop",
         BrowserViewport::Mobile => "mobile",
     };
-    let mut lines = vec![heading("Browser")];
+    let mut lines = vec![heading("Browser", theme)];
     lines.extend(
         [
             format!("enabled: {}  viewport: {viewport}", browser.enabled),
@@ -1048,36 +1056,25 @@ fn browser_lines(raw: &str) -> Vec<Line<'static>> {
     lines
 }
 
-fn heading(text: &str) -> Line<'static> {
-    Line::styled(
-        text.to_string(),
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )
+fn heading(text: &str, theme: Theme) -> Line<'static> {
+    Line::styled(text.to_string(), theme.accent_bold())
 }
 
-fn fields(fields: &[(&str, String)]) -> Line<'static> {
+fn fields(fields: &[(&str, String)], theme: Theme) -> Line<'static> {
     let mut spans = Vec::new();
     for (index, (name, value)) in fields.iter().enumerate() {
         if index > 0 {
             spans.push(Span::raw(" · "));
         }
-        spans.push(Span::styled(
-            format!("{name} "),
-            Style::default().fg(Color::Gray),
-        ));
-        spans.push(Span::styled(
-            value.clone(),
-            Style::default().add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(format!("{name} "), theme.detail()));
+        spans.push(Span::styled(value.clone(), theme.bold()));
     }
     Line::from(spans)
 }
 
 /// Seven rows from Monday to Sunday, one column per week, and a legend. A long history
 /// shows only its latest weeks that fit into `width`.
-fn heatmap(stats: &ProfileStats, width: usize) -> Vec<Line<'static>> {
+fn heatmap(stats: &ProfileStats, width: usize, theme: Theme) -> Vec<Line<'static>> {
     let mut days = stats.daily_heatmap.as_slice();
     let columns = (width.saturating_sub(4) / 2).max(1);
     if let Some(first) = days.first() {
@@ -1094,16 +1091,13 @@ fn heatmap(stats: &ProfileStats, width: usize) -> Vec<Line<'static>> {
     let weeks = (start + days.len()).div_ceil(7);
     let mut lines = Vec::new();
     for (row, name) in WEEKDAYS.iter().enumerate() {
-        let mut spans = vec![Span::styled(
-            format!("{name} "),
-            Style::default().fg(Color::DarkGray),
-        )];
+        let mut spans = vec![Span::styled(format!("{name} "), theme.muted())];
         for week in 0..weeks {
             let day = (week * 7 + row)
                 .checked_sub(start)
                 .and_then(|index| days.get(index));
             spans.push(match day {
-                Some(day) => shade(day.intensity),
+                Some(day) => shade(day.intensity, theme),
                 None => Span::raw("  "),
             });
         }
@@ -1115,22 +1109,22 @@ fn heatmap(stats: &ProfileStats, width: usize) -> Vec<Line<'static>> {
             escape_untrusted(&first.day),
             escape_untrusted(&last.day)
         ),
-        Style::default().fg(Color::DarkGray),
+        theme.muted(),
     )];
-    legend.extend((0..5).map(shade));
-    legend.push(Span::styled("more", Style::default().fg(Color::DarkGray)));
+    legend.extend((0..5).map(|level| shade(level, theme)));
+    legend.push(Span::styled("more", theme.muted()));
     lines.push(Line::from(legend));
     lines
 }
 
-fn shade(intensity: u8) -> Span<'static> {
+fn shade(intensity: u8, theme: Theme) -> Span<'static> {
     let level = usize::from(intensity).min(SHADES.len() - 1);
-    let color = if level == 0 {
-        Color::DarkGray
+    let style = if level == 0 {
+        theme.muted()
     } else {
-        Color::Green
+        theme.success()
     };
-    Span::styled(format!("{} ", SHADES[level]), Style::default().fg(color))
+    Span::styled(format!("{} ", SHADES[level]), style)
 }
 
 /// Days since Monday of a date written as `YYYY-MM-DD`.
@@ -1151,6 +1145,7 @@ fn weekday(day: &str) -> Option<usize> {
 fn usage_bars(
     rows: &[UsageRow],
     width: usize,
+    theme: Theme,
     label: impl Fn(&UsageRow) -> String,
 ) -> Vec<Line<'static>> {
     let tokens = |row: &UsageRow| {
@@ -1173,7 +1168,7 @@ fn usage_bars(
                     "  {} ",
                     pad(&cut(&escape_untrusted(&label(row)), 0, 24), 24)
                 )),
-                Span::styled(pad(&bar, bar_width), Style::default().fg(Color::Cyan)),
+                Span::styled(pad(&bar, bar_width), theme.accent()),
                 Span::raw(format!(
                     " {} tokens, {} turns",
                     compact(tokens(row)),
@@ -1277,7 +1272,7 @@ mod tests {
     fn draw(state: &SettingsModalState, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal
-            .draw(|frame| state.render(frame, frame.area(), CONTEXT, false))
+            .draw(|frame| state.render(frame, frame.area(), CONTEXT, false, Theme::color()))
             .expect("draw");
         let buffer = terminal.backend().buffer();
         (0..height)
