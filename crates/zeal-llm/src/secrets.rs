@@ -4,9 +4,10 @@ use crate::LlmError;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
-use zeal_protocol::{ApiKeySource, LlmProviderKind};
+use zeal_protocol::{ApiKeySource, GitHubCredentialRole, LlmProviderKind};
 
 const KEYRING_SERVICE: &str = "zeal";
+const GITHUB_REVIEW_KEYRING_SERVICE: &str = "zeal-github-review";
 
 /// Wrapper around a sensitive credential string that always redacts itself
 /// in [`fmt::Debug`] and [`fmt::Display`] output.
@@ -78,6 +79,41 @@ pub trait SecretStore: Send + Sync {
 
     /// Deletes any stored named secret under keychain account `"mcp:<name>"`.
     fn delete_named(&self, name: &str) -> Result<(), LlmError>;
+
+    /// Looks up a GitHub review/PR credential stored outside provider keys and
+    /// named MCP secrets.
+    fn get_github_review_token(
+        &self,
+        _account_id: &str,
+        _role: GitHubCredentialRole,
+    ) -> Result<Option<SecretString>, LlmError> {
+        Err(LlmError::Keyring(
+            "GitHub review credential storage is not supported by this secret store".to_string(),
+        ))
+    }
+
+    /// Stores a GitHub review/PR credential under a role-scoped entry.
+    fn set_github_review_token(
+        &self,
+        _account_id: &str,
+        _role: GitHubCredentialRole,
+        _token: &SecretString,
+    ) -> Result<(), LlmError> {
+        Err(LlmError::Keyring(
+            "GitHub review credential storage is not supported by this secret store".to_string(),
+        ))
+    }
+
+    /// Deletes any stored GitHub review/PR credential for `account_id` and `role`.
+    fn delete_github_review_token(
+        &self,
+        _account_id: &str,
+        _role: GitHubCredentialRole,
+    ) -> Result<(), LlmError> {
+        Err(LlmError::Keyring(
+            "GitHub review credential storage is not supported by this secret store".to_string(),
+        ))
+    }
 }
 
 fn named_keyring_account(name: &str) -> Result<String, LlmError> {
@@ -88,6 +124,31 @@ fn named_keyring_account(name: &str) -> Result<String, LlmError> {
         ));
     }
     Ok(format!("mcp:{trimmed}"))
+}
+
+fn github_review_keyring_account(
+    account_id: &str,
+    role: GitHubCredentialRole,
+) -> Result<String, LlmError> {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty()
+        || trimmed != account_id
+        || trimmed.len() > 100
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(LlmError::Keyring(
+            "invalid GitHub review account identifier".to_string(),
+        ));
+    }
+    let role_prefix = match role {
+        GitHubCredentialRole::Read => "read",
+        GitHubCredentialRole::Write => "write",
+    };
+    Ok(format!("github-review:{role_prefix}:{trimmed}"))
 }
 
 /// Default secret store backed by environment variables (checked first for CI/dev
@@ -184,6 +245,56 @@ impl SecretStore for KeyringSecretStore {
             Err(err) => Err(LlmError::Keyring(err.to_string())),
         }
     }
+
+    fn get_github_review_token(
+        &self,
+        account_id: &str,
+        role: GitHubCredentialRole,
+    ) -> Result<Option<SecretString>, LlmError> {
+        let account = github_review_keyring_account(account_id, role)?;
+        let entry = keyring::Entry::new(GITHUB_REVIEW_KEYRING_SERVICE, &account)
+            .map_err(|err| LlmError::Keyring(err.to_string()))?;
+        match entry.get_password() {
+            Ok(pw) => {
+                let trimmed = pw.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(SecretString::new(trimmed.to_string())))
+                }
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(LlmError::Keyring(err.to_string())),
+        }
+    }
+
+    fn set_github_review_token(
+        &self,
+        account_id: &str,
+        role: GitHubCredentialRole,
+        token: &SecretString,
+    ) -> Result<(), LlmError> {
+        let account = github_review_keyring_account(account_id, role)?;
+        let entry = keyring::Entry::new(GITHUB_REVIEW_KEYRING_SERVICE, &account)
+            .map_err(|err| LlmError::Keyring(err.to_string()))?;
+        entry
+            .set_password(token.expose_secret())
+            .map_err(|err| LlmError::Keyring(err.to_string()))
+    }
+
+    fn delete_github_review_token(
+        &self,
+        account_id: &str,
+        role: GitHubCredentialRole,
+    ) -> Result<(), LlmError> {
+        let account = github_review_keyring_account(account_id, role)?;
+        let entry = keyring::Entry::new(GITHUB_REVIEW_KEYRING_SERVICE, &account)
+            .map_err(|err| LlmError::Keyring(err.to_string()))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(LlmError::Keyring(err.to_string())),
+        }
+    }
 }
 
 fn read_env_key(provider: LlmProviderKind) -> Option<SecretString> {
@@ -217,6 +328,7 @@ fn read_keyring_key(provider: LlmProviderKind) -> Result<Option<SecretString>, L
 pub struct InMemorySecretStore {
     keys: Mutex<HashMap<LlmProviderKind, SecretString>>,
     named: Mutex<HashMap<String, SecretString>>,
+    github_review: Mutex<HashMap<String, SecretString>>,
 }
 
 impl InMemorySecretStore {
@@ -282,6 +394,48 @@ impl SecretStore for InMemorySecretStore {
         guard.remove(&key);
         Ok(())
     }
+
+    fn get_github_review_token(
+        &self,
+        account_id: &str,
+        role: GitHubCredentialRole,
+    ) -> Result<Option<SecretString>, LlmError> {
+        let key = github_review_keyring_account(account_id, role)?;
+        let guard = self
+            .github_review
+            .lock()
+            .map_err(|_| LlmError::Keyring("secret store mutex poisoned".to_string()))?;
+        Ok(guard.get(&key).cloned())
+    }
+
+    fn set_github_review_token(
+        &self,
+        account_id: &str,
+        role: GitHubCredentialRole,
+        token: &SecretString,
+    ) -> Result<(), LlmError> {
+        let key = github_review_keyring_account(account_id, role)?;
+        let mut guard = self
+            .github_review
+            .lock()
+            .map_err(|_| LlmError::Keyring("secret store mutex poisoned".to_string()))?;
+        guard.insert(key, token.clone());
+        Ok(())
+    }
+
+    fn delete_github_review_token(
+        &self,
+        account_id: &str,
+        role: GitHubCredentialRole,
+    ) -> Result<(), LlmError> {
+        let key = github_review_keyring_account(account_id, role)?;
+        let mut guard = self
+            .github_review
+            .lock()
+            .map_err(|_| LlmError::Keyring("secret store mutex poisoned".to_string()))?;
+        guard.remove(&key);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -325,6 +479,88 @@ mod tests {
         assert_ne!(
             named_keyring_account("anthropic").unwrap(),
             LlmProviderKind::Anthropic.as_str()
+        );
+    }
+
+    #[test]
+    fn github_review_secrets_are_isolated_from_mcp_and_provider_keys() {
+        let store = InMemorySecretStore::new();
+        let read_tok = SecretString::new("ghp_read_secret_value".to_string());
+        let write_tok = SecretString::new("ghp_write_secret_value".to_string());
+        let mcp_tok = SecretString::new("mcp_github_secret_value".to_string());
+        let provider_tok = SecretString::new("provider_key_value".to_string());
+
+        store
+            .set_api_key(LlmProviderKind::OpenAi, &provider_tok)
+            .expect("set provider key");
+        store.set_named("github", &mcp_tok).expect("set mcp secret");
+        store
+            .set_github_review_token("github", GitHubCredentialRole::Read, &read_tok)
+            .expect("set read token");
+        store
+            .set_github_review_token("github", GitHubCredentialRole::Write, &write_tok)
+            .expect("set write token");
+
+        assert_eq!(store.get_named("github").unwrap(), Some(mcp_tok.clone()));
+        assert_eq!(
+            store.get_named("github-review:read:github").unwrap(),
+            None,
+            "named MCP lookup must not reach GitHub review entries"
+        );
+        assert_eq!(
+            store
+                .get_github_review_token("github", GitHubCredentialRole::Read)
+                .unwrap(),
+            Some(read_tok)
+        );
+        assert_eq!(
+            store
+                .get_github_review_token("github", GitHubCredentialRole::Write)
+                .unwrap(),
+            Some(write_tok)
+        );
+
+        let read_acct =
+            github_review_keyring_account("github", GitHubCredentialRole::Read).unwrap();
+        let write_acct =
+            github_review_keyring_account("github", GitHubCredentialRole::Write).unwrap();
+        let mcp_acct = named_keyring_account("github").unwrap();
+        assert_ne!(read_acct, write_acct);
+        assert_ne!(read_acct, mcp_acct);
+        assert_ne!(write_acct, mcp_acct);
+        assert_ne!(read_acct, LlmProviderKind::OpenAi.as_str());
+        assert_ne!(KEYRING_SERVICE, GITHUB_REVIEW_KEYRING_SERVICE);
+
+        assert!(
+            github_review_keyring_account("bad/id", GitHubCredentialRole::Read).is_err(),
+            "slash must be rejected"
+        );
+        assert!(
+            github_review_keyring_account("bad:id", GitHubCredentialRole::Write).is_err(),
+            "colon must be rejected"
+        );
+        assert!(
+            github_review_keyring_account("bad id", GitHubCredentialRole::Read).is_err(),
+            "whitespace must be rejected"
+        );
+        assert!(
+            github_review_keyring_account("..", GitHubCredentialRole::Read).is_err(),
+            "parent traversal must be rejected"
+        );
+
+        store
+            .delete_github_review_token("github", GitHubCredentialRole::Write)
+            .expect("delete write token");
+        assert_eq!(
+            store
+                .get_github_review_token("github", GitHubCredentialRole::Write)
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.get_named("github").unwrap(), Some(mcp_tok));
+        assert_eq!(
+            store.get_api_key(LlmProviderKind::OpenAi).unwrap(),
+            Some(provider_tok)
         );
     }
 }

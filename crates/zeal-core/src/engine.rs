@@ -23,6 +23,7 @@ use crate::checkpoints::{CheckpointService, TurnGuard};
 use crate::code_intel::{SymbolIndexes, is_excluded, workspace_servers};
 use crate::config::{AcpSettings, LiveConfig, SandboxSettings, ZealConfig};
 use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
+use crate::github::{GitHubAccountManager, GitHubTransport};
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::health::evaluate_provider_health;
 use crate::hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
@@ -72,7 +73,7 @@ use zeal_agents::{
 };
 use zeal_browser::host::ProcessCallbacks;
 use zeal_browser::manager::{Launcher, ProcessLauncher};
-use zeal_llm::{SecretStore, parse_provider_and_model};
+use zeal_llm::{InMemorySecretStore, SecretStore, parse_provider_and_model};
 use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
@@ -1217,6 +1218,7 @@ pub struct CoreEngine {
     browser_tx: broadcast::Sender<EventEnvelope>,
     browser_turns: BrowserTurns,
     live_questions: LiveQuestions,
+    github: Arc<GitHubAccountManager>,
     next_caller_id: Arc<std::sync::atomic::AtomicU64>,
     caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>>,
 }
@@ -1359,6 +1361,10 @@ impl CoreEngine {
             },
             Arc::new(NoopNotifier),
         ));
+        let github = Arc::new(GitHubAccountManager::new(
+            &state_dir,
+            Arc::new(InMemorySecretStore::new()),
+        ));
         Self {
             store,
             write_lock,
@@ -1400,6 +1406,7 @@ impl CoreEngine {
             browser_tx: broadcast::channel(browser::EVENT_CAPACITY).0,
             browser_turns: BrowserTurns::default(),
             live_questions,
+            github,
             next_caller_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             caller_revocation_hooks: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -1615,9 +1622,31 @@ impl CoreEngine {
         )
         .with_sandbox_network(Arc::clone(&self.sandbox_network));
         self.extensions = Some(Arc::new(extensions));
+        self.github = Arc::new(GitHubAccountManager::new(
+            &self.state_dir,
+            Arc::clone(&secrets),
+        ));
         self.settings = Some(SettingsSource::new(config_dir.clone(), secrets, config));
         self.config_dir = Some(config_dir);
         self
+    }
+
+    /// Replaces the outbound GitHub REST transport (used by offline tests).
+    #[must_use]
+    pub fn with_github_transport(self, transport: Arc<dyn GitHubTransport>) -> Self {
+        self.github.set_transport(transport);
+        self
+    }
+
+    /// Replaces the outbound GitHub REST transport in place (used by offline tests).
+    pub fn set_github_transport(&self, transport: Arc<dyn GitHubTransport>) {
+        self.github.set_transport(transport);
+    }
+
+    /// Returns the engine's credential-isolated GitHub account manager.
+    #[must_use]
+    pub fn github(&self) -> &Arc<GitHubAccountManager> {
+        &self.github
     }
 
     /// Callbacks for long-lived child processes. They use the hooks installed at the time
@@ -2508,7 +2537,9 @@ impl CoreEngine {
                 enabled,
             } => pull_requests::handle_set_pull_discovery(self, session_id, enabled).await,
 
-            ClientCommand::GetGitHubAccounts => pull_requests::handle_get_github_accounts().await,
+            ClientCommand::GetGitHubAccounts => {
+                pull_requests::handle_get_github_accounts(self).await
+            }
 
             ClientCommand::ConfigureGitHubAccount {
                 account_id,
@@ -2516,15 +2547,16 @@ impl CoreEngine {
                 role,
                 token,
             } => {
-                pull_requests::handle_configure_github_account(account_id, label, role, token).await
+                pull_requests::handle_configure_github_account(self, account_id, label, role, token)
+                    .await
             }
 
             ClientCommand::SetGitHubWriteRepos { account_id, repos } => {
-                pull_requests::handle_set_github_write_repos(account_id, repos).await
+                pull_requests::handle_set_github_write_repos(self, account_id, repos).await
             }
 
             ClientCommand::ForgetGitHubAccount { account_id, role } => {
-                pull_requests::handle_forget_github_account(account_id, role).await
+                pull_requests::handle_forget_github_account(self, account_id, role).await
             }
 
             ClientCommand::GetPullReviewDetails {

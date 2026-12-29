@@ -4183,8 +4183,12 @@ impl GuiState {
                 self.pull_discovery_enabled = discovery_enabled;
                 self.merge_pull_links(links);
             }
+            ServerEvent::GitHubAccounts { accounts, error } => {
+                self.settings.github_accounts = accounts;
+                self.settings.github_error = error;
+                self.settings.github_saving = false;
+            }
             ServerEvent::BrowserInfo { .. }
-            | ServerEvent::GitHubAccounts { .. }
             | ServerEvent::PullReviewDetails { .. }
             | ServerEvent::PullJobLogExcerpt { .. }
             | ServerEvent::ReviewFeedbackPreview { .. }

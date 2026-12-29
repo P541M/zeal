@@ -819,6 +819,27 @@ pub struct DesktopConfig {
     pub setup_status: Option<SetupStatus>,
 }
 
+/// Non-secret metadata and repository write grants for a configured GitHub
+/// review/PR account. Secrets are stored strictly in the OS keychain outside
+/// named MCP credentials and LLM provider API keys.
+///
+/// Stored globally only; project `.zeal/config.toml` cannot supply hosts,
+/// credentials, or write grants.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitHubAccountConfig {
+    pub account_id: String,
+    pub label: String,
+    pub read_login: Option<String>,
+    pub read_verified_at_unix: Option<i64>,
+    pub write_login: Option<String>,
+    pub write_verified_at_unix: Option<i64>,
+    pub write_repos: Vec<String>,
+    pub identity_matched: bool,
+    pub disconnected: bool,
+    pub last_error: Option<String>,
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

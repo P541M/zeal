@@ -224,43 +224,70 @@ pub(super) async fn handle_get_session_pulls(
     }))
 }
 
-pub(super) async fn handle_get_github_accounts() -> Result<CommandOutcome, CoreError> {
+pub(super) async fn handle_get_github_accounts(
+    engine: &CoreEngine,
+) -> Result<CommandOutcome, CoreError> {
     Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
-        accounts: Vec::new(),
+        accounts: engine.github.summaries(),
         error: None,
     }))
 }
 
 pub(super) async fn handle_configure_github_account(
-    _account_id: String,
-    _label: Option<String>,
-    _role: GitHubCredentialRole,
-    _token: GitHubTokenInput,
+    engine: &CoreEngine,
+    account_id: String,
+    label: Option<String>,
+    role: GitHubCredentialRole,
+    token: GitHubTokenInput,
 ) -> Result<CommandOutcome, CoreError> {
-    Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
-        accounts: Vec::new(),
-        error: Some("GitHub account storage is not configured yet.".to_string()),
-    }))
+    match engine
+        .github
+        .configure_account(account_id, label, role, token)
+        .await
+    {
+        Ok(accounts) => Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+            accounts,
+            error: None,
+        })),
+        Err(err) => Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+            accounts: engine.github.summaries(),
+            error: Some(err.to_string()),
+        })),
+    }
 }
 
 pub(super) async fn handle_set_github_write_repos(
-    _account_id: String,
-    _repos: Vec<String>,
+    engine: &CoreEngine,
+    account_id: String,
+    repos: Vec<String>,
 ) -> Result<CommandOutcome, CoreError> {
-    Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
-        accounts: Vec::new(),
-        error: Some("GitHub account storage is not configured yet.".to_string()),
-    }))
+    match engine.github.set_write_repos(&account_id, repos) {
+        Ok(accounts) => Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+            accounts,
+            error: None,
+        })),
+        Err(err) => Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+            accounts: engine.github.summaries(),
+            error: Some(err.to_string()),
+        })),
+    }
 }
 
 pub(super) async fn handle_forget_github_account(
-    _account_id: String,
-    _role: Option<GitHubCredentialRole>,
+    engine: &CoreEngine,
+    account_id: String,
+    role: Option<GitHubCredentialRole>,
 ) -> Result<CommandOutcome, CoreError> {
-    Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
-        accounts: Vec::new(),
-        error: None,
-    }))
+    match engine.github.forget_account(&account_id, role) {
+        Ok(accounts) => Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+            accounts,
+            error: None,
+        })),
+        Err(err) => Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+            accounts: engine.github.summaries(),
+            error: Some(err.to_string()),
+        })),
+    }
 }
 
 pub(super) async fn handle_get_pull_review_details(
