@@ -221,6 +221,7 @@ Uninstalling keeps your settings, session database, and stored keys. To remove e
 
 ## Documentation
 
+- [Security Policy](SECURITY.md) — Private vulnerability reporting, supported versions, and trust boundaries.
 - [Architecture & Feature Specification](docs/ARCHITECTURE_SPEC.md) — Full design, security model, protocol, and data schema.
 - [Releasing](docs/RELEASING.md) — How releases are built, signed, tested and published.
 - [Engineering Guidelines](AGENTS.md) — Crate boundaries, coding conventions, Windows-first rules, and testing standards.
