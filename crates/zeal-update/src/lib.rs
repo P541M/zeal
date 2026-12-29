@@ -16,12 +16,19 @@ pub use manifest::{Artifact, Decision, Manifest, ReleaseKey, decide, verify_mani
 pub use semver::Version;
 pub use source::{BoxFuture, ByteStream, GithubReleases, ReleaseSource, check, http_source};
 
-/// Target triple of the current build. Only `x86_64-pc-windows-msvc` has release packages.
+/// Target triple of the current build on Windows `x86_64`.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub const TARGET: &str = "x86_64-pc-windows-msvc";
 
-/// Target triple of the current build on non-Windows-x86_64 platforms.
-#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+/// Target triple of the current build on Linux `x86_64`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const TARGET: &str = "x86_64-unknown-linux-gnu";
+
+/// Target triple of the current build on unsupported platforms.
+#[cfg(not(any(
+    all(target_os = "windows", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64")
+)))]
 pub const TARGET: &str = "unsupported";
 
 /// Errors returned during update checking, verification, download, or installation.
