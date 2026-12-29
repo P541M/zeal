@@ -1715,6 +1715,19 @@ pub enum ClientCommand {
         #[serde(default)]
         session_id: Option<String>,
     },
+    /// Checks declared setup prerequisites for one validated global connection
+    /// without starting servers or sending credentials over the network.
+    CheckConnectionSetup {
+        request_id: u64,
+        key: ConnectionKey,
+        expected_revision: String,
+    },
+    /// Applies a single revision-checked global plugin or standalone MCP mutation.
+    UpdateConnection {
+        request_id: u64,
+        action: ConnectionMutation,
+        expected_revision: String,
+    },
     /// Restarts a configured MCP server for `session_id`'s workspace.
     RestartMcpServer {
         session_id: String,
@@ -1969,6 +1982,8 @@ impl ClientCommand {
                 | Self::SendSideChatMessage { .. }
                 | Self::PromoteSideChatToMain { .. }
                 | Self::GetConnections { .. }
+                | Self::CheckConnectionSetup { .. }
+                | Self::UpdateConnection { .. }
                 | Self::RestartMcpServer { .. }
                 | Self::SpawnAgent { .. }
                 | Self::ListSubagents { .. }
@@ -2288,6 +2303,29 @@ pub enum ServerEvent {
         plugins_dir_hint: String,
         entries: Vec<ConnectionEntry>,
     },
+    /// Direct reply to [`ClientCommand::CheckConnectionSetup`] (never persisted or broadcast).
+    ConnectionSetupChecked {
+        request_id: u64,
+        key: ConnectionKey,
+        revision: String,
+        prerequisites: Vec<ConnectionPrerequisiteCheck>,
+        ready_to_connect: bool,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    /// Direct reply to [`ClientCommand::UpdateConnection`] on success (never persisted or broadcast).
+    ConnectionUpdated {
+        request_id: u64,
+        action: ConnectionMutation,
+        revision: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Direct reply when a connection setup check or mutation fails (never persisted or broadcast).
+    ConnectionActionFailed {
+        request_id: u64,
+        reason: String,
+    },
     SubagentUpdated {
         agent: SubagentSummary,
     },
@@ -2492,7 +2530,10 @@ impl ServerEvent {
             | Self::SessionPullsUpdated { .. }
             | Self::ToolCallOutputPage { .. }
             | Self::SubagentList { .. }
-            | Self::ConnectionsSnapshot { .. } => true,
+            | Self::ConnectionsSnapshot { .. }
+            | Self::ConnectionSetupChecked { .. }
+            | Self::ConnectionUpdated { .. }
+            | Self::ConnectionActionFailed { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }

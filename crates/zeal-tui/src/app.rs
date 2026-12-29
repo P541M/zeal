@@ -1901,6 +1901,9 @@ impl TuiApp {
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::SubagentList { .. }
                 | ServerEvent::ConnectionsSnapshot { .. }
+                | ServerEvent::ConnectionSetupChecked { .. }
+                | ServerEvent::ConnectionUpdated { .. }
+                | ServerEvent::ConnectionActionFailed { .. }
         );
         if !is_global
             && !envelope.session_id.is_empty()
@@ -2472,7 +2475,10 @@ impl TuiApp {
                 }
                 self.push_system(format_extension_list(section, &servers, &plugins, &skills));
             }
-            ServerEvent::ConnectionsSnapshot { .. } => {}
+            ServerEvent::ConnectionsSnapshot { .. }
+            | ServerEvent::ConnectionSetupChecked { .. }
+            | ServerEvent::ConnectionUpdated { .. }
+            | ServerEvent::ConnectionActionFailed { .. } => {}
             ServerEvent::SubagentUpdated { agent } => {
                 self.queue_drawer.upsert_subagent(agent);
             }

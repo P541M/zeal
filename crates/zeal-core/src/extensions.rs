@@ -24,10 +24,11 @@ use zeal_mcp::{
 use zeal_plugins::{MAX_MANIFEST_BYTES, Override, PluginCatalog};
 use zeal_protocol::{
     AutonomyMode, ConnectionAccessHint, ConnectionAction, ConnectionEntry, ConnectionHealth,
-    ConnectionKey, ConnectionMembership, ConnectionRequirement, ConnectionRequirementKind,
-    ConnectionSourceKind, ExtensionScope, McpServerInfo, McpServerState, PluginInfo,
-    PullChecksState, PullKey, PullLink, PullLookupOutcome, PullMetadata, PullRecord, PullState,
-    PullSuggestion, WorkspaceTrustState, redact_secrets,
+    ConnectionKey, ConnectionMembership, ConnectionPrerequisiteCheck, ConnectionRequirement,
+    ConnectionRequirementKind, ConnectionRequirementStatus, ConnectionSourceKind, ExtensionScope,
+    McpServerInfo, McpServerState, PluginInfo, PullChecksState, PullKey, PullLink,
+    PullLookupOutcome, PullMetadata, PullRecord, PullState, PullSuggestion, WorkspaceTrustState,
+    redact_secrets,
 };
 
 /// TTL for cached pull request metadata and branch discovery results (seconds).
@@ -646,6 +647,13 @@ impl Extensions {
         self.manager
             .stop_where(root, |spec| spec.origin == Origin::Project)
             .await;
+    }
+
+    /// Stops the named servers across all workspaces and waits for exit.
+    pub async fn stop_servers(&self, names: &[String]) {
+        if !names.is_empty() {
+            self.manager.stop_named_all(names).await;
+        }
     }
 
     /// Stops the `stdio` servers of `root` and blocks new ones until the guard drops.
@@ -1771,6 +1779,94 @@ fn derive_requirements(config: &McpServerConfig) -> Vec<ConnectionRequirement> {
                         name: safe_name,
                         setup_command,
                     });
+            }
+        }
+    }
+    seen.into_values().collect()
+}
+
+/// Probes only the credential and environment references declared on a validated global
+/// server definition. Never returns secret values or sends credentials over the network.
+pub(crate) fn check_server_prerequisites(
+    config: &McpServerConfig,
+    secrets: &dyn SecretStore,
+) -> Vec<ConnectionPrerequisiteCheck> {
+    let mut seen: BTreeMap<(ConnectionRequirementKind, String), ConnectionPrerequisiteCheck> =
+        BTreeMap::new();
+    for reference in config
+        .env_from
+        .values()
+        .chain(config.headers_from.values())
+        .chain(&config.bearer_from)
+    {
+        match reference {
+            ValueRef::Env(name) => {
+                let safe_name = sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN);
+                let key = (ConnectionRequirementKind::Env, safe_name.clone());
+                if seen.contains_key(&key) {
+                    continue;
+                }
+                let (status, detail) = match std::env::var(name) {
+                    Ok(val) if !val.is_empty() => (ConnectionRequirementStatus::Present, None),
+                    Ok(_) | Err(std::env::VarError::NotPresent) => (
+                        ConnectionRequirementStatus::Missing,
+                        Some("Environment variable is not set.".to_string()),
+                    ),
+                    Err(std::env::VarError::NotUnicode(_)) => (
+                        ConnectionRequirementStatus::Unavailable,
+                        Some("Environment variable is not valid UTF-8.".to_string()),
+                    ),
+                };
+                seen.insert(
+                    key,
+                    ConnectionPrerequisiteCheck {
+                        requirement: ConnectionRequirement {
+                            kind: ConnectionRequirementKind::Env,
+                            name: safe_name,
+                            setup_command: None,
+                        },
+                        status,
+                        detail,
+                    },
+                );
+            }
+            ValueRef::Secret(name) => {
+                let safe_name = sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN);
+                let key = (ConnectionRequirementKind::Secret, safe_name.clone());
+                if seen.contains_key(&key) {
+                    continue;
+                }
+                let setup_command =
+                    is_safe_requirement_name(name).then(|| format!("zeal auth set-secret {name}"));
+                let (status, detail) = match secrets.get_named(name) {
+                    Ok(Some(secret)) => {
+                        drop(secret);
+                        (ConnectionRequirementStatus::Present, None)
+                    }
+                    Ok(None) => (
+                        ConnectionRequirementStatus::Missing,
+                        Some("Not found in the OS keychain.".to_string()),
+                    ),
+                    Err(err) => (
+                        ConnectionRequirementStatus::Unavailable,
+                        Some(sanitize_bounded(
+                            &err.to_string(),
+                            MAX_CONNECTION_DETAIL_LEN,
+                        )),
+                    ),
+                };
+                seen.insert(
+                    key,
+                    ConnectionPrerequisiteCheck {
+                        requirement: ConnectionRequirement {
+                            kind: ConnectionRequirementKind::Secret,
+                            name: safe_name,
+                            setup_command,
+                        },
+                        status,
+                        detail,
+                    },
+                );
             }
         }
     }

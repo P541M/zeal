@@ -4249,6 +4249,9 @@ impl GuiState {
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::SubagentList { .. }
                 | ServerEvent::ConnectionsSnapshot { .. }
+                | ServerEvent::ConnectionSetupChecked { .. }
+                | ServerEvent::ConnectionUpdated { .. }
+                | ServerEvent::ConnectionActionFailed { .. }
                 | ServerEvent::DiffUpdated { .. }
                 | ServerEvent::SessionChanges { .. }
                 | ServerEvent::SessionPulls { .. }
@@ -5308,7 +5311,10 @@ impl GuiState {
             } => {
                 self.settings.apply_extension_list(servers, plugins, skills);
             }
-            ServerEvent::ConnectionsSnapshot { .. } => {}
+            ServerEvent::ConnectionsSnapshot { .. }
+            | ServerEvent::ConnectionSetupChecked { .. }
+            | ServerEvent::ConnectionUpdated { .. }
+            | ServerEvent::ConnectionActionFailed { .. } => {}
             ServerEvent::SkillContent {
                 name,
                 scope,

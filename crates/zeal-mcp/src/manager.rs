@@ -683,6 +683,48 @@ impl McpManager {
         self.wait_or_warn(&affected_keys).await;
     }
 
+    /// Stops any server whose name is in `names` across all workspaces and waits until
+    /// every affected process (including any still in handshake) has exited.
+    pub async fn stop_named_all(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let mut to_stop = Vec::new();
+        let mut affected_keys = Vec::new();
+        {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return;
+            };
+            let keys: Vec<(PathBuf, String)> = state
+                .servers
+                .keys()
+                .filter(|(_, name)| wanted.contains(name.as_str()))
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(mut slot) = state.servers.remove(&key) {
+                    abort_slot_tasks(&mut slot);
+                    if let Some(c) = slot.client.take() {
+                        to_stop.push(c);
+                    }
+                    affected_keys.push(key);
+                }
+            }
+            affected_keys.extend(
+                self.inner
+                    .leaving(&state, None)
+                    .into_iter()
+                    .filter(|(_, name)| wanted.contains(name.as_str())),
+            );
+        }
+        self.inner.bump_notify();
+        for client in to_stop {
+            client.stop().await;
+        }
+        self.wait_or_warn(&affected_keys).await;
+    }
+
     /// Stops all `stdio` servers in `root` (waiting until every process, including any
     /// still in handshake, has exited) and blocks new `stdio` starts until [`McpPause`] drops.
     pub async fn pause(&self, root: &Path) -> McpPause {

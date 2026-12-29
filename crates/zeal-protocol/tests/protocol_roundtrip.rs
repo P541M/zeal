@@ -3,7 +3,8 @@ use zeal_protocol::{
     ActivityKind, ApiKeySource, AttachedItem, AuditLogEntry, AutonomyMode, BackendAvailability,
     BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand, ClientKind,
     ConnectionAccessHint, ConnectionAction, ConnectionEntry, ConnectionHealth, ConnectionKey,
-    ConnectionMembership, ConnectionRequirement, ConnectionRequirementKind, ConnectionSourceKind,
+    ConnectionMembership, ConnectionMutation, ConnectionPrerequisiteCheck, ConnectionRequirement,
+    ConnectionRequirementKind, ConnectionRequirementStatus, ConnectionSourceKind,
     CrossReviewSummary, DailyActivityBucket, DiffHunk, DiffLine, DiffLineKind, DiskUsageReport,
     EventEnvelope, ExtensionScope, FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage,
     KeptWorktree, LlmProviderKind, MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange,
@@ -2932,6 +2933,35 @@ async fn hub_protocol() {
             request_id: 7,
             session_id: Some("sess-1".to_string()),
         },
+        ClientCommand::CheckConnectionSetup {
+            request_id: 8,
+            key: ConnectionKey {
+                source: ConnectionSourceKind::BuiltinPreset,
+                id: "github".to_string(),
+            },
+            expected_revision: "rev-abc123".to_string(),
+        },
+        ClientCommand::UpdateConnection {
+            request_id: 9,
+            action: ConnectionMutation::EnablePlugin {
+                id: "github".to_string(),
+            },
+            expected_revision: "rev-abc123".to_string(),
+        },
+        ClientCommand::UpdateConnection {
+            request_id: 10,
+            action: ConnectionMutation::DisablePlugin {
+                id: "github".to_string(),
+            },
+            expected_revision: "rev-abc124".to_string(),
+        },
+        ClientCommand::UpdateConnection {
+            request_id: 11,
+            action: ConnectionMutation::RemoveGlobalMcp {
+                name: "docs".to_string(),
+            },
+            expected_revision: "rev-abc125".to_string(),
+        },
     ];
     for cmd in cmds {
         assert!(cmd.is_privileged(), "expected privileged: {cmd:?}");
@@ -2975,10 +3005,46 @@ async fn hub_protocol() {
         plugins_dir_hint: "C:\\Users\\demo\\.config\\zeal\\plugins".to_string(),
         entries: vec![entry],
     };
-    assert!(snapshot.is_privileged(), "expected privileged snapshot");
-    write_frame(&mut server, &snapshot).await.unwrap();
-    let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
-    assert_eq!(decoded, Some(snapshot));
+    let events = [
+        snapshot,
+        ServerEvent::ConnectionSetupChecked {
+            request_id: 8,
+            key: ConnectionKey {
+                source: ConnectionSourceKind::BuiltinPreset,
+                id: "github".to_string(),
+            },
+            revision: "rev-abc123".to_string(),
+            prerequisites: vec![ConnectionPrerequisiteCheck {
+                requirement: ConnectionRequirement {
+                    kind: ConnectionRequirementKind::Secret,
+                    name: "github".to_string(),
+                    setup_command: Some("zeal auth set-secret github".to_string()),
+                },
+                status: ConnectionRequirementStatus::Missing,
+                detail: Some("Not found in the OS keychain.".to_string()),
+            }],
+            ready_to_connect: false,
+            detail: Some("Missing required secret.".to_string()),
+        },
+        ServerEvent::ConnectionUpdated {
+            request_id: 9,
+            action: ConnectionMutation::EnablePlugin {
+                id: "github".to_string(),
+            },
+            revision: "rev-abc124".to_string(),
+            note: None,
+        },
+        ServerEvent::ConnectionActionFailed {
+            request_id: 10,
+            reason: "Connections changed; refresh and try again.".to_string(),
+        },
+    ];
+    for event in events {
+        assert!(event.is_privileged(), "expected privileged: {event:?}");
+        write_frame(&mut server, &event).await.unwrap();
+        let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(event));
+    }
 
     let list_cmd = ClientCommand::ListExtensions {
         session_id: "sess-1".to_string(),
