@@ -218,7 +218,13 @@ enum Commands {
         json: bool,
     },
     /// Launch the native GPUI desktop application.
-    Gui,
+    Gui {
+        /// Launched from the Start menu or a desktop shortcut (do not open cwd as a workspace).
+        #[arg(long)]
+        launcher: bool,
+        /// Optional project directory to open.
+        workspace: Option<std::path::PathBuf>,
+    },
     /// Manage what the sandbox changed on this computer.
     Sandbox {
         #[command(subcommand)]
@@ -1802,6 +1808,63 @@ async fn run_usage(
 /// Longest wait for blocking work after the command has finished.
 const SHUTDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+fn paths_refer_to_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let key = |p: &std::path::Path| {
+        let raw = zeal_core::workspace_key(p).unwrap_or_else(|_| p.to_string_lossy().into_owned());
+        let normalized = raw.replace('\\', "/");
+        let trimmed = if normalized.len() > 1 && !normalized.ends_with(":/") {
+            normalized.trim_end_matches('/').to_string()
+        } else {
+            normalized
+        };
+        if cfg!(windows) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed
+        }
+    };
+    key(a) == key(b)
+}
+
+fn canonical_workspace_string(path: &std::path::Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy().into_owned();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+fn resolve_gui_workspace_root(
+    explicit_path: Option<&std::path::Path>,
+    launcher: bool,
+    session_id: Option<&str>,
+    cwd: &std::path::Path,
+    exe_path: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> Option<String> {
+    if session_id.is_some() {
+        return None;
+    }
+    if let Some(explicit) = explicit_path {
+        if explicit.is_dir()
+            && zeal_core::check_default_workspace(explicit, Some(state_dir)).is_ok()
+        {
+            return Some(canonical_workspace_string(explicit));
+        }
+        return None;
+    }
+    if launcher {
+        return None;
+    }
+    if zeal_core::check_default_workspace(cwd, Some(state_dir)).is_err() {
+        return None;
+    }
+    if let Some(exe_dir) = exe_path.parent()
+        && paths_refer_to_same_dir(cwd, exe_dir)
+    {
+        return None;
+    }
+    Some(canonical_workspace_string(cwd))
+}
+
 fn main() -> Result<()> {
     if let Some(code) = hidden::dispatch(&std::env::args_os().collect::<Vec<_>>()) {
         std::process::exit(code);
@@ -1809,7 +1872,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = ZealPaths::resolve()?;
     let config = ZealConfig::load_or_default(&paths.config_file)?;
-    let gui = matches!(cli.command, Some(Commands::Gui));
+    let (gui, gui_launcher, gui_workspace) = match &cli.command {
+        Some(Commands::Gui {
+            launcher,
+            workspace,
+        }) => (true, *launcher, workspace.clone()),
+        _ => (false, false, None),
+    };
     let own_console = gui && console::is_own();
     // Without its console window the program would have nowhere to write to.
     let log_file = own_console
@@ -1821,9 +1890,18 @@ fn main() -> Result<()> {
     init_tracing(&config.logging.level, log_file);
 
     if gui {
-        let workspace_root = current_workspace_root()?;
         let exe_path =
             std::env::current_exe().context("failed to determine current zeal executable path")?;
+        let workspace_root = std::env::current_dir().ok().and_then(|cwd| {
+            resolve_gui_workspace_root(
+                gui_workspace.as_deref(),
+                gui_launcher,
+                cli.session.as_deref(),
+                &cwd,
+                &exe_path,
+                &paths.state_dir,
+            )
+        });
         let in_process_engine = if cli.no_daemon {
             Some(build_engine(&paths, config)?)
         } else {
@@ -2010,7 +2088,7 @@ async fn run_command(
         Some(Commands::Sandbox {
             action: SandboxAction::Revoke,
         }) => run_sandbox_revoke(&paths),
-        Some(Commands::Gui) => {
+        Some(Commands::Gui { .. }) => {
             unreachable!("Commands::Gui is dispatched directly on the main OS thread")
         }
         None => {
@@ -2251,5 +2329,95 @@ mod tests {
         // A second file whose real name is what the first one is shown as.
         let files = [file("a", "\u{202e}a#0", ""), file("b", "\\u{202e}a#0", "")];
         assert!(select_hunks(&files, &["\\u{202e}a#0".to_string()]).is_err());
+    }
+
+    #[test]
+    fn resolve_gui_workspace_root_respects_launcher_and_unsafe_defaults() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let project = base.path().join("project");
+        let install_dir = base.path().join("install");
+        let state_dir = base.path().join("state");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::create_dir_all(&install_dir).expect("install dir");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let exe_path = install_dir.join("zeal.exe");
+
+        // Start menu / launcher launch never picks cwd.
+        assert_eq!(
+            resolve_gui_workspace_root(None, true, None, &project, &exe_path, &state_dir),
+            None
+        );
+        // Existing session attachment defers workspace resolution to SessionList.
+        assert_eq!(
+            resolve_gui_workspace_root(
+                Some(&project),
+                false,
+                Some("s-1"),
+                &project,
+                &exe_path,
+                &state_dir
+            ),
+            None
+        );
+        // Launching from the install directory never opens it as a workspace.
+        assert_eq!(
+            resolve_gui_workspace_root(None, false, None, &install_dir, &exe_path, &state_dir),
+            None
+        );
+        // Launching from a filesystem root never opens it as a workspace.
+        let fs_root = project.ancestors().last().expect("root");
+        assert_eq!(
+            resolve_gui_workspace_root(None, false, None, fs_root, &exe_path, &state_dir),
+            None
+        );
+        // Launching from a folder containing state_dir never opens it.
+        assert_eq!(
+            resolve_gui_workspace_root(None, false, None, base.path(), &exe_path, &state_dir),
+            None
+        );
+        // Launching from a valid project directory preserves it.
+        let expected = canonical_workspace_string(&project);
+        assert_eq!(
+            resolve_gui_workspace_root(None, false, None, &project, &exe_path, &state_dir),
+            Some(expected.clone())
+        );
+        // Explicit valid project directory works even with --launcher.
+        assert_eq!(
+            resolve_gui_workspace_root(
+                Some(&project),
+                true,
+                None,
+                &install_dir,
+                &exe_path,
+                &state_dir
+            ),
+            Some(expected)
+        );
+        // Launching from the user's home directory never opens it.
+        if let Some(home) = zeal_core::workspace_key(&base.path().join("project"))
+            .ok()
+            .and_then(|_| {
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(std::path::PathBuf::from)
+            })
+            .filter(|p| p.is_dir())
+        {
+            assert_eq!(
+                resolve_gui_workspace_root(None, false, None, &home, &exe_path, &state_dir),
+                None
+            );
+            assert_eq!(
+                resolve_gui_workspace_root(
+                    Some(&home),
+                    false,
+                    None,
+                    &project,
+                    &exe_path,
+                    &state_dir
+                ),
+                None
+            );
+        }
     }
 }

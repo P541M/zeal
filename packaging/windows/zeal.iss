@@ -35,8 +35,7 @@ Name: "addtopath"; Description: "Add Zeal to the PATH of my user, to run zeal in
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "zeal.exe"; Flags: ignoreversion
 
 [Icons]
-; The working directory is the workspace of the window.
-Name: "{autoprograms}\Zeal"; Filename: "{app}\zeal.exe"; Parameters: "gui"; WorkingDir: "{%USERPROFILE}"
+Name: "{autoprograms}\Zeal"; Filename: "{app}\zeal.exe"; Parameters: "gui --launcher"
 
 [UninstallDelete]
 ; Left behind by `zeal update`.

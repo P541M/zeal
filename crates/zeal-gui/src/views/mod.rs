@@ -236,7 +236,16 @@ impl ZealGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut state = GuiState::new(opts.workspace_root.clone());
+        let mut state = match opts.workspace_root.clone() {
+            Some(ws) => GuiState::new(ws),
+            None if opts.session_id.is_some() => {
+                let mut s = GuiState::new_without_workspace();
+                s.awaiting_initial_workspace = false;
+                s
+            }
+            None => GuiState::new_without_workspace(),
+        };
+        state.state_dir = Some(opts.paths.state_dir.clone());
         state.set_theme(opts.theme_mode, opts.surface_style);
         if let Some(backend) = opts.backend {
             state.active_backend = backend;
@@ -250,17 +259,17 @@ impl ZealGuiApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
-        let _ = bridge.send(ClientCommand::GetWorkspaceInfo {
-            workspace_root: opts.workspace_root.clone(),
-        });
-        let _ = bridge.send(ClientCommand::GetWorkspaceTrust {
-            workspace: WorkspaceRef::Path {
-                workspace_root: opts.workspace_root.clone(),
-            },
-        });
         let _ = bridge.send(ClientCommand::GetSettings);
 
         let initial_list_requested = if let Some(sid) = opts.session_id.clone() {
+            if let Some(ws) = opts.workspace_root.clone() {
+                let _ = bridge.send(ClientCommand::GetWorkspaceInfo {
+                    workspace_root: ws.clone(),
+                });
+                let _ = bridge.send(ClientCommand::GetWorkspaceTrust {
+                    workspace: WorkspaceRef::Path { workspace_root: ws },
+                });
+            }
             state.select_session(sid.clone());
             let _ = bridge.send(ClientCommand::ListSessions);
             let (rows, cols) = DEFAULT_TERMINAL_GRID;
@@ -268,10 +277,18 @@ impl ZealGuiApp {
                 let _ = bridge.send(command);
             }
             true
-        } else {
+        } else if let Some(ws) = opts.workspace_root.clone() {
+            let _ = bridge.send(ClientCommand::GetWorkspaceInfo {
+                workspace_root: ws.clone(),
+            });
+            let _ = bridge.send(ClientCommand::GetWorkspaceTrust {
+                workspace: WorkspaceRef::Path {
+                    workspace_root: ws.clone(),
+                },
+            });
             state.awaiting_session_create = true;
             let _ = bridge.send(ClientCommand::CreateSession {
-                workspace_root: opts.workspace_root.clone(),
+                workspace_root: ws,
                 title: None,
                 backend: opts.backend,
                 model: opts.model.clone(),
@@ -280,6 +297,11 @@ impl ZealGuiApp {
                 reasoning_effort: None,
             });
             false
+        } else {
+            // Start menu, home directory, filesystem root, or install directory launch:
+            // avoid indexing or creating a session until a valid project is chosen or restored.
+            let _ = bridge.send(ClientCommand::ListSessions);
+            true
         };
 
         let last_applied_surface = state.surface_style;
@@ -509,10 +531,20 @@ impl ZealGuiApp {
                 ..
             }
         ) && !self.state.settings.memory_filter.trim().is_empty();
-        let previous_root = matches!(envelope.event, ServerEvent::SessionList { .. })
-            .then(|| self.state.workspace_root.clone());
+        let is_session_list = matches!(envelope.event, ServerEvent::SessionList { .. });
+        let previous_root = is_session_list.then(|| self.state.workspace_root.clone());
+        let was_awaiting_initial = self.state.awaiting_initial_workspace;
         self.state.apply_event(envelope);
-        if previous_root.is_some_and(|root| root != self.state.workspace_root) {
+        let active = self.state.active_session_id.clone();
+        if is_session_list
+            && was_awaiting_initial
+            && active != previous
+            && let Some(session_id) = active.clone()
+        {
+            self.load_session(&session_id);
+        } else if previous_root.is_some_and(|root| root != self.state.workspace_root)
+            && self.state.has_workspace()
+        {
             self.send(ClientCommand::GetWorkspaceInfo {
                 workspace_root: self.state.workspace_root.clone(),
             });
@@ -522,8 +554,6 @@ impl ZealGuiApp {
                 },
             });
         }
-
-        let active = self.state.active_session_id.clone();
         if filtered_memory_saved && let Some(session_id) = active.clone() {
             let cmd = self.state.settings.build_list_memories_command(&session_id);
             self.send(cmd);
@@ -621,7 +651,7 @@ impl ZealGuiApp {
                 self.send(ClientCommand::ListSessions);
                 if let Some(session_id) = self.state.active_session_id.clone() {
                     self.load_session(&session_id);
-                } else {
+                } else if self.state.has_workspace() {
                     self.create_new_session(cx);
                 }
             }
@@ -693,6 +723,10 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn create_new_session(&mut self, cx: &mut Context<Self>) {
+        if !self.state.has_workspace() {
+            self.open_new_project_modal(cx);
+            return;
+        }
         let ws = self.state.workspace_root.clone();
         self.create_new_session_in_workspace(ws, cx);
     }
@@ -702,6 +736,10 @@ impl ZealGuiApp {
         workspace_root: String,
         cx: &mut Context<Self>,
     ) {
+        if workspace_root.trim().is_empty() {
+            self.open_new_project_modal(cx);
+            return;
+        }
         // Prefer the user's current active session settings, falling back to CLI launch flags.
         let backend = Some(self.state.active_backend).or(self.launch_backend);
         let model = self
@@ -1367,13 +1405,23 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn open_new_project_modal(&mut self, cx: &mut Context<Self>) {
+        self.open_new_project_modal_in_mode(NewProjectMode::OpenExisting, cx);
+    }
+
+    pub(crate) fn open_new_project_modal_in_mode(
+        &mut self,
+        mode: NewProjectMode,
+        cx: &mut Context<Self>,
+    ) {
         self.state.palette.close();
         self.state.search_open = false;
         self.state.autonomy_menu_open = false;
         self.state.left_pane.close_thread_menu();
         self.state.left_pane.cancel_rename();
         let current_ws = self.state.workspace_root.clone();
-        self.state.new_project_modal.open_for(&current_ws);
+        self.state
+            .new_project_modal
+            .open_for_mode(&current_ws, mode);
         cx.notify();
     }
 
@@ -1421,6 +1469,13 @@ impl ZealGuiApp {
                     cx.notify();
                     return;
                 }
+                if let Err(reason) =
+                    zeal_core::check_default_workspace(&path, Some(&self.reconnect_paths.state_dir))
+                {
+                    self.state.new_project_modal.error = Some(reason.explanation().to_string());
+                    cx.notify();
+                    return;
+                }
                 path
             }
             NewProjectMode::CreateNew => {
@@ -1461,6 +1516,7 @@ impl ZealGuiApp {
             .to_string();
 
         self.state.new_project_modal.close();
+        self.state.awaiting_initial_workspace = false;
         self.state.workspace_root = workspace_root.clone();
         self.state.workspace_info = None;
         self.send(ClientCommand::GetWorkspaceInfo {
@@ -1493,6 +1549,10 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn submit_composer(&mut self, cx: &mut Context<Self>) {
+        if !self.state.has_workspace() {
+            self.open_new_project_modal(cx);
+            return;
+        }
         let raw_content = self.state.composer_text.trim().to_string();
         if raw_content.is_empty() && self.state.attached_files.is_empty() {
             return;
@@ -1854,6 +1914,10 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
+        if !self.state.has_workspace() {
+            self.open_new_project_modal(cx);
+            return;
+        }
         let Some(session_id) = self.state.active_terminal_session_key() else {
             return;
         };

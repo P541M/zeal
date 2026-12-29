@@ -67,7 +67,7 @@ pub struct GuiLaunchOptions {
     pub no_daemon: bool,
     pub in_process_engine: Option<Arc<CoreEngine>>,
     pub session_id: Option<String>,
-    pub workspace_root: String,
+    pub workspace_root: Option<String>,
     pub backend: Option<BackendKind>,
     pub model: Option<String>,
     pub acp_agent: Option<String>,

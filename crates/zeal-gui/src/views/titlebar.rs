@@ -72,17 +72,22 @@ pub(crate) fn render_titlebar(
     let can_back = !state.back_stack.is_empty();
     let can_forward = !state.forward_stack.is_empty();
 
-    let project_name = state
-        .workspace_info
-        .as_ref()
-        .map(|info| info.repo_name())
-        .unwrap_or_else(|| {
-            std::path::Path::new(&state.workspace_root)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| state.workspace_root.clone())
-        });
+    let has_workspace = state.has_workspace();
+    let project_name = if !has_workspace {
+        "Select a project".to_string()
+    } else {
+        state
+            .workspace_info
+            .as_ref()
+            .map(|info| info.repo_name())
+            .unwrap_or_else(|| {
+                std::path::Path::new(&state.workspace_root)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| state.workspace_root.clone())
+            })
+    };
 
     let bar_height = if state.appearance.density.is_compact() {
         34.0
@@ -197,86 +202,103 @@ pub(crate) fn render_titlebar(
                                 .max_w(px(200.0))
                                 .truncate()
                                 .text_size(px(font_size::BASE))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .tooltip(text_tooltip(
-                                    match &state.active_worktree_branch {
-                                        Some(branch) => {
-                                            format!("{} · {branch}", state.execution_directory())
-                                        }
-                                        None => state.execution_directory().to_string(),
-                                    },
-                                    tokens,
-                                ))
+                                .text_color(ThemeTokens::color(if has_workspace {
+                                    tokens.text_muted
+                                } else {
+                                    tokens.text_secondary
+                                }))
+                                .when(has_workspace, |el| {
+                                    el.tooltip(text_tooltip(
+                                        match &state.active_worktree_branch {
+                                            Some(branch) => {
+                                                format!(
+                                                    "{} · {branch}",
+                                                    state.execution_directory()
+                                                )
+                                            }
+                                            None => state.execution_directory().to_string(),
+                                        },
+                                        tokens,
+                                    ))
+                                })
                                 .child(sanitize_single_line(&project_name)),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(font_size::BASE))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("/"),
-                        ),
-                )
-                .child({
-                    let can_rename = state.active_session_id.is_some();
-                    if state.titlebar_renaming && state.left_pane.renaming_session_id.is_some() {
-                        let draft = sanitize_single_line(&state.left_pane.rename_draft);
-                        div()
-                            .id("titlebar-rename-input")
-                            .min_w(px(140.0))
-                            .max_w(px(360.0))
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(radius::CONTROL))
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_focus))
-                            .bg(ThemeTokens::color(tokens.surface_raised))
-                            .flex()
-                            .items_center()
-                            .text_size(px(font_size::BASE))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
-                                    cx.stop_propagation();
-                                }),
+                        .when(has_workspace, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(font_size::BASE))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("/"),
                             )
-                            .child(div().min_w_0().truncate().child(draft))
-                            .child(caret_bar(app.caret_visible, 14.0, tokens))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("titlebar-chat-title")
-                            .min_w_0()
-                            .max_w(px(360.0))
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(radius::TRIGGER))
-                            .when(can_rename, |el| {
-                                el.cursor_pointer()
-                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                    .tooltip(text_tooltip("Double-click to rename chat", tokens))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|app, ev: &MouseDownEvent, window, cx| {
-                                            if ev.click_count == 2 {
-                                                cx.stop_propagation();
-                                                app.start_titlebar_rename(window, cx);
-                                            }
-                                        }),
-                                    )
-                            })
-                            .when(!can_rename, |el| {
-                                el.window_control_area(WindowControlArea::Drag)
-                            })
-                            .text_size(px(font_size::BASE))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .truncate()
-                            .child(sanitize_single_line(&state.session_title))
-                            .into_any_element()
-                    }
+                        }),
+                )
+                .when(has_workspace, |el| {
+                    el.child({
+                        let can_rename = state.active_session_id.is_some();
+                        if state.titlebar_renaming && state.left_pane.renaming_session_id.is_some()
+                        {
+                            let draft = sanitize_single_line(&state.left_pane.rename_draft);
+                            div()
+                                .id("titlebar-rename-input")
+                                .min_w(px(140.0))
+                                .max_w(px(360.0))
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(radius::CONTROL))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_focus))
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .flex()
+                                .items_center()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(div().min_w_0().truncate().child(draft))
+                                .child(caret_bar(app.caret_visible, 14.0, tokens))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("titlebar-chat-title")
+                                .min_w_0()
+                                .max_w(px(360.0))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(radius::TRIGGER))
+                                .when(can_rename, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                        .tooltip(text_tooltip(
+                                            "Double-click to rename chat",
+                                            tokens,
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, ev: &MouseDownEvent, window, cx| {
+                                                if ev.click_count == 2 {
+                                                    cx.stop_propagation();
+                                                    app.start_titlebar_rename(window, cx);
+                                                }
+                                            }),
+                                        )
+                                })
+                                .when(!can_rename, |el| {
+                                    el.window_control_area(WindowControlArea::Drag)
+                                })
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .truncate()
+                                .child(sanitize_single_line(&state.session_title))
+                                .into_any_element()
+                        }
+                    })
                 })
                 .child(
                     div()

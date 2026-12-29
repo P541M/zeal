@@ -7,7 +7,7 @@ use crate::models::{
     visible_provider_groups,
 };
 use crate::palette::CommandPaletteState;
-use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab};
+use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts};
 use crate::settings_model::{SettingsFocus, SettingsSection, SettingsViewState};
 use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
 use crate::terminal_model::TerminalScreen;
@@ -18,10 +18,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use zeal_core::AppearanceConfig;
 use zeal_protocol::{
-    AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode, ClientCommand,
-    EventEnvelope, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
-    ProjectConfigFile, ServerEvent, SessionSearchMatch, SessionSummary, WorkspaceTrustState,
-    WorktreeStatus, WorktreeSummary,
+    AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode, CheckpointKind,
+    ClientCommand, EventEnvelope, MemoryChange, MentionSuggestion, MentionSuggestionKind,
+    PermissionDecision, ProjectConfigFile, ServerEvent, SessionSearchMatch, SessionSummary,
+    WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Default context window budget assumed by the composer gauge ring before
@@ -439,21 +439,33 @@ pub struct NewProjectModalState {
 }
 
 impl NewProjectModalState {
-    /// Opens the modal, seeding the folder field from `current_workspace`.
+    /// Opens the modal in `OpenExisting` mode, seeding the folder field from `current_workspace`.
     pub fn open_for(&mut self, current_workspace: &str) {
+        self.open_for_mode(current_workspace, NewProjectMode::OpenExisting);
+    }
+
+    /// Opens the modal in the requested `mode`, seeding the folder field from `current_workspace`.
+    pub fn open_for_mode(&mut self, current_workspace: &str, mode: NewProjectMode) {
         self.open = true;
-        self.mode = NewProjectMode::OpenExisting;
-        self.focus = NewProjectField::Folder;
+        self.mode = mode;
+        self.focus = match mode {
+            NewProjectMode::OpenExisting => NewProjectField::Folder,
+            NewProjectMode::CreateNew => NewProjectField::Name,
+        };
         self.name.clear();
         self.init_git = true;
         self.error = None;
-        let current = std::path::Path::new(current_workspace);
-        self.folder = current
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(current)
-            .to_string_lossy()
-            .into_owned();
+        if current_workspace.trim().is_empty() {
+            self.folder.clear();
+        } else {
+            let current = std::path::Path::new(current_workspace);
+            self.folder = current
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(current)
+                .to_string_lossy()
+                .into_owned();
+        }
     }
 
     /// Closes the modal and clears transient validation errors.
@@ -507,9 +519,11 @@ impl NewProjectModalState {
 #[derive(Debug)]
 pub struct GuiState {
     pub workspace_root: String,
+    pub state_dir: Option<std::path::PathBuf>,
     pub workspace_info: Option<WorkspaceInfoState>,
     pub active_session_id: Option<String>,
     pub awaiting_session_create: bool,
+    pub awaiting_initial_workspace: bool,
     pub session_title: String,
     pub sessions: Vec<SessionSummary>,
     pub back_stack: Vec<String>,
@@ -582,6 +596,8 @@ pub struct GuiState {
     pub update_check_pending: bool,
     /// The version of the last notice, which is not shown a second time.
     announced_update: Option<String>,
+    /// Last `(session_id, reason)` shown for `CheckpointFailed` to avoid repeating identical notices.
+    last_checkpoint_failure: Option<(String, String)>,
 }
 
 impl GuiState {
@@ -590,9 +606,11 @@ impl GuiState {
     pub fn new(workspace_root: String) -> Self {
         Self {
             workspace_root,
+            state_dir: None,
             workspace_info: None,
             active_session_id: None,
             awaiting_session_create: false,
+            awaiting_initial_workspace: false,
             session_title: "New chat".to_string(),
             sessions: Vec::new(),
             back_stack: Vec::new(),
@@ -658,7 +676,73 @@ impl GuiState {
             update_result: None,
             update_check_pending: false,
             announced_update: None,
+            last_checkpoint_failure: None,
         }
+    }
+
+    /// Initializes onboarding / project-picker state before a valid workspace is selected.
+    #[must_use]
+    pub fn new_without_workspace() -> Self {
+        let mut state = Self::new(String::new());
+        state.awaiting_initial_workspace = true;
+        state
+    }
+
+    /// Returns `true` when a non-empty project workspace is currently selected.
+    #[must_use]
+    pub fn has_workspace(&self) -> bool {
+        !self.workspace_root.trim().is_empty()
+    }
+
+    /// Returns up to `limit` unique, most recent non-archived sessions whose
+    /// workspace is a valid project directory (never a home directory, filesystem
+    /// root, or folder containing Zeal's state directory).
+    #[must_use]
+    pub fn recent_valid_project_sessions(&self, limit: usize) -> Vec<&SessionSummary> {
+        let state_dir = self.state_dir.as_deref();
+        let mut candidates: Vec<&SessionSummary> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                !s.archived
+                    && !s.workspace_root.trim().is_empty()
+                    && zeal_core::check_default_workspace(
+                        std::path::Path::new(&s.workspace_root),
+                        state_dir,
+                    )
+                    .is_ok()
+            })
+            .collect();
+        candidates.sort_by_key(|s| std::cmp::Reverse((session_activity_ts(s), s.created_at)));
+
+        let mut seen = Vec::new();
+        let mut result = Vec::new();
+        for session in candidates {
+            if seen
+                .iter()
+                .any(|existing: &String| same_workspace(existing, &session.workspace_root))
+            {
+                continue;
+            }
+            seen.push(session.workspace_root.clone());
+            result.push(session);
+            if result.len() >= limit {
+                break;
+            }
+        }
+        result
+    }
+
+    /// Selects the most recent non-archived session with a valid project workspace,
+    /// returning its session ID when one is available.
+    pub fn select_initial_valid_workspace(&mut self) -> Option<String> {
+        let best = self
+            .recent_valid_project_sessions(1)
+            .into_iter()
+            .next()
+            .map(|s| s.session_id.clone())?;
+        self.reset_for_session(best.clone());
+        Some(best)
     }
 
     /// Returns `true` while the conversation has no blocks and the centered
@@ -705,6 +789,7 @@ impl GuiState {
         self.last_seq = 0;
         self.replaying = false;
         self.status_message = None;
+        self.last_checkpoint_failure = None;
     }
 
     /// Switches the active session and records history for `←` / `→` buttons.
@@ -960,6 +1045,7 @@ impl GuiState {
         }
         self.active_session_id = Some(session_id);
         self.awaiting_session_create = false;
+        self.awaiting_initial_workspace = false;
         self.checkout_mode = CheckoutMode::Local;
         self.active_worktree_id = None;
         self.active_worktree_path = None;
@@ -977,6 +1063,7 @@ impl GuiState {
         self.last_seq = 0;
         self.replaying = true;
         self.status_message = None;
+        self.last_checkpoint_failure = None;
     }
 
     /// Toggles the disclosure state of the tool activity group at `block_index`.
@@ -1571,6 +1658,7 @@ impl GuiState {
                         self.right_pane.reset_session_views();
                     }
                     self.last_seq = envelope.seq;
+                    self.last_checkpoint_failure = None;
                     if !title.is_empty() {
                         self.session_title = title;
                     }
@@ -1611,6 +1699,12 @@ impl GuiState {
                     self.sync_context_window_for_active_model();
                 }
                 self.sessions = sessions;
+                if self.awaiting_initial_workspace {
+                    self.awaiting_initial_workspace = false;
+                    if self.active_session_id.is_none() {
+                        let _ = self.select_initial_valid_workspace();
+                    }
+                }
             }
             ServerEvent::ReplayComplete { last_seq, .. } => {
                 self.replaying = false;
@@ -2299,8 +2393,25 @@ impl GuiState {
                 message,
                 ..
             } => self.apply_update_status(latest_version, message),
-            ServerEvent::CheckpointFailed { .. }
-            | ServerEvent::ContextTainted { .. }
+            ServerEvent::CheckpointFailed { kind, reason } => {
+                let label = match kind {
+                    CheckpointKind::Turn => "Checkpoint",
+                    CheckpointKind::PreShell => "Pre-shell checkpoint",
+                    CheckpointKind::Safety => "Safety checkpoint",
+                };
+                let clean_reason = reason.trim();
+                let dedupe_key = (
+                    self.active_session_id.clone().unwrap_or_default(),
+                    clean_reason.to_string(),
+                );
+                if self.last_checkpoint_failure.as_ref() != Some(&dedupe_key) {
+                    let msg = format!("{label} unavailable: {clean_reason}");
+                    self.last_checkpoint_failure = Some(dedupe_key);
+                    self.blocks.push(ChatBlock::SystemNotice(msg.clone()));
+                    self.status_message = Some(msg);
+                }
+            }
+            ServerEvent::ContextTainted { .. }
             | ServerEvent::PinnedContext { .. }
             | ServerEvent::ContextAttached { .. }
             | ServerEvent::BrowserStatus { .. }
