@@ -3224,6 +3224,98 @@ fn drafts_are_dropped_only_when_their_session_is_removed() {
 }
 
 #[test]
+fn thinking_blocks_start_collapsed_and_toggle_only_when_visible() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    // First assistant block has empty/whitespace thinking -> toggle must stay a no-op.
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::ThinkingDelta {
+            text: "   \n\t ".to_string(),
+        },
+    ));
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+    state.toggle_thinking(0);
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+    assert!(!state.toggle_latest_thinking());
+
+    // Real reasoning appends to the streaming block and defaults collapsed.
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::ThinkingDelta {
+            text: "Inspecting layout".to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::TokenDelta {
+            text: "Here is the answer.".to_string(),
+        },
+    ));
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+
+    // Direct toggle flips state cleanly.
+    state.toggle_thinking(0);
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: true,
+            ..
+        }
+    ));
+
+    // A later assistant block with no reasoning does not block toggle_latest_thinking
+    // from targeting the latest block that actually has visible reasoning.
+    state.apply_event(env("s1", 4, ServerEvent::TurnCompleted));
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::TokenDelta {
+            text: "Follow-up without reasoning.".to_string(),
+        },
+    ));
+    assert_eq!(state.blocks.len(), 2);
+    state.toggle_thinking(1);
+    assert!(matches!(
+        &state.blocks[1],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+    assert!(state.toggle_latest_thinking());
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn copyable_message_text_preserves_raw_markdown_and_excludes_non_messages() {
     use zeal_gui::state::ToolActivityGroup;
 
@@ -3235,11 +3327,13 @@ fn copyable_message_text_preserves_raw_markdown_and_excludes_non_messages() {
         ChatBlock::User(user_raw.to_string()),
         ChatBlock::Assistant {
             thinking: "internal reasoning".to_string(),
+            thinking_expanded: false,
             markdown: assistant_raw.to_string(),
             streaming: false,
         },
         ChatBlock::Assistant {
             thinking: "thinking".to_string(),
+            thinking_expanded: false,
             markdown: "partial reply".to_string(),
             streaming: true,
         },
@@ -3271,11 +3365,13 @@ fn copied_feedback_is_turn_scoped_and_generation_guarded() {
     state.blocks = vec![
         ChatBlock::Assistant {
             thinking: String::new(),
+            thinking_expanded: false,
             markdown: reply.clone(),
             streaming: false,
         },
         ChatBlock::Assistant {
             thinking: String::new(),
+            thinking_expanded: false,
             markdown: reply,
             streaming: false,
         },
@@ -3308,6 +3404,7 @@ fn message_action_keyboard_navigation_works_in_standard_preset() {
         ChatBlock::User("first".to_string()),
         ChatBlock::Assistant {
             thinking: String::new(),
+            thinking_expanded: false,
             markdown: "reply".to_string(),
             streaming: false,
         },

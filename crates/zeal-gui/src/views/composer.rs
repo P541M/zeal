@@ -24,6 +24,9 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
 use zeal_protocol::{AutonomyMode, CheckoutMode};
 
+const COMPOSER_MODEL_MAX_W_PX: f32 = 220.0;
+const COMPOSER_BRANCH_MAX_W_PX: f32 = 180.0;
+
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/compact", "Summarize older turns to save context"),
     ("/rewind", "Restore workspace and chat to a checkpoint"),
@@ -126,6 +129,7 @@ pub(crate) fn render_composer(
         .relative()
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap_2()
@@ -135,6 +139,7 @@ pub(crate) fn render_composer(
             div()
                 .w_full()
                 .min_w_0()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap_2p5()
@@ -151,7 +156,13 @@ pub(crate) fn render_composer(
                     spread_radius: px(0.0),
                 }])
                 .when(!state.attached_files.is_empty(), |box_el| {
-                    let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
+                    let mut chips = div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5();
                     for (idx, file) in state.attached_files.iter().enumerate() {
                         let icon = if file.is_image {
                             Icon::Image
@@ -332,9 +343,12 @@ pub(crate) fn render_composer(
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .id("attach-files-btn")
@@ -457,11 +471,15 @@ pub(crate) fn render_composer(
         // Borderless inline metadata triggers directly below composer
         .child(
             div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_x_2()
+                .gap_y_1()
                 .px_1()
                 .child(
                     div()
@@ -469,19 +487,33 @@ pub(crate) fn render_composer(
                         .flex_wrap()
                         .items_center()
                         .gap_1()
+                        .min_w_0()
+                        .max_w_full()
                         .child({
                             let inline_reasoning =
                                 active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
+                            let model_tooltip = format_model_selector_tooltip(
+                                &active_spec.display_name,
+                                active_reasoning,
+                            );
                             div()
                                 .id("model-selector-btn")
                                 .cursor_pointer()
+                                .min_w_0()
+                                .max_w(px(COMPOSER_MODEL_MAX_W_PX))
                                 .px_2()
                                 .py_1()
                                 .rounded(px(radius::TRIGGER))
+                                .border_1()
+                                .border_color(ThemeTokens::color(0x0000_0000))
                                 .when(state.model_menu_open, |el| {
                                     el.bg(ThemeTokens::color(tokens.surface_subtle))
                                 })
                                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .focus(|s| {
+                                    s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .border_color(ThemeTokens::color(tokens.border_focus))
+                                })
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
@@ -498,19 +530,22 @@ pub(crate) fn render_composer(
                                 ))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(sanitize_single_line(&active_spec.display_name)),
                                 )
                                 .when_some(inline_reasoning, |btn, lvl| {
                                     btn.child(
                                         div()
+                                            .flex_shrink_0()
                                             .pl_0p5()
                                             .text_size(px(font_size::TRIGGER))
                                             .text_color(ThemeTokens::color(tokens.text_muted))
                                             .child(lvl.tick_label()),
                                     )
                                 })
-                                .tooltip(text_tooltip("Select model & reasoning mode", tokens))
+                                .tooltip(text_tooltip(model_tooltip, tokens))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
@@ -532,51 +567,104 @@ pub(crate) fn render_composer(
                                     }),
                                 )
                         })
+                        // Keep checkout and branch paired so narrow wrapping never strands
+                        // the branch label alone or drops it below the viewport edge.
                         .child(
                             div()
-                                .id("toggle-checkout")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(radius::TRIGGER))
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .text_size(px(font_size::TRIGGER))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .when(!worktree_locked, |el| {
-                                    el.cursor_pointer()
+                                .min_w_0()
+                                .max_w_full()
+                                .child(
+                                    div()
+                                        .id("toggle-checkout")
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(radius::TRIGGER))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(0x0000_0000))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .focus(|s| {
+                                            s.border_color(ThemeTokens::color(tokens.border_focus))
+                                        })
+                                        .when(!worktree_locked, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                                })
+                                                .focus(|s| {
+                                                    s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                                        .border_color(ThemeTokens::color(
+                                                            tokens.border_focus,
+                                                        ))
+                                                })
+                                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                    let next = match app.state.checkout_mode {
+                                                        CheckoutMode::Local => {
+                                                            CheckoutMode::Worktree
+                                                        }
+                                                        CheckoutMode::Worktree => {
+                                                            CheckoutMode::Local
+                                                        }
+                                                    };
+                                                    app.state.set_checkout_mode(next);
+                                                    cx.notify();
+                                                }))
+                                        })
+                                        .when(worktree_locked && !state.worktree_pending, |el| {
+                                            el.child(lucide_icon(
+                                                Icon::Lock,
+                                                11.0,
+                                                tokens.text_secondary,
+                                            ))
+                                        })
+                                        .child(checkout_label)
+                                        .tooltip(text_tooltip(checkout_tooltip, tokens)),
+                                )
+                                .child(
+                                    div()
+                                        .id("composer-branch")
+                                        .min_w_0()
+                                        .max_w(px(COMPOSER_BRANCH_MAX_W_PX))
+                                        .px_1p5()
+                                        .py_1()
+                                        .rounded(px(radius::TRIGGER))
+                                        .border_1()
+                                        .border_color(ThemeTokens::color(0x0000_0000))
                                         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            let next = match app.state.checkout_mode {
-                                                CheckoutMode::Local => CheckoutMode::Worktree,
-                                                CheckoutMode::Worktree => CheckoutMode::Local,
-                                            };
-                                            app.state.set_checkout_mode(next);
-                                            cx.notify();
-                                        }))
-                                })
-                                .when(worktree_locked && !state.worktree_pending, |el| {
-                                    el.child(lucide_icon(Icon::Lock, 11.0, tokens.text_secondary))
-                                })
-                                .child(checkout_label)
-                                .tooltip(text_tooltip(checkout_tooltip, tokens)),
-                        )
-                        .child(
-                            div()
-                                .id("composer-branch")
-                                .px_1p5()
-                                .py_1()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_size(px(font_size::TRIGGER))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .tooltip(text_tooltip(
-                                    format!("{execution_dir} · {branch_label}"),
-                                    tokens,
-                                ))
-                                .child(lucide_icon(Icon::GitBranch, 12.5, tokens.text_muted))
-                                .child(sanitize_single_line(&branch_label)),
+                                        .focus(|s| {
+                                            s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_focus,
+                                                ))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .tooltip(text_tooltip(
+                                            format_branch_tooltip(&execution_dir, &branch_label),
+                                            tokens,
+                                        ))
+                                        .child(lucide_icon(
+                                            Icon::GitBranch,
+                                            12.5,
+                                            tokens.text_muted,
+                                        ))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(sanitize_single_line(&branch_label)),
+                                        ),
+                                ),
                         ),
                 )
                 .child(
@@ -584,18 +672,26 @@ pub(crate) fn render_composer(
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .flex_shrink_0()
                         // Borderless inline Autonomy / Workspace Trust trigger
                         .child(
                             div()
                                 .id("autonomy-mode-btn")
                                 .cursor_pointer()
+                                .flex_shrink_0()
                                 .px_2()
                                 .py_1()
                                 .rounded(px(radius::TRIGGER))
+                                .border_1()
+                                .border_color(ThemeTokens::color(0x0000_0000))
                                 .when(state.autonomy_menu_open, |el| {
                                     el.bg(ThemeTokens::color(tokens.surface_subtle))
                                 })
                                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .focus(|s| {
+                                    s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .border_color(ThemeTokens::color(tokens.border_focus))
+                                })
                                 .flex()
                                 .items_center()
                                 .gap_1()
@@ -1798,5 +1894,102 @@ fn format_attachment_size(bytes: u64) -> String {
         format!("{} KB", bytes / 1024)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn format_model_selector_tooltip(display_name: &str, reasoning: Option<ReasoningLevel>) -> String {
+    let name = sanitize_single_line(display_name);
+    let name = name.trim();
+    match (name.is_empty(), reasoning) {
+        (true, _) => "Select model & reasoning mode".to_string(),
+        (false, Some(lvl)) => {
+            format!(
+                "{name} · {} — Select model & reasoning mode",
+                lvl.tick_label()
+            )
+        }
+        (false, None) => format!("{name} — Select model & reasoning mode"),
+    }
+}
+
+fn format_branch_tooltip(execution_dir: &str, branch_label: &str) -> String {
+    let dir = sanitize_single_line(execution_dir);
+    let branch = sanitize_single_line(branch_label);
+    if dir.trim().is_empty() {
+        branch
+    } else {
+        format!("{dir} · {branch}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_selector_tooltip_preserves_full_name_and_sanitizes_controls() {
+        let long_model = format!("claude-opus-4-7-{}\n\t\u{202E}beta", "x".repeat(120));
+        let tip = format_model_selector_tooltip(&long_model, Some(ReasoningLevel::High));
+        assert!(tip.contains(&"x".repeat(120)));
+        assert!(tip.contains("High"));
+        assert!(tip.contains("Select model & reasoning mode"));
+        assert!(!tip.contains('\n'));
+        assert!(!tip.contains('\t'));
+        assert!(!tip.contains('\u{202E}'));
+
+        let no_reasoning = format_model_selector_tooltip("GPT-5.2", None);
+        assert_eq!(no_reasoning, "GPT-5.2 — Select model & reasoning mode");
+
+        let off_reasoning = format_model_selector_tooltip("GPT-5.2", Some(ReasoningLevel::Off));
+        assert_eq!(
+            off_reasoning,
+            "GPT-5.2 · Off — Select model & reasoning mode"
+        );
+
+        assert_eq!(
+            format_model_selector_tooltip("   \n ", Some(ReasoningLevel::High)),
+            "Select model & reasoning mode"
+        );
+    }
+
+    #[test]
+    fn branch_tooltip_preserves_full_path_and_branch_and_sanitizes_controls() {
+        let long_branch = format!("feature/{}\r\n\u{202E}issue-174", "seg-".repeat(30));
+        let dir = "C:\\work\\very-long-repo\tname";
+        let tip = format_branch_tooltip(dir, &long_branch);
+        assert!(tip.contains(&"seg-".repeat(30)));
+        assert!(tip.contains("issue-174"));
+        assert!(tip.contains("C:\\work\\very-long-repo name"));
+        assert!(!tip.contains('\r'));
+        assert!(!tip.contains('\n'));
+        assert!(!tip.contains('\t'));
+        assert!(!tip.contains('\u{202E}'));
+
+        assert_eq!(format_branch_tooltip("  ", "main"), "main");
+    }
+
+    #[test]
+    fn footer_max_widths_fit_within_standard_column() {
+        // 720px composer column minus px_1 (4px * 2) horizontal padding.
+        const COLUMN_INNER_PX: f32 = 720.0 - 8.0;
+        // Conservative estimates for non-truncating controls: Worktree + lock,
+        // Supervised + icon, context ring, and inter-group gaps.
+        const CHECKOUT_EST_PX: f32 = 100.0;
+        const ACCESS_AND_RING_EST_PX: f32 = 140.0;
+        const GAPS_PX: f32 = 24.0;
+        let worst_case = COMPOSER_MODEL_MAX_W_PX
+            + COMPOSER_BRANCH_MAX_W_PX
+            + CHECKOUT_EST_PX
+            + ACCESS_AND_RING_EST_PX
+            + GAPS_PX;
+        assert!(
+            worst_case <= COLUMN_INNER_PX,
+            "worst-case footer width {worst_case}px exceeds {COLUMN_INNER_PX}px"
+        );
+        // Individual capped controls also remain narrower than a narrow wrapped column.
+        const {
+            assert!(COMPOSER_MODEL_MAX_W_PX <= 240.0);
+            assert!(COMPOSER_BRANCH_MAX_W_PX <= 200.0);
+        }
     }
 }
