@@ -6,9 +6,10 @@ use crate::terminal_model::TerminalScreen;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zeal_protocol::{
-    CheckpointSummary, ClientCommand, CrossReviewSummary, DiffHunk, DiffLineKind, FileDiff,
-    FileDiffStatus, ProviderHealthEntry, ReviewFinding, ReviewSeverity, SessionSummary,
-    SubagentSummary, TaskStatus, TaskSummary, WorkspaceFileEntry,
+    ChangeAttribution, CheckpointSummary, CheckoutMode, ClientCommand, CrossReviewSummary,
+    DiffHunk, DiffLineKind, FileDiff, FileDiffStatus, ProviderHealthEntry, ReviewFinding,
+    ReviewSeverity, SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity,
+    SessionSummary, SubagentSummary, TaskStatus, TaskSummary, WorkspaceFileEntry,
 };
 
 /// Lines of a file that are requested at once.
@@ -189,6 +190,31 @@ pub enum DiffRow {
 /// Rows of the last width, until what they show changes.
 type CachedRows<T> = Option<(usize, Arc<Vec<T>>)>;
 
+/// View state for a session's read-only checkout change summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangesViewState {
+    Pending {
+        message: Option<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    Summary {
+        files: Vec<SessionChangeEntry>,
+        partial: bool,
+    },
+}
+
+/// Expanded inline detail fetched on demand for one path in a checkout review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandedChangeDetail {
+    pub path: String,
+    pub file: FileDiff,
+    pub old_path: Option<String>,
+    pub index_only: bool,
+    pub attribution: ChangeAttribution,
+}
+
 /// Pure state for the Diffs & Worktrees tab with inline cross-review findings.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DiffPanelState {
@@ -198,6 +224,16 @@ pub struct DiffPanelState {
     pub accepted_hunks: HashSet<String>,
     pub review: Option<CrossReviewSummary>,
     pub last_merge_report: Option<String>,
+    /// Latest confirmed checkout identity from `ServerEvent::SessionChanges`.
+    pub checkout: Option<SessionCheckoutIdentity>,
+    /// Latest summary / pending / unavailable status from `ServerEvent::SessionChanges`.
+    pub changes_state: Option<ChangesViewState>,
+    /// Path currently expanded to show inline hunks in the checkout summary list.
+    pub expanded_change_path: Option<String>,
+    /// On-demand detail payload for `expanded_change_path`.
+    pub expanded_detail: Option<ExpandedChangeDetail>,
+    /// Error message when fetching on-demand detail for `expanded_change_path` failed.
+    pub detail_error: Option<String>,
     /// Hunks that were merged, for each worktree. A diff still contains them, because it
     /// always starts at the commit that the worktree was made from.
     merged_hunks: HashMap<String, HashSet<String>>,
@@ -216,6 +252,106 @@ impl DiffPanelState {
         self.accepted_hunks.clear();
         self.review = None;
         self.last_merge_report = None;
+        self.reset_session_changes();
+    }
+
+    /// Clears only the `SessionChanges` summary/detail projection.
+    pub fn reset_session_changes(&mut self) {
+        self.checkout = None;
+        self.changes_state = None;
+        self.expanded_change_path = None;
+        self.expanded_detail = None;
+        self.detail_error = None;
+    }
+
+    /// Returns the active checkout branch name reported by `SessionChanges`.
+    #[must_use]
+    pub fn visible_branch(&self) -> Option<&str> {
+        self.checkout.as_ref().and_then(|c| c.branch.as_deref())
+    }
+
+    /// Returns the active checkout mode reported by `SessionChanges`.
+    #[must_use]
+    pub fn checkout_mode(&self) -> Option<CheckoutMode> {
+        self.checkout.as_ref().map(|c| c.mode)
+    }
+
+    /// Toggles expansion for `path` in the checkout summary list.
+    /// Returns `true` when the row is now expanded and detail should be fetched.
+    pub fn toggle_change_expand(&mut self, path: &str) -> bool {
+        if self.expanded_change_path.as_deref() == Some(path) {
+            self.expanded_change_path = None;
+            self.expanded_detail = None;
+            self.detail_error = None;
+            false
+        } else {
+            self.expanded_change_path = Some(path.to_string());
+            self.expanded_detail = None;
+            self.detail_error = None;
+            true
+        }
+    }
+
+    /// Applies a validated `ServerEvent::SessionChanges` reply.
+    pub fn apply_session_changes(
+        &mut self,
+        checkout: SessionCheckoutIdentity,
+        status: SessionChangesStatus,
+    ) {
+        if checkout.mode == CheckoutMode::Local {
+            // Never represent a local checkout with a worktree ID.
+            self.worktree_id = None;
+            self.requested_worktree_id = None;
+            self.review = None;
+        }
+        self.checkout = Some(checkout);
+        match status {
+            SessionChangesStatus::Pending { message } => {
+                self.changes_state = Some(ChangesViewState::Pending { message });
+                self.expanded_change_path = None;
+                self.expanded_detail = None;
+                self.detail_error = None;
+            }
+            SessionChangesStatus::Unavailable { reason } => {
+                if self.expanded_change_path.is_some() && matches!(self.changes_state, Some(ChangesViewState::Summary { .. })) {
+                    self.detail_error = Some(reason);
+                } else {
+                    self.changes_state = Some(ChangesViewState::Unavailable { reason });
+                    self.expanded_change_path = None;
+                    self.expanded_detail = None;
+                    self.detail_error = None;
+                }
+            }
+            SessionChangesStatus::Summary { files, partial } => {
+                // Collapse expanded detail if the file disappeared from the fresh summary.
+                if let Some(ref exp) = self.expanded_change_path
+                    && !files.iter().any(|f| &f.path == exp)
+                {
+                    self.expanded_change_path = None;
+                    self.expanded_detail = None;
+                    self.detail_error = None;
+                }
+                self.changes_state = Some(ChangesViewState::Summary { files, partial });
+            }
+            SessionChangesStatus::Detail {
+                file,
+                old_path,
+                index_only,
+                attribution,
+            } => {
+                let path = file.path.clone();
+                if self.expanded_change_path.as_deref() == Some(path.as_str()) {
+                    self.detail_error = None;
+                    self.expanded_detail = Some(ExpandedChangeDetail {
+                        path,
+                        file,
+                        old_path,
+                        index_only,
+                        attribution,
+                    });
+                }
+            }
+        }
     }
 
     /// Records the worktree the user is requesting a diff for so late responses
