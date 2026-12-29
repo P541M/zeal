@@ -2278,3 +2278,209 @@ fn review_navigation() {
         }
     }
 }
+
+#[test]
+fn hub_navigation() {
+    use zeal_gui::actions::{InputFocus, KeyTarget, apply_palette_action};
+    use zeal_gui::connections::{HubConfirmation, HubFocus, HubOrigin};
+    use zeal_gui::palette::{CommandPaletteState, PaletteAction, build_palette_items};
+    use zeal_gui::right_pane::RightPaneTab;
+    use zeal_protocol::{ConnectionKey, ConnectionSourceKind};
+
+    let github_key = ConnectionKey {
+        source: ConnectionSourceKind::BuiltinPreset,
+        id: "github".to_string(),
+    };
+
+    // 1. Palette exposes Plugins & Connections even when the sidebar is hidden.
+    let items = build_palette_items(&[], &[]);
+    assert!(
+        items
+            .iter()
+            .any(|i| i.label == "Plugins & Connections"
+                && i.action == PaletteAction::OpenConnections),
+        "palette must expose Plugins & Connections action"
+    );
+    let mut palette = CommandPaletteState::new();
+    palette.open(items);
+    for q in ["plugins", "connections", "github", "mcp"] {
+        palette.set_query(q.to_string());
+        assert!(
+            palette
+                .filtered_items()
+                .iter()
+                .any(|i| i.action == PaletteAction::OpenConnections),
+            "query {q:?} should find OpenConnections"
+        );
+    }
+
+    // 2. Entry from Sidebar opens hub and emits GetConnections while keeping drafts/layout intact.
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.composer_text = "unsent draft".to_string();
+    state.right_pane_open = true;
+    state.right_pane.open_tab(RightPaneTab::SideChat);
+    state.right_pane.active_side_mut().draft = "side draft".to_string();
+    state.chat_scroll_state.pinned_to_bottom = false;
+    state.chat_scroll_state.unseen_while_scrolled = true;
+    state.input_focus = InputFocus::Composer;
+    state.palette.open(build_palette_items(&[], &[]));
+    state.search_open = true;
+    state.model_menu_open = true;
+    state.autonomy_menu_open = true;
+
+    let cmds = state.open_connections_hub(HubOrigin::Sidebar);
+    assert!(state.connections.open);
+    assert_eq!(state.connections.opened_from, HubOrigin::Sidebar);
+    assert_eq!(state.connections.return_focus, InputFocus::Composer);
+    assert_eq!(state.key_target(), KeyTarget::Connections);
+    assert!(!state.palette.is_open());
+    assert!(!state.search_open);
+    assert!(!state.model_menu_open);
+    assert!(!state.autonomy_menu_open);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::GetConnections {
+            session_id: Some(sid),
+            ..
+        } if sid == "s1"
+    )));
+
+    // 3. Nested Escape: confirmation -> detail -> close popup; restores Composer focus & state.
+    state.connections.open_detail(github_key.clone());
+    state
+        .connections
+        .begin_confirmation(HubConfirmation::Connect {
+            key: github_key.clone(),
+        });
+    assert!(state.connections.confirmation.is_some());
+    assert!(state.connections.detail_open);
+
+    assert!(state.handle_connections_escape());
+    assert!(state.connections.confirmation.is_none());
+    assert!(state.connections.detail_open);
+    assert!(state.connections.open);
+    assert_eq!(state.connections.focus, HubFocus::Detail);
+
+    assert!(state.handle_connections_escape());
+    assert!(!state.connections.detail_open);
+    assert!(state.connections.open);
+    assert_eq!(state.connections.focus, HubFocus::List);
+
+    assert!(state.handle_connections_escape());
+    assert!(!state.connections.open);
+    assert_eq!(state.input_focus, InputFocus::Composer);
+    assert_eq!(state.composer_text, "unsent draft");
+    assert_eq!(state.right_pane.active_side().draft, "side draft");
+    assert!(state.right_pane_open);
+    assert_eq!(state.right_pane.visible_tab(), Some(RightPaneTab::SideChat));
+    assert!(!state.chat_scroll_state.pinned_to_bottom);
+    assert!(state.chat_scroll_state.unseen_while_scrolled);
+    assert!(!state.handle_connections_escape());
+
+    // 4. Entry from Palette when sidebar is hidden preserves SideChatInput return focus.
+    state.left_pane_open = false;
+    state.input_focus = InputFocus::SideChatInput;
+    let dispatch = apply_palette_action(&mut state, PaletteAction::OpenConnections, 24, 80);
+    assert!(state.connections.open);
+    assert_eq!(state.connections.opened_from, HubOrigin::Palette);
+    assert_eq!(state.connections.return_focus, InputFocus::SideChatInput);
+    assert!(!state.left_pane_open);
+    assert!(
+        dispatch
+            .commands
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetConnections { .. }))
+    );
+
+    assert!(state.handle_connections_escape());
+    assert!(!state.connections.open);
+    assert_eq!(state.input_focus, InputFocus::SideChatInput);
+    assert_eq!(state.right_pane.active_side().draft, "side draft");
+
+    // 5. Entry from Settings keeps Settings open underneath with unsaved edits preserved.
+    let _ = state.open_settings(SettingsSection::Plugins);
+    state.settings.open_raw_editor();
+    state.settings.raw_editor_dirty = true;
+    let settings_cmds = state.open_connections_hub(HubOrigin::Settings);
+    assert!(state.connections.open);
+    assert_eq!(state.connections.opened_from, HubOrigin::Settings);
+    assert!(state.settings.open);
+    assert!(state.settings.raw_editor_dirty);
+    assert_eq!(state.key_target(), KeyTarget::Connections);
+    assert!(
+        settings_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetConnections { .. }))
+    );
+
+    // Re-opening preserves original return_focus captured before Settings.
+    let orig_focus = state.connections.return_focus;
+    state.input_focus = InputFocus::Composer;
+    let _ = state.open_connections_hub(HubOrigin::Settings);
+    assert_eq!(state.connections.return_focus, orig_focus);
+
+    // 6. Permission approval arriving while hub is open takes priority without firing hub actions.
+    state.apply_event(env(
+        "s1",
+        10,
+        ServerEvent::PermissionRequested {
+            request_id: "perm-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run check".to_string(),
+            detail: "{}".to_string(),
+            details: None,
+        },
+    ));
+    assert!(state.permission_review_open);
+    assert_eq!(state.key_target(), KeyTarget::PermissionReview);
+    assert!(!state.handle_connections_escape());
+    assert!(state.connections.open);
+    assert!(state.connections.pending_mutation.is_none());
+
+    // Resolving the approval returns focus to the open hub.
+    state.apply_event(env(
+        "s1",
+        11,
+        ServerEvent::PermissionResolved {
+            request_id: "perm-1".to_string(),
+            decision: PermissionDecision::Deny,
+            decided_by: "user".to_string(),
+        },
+    ));
+    assert!(!state.permission_review_open);
+    assert_eq!(state.key_target(), KeyTarget::Connections);
+    assert!(state.handle_connections_escape());
+    assert!(!state.connections.open);
+    assert!(state.settings.open);
+    assert!(state.settings.raw_editor_dirty);
+
+    // 7. Opening is blocked/deferred while onboarding is blocking or approvals are pending.
+    let mut blocked = GuiState::new_without_workspace();
+    blocked.setup.open = true;
+    assert!(blocked.open_connections_hub(HubOrigin::Sidebar).is_empty());
+    assert!(!blocked.connections.open);
+
+    blocked.setup.open = false;
+    blocked.setup.resolving = true;
+    assert!(blocked.open_connections_hub(HubOrigin::Palette).is_empty());
+    assert!(!blocked.connections.open);
+
+    blocked.setup.resolving = false;
+    blocked.select_session("s2".to_string());
+    blocked.apply_event(env(
+        "s2",
+        1,
+        ServerEvent::PermissionRequested {
+            request_id: "perm-2".to_string(),
+            session_id: "s2".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Blocked".to_string(),
+            detail: "{}".to_string(),
+            details: None,
+        },
+    ));
+    assert!(blocked.open_connections_hub(HubOrigin::Settings).is_empty());
+    assert!(!blocked.connections.open);
+}

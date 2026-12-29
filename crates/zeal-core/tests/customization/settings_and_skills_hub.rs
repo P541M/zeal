@@ -22,9 +22,11 @@ use zeal_core::{
 };
 use zeal_llm::{
     InMemorySecretStore, LlmError, LlmProvider, LlmRequest, LlmStreamEvent, SecretStore,
+    SecretString,
 };
 use zeal_protocol::{
-    ApiKeySource, AutonomyMode, BackendKind, ClientCommand, EventEnvelope, KeptWorktree,
+    ApiKeySource, AutonomyMode, BackendKind, ClientCommand, ConnectionKey, ConnectionMutation,
+    ConnectionRequirementStatus, ConnectionSourceKind, EventEnvelope, KeptWorktree,
     LlmProviderKind, PermissionDecision, SecretText, ServerEvent, SkillInfo, SkillState,
     TaskIsolation, TaskStatus, WorktreeStatus,
 };
@@ -1525,4 +1527,476 @@ async fn setup_status_persists_preserves_keys_and_ignores_project_override() {
     );
     // And updated_sha is valid for normal config saves.
     assert!(!updated_sha.is_empty());
+}
+
+struct FailingSecretStore;
+
+impl SecretStore for FailingSecretStore {
+    fn get_api_key(&self, _provider: LlmProviderKind) -> Result<Option<SecretString>, LlmError> {
+        Err(LlmError::Keyring("keychain locked".to_string()))
+    }
+
+    fn set_api_key(&self, _provider: LlmProviderKind, _key: &SecretString) -> Result<(), LlmError> {
+        Err(LlmError::Keyring("keychain locked".to_string()))
+    }
+
+    fn delete_api_key(&self, _provider: LlmProviderKind) -> Result<(), LlmError> {
+        Err(LlmError::Keyring("keychain locked".to_string()))
+    }
+
+    fn get_named(&self, _name: &str) -> Result<Option<SecretString>, LlmError> {
+        Err(LlmError::Keyring("keychain locked".to_string()))
+    }
+
+    fn set_named(&self, _name: &str, _value: &SecretString) -> Result<(), LlmError> {
+        Err(LlmError::Keyring("keychain locked".to_string()))
+    }
+
+    fn delete_named(&self, _name: &str) -> Result<(), LlmError> {
+        Err(LlmError::Keyring("keychain locked".to_string()))
+    }
+}
+
+fn hub_with_secrets(secrets: Arc<dyn SecretStore>) -> Hub {
+    let dir = TempDir::new().expect("temp dir");
+    let config_dir = dir.path().join("config");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let store = Arc::new(EventStore::open(&state_dir.join("zeal.db")).expect("open store"));
+    let config = LiveConfig::new(ZealConfig::default());
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        config,
+        state_dir.clone(),
+        BackendRegistry::echo_only(),
+        BackendKind::Echo,
+    )
+    .with_extensions(config_dir.clone(), secrets);
+    Hub {
+        dir,
+        config_dir,
+        state_dir,
+        store,
+        secrets: Arc::new(InMemorySecretStore::new()),
+        engine: Arc::new(engine),
+    }
+}
+
+#[tokio::test]
+async fn hub_edit_conflict() {
+    let hub = Hub::new();
+    let config_path = hub.config_dir.join("config.toml");
+    let initial = concat!(
+        "# global user comment\n",
+        "[appearance]\n",
+        "theme = \"dark\"\n",
+        "\n",
+        "[mcp.servers.keep]\n",
+        "url = \"https://keep.example.com/mcp\"\n",
+        "\n",
+        "[mcp.servers.drop-me]\n",
+        "url = \"https://drop.example.com/mcp\"\n",
+        "\n",
+        "[mcp.servers.drop-me.headers]\n",
+        "X-Test = \"1\"\n",
+        "\n",
+        "[plugins.github]\n",
+        "url = \"https://github.example.com/mcp\"\n",
+        "bearer_from = \"secret:custom_gh\"\n",
+    );
+    std::fs::write(&config_path, initial).expect("write initial config");
+
+    // Seed a valid local plugin and a broken neighbor.
+    let good_dir = hub.config_dir.join("plugins").join("local-good");
+    std::fs::create_dir_all(&good_dir).expect("good plugin dir");
+    let good_manifest = good_dir.join("plugin.toml");
+    std::fs::write(
+        &good_manifest,
+        "id = \"local-good\"\nname = \"Local Good\"\n\n[server]\nurl = \"https://good.example.com/mcp\"\n",
+    )
+    .expect("write good manifest");
+
+    let bad_dir = hub.config_dir.join("plugins").join("broken-one");
+    std::fs::create_dir_all(&bad_dir).expect("bad plugin dir");
+    std::fs::write(bad_dir.join("plugin.toml"), "id = [broken").expect("write bad manifest");
+
+    // Project MCP server must never be removable via RemoveGlobalMcp.
+    let ws = hub.folder("proj");
+    std::fs::create_dir_all(ws.join(".zeal")).expect("mkdir .zeal");
+    std::fs::write(
+        ws.join(".zeal/config.toml"),
+        "[mcp.servers.proj-only]\nurl = \"https://proj.example.com/mcp\"\n",
+    )
+    .expect("write project config");
+    let sid = hub.session(&ws, AutonomyMode::Supervised).await;
+
+    let ServerEvent::ConnectionsSnapshot { revision, .. } = hub
+        .direct(ClientCommand::GetConnections {
+            request_id: 1,
+            session_id: Some(sid.clone()),
+        })
+        .await
+    else {
+        panic!("expected ConnectionsSnapshot");
+    };
+
+    // 1. Stale revision -> failed, byte-for-byte unchanged.
+    let res = hub
+        .direct(ClientCommand::UpdateConnection {
+            request_id: 2,
+            action: ConnectionMutation::EnablePlugin {
+                id: "github".to_string(),
+            },
+            expected_revision: "stale-rev".to_string(),
+        })
+        .await;
+    assert!(
+        matches!(&res, ServerEvent::ConnectionActionFailed { request_id: 2, reason } if reason.contains("changed")),
+        "expected stale revision failure, got {res:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read"),
+        initial
+    );
+
+    // 2. Modified local manifest on disk invalidates previous revision.
+    std::fs::write(
+        &good_manifest,
+        "id = \"local-good\"\nname = \"Local Good v2\"\n\n[server]\nurl = \"https://good.example.com/mcp\"\n",
+    )
+    .expect("update manifest");
+    let res = hub
+        .direct(ClientCommand::UpdateConnection {
+            request_id: 3,
+            action: ConnectionMutation::EnablePlugin {
+                id: "github".to_string(),
+            },
+            expected_revision: revision.clone(),
+        })
+        .await;
+    assert!(
+        matches!(&res, ServerEvent::ConnectionActionFailed { request_id: 3, reason } if reason.contains("changed")),
+        "expected manifest revision mismatch, got {res:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read"),
+        initial
+    );
+
+    // Refresh revision after manifest change.
+    let ServerEvent::ConnectionsSnapshot { revision, .. } = hub
+        .direct(ClientCommand::GetConnections {
+            request_id: 4,
+            session_id: Some(sid.clone()),
+        })
+        .await
+    else {
+        panic!("expected ConnectionsSnapshot");
+    };
+
+    // 3. Invalid/nonexistent/broken targets -> failed, byte-for-byte unchanged.
+    for (req_id, action) in [
+        (
+            5,
+            ConnectionMutation::EnablePlugin {
+                id: "does-not-exist".to_string(),
+            },
+        ),
+        (
+            6,
+            ConnectionMutation::EnablePlugin {
+                id: "broken-one".to_string(),
+            },
+        ),
+        (
+            7,
+            ConnectionMutation::RemoveGlobalMcp {
+                name: "proj-only".to_string(),
+            },
+        ),
+        (
+            8,
+            ConnectionMutation::RemoveGlobalMcp {
+                name: "project-proj-only".to_string(),
+            },
+        ),
+    ] {
+        let res = hub
+            .direct(ClientCommand::UpdateConnection {
+                request_id: req_id,
+                action,
+                expected_revision: revision.clone(),
+            })
+            .await;
+        assert!(
+            matches!(res, ServerEvent::ConnectionActionFailed { request_id, .. } if request_id == req_id),
+            "expected failure for req {req_id}, got {res:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("read"),
+            initial
+        );
+    }
+
+    // 4. Write failure (locked file on Windows, read-only dir on Unix) -> byte-for-byte unchanged.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only: read succeeds, rename fails
+            .open(&config_path)
+            .expect("lock config.toml");
+        let res = hub
+            .direct(ClientCommand::UpdateConnection {
+                request_id: 9,
+                action: ConnectionMutation::EnablePlugin {
+                    id: "github".to_string(),
+                },
+                expected_revision: revision.clone(),
+            })
+            .await;
+        assert!(
+            matches!(&res, ServerEvent::ConnectionActionFailed { request_id: 9, reason } if !reason.contains("changed")),
+            "expected write failure, got {res:?}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let orig = std::fs::metadata(&hub.config_dir)
+            .expect("meta")
+            .permissions();
+        let mut ro = orig.clone();
+        ro.set_mode(0o555);
+        std::fs::set_permissions(&hub.config_dir, ro).expect("chmod ro");
+        let res = hub
+            .direct(ClientCommand::UpdateConnection {
+                request_id: 9,
+                action: ConnectionMutation::EnablePlugin {
+                    id: "github".to_string(),
+                },
+                expected_revision: revision.clone(),
+            })
+            .await;
+        std::fs::set_permissions(&hub.config_dir, orig).expect("restore perms");
+        assert!(matches!(
+            res,
+            ServerEvent::ConnectionActionFailed { request_id: 9, .. }
+        ));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read"),
+        initial
+    );
+
+    // 5. CheckConnectionSetup distinguishes Missing vs Present, never leaks secrets,
+    // and rejects invalid/project/nonexistent keys.
+    for (req_id, key) in [
+        (
+            10,
+            ConnectionKey {
+                source: ConnectionSourceKind::InvalidPlugin,
+                id: "broken-one".to_string(),
+            },
+        ),
+        (
+            11,
+            ConnectionKey {
+                source: ConnectionSourceKind::ProjectMcp,
+                id: "proj-only".to_string(),
+            },
+        ),
+        (
+            12,
+            ConnectionKey {
+                source: ConnectionSourceKind::InstalledPlugin,
+                id: "missing".to_string(),
+            },
+        ),
+    ] {
+        let res = hub
+            .direct(ClientCommand::CheckConnectionSetup {
+                request_id: req_id,
+                key,
+                expected_revision: revision.clone(),
+            })
+            .await;
+        assert!(
+            matches!(res, ServerEvent::ConnectionActionFailed { request_id, .. } if request_id == req_id),
+            "expected failure for check {req_id}, got {res:?}"
+        );
+    }
+
+    let res13 = hub
+        .direct(ClientCommand::CheckConnectionSetup {
+            request_id: 13,
+            key: ConnectionKey {
+                source: ConnectionSourceKind::BuiltinPreset,
+                id: "github".to_string(),
+            },
+            expected_revision: revision.clone(),
+        })
+        .await;
+    let ServerEvent::ConnectionSetupChecked {
+        request_id: 13,
+        prerequisites,
+        ready_to_connect,
+        ..
+    } = res13
+    else {
+        panic!("expected ConnectionSetupChecked, got {res13:?}");
+    };
+    assert!(!ready_to_connect);
+    assert_eq!(prerequisites.len(), 1);
+    assert_eq!(prerequisites[0].requirement.name, "custom_gh");
+    assert_eq!(
+        prerequisites[0].status,
+        ConnectionRequirementStatus::Missing
+    );
+
+    let sentinel = "SUPER_SECRET_SENTINEL_XYZ_987";
+    hub.secrets
+        .set_named("custom_gh", &SecretString::new(sentinel.to_string()))
+        .expect("store secret");
+    let checked = hub
+        .direct(ClientCommand::CheckConnectionSetup {
+            request_id: 14,
+            key: ConnectionKey {
+                source: ConnectionSourceKind::BuiltinPreset,
+                id: "github".to_string(),
+            },
+            expected_revision: revision.clone(),
+        })
+        .await;
+    let checked_json = serde_json::to_string(&checked).expect("serialize");
+    assert!(
+        !checked_json.contains(sentinel),
+        "secret leaked: {checked_json}"
+    );
+    let ServerEvent::ConnectionSetupChecked {
+        request_id: 14,
+        prerequisites,
+        ready_to_connect,
+        ..
+    } = checked
+    else {
+        panic!("expected ConnectionSetupChecked");
+    };
+    assert!(ready_to_connect);
+    assert_eq!(
+        prerequisites[0].status,
+        ConnectionRequirementStatus::Present
+    );
+
+    // Unavailable secret store check.
+    let broken_hub = hub_with_secrets(Arc::new(FailingSecretStore));
+    let ServerEvent::ConnectionsSnapshot {
+        revision: broken_rev,
+        ..
+    } = broken_hub
+        .direct(ClientCommand::GetConnections {
+            request_id: 15,
+            session_id: None,
+        })
+        .await
+    else {
+        panic!("expected ConnectionsSnapshot");
+    };
+    let ServerEvent::ConnectionSetupChecked {
+        request_id: 16,
+        prerequisites,
+        ready_to_connect,
+        ..
+    } = broken_hub
+        .direct(ClientCommand::CheckConnectionSetup {
+            request_id: 16,
+            key: ConnectionKey {
+                source: ConnectionSourceKind::BuiltinPreset,
+                id: "github".to_string(),
+            },
+            expected_revision: broken_rev,
+        })
+        .await
+    else {
+        panic!("expected ConnectionSetupChecked");
+    };
+    assert!(!ready_to_connect);
+    assert_eq!(
+        prerequisites[0].status,
+        ConnectionRequirementStatus::Unavailable
+    );
+
+    // 6. Valid EnablePlugin / DisablePlugin patches only plugins.<id>.enabled.
+    let ServerEvent::ConnectionUpdated {
+        request_id: 17,
+        revision: rev_after_enable,
+        ..
+    } = hub
+        .direct(ClientCommand::UpdateConnection {
+            request_id: 17,
+            action: ConnectionMutation::EnablePlugin {
+                id: "github".to_string(),
+            },
+            expected_revision: revision,
+        })
+        .await
+    else {
+        panic!("expected ConnectionUpdated");
+    };
+    let enabled_text = std::fs::read_to_string(&config_path).expect("read");
+    assert!(enabled_text.contains("# global user comment"));
+    assert!(enabled_text.contains("[appearance]\ntheme = \"dark\""));
+    assert!(enabled_text.contains("[mcp.servers.keep]\nurl = \"https://keep.example.com/mcp\""));
+    assert!(enabled_text.contains("url = \"https://github.example.com/mcp\""));
+    assert!(enabled_text.contains("bearer_from = \"secret:custom_gh\""));
+    assert!(enabled_text.contains("enabled = true"));
+
+    let ServerEvent::ConnectionUpdated {
+        request_id: 18,
+        revision: rev_after_disable,
+        note: Some(_),
+        ..
+    } = hub
+        .direct(ClientCommand::UpdateConnection {
+            request_id: 18,
+            action: ConnectionMutation::DisablePlugin {
+                id: "github".to_string(),
+            },
+            expected_revision: rev_after_enable,
+        })
+        .await
+    else {
+        panic!("expected ConnectionUpdated");
+    };
+    let disabled_text = std::fs::read_to_string(&config_path).expect("read");
+    assert!(disabled_text.contains("enabled = false"));
+    assert!(disabled_text.contains("bearer_from = \"secret:custom_gh\""));
+    assert!(disabled_text.contains("# global user comment"));
+
+    // 7. Valid RemoveGlobalMcp removes only [mcp.servers.drop-me] and its subtables.
+    let ServerEvent::ConnectionUpdated {
+        request_id: 19,
+        note: Some(_),
+        ..
+    } = hub
+        .direct(ClientCommand::UpdateConnection {
+            request_id: 19,
+            action: ConnectionMutation::RemoveGlobalMcp {
+                name: "drop-me".to_string(),
+            },
+            expected_revision: rev_after_disable,
+        })
+        .await
+    else {
+        panic!("expected ConnectionUpdated");
+    };
+    let removed_text = std::fs::read_to_string(&config_path).expect("read");
+    assert!(removed_text.contains("# global user comment"));
+    assert!(removed_text.contains("[appearance]\ntheme = \"dark\""));
+    assert!(removed_text.contains("[mcp.servers.keep]\nurl = \"https://keep.example.com/mcp\""));
+    assert!(!removed_text.contains("drop-me"));
+    assert!(!removed_text.contains("X-Test"));
+    assert!(removed_text.contains("[plugins.github]"));
 }

@@ -39,6 +39,8 @@ pub struct MentionRule {
 pub struct Plugin {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
+    pub builtin: bool,
     pub enabled: bool,
     pub server: McpServerConfig,
     pub mentions: Vec<MentionRule>,
@@ -57,6 +59,8 @@ pub struct PluginCall {
 struct RawManifest {
     id: String,
     name: String,
+    #[serde(default)]
+    description: Option<String>,
     server: McpServerConfig,
     #[serde(default)]
     mentions: Vec<MentionRule>,
@@ -71,6 +75,7 @@ enum PatternPart {
 pub(crate) fn parse_manifest(
     text: &str,
     expected_dir_name: Option<&str>,
+    builtin: bool,
     default_enabled: bool,
     skills_dir: Option<PathBuf>,
 ) -> Result<Plugin, ManifestError> {
@@ -100,9 +105,16 @@ pub(crate) fn parse_manifest(
         validate_mention_rule(&raw.id, idx, rule)?;
     }
 
+    let description = raw
+        .description
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     Ok(Plugin {
         id: raw.id,
         name: raw.name,
+        description,
+        builtin,
         enabled: default_enabled,
         server: raw.server,
         mentions: raw.mentions,

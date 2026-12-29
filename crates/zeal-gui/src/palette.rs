@@ -24,6 +24,7 @@ pub enum PaletteAction {
     OpenRawConfig,
     OpenProfile,
     OpenSkillsHub,
+    OpenConnections,
     OpenFile(String),
 }
 
@@ -474,7 +475,7 @@ fn file_item(path: String) -> PaletteItem {
 #[must_use]
 pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec<PaletteItem> {
     let mut items =
-        Vec::with_capacity(17 + SettingsSection::ALL.len() + sessions.len() + files.len());
+        Vec::with_capacity(18 + SettingsSection::ALL.len() + sessions.len() + files.len());
     items.extend([
         // Session
         item(
@@ -533,6 +534,14 @@ pub fn build_palette_items(sessions: &[SessionSummary], files: &[String]) -> Vec
             None,
             "shell pty console command line",
             PaletteAction::OpenTerminal,
+        ),
+        // Plugins
+        item(
+            "Plugins & Connections",
+            "Plugins",
+            None,
+            "plugins connections github mcp connect disconnect browse",
+            PaletteAction::OpenConnections,
         ),
         // Layout
         item(
@@ -881,6 +890,7 @@ mod tests {
             vec![
                 ("SESSION", false),
                 ("PANELS", true),
+                ("PLUGINS", true),
                 ("LAYOUT", true),
                 ("AUTONOMY MODE", true),
                 ("SETTINGS", true),

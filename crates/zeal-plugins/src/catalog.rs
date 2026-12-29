@@ -41,7 +41,7 @@ impl PluginCatalog {
         let mut loaded_ids = BTreeSet::new();
 
         // 1. Built-in presets (currently: github, off by default).
-        match parse_manifest(GITHUB_PRESET_TOML, None, false, None) {
+        match parse_manifest(GITHUB_PRESET_TOML, None, true, false, None) {
             Ok(mut plugin) => {
                 let id = plugin.id.clone();
                 builtin_ids.insert(id.clone());
@@ -137,8 +137,8 @@ fn load_installed_plugin(
     let skills_candidate = dir_path.join("skills");
     let skills_dir = skills_candidate.is_dir().then_some(skills_candidate);
 
-    let mut plugin =
-        parse_manifest(&text, Some(dir_name), true, skills_dir).map_err(|err| err.to_string())?;
+    let mut plugin = parse_manifest(&text, Some(dir_name), false, true, skills_dir)
+        .map_err(|err| err.to_string())?;
 
     if builtin_ids.contains(&plugin.id) {
         return Err(format!(

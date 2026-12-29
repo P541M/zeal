@@ -3612,6 +3612,29 @@ impl CoreEngine {
 
             ClientCommand::ListExtensions { session_id } => self.list_extensions(session_id).await,
 
+            ClientCommand::GetConnections {
+                request_id,
+                session_id,
+            } => self.get_connections(request_id, session_id).await,
+
+            ClientCommand::CheckConnectionSetup {
+                request_id,
+                key,
+                expected_revision,
+            } => {
+                self.check_connection_setup(request_id, key, expected_revision)
+                    .await
+            }
+
+            ClientCommand::UpdateConnection {
+                request_id,
+                action,
+                expected_revision,
+            } => {
+                self.update_connection(request_id, action, expected_revision)
+                    .await
+            }
+
             ClientCommand::RestartMcpServer { session_id, server } => {
                 self.restart_server(session_id, server).await
             }

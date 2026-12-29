@@ -999,6 +999,32 @@ pub(crate) fn render_left_pane(
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.open_new_project_modal(cx);
                         })),
+                )
+                .child(
+                    div()
+                        .id("left-plugins-connections")
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(action_row_h))
+                        .px_2p5()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(lucide_icon(Icon::Puzzle, 14.0, tokens.text_secondary))
+                        .child(
+                            div()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .truncate()
+                                .child("Plugins & Connections"),
+                        )
+                        .tooltip(text_tooltip("Browse plugins and MCP connections", tokens))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.open_connections_hub(crate::connections::HubOrigin::Sidebar, cx);
+                        })),
                 ),
         )
         .child(

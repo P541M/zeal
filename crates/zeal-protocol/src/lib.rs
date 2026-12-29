@@ -13,7 +13,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1572,6 +1572,131 @@ pub struct PluginInfo {
     pub error: Option<String>,
 }
 
+/// Source category for a projected plugin or MCP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionSourceKind {
+    BuiltinPreset,
+    InstalledPlugin,
+    GlobalMcp,
+    ProjectMcp,
+    InvalidPlugin,
+}
+
+/// Stable scoped identifier for a connection entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ConnectionKey {
+    pub source: ConnectionSourceKind,
+    pub id: String,
+}
+
+/// Saved membership group for a connection entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMembership {
+    Connected,
+    Available,
+    Workspace,
+    NeedsAttention,
+}
+
+/// Runtime or validation health status for a connection entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionHealth {
+    Ready,
+    Starting,
+    Idle,
+    NeedsSetup,
+    Failed,
+    Restricted,
+    Invalid,
+}
+
+/// Access scope hint derived from server configuration without probing the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAccessHint {
+    ReadOnly,
+    LocalProcess,
+    RemoteEndpoint,
+}
+
+/// Action eligible on a projected connection entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAction {
+    Connect,
+    Disconnect,
+    RemoveGlobalServer,
+    Restart,
+    InspectTrust,
+}
+
+/// Kind of external credential or environment reference declared by a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionRequirementKind {
+    Secret,
+    Env,
+}
+
+/// Non-secret setup requirement declared by a plugin or MCP server definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionRequirement {
+    pub kind: ConnectionRequirementKind,
+    pub name: String,
+    pub setup_command: Option<String>,
+}
+
+/// Outcome of checking whether a declared prerequisite is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionRequirementStatus {
+    Present,
+    Missing,
+    Unavailable,
+}
+
+/// Result of an explicit prerequisite check without exposing secret values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionPrerequisiteCheck {
+    pub requirement: ConnectionRequirement,
+    pub status: ConnectionRequirementStatus,
+    pub detail: Option<String>,
+}
+
+/// Bounded, redacted projection of a plugin or MCP server for hub and Settings views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionEntry {
+    pub key: ConnectionKey,
+    pub name: String,
+    pub source: ConnectionSourceKind,
+    pub scope: ExtensionScope,
+    pub membership: ConnectionMembership,
+    pub health: ConnectionHealth,
+    pub access: ConnectionAccessHint,
+    pub purpose: Option<String>,
+    pub target: Option<String>,
+    pub mentions: Vec<String>,
+    pub example_mentions: Vec<String>,
+    pub tools: Vec<String>,
+    pub tools_discovered: bool,
+    pub requirements: Vec<ConnectionRequirement>,
+    pub actions: Vec<ConnectionAction>,
+    pub detail: Option<String>,
+    pub server_name: Option<String>,
+}
+
+/// Typed mutation targeting a single global plugin or standalone MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectionMutation {
+    EnablePlugin { id: String },
+    DisablePlugin { id: String },
+    RemoveGlobalMcp { name: String },
+}
+
 /// Activation state of a discovered `SKILL.md` entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2198,6 +2323,26 @@ pub enum ClientCommand {
     ListExtensions {
         session_id: String,
     },
+    /// Queries the scoped, redacted plugin and connection inventory without starting servers
+    /// or probing secrets. Passing `session_id: None` returns global sources only.
+    GetConnections {
+        request_id: u64,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    /// Checks declared setup prerequisites for one validated global connection
+    /// without starting servers or sending credentials over the network.
+    CheckConnectionSetup {
+        request_id: u64,
+        key: ConnectionKey,
+        expected_revision: String,
+    },
+    /// Applies a single revision-checked global plugin or standalone MCP mutation.
+    UpdateConnection {
+        request_id: u64,
+        action: ConnectionMutation,
+        expected_revision: String,
+    },
     /// Restarts a configured MCP server for `session_id`'s workspace.
     RestartMcpServer {
         session_id: String,
@@ -2464,6 +2609,9 @@ impl ClientCommand {
                 | Self::SendPrompt { .. }
                 | Self::SendSideChatMessage { .. }
                 | Self::PromoteSideChatToMain { .. }
+                | Self::GetConnections { .. }
+                | Self::CheckConnectionSetup { .. }
+                | Self::UpdateConnection { .. }
                 | Self::RestartMcpServer { .. }
                 | Self::SpawnAgent { .. }
                 | Self::ListSubagents { .. }
@@ -2859,6 +3007,40 @@ pub enum ServerEvent {
         plugins: Vec<PluginInfo>,
         skills: Vec<SkillInfo>,
     },
+    /// Direct reply to [`ClientCommand::GetConnections`] (never persisted or broadcast).
+    ConnectionsSnapshot {
+        request_id: u64,
+        #[serde(default)]
+        session_id: Option<String>,
+        revision: String,
+        #[serde(default)]
+        workspace_trusted: Option<bool>,
+        plugins_dir_hint: String,
+        entries: Vec<ConnectionEntry>,
+    },
+    /// Direct reply to [`ClientCommand::CheckConnectionSetup`] (never persisted or broadcast).
+    ConnectionSetupChecked {
+        request_id: u64,
+        key: ConnectionKey,
+        revision: String,
+        prerequisites: Vec<ConnectionPrerequisiteCheck>,
+        ready_to_connect: bool,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    /// Direct reply to [`ClientCommand::UpdateConnection`] on success (never persisted or broadcast).
+    ConnectionUpdated {
+        request_id: u64,
+        action: ConnectionMutation,
+        revision: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Direct reply when a connection setup check or mutation fails (never persisted or broadcast).
+    ConnectionActionFailed {
+        request_id: u64,
+        reason: String,
+    },
     SubagentUpdated {
         agent: SubagentSummary,
     },
@@ -3071,7 +3253,11 @@ impl ServerEvent {
             | Self::PullMutationCancelled { .. }
             | Self::PullMutationResult { .. }
             | Self::ToolCallOutputPage { .. }
-            | Self::SubagentList { .. } => true,
+            | Self::SubagentList { .. }
+            | Self::ConnectionsSnapshot { .. }
+            | Self::ConnectionSetupChecked { .. }
+            | Self::ConnectionUpdated { .. }
+            | Self::ConnectionActionFailed { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }
