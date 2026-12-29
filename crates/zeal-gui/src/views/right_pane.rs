@@ -339,18 +339,22 @@ pub(crate) fn render_right_pane(
         None
     };
 
-    let body = match visible_tab {
-        None => render_right_pane_launcher(app, tokens, cx).into_any_element(),
-        Some(RightPaneTab::SideChat) => render_side_chat_tab(app, tokens, cx).into_any_element(),
-        Some(RightPaneTab::Diffs) => {
-            render_diffs_tab(app, diff_cols, tokens, cx).into_any_element()
+    let body = match (visible_tab, active_tab_id) {
+        (None, _) | (_, None) => render_right_pane_launcher(app, tokens, cx).into_any_element(),
+        (Some(RightPaneTab::SideChat), Some(tid)) => {
+            render_side_chat_tab(app, tid, tokens, cx).into_any_element()
         }
-        Some(RightPaneTab::Files) => render_files_tab(app, width, tokens, cx).into_any_element(),
-        Some(RightPaneTab::Checkpoints) => {
+        (Some(RightPaneTab::Diffs), Some(tid)) => {
+            render_diffs_tab(app, tid, diff_cols, tokens, cx).into_any_element()
+        }
+        (Some(RightPaneTab::Files), Some(tid)) => {
+            render_files_tab(app, tid, width, tokens, cx).into_any_element()
+        }
+        (Some(RightPaneTab::Checkpoints), _) => {
             render_checkpoints_tab(app, tokens, cx).into_any_element()
         }
-        Some(RightPaneTab::Terminal) => render_terminal_tab(app, tokens, cx).into_any_element(),
-        Some(RightPaneTab::Browser) => render_browser_tab(app, tokens, cx).into_any_element(),
+        (Some(RightPaneTab::Terminal), _) => render_terminal_tab(app, tokens, cx).into_any_element(),
+        (Some(RightPaneTab::Browser), _) => render_browser_tab(app, tokens, cx).into_any_element(),
     };
 
     div()
@@ -493,20 +497,25 @@ fn render_right_pane_launcher(
 
 fn render_side_chat_tab(
     app: &ZealGuiApp,
+    tab_id: u64,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let state = &app.state;
-    let side = &state.right_pane.side_chat;
+    let Some(side) = state.right_pane.side(tab_id) else {
+        return div().flex_1().into_any_element();
+    };
     let streaming = side.is_streaming();
-    let focused = state.key_target() == KeyTarget::SideChat;
+    let other_busy = !streaming && state.right_pane.is_any_side_chat_busy();
+    let focused =
+        state.key_target() == KeyTarget::SideChat && state.right_pane.active_tab_id == Some(tab_id);
     let is_empty_chat = side.entries.is_empty();
-    let has_side_input =
-        !state.side_chat_input.trim().is_empty() || !state.side_attached_files.is_empty();
-    let input_display = if state.side_chat_input.is_empty() {
+    let has_side_input = !side.draft.trim().is_empty() || !side.attachments.is_empty();
+    let can_send = has_side_input && !other_busy && !streaming;
+    let input_display = if side.draft.is_empty() {
         "Ask a side question…".to_string()
     } else {
-        state.side_chat_input.clone()
+        side.draft.clone()
     };
 
     let active_spec = state.active_model_spec();
@@ -522,7 +531,7 @@ fn render_side_chat_tab(
         .gap_2()
         .child(
             div()
-                .id("side-chat-input")
+                .id(("side-chat-input", tab_id))
                 .cursor_text()
                 .w_full()
                 .px_3p5()
@@ -544,13 +553,14 @@ fn render_side_chat_tab(
                 .flex()
                 .flex_col()
                 .gap_2p5()
-                .on_click(cx.listener(|app, _ev, _w, cx| {
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.right_pane.activate_tab_id(tab_id);
                     app.state.input_focus = InputFocus::SideChatInput;
                     cx.notify();
                 }))
-                .when(!state.side_attached_files.is_empty(), |box_el| {
+                .when(!side.attachments.is_empty(), |box_el| {
                     let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
-                    for (idx, file) in state.side_attached_files.iter().enumerate() {
+                    for (idx, file) in side.attachments.iter().enumerate() {
                         let icon = if file.is_image {
                             Icon::Image
                         } else {
@@ -558,7 +568,7 @@ fn render_side_chat_tab(
                         };
                         chips = chips.child(
                             div()
-                                .id(("side-attached-file-chip", idx))
+                                .id(("side-attached-file-chip", tab_id * 1000 + idx as u64))
                                 .px_2()
                                 .py_0p5()
                                 .rounded_xl()
@@ -579,7 +589,7 @@ fn render_side_chat_tab(
                                 )
                                 .child(
                                     div()
-                                        .id(("remove-side-attached-file", idx))
+                                        .id(("remove-side-attached-file", tab_id * 1000 + idx as u64))
                                         .cursor_pointer()
                                         .p_0p5()
                                         .rounded_full()
@@ -591,13 +601,23 @@ fn render_side_chat_tab(
                                         .tooltip(text_tooltip("Remove attachment", tokens))
                                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                                             cx.stop_propagation();
-                                            app.state.remove_side_attached_file(idx);
+                                            app.state.remove_side_attached_file_for_tab(tab_id, idx);
                                             cx.notify();
                                         })),
                                 ),
                         );
                     }
                     box_el.child(chips)
+                })
+                .when(other_busy, |box_el| {
+                    box_el.child(
+                        div()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(
+                                "Another Side Chat is answering — you can keep editing this draft.",
+                            ),
+                    )
                 })
                 .child(
                     div()
@@ -607,16 +627,16 @@ fn render_side_chat_tab(
                         .items_center()
                         .flex_wrap()
                         .text_size(px(font_size::COMPOSER))
-                        .text_color(ThemeTokens::color(if state.side_chat_input.is_empty() {
+                        .text_color(ThemeTokens::color(if side.draft.is_empty() {
                             tokens.text_secondary
                         } else {
                             tokens.text_primary
                         }))
-                        .when(focused && state.side_chat_input.is_empty(), |row| {
+                        .when(focused && side.draft.is_empty(), |row| {
                             row.child(caret_bar(app.caret_visible, 15.0, tokens))
                         })
                         .child(input_display)
-                        .when(focused && !state.side_chat_input.is_empty(), |row| {
+                        .when(focused && !side.draft.is_empty(), |row| {
                             row.child(caret_bar(app.caret_visible, 15.0, tokens))
                         }),
                 )
@@ -633,7 +653,7 @@ fn render_side_chat_tab(
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .id("side-attach-files-btn")
+                                        .id(("side-attach-files-btn", tab_id))
                                         .cursor_pointer()
                                         .flex_shrink_0()
                                         .size(px(26.0))
@@ -647,15 +667,15 @@ fn render_side_chat_tab(
                                         .justify_center()
                                         .child(lucide_icon(Icon::Plus, 13.5, tokens.text_secondary))
                                         .tooltip(text_tooltip("Attach files or images", tokens))
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
                                             cx.stop_propagation();
-                                            app.open_side_attach_file_picker(cx);
+                                            app.open_side_attach_file_picker_for_tab(tab_id, cx);
                                         })),
                                 )
                                 .when(streaming, |slot| {
                                     slot.child(
                                         div()
-                                            .id("side-cancel-btn")
+                                            .id(("side-cancel-btn", tab_id))
                                             .cursor_pointer()
                                             .px_2()
                                             .py_0p5()
@@ -669,16 +689,16 @@ fn render_side_chat_tab(
                                             .text_xs()
                                             .text_color(ThemeTokens::color(tokens.danger))
                                             .child("Cancel")
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
                                                 cx.stop_propagation();
                                                 if let Some(sid) =
                                                     app.state.active_session_id.as_deref()
-                                                {
-                                                    let cmd = app
+                                                    && let Some(cmd) = app
                                                         .state
                                                         .right_pane
-                                                        .side_chat
-                                                        .build_cancel_command(sid);
+                                                        .side(tab_id)
+                                                        .map(|s| s.build_cancel_command(sid))
+                                                {
                                                     app.send(cmd);
                                                     cx.notify();
                                                 }
@@ -688,12 +708,12 @@ fn render_side_chat_tab(
                         )
                         .child(
                             div()
-                                .id("side-send-btn")
-                                .when(has_side_input, |el| el.cursor_pointer())
+                                .id(("side-send-btn", tab_id))
+                                .when(can_send, |el| el.cursor_pointer())
                                 .flex_shrink_0()
                                 .size(px(26.0))
                                 .rounded_full()
-                                .bg(ThemeTokens::color(if has_side_input {
+                                .bg(ThemeTokens::color(if can_send {
                                     tokens.accent
                                 } else {
                                     tokens.send_disabled_bg
@@ -701,19 +721,26 @@ fn render_side_chat_tab(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .tooltip(text_tooltip("Send side question (Enter)", tokens))
+                                .tooltip(text_tooltip(
+                                    if other_busy {
+                                        "Another Side Chat is currently answering"
+                                    } else {
+                                        "Send side question (Enter)"
+                                    },
+                                    tokens,
+                                ))
                                 .child(lucide_icon(
                                     Icon::ArrowUp,
                                     13.0,
-                                    if has_side_input {
+                                    if can_send {
                                         tokens.surface_canvas
                                     } else {
                                         tokens.send_disabled_fg
                                     },
                                 ))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
                                     cx.stop_propagation();
-                                    app.submit_side_chat(cx);
+                                    app.submit_side_chat_tab(tab_id, cx);
                                 })),
                         ),
                 ),
@@ -871,12 +898,13 @@ fn render_side_chat_tab(
                                 .text_color(ThemeTokens::color(tokens.accent_text))
                                 .child("Promote to Main")
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    if let Some(sid) = app.state.active_session_id.as_deref() {
-                                        let cmd = app
+                                    if let Some(sid) = app.state.active_session_id.as_deref()
+                                        && let Some(cmd) = app
                                             .state
                                             .right_pane
-                                            .side_chat
-                                            .build_promote_command(sid, Some(q_seq));
+                                            .side(tab_id)
+                                            .map(|s| s.build_promote_command(sid, Some(q_seq)))
+                                    {
                                         app.send(cmd);
                                         cx.notify();
                                     }
@@ -988,13 +1016,19 @@ fn small_review_pill(label: &'static str, fg: u32, tokens: &ThemeTokens) -> impl
 
 fn render_diffs_tab(
     app: &mut ZealGuiApp,
+    tab_id: u64,
     cols: usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let rows = app.state.right_pane.diffs.rows(cols);
+    let rows = match app.state.right_pane.diffs_mut(tab_id) {
+        Some(diffs) => diffs.rows(cols),
+        None => return div().flex_1().into_any_element(),
+    };
     let app = &*app;
-    let diffs = &app.state.right_pane.diffs;
+    let Some(diffs) = app.state.right_pane.diffs(tab_id) else {
+        return div().flex_1().into_any_element();
+    };
     let has_wt = diffs.worktree_id.is_some();
     let accepted_count = diffs
         .files
@@ -1112,7 +1146,9 @@ fn render_diffs_tab(
             row_count,
             cx.processor(
                 move |app: &mut ZealGuiApp, range: std::ops::Range<usize>, _w, cx| {
-                    let diffs = &app.state.right_pane.diffs;
+                    let Some(diffs) = app.state.right_pane.diffs(tab_id) else {
+                        return Vec::new();
+                    };
                     let code_row_height = app.state.appearance.mono_row_height_px();
                     let mono_px = app.state.appearance.mono_px();
                     let mono_family = app.state.appearance.mono_font_family();
@@ -1153,7 +1189,10 @@ fn render_diffs_tab(
                                     .id(("diff-hunk", idx))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        app.state.right_pane.diffs.toggle_hunk(&hunk_id);
+                                        if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id)
+                                        {
+                                            diffs.toggle_hunk(&hunk_id);
+                                        }
                                         cx.notify();
                                     }))
                                     .into_any_element()
@@ -1417,8 +1456,8 @@ fn render_diffs_tab(
                                         if app
                                             .state
                                             .right_pane
-                                            .diffs
-                                            .toggle_change_expand(&path_for_click)
+                                            .diffs_mut(tab_id)
+                                            .is_some_and(|d| d.toggle_change_expand(&path_for_click))
                                         {
                                             let cmd = app
                                                 .state
@@ -1614,11 +1653,13 @@ fn render_diffs_tab(
                         .justify_center()
                         .tooltip(text_tooltip("Refresh diffs", tokens))
                         .child(lucide_icon(Icon::RotateCcw, 13.5, tokens.text_secondary))
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
                             let cmd = app.state.request_changes(None);
                             app.send(cmd);
                             if let Some(wt) = app.state.active_worktree_id.clone() {
-                                app.state.right_pane.diffs.expect_worktree(Some(wt.clone()));
+                                if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+                                    diffs.expect_worktree(Some(wt.clone()));
+                                }
                                 app.send(ClientCommand::GetWorktreeDiff { worktree_id: wt });
                             }
                             cx.notify();
@@ -1634,10 +1675,13 @@ fn render_diffs_tab(
                             tokens.text_secondary,
                             tokens,
                         )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
                             if let Some(sid) = app.state.active_session_id.as_deref()
-                                && let Some(cmd) =
-                                    app.state.right_pane.diffs.build_request_review_command(sid)
+                                && let Some(cmd) = app
+                                    .state
+                                    .right_pane
+                                    .diffs(tab_id)
+                                    .and_then(|d| d.build_request_review_command(sid))
                             {
                                 app.send(cmd);
                                 cx.notify();
@@ -1655,13 +1699,13 @@ fn render_diffs_tab(
                                 tokens,
                             )
                             .on_click(cx.listener(
-                                |app, _ev, _w, cx| {
+                                move |app, _ev, _w, cx| {
                                     if let Some(sid) = app.state.active_session_id.as_deref()
                                         && let Some(cmd) = app
                                             .state
                                             .right_pane
-                                            .diffs
-                                            .build_address_findings_command(sid)
+                                            .diffs(tab_id)
+                                            .and_then(|d| d.build_address_findings_command(sid))
                                     {
                                         app.send(cmd);
                                         cx.notify();
@@ -1683,8 +1727,10 @@ fn render_diffs_tab(
                             tokens.success,
                             tokens,
                         )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            let diffs = &app.state.right_pane.diffs;
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            let Some(diffs) = app.state.right_pane.diffs(tab_id) else {
+                                return;
+                            };
                             if let Some(ClientCommand::ApplyWorktreeHunks {
                                 worktree_id,
                                 selected_hunk_ids,
@@ -1717,9 +1763,12 @@ fn render_diffs_tab(
                             tokens.danger,
                             tokens,
                         )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            if let Some(worktree_id) =
-                                app.state.right_pane.diffs.worktree_id.clone()
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            if let Some(worktree_id) = app
+                                .state
+                                .right_pane
+                                .diffs(tab_id)
+                                .and_then(|d| d.worktree_id.clone())
                             {
                                 app.state.request_confirmation(
                                     PendingConfirmation::DiscardWorktree { worktree_id },
@@ -1743,15 +1792,19 @@ fn render_diffs_tab(
             )
         })
         .child(list_el)
+        .into_any_element()
 }
 
 fn render_files_tab(
     app: &mut ZealGuiApp,
+    tab_id: u64,
     pane_width: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let explorer_open = app.state.right_pane.files.explorer_open;
+    let Some(explorer_open) = app.state.right_pane.files(tab_id).map(|f| f.explorer_open) else {
+        return div().flex_1().into_any_element();
+    };
     let max_explorer_w = (pane_width - 160.0).clamp(136.0, 360.0);
     let default_explorer_w = (pane_width * 0.36).clamp(156.0, 236.0);
     let explorer_w = if explorer_open {
@@ -1766,9 +1819,18 @@ fn render_files_tab(
     let code_cols =
         ((viewer_w - CODE_ROW_PADDING - LINE_NUMBER_WIDTH).max(0.0) / app.code_cell_width) as usize;
 
-    let rows = app.state.right_pane.files.rows(code_cols.max(20));
+    let Some(rows) = app
+        .state
+        .right_pane
+        .files_mut(tab_id)
+        .map(|f| f.rows(code_cols.max(20)))
+    else {
+        return div().flex_1().into_any_element();
+    };
     let app = &*app;
-    let files = &app.state.right_pane.files;
+    let Some(files) = app.state.right_pane.files(tab_id) else {
+        return div().flex_1().into_any_element();
+    };
     let tokens_copy = *tokens;
 
     let root_label = files
@@ -1901,20 +1963,31 @@ fn render_files_tab(
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                     if let Some(sid) = app.state.active_session_id.clone() {
                                         if is_dir {
-                                            let needs_fetch =
-                                                app.state.right_pane.files.toggle_dir(&path);
+                                            let needs_fetch = app
+                                                .state
+                                                .right_pane
+                                                .files_mut(tab_id)
+                                                .is_some_and(|f| f.toggle_dir(&path));
                                             if needs_fetch {
-                                                app.send(ClientCommand::ListWorkspaceFiles {
-                                                    session_id: sid,
-                                                    path: Some(path.clone()),
-                                                });
+                                                let cmd = app.state.track_file_command(
+                                                    Some(tab_id),
+                                                    ClientCommand::ListWorkspaceFiles {
+                                                        session_id: sid,
+                                                        path: Some(path.clone()),
+                                                        request_id: None,
+                                                    },
+                                                );
+                                                app.send(cmd);
                                             }
-                                        } else {
-                                            let command = app.state.right_pane.files.read_page(
-                                                &sid,
-                                                path.clone(),
-                                                1,
-                                            );
+                                        } else if let Some(command) = app
+                                            .state
+                                            .right_pane
+                                            .files_mut(tab_id)
+                                            .map(|f| f.read_page(&sid, path.clone(), 1))
+                                        {
+                                            let command = app
+                                                .state
+                                                .track_file_command(Some(tab_id), command);
                                             app.send(command);
                                         }
                                         cx.notify();
@@ -1976,27 +2049,28 @@ fn render_files_tab(
                                                 12.0,
                                                 tokens.text_secondary,
                                             ))
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
                                                 if let Some(sid) =
                                                     app.state.active_session_id.clone()
+                                                    && let Some(files) =
+                                                        app.state.right_pane.files_mut(tab_id)
                                                 {
-                                                    let parent = app
-                                                        .state
-                                                        .right_pane
-                                                        .files
+                                                    let parent = files
                                                         .current_dir
                                                         .as_deref()
                                                         .and_then(|p| p.rsplit_once('/'))
                                                         .map(|(dir, _)| dir.to_string())
                                                         .filter(|s| !s.is_empty());
-                                                    app.state
-                                                        .right_pane
-                                                        .files
-                                                        .expect_dir(parent.clone());
-                                                    app.send(ClientCommand::ListWorkspaceFiles {
-                                                        session_id: sid,
-                                                        path: parent,
-                                                    });
+                                                    files.expect_dir(parent.clone());
+                                                    let cmd = app.state.track_file_command(
+                                                        Some(tab_id),
+                                                        ClientCommand::ListWorkspaceFiles {
+                                                            session_id: sid,
+                                                            path: parent,
+                                                            request_id: None,
+                                                        },
+                                                    );
+                                                    app.send(cmd);
                                                     cx.notify();
                                                 }
                                             })),
@@ -2039,8 +2113,12 @@ fn render_files_tab(
                                                 12.5,
                                                 tokens.text_muted,
                                             ))
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                                app.state.right_pane.files.collapse_all_dirs();
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                if let Some(files) =
+                                                    app.state.right_pane.files_mut(tab_id)
+                                                {
+                                                    files.collapse_all_dirs();
+                                                }
                                                 cx.notify();
                                             })),
                                     )
@@ -2062,15 +2140,24 @@ fn render_files_tab(
                                             12.5,
                                             tokens.text_muted,
                                         ))
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            if let Some(sid) = app.state.active_session_id.clone() {
-                                                let dirs =
-                                                    app.state.right_pane.files.prepare_refresh();
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                            if let Some(sid) = app.state.active_session_id.clone()
+                                                && let Some(dirs) = app
+                                                    .state
+                                                    .right_pane
+                                                    .files_mut(tab_id)
+                                                    .map(|f| f.prepare_refresh())
+                                            {
                                                 for dir in dirs {
-                                                    app.send(ClientCommand::ListWorkspaceFiles {
-                                                        session_id: sid.clone(),
-                                                        path: dir,
-                                                    });
+                                                    let cmd = app.state.track_file_command(
+                                                        Some(tab_id),
+                                                        ClientCommand::ListWorkspaceFiles {
+                                                            session_id: sid.clone(),
+                                                            path: dir,
+                                                            request_id: None,
+                                                        },
+                                                    );
+                                                    app.send(cmd);
                                                 }
                                                 cx.notify();
                                             }
@@ -2180,9 +2267,10 @@ fn render_files_tab(
                                 tokens.text_muted
                             },
                         ))
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.right_pane.files.explorer_open =
-                                !app.state.right_pane.files.explorer_open;
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            if let Some(files) = app.state.right_pane.files_mut(tab_id) {
+                                files.explorer_open = !files.explorer_open;
+                            }
                             cx.notify();
                         })),
                 )
@@ -2266,14 +2354,13 @@ fn render_files_tab(
                             .text_color(ThemeTokens::color(tokens.accent_text))
                             .child("@Side")
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                if !app.state.side_chat_input.is_empty()
-                                    && !app.state.side_chat_input.ends_with(' ')
-                                {
-                                    app.state.side_chat_input.push(' ');
-                                }
-                                app.state.side_chat_input.push_str(&m_side);
-                                app.state.side_chat_input.push(' ');
                                 app.state.right_pane.open_tab(RightPaneTab::SideChat);
+                                let draft = &mut app.state.right_pane.active_side_mut().draft;
+                                if !draft.is_empty() && !draft.ends_with(' ') {
+                                    draft.push(' ');
+                                }
+                                draft.push_str(&m_side);
+                                draft.push(' ');
                                 app.state.input_focus = InputFocus::SideChatInput;
                                 cx.notify();
                             })),
@@ -2290,8 +2377,22 @@ fn render_files_tab(
                     .when(
                         previous_page.is_some() || next_page.is_some(),
                         |r| {
-                            r.child(page_pill("file-prev", "Prev", previous_page, tokens, cx))
-                                .child(page_pill("file-next", "Next", next_page, tokens, cx))
+                            r.child(page_pill(
+                                "file-prev",
+                                "Prev",
+                                tab_id,
+                                previous_page,
+                                tokens,
+                                cx,
+                            ))
+                            .child(page_pill(
+                                "file-next",
+                                "Next",
+                                tab_id,
+                                next_page,
+                                tokens,
+                                cx,
+                            ))
                         },
                     )
                 }),
@@ -2353,15 +2454,16 @@ fn render_files_tab(
                                 el.bg(ThemeTokens::color(tokens_copy.accent_soft))
                             })
                             .on_click(cx.listener(move |app, ev: &gpui::ClickEvent, _w, cx| {
-                                if ev.modifiers().shift
-                                    && let Some((anchor, _)) =
-                                        app.state.right_pane.files.selected_lines
-                                {
-                                    app.state.right_pane.files.select_lines(anchor, line_no);
-                                } else {
-                                    app.state.right_pane.files.select_lines(line_no, line_no);
+                                if let Some(files) = app.state.right_pane.files_mut(tab_id) {
+                                    if ev.modifiers().shift
+                                        && let Some((anchor, _)) = files.selected_lines
+                                    {
+                                        files.select_lines(anchor, line_no);
+                                    } else {
+                                        files.select_lines(line_no, line_no);
+                                    }
+                                    cx.notify();
                                 }
-                                cx.notify();
                             }))
                             .child(
                                 div()
@@ -2481,12 +2583,14 @@ fn render_files_tab(
                 .child(viewer_header)
                 .child(viewer_body),
         )
+        .into_any_element()
 }
 
 /// Button that shows another page of the open file.
 fn page_pill(
     id: &'static str,
     label: &'static str,
+    tab_id: u64,
     start_line: Option<usize>,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -2501,13 +2605,18 @@ fn page_pill(
     .on_click(cx.listener(move |app, _ev, _w, cx| {
         if let Some(start_line) = start_line
             && let Some(session_id) = app.state.active_session_id.clone()
-            && let Some(path) = app.state.right_pane.files.open_path.clone()
-        {
-            let command = app
+            && let Some(path) = app
                 .state
                 .right_pane
-                .files
-                .read_page(&session_id, path, start_line);
+                .files(tab_id)
+                .and_then(|f| f.open_path.clone())
+            && let Some(command) = app
+                .state
+                .right_pane
+                .files_mut(tab_id)
+                .map(|f| f.read_page(&session_id, path, start_line))
+        {
+            let command = app.state.track_file_command(Some(tab_id), command);
             app.send(command);
             cx.notify();
         }

@@ -3323,7 +3323,11 @@ impl CoreEngine {
                 }))
             }
 
-            ClientCommand::ListWorkspaceFiles { session_id, path } => {
+            ClientCommand::ListWorkspaceFiles {
+                session_id,
+                path,
+                request_id,
+            } => {
                 let store = Arc::clone(&self.store);
                 let broker = Arc::clone(&self.broker);
                 let sid = session_id.clone();
@@ -3349,6 +3353,7 @@ impl CoreEngine {
                             session_id,
                             path: norm_path,
                             entries,
+                            request_id,
                         }))
                     }
                     Err(reason) => Ok(CommandOutcome::Rejected { reason }),
@@ -3360,6 +3365,7 @@ impl CoreEngine {
                 path,
                 start_line,
                 end_line,
+                request_id,
             } => {
                 let store = Arc::clone(&self.store);
                 let broker = Arc::clone(&self.broker);
@@ -3393,6 +3399,7 @@ impl CoreEngine {
                             total_lines: file_read.total_lines,
                             truncated: file_read.truncated,
                             content: file_read.content,
+                            request_id,
                         }))
                     }
                     Err(reason) => Ok(CommandOutcome::Rejected { reason }),

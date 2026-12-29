@@ -95,9 +95,9 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
     };
     // Nobody asked for this one, so it belongs to a session that was left.
     state.apply_event(diff(files.clone()));
-    assert_eq!(state.right_pane.diffs.build_apply_command(), None);
+    assert_eq!(state.right_pane.active_diffs().build_apply_command(), None);
     let request = Some("wt-1".to_string());
-    state.right_pane.diffs.expect_worktree(request.clone());
+    state.right_pane.active_diffs_mut().expect_worktree(request.clone());
     state.apply_event(diff(files.clone()));
     state.apply_event(env(
         "s1",
@@ -141,7 +141,7 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
         },
     ));
 
-    let diffs = &state.right_pane.diffs;
+    let diffs = state.right_pane.active_diffs();
     let h1 = &diffs.files[0].hunks[0];
     let h2 = &diffs.files[0].hunks[1];
 
@@ -164,9 +164,9 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
     assert_eq!(unknown_findings[0].comment, "unknown file issue");
 
     // Toggle hunk 2 off -> apply command includes only hunk 1.
-    state.right_pane.diffs.toggle_hunk("h2");
+    state.right_pane.active_diffs_mut().toggle_hunk("h2");
     assert_eq!(
-        state.right_pane.diffs.build_apply_command(),
+        state.right_pane.active_diffs().build_apply_command(),
         Some(ClientCommand::ApplyWorktreeHunks {
             worktree_id: "wt-1".to_string(),
             selected_hunk_ids: vec!["h1".to_string()],
@@ -178,30 +178,30 @@ fn diff_panel_maps_inline_review_findings_and_builds_selective_apply() {
         worktree_id: "wt-1".to_string(),
         files: files.clone(),
     }));
-    assert!(state.right_pane.diffs.is_hunk_accepted("h1"));
-    assert!(!state.right_pane.diffs.is_hunk_accepted("h2"));
+    assert!(state.right_pane.active_diffs().is_hunk_accepted("h1"));
+    assert!(!state.right_pane.active_diffs().is_hunk_accepted("h2"));
 
     // Deselecting all hunks must NOT build an apply command.
-    state.right_pane.diffs.toggle_hunk("h1");
-    assert_eq!(state.right_pane.diffs.build_apply_command(), None);
+    state.right_pane.active_diffs_mut().toggle_hunk("h1");
+    assert_eq!(state.right_pane.active_diffs().build_apply_command(), None);
 
     // A refresh accepts nothing that the user rejected or has not seen.
-    state.right_pane.diffs.toggle_hunk("h1");
-    state.right_pane.diffs.expect_worktree(request);
+    state.right_pane.active_diffs_mut().toggle_hunk("h1");
+    state.right_pane.active_diffs_mut().expect_worktree(request);
     state.apply_event(diff(sample_diff_files("h1", "h2-v2")));
-    assert!(state.right_pane.diffs.is_hunk_accepted("h1"));
-    assert!(!state.right_pane.diffs.is_hunk_accepted("h2-v2"));
+    assert!(state.right_pane.active_diffs().is_hunk_accepted("h1"));
+    assert!(!state.right_pane.active_diffs().is_hunk_accepted("h2-v2"));
 
     // Late diff for a worktree the user has already left is ignored.
     state
         .right_pane
-        .diffs
+        .active_diffs_mut()
         .expect_worktree(Some("wt-2".to_string()));
     state.apply_event(global_env(ServerEvent::DiffUpdated {
         worktree_id: "wt-1".to_string(),
         files,
     }));
-    assert_ne!(state.right_pane.diffs.worktree_id.as_deref(), Some("wt-1"));
+    assert_ne!(state.right_pane.active_diffs().worktree_id.as_deref(), Some("wt-1"));
 }
 
 #[test]
@@ -284,10 +284,10 @@ fn late_checkout_reply() {
 
     let visible_branch = state
         .right_pane
-        .diffs
+        .active_diffs()
         .visible_branch()
         .expect("visible branch");
-    let apply_command = state.right_pane.diffs.build_apply_command();
+    let apply_command = state.right_pane.active_diffs().build_apply_command();
     assert_eq!(visible_branch, "fresh");
     assert!(
         apply_command.is_none(),
@@ -341,8 +341,8 @@ fn late_checkout_reply() {
             partial: false,
         },
     }));
-    assert_eq!(state.right_pane.diffs.net_change_totals(), Some((1, 3, 1)));
-    assert_eq!(state.right_pane.diffs.index_only_count(), 1);
+    assert_eq!(state.right_pane.active_diffs().net_change_totals(), Some((1, 3, 1)));
+    assert_eq!(state.right_pane.active_diffs().index_only_count(), 1);
 }
 
 #[test]
@@ -350,7 +350,7 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
     let mut state = GuiState::new("E:\\repo".to_string());
     state.select_session("s1".to_string());
 
-    state.right_pane.files.expect_dir(None);
+    state.right_pane.active_files_mut().expect_dir(None);
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
         session_id: "s1".to_string(),
         path: None,
@@ -359,12 +359,13 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
             is_dir: false,
             size_bytes: Some(1234),
         }],
+        request_id: None,
     }));
-    assert_eq!(state.right_pane.files.entries.len(), 1);
+    assert_eq!(state.right_pane.active_files().entries.len(), 1);
 
     state
         .right_pane
-        .files
+        .active_files_mut()
         .expect_file("crates/zeal-gui/src/state.rs".to_string());
     state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
         session_id: "s1".to_string(),
@@ -373,24 +374,25 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
         total_lines: 100,
         truncated: false,
         content: "line1\nline2\n".to_string(),
+        request_id: None,
     }));
 
-    state.right_pane.files.select_lines(12, 25);
+    state.right_pane.active_files_mut().select_lines(12, 25);
     assert_eq!(
         state
             .right_pane
-            .files
+            .active_files()
             .format_line_range_mention()
             .as_deref(),
         Some("@crates/zeal-gui/src/state.rs:12-25")
     );
 
     // Single line has no range hyphen
-    state.right_pane.files.select_lines(12, 12);
+    state.right_pane.active_files_mut().select_lines(12, 12);
     assert_eq!(
         state
             .right_pane
-            .files
+            .active_files()
             .format_line_range_mention()
             .as_deref(),
         Some("@crates/zeal-gui/src/state.rs:12")
@@ -399,7 +401,7 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
     // Path with spaces uses quoted mention syntax readable by zeal-plugins/zeal-core
     state
         .right_pane
-        .files
+        .active_files_mut()
         .expect_file("docs/my notes.md".to_string());
     state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
         session_id: "s1".to_string(),
@@ -408,28 +410,29 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
         total_lines: 20,
         truncated: false,
         content: "hello\n".to_string(),
+        request_id: None,
     }));
-    state.right_pane.files.select_lines(3, 7);
+    state.right_pane.active_files_mut().select_lines(3, 7);
     assert_eq!(
         state
             .right_pane
-            .files
+            .active_files()
             .format_line_range_mention()
             .as_deref(),
         Some("@\"docs/my notes.md\":3-7")
     );
-    state.right_pane.files.select_lines(3, 3);
+    state.right_pane.active_files_mut().select_lines(3, 3);
     assert_eq!(
         state
             .right_pane
-            .files
+            .active_files()
             .format_line_range_mention()
             .as_deref(),
         Some("@\"docs/my notes.md\":3")
     );
 
     // Late response for a file the user already left is ignored
-    state.right_pane.files.expect_file("src/new.rs".to_string());
+    state.right_pane.active_files_mut().expect_file("src/new.rs".to_string());
     state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
         session_id: "s1".to_string(),
         path: "src/stale.rs".to_string(),
@@ -437,9 +440,10 @@ fn file_viewer_formats_line_range_mention_for_main_and_side_chat() {
         total_lines: 5,
         truncated: false,
         content: "stale".to_string(),
+        request_id: None,
     }));
     assert_ne!(
-        state.right_pane.files.open_path.as_deref(),
+        state.right_pane.active_files().open_path.as_deref(),
         Some("src/stale.rs")
     );
 }
@@ -459,8 +463,8 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             thread_id: None,
         },
     ));
-    assert!(state.right_pane.side_chat.is_streaming());
-    assert_eq!(state.right_pane.side_chat.entries.len(), 1);
+    assert!(state.right_pane.active_side().is_streaming());
+    assert_eq!(state.right_pane.active_side().entries.len(), 1);
 
     state.apply_event(env(
         "s1",
@@ -471,9 +475,9 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             error: None,
         },
     ));
-    assert!(!state.right_pane.side_chat.is_streaming());
+    assert!(!state.right_pane.active_side().is_streaming());
     assert_eq!(
-        state.right_pane.side_chat.entries[0].answer,
+        state.right_pane.active_side().entries[0].answer,
         Some(Ok("It reduces ServerEvents deterministically.".to_string()))
     );
 
@@ -482,7 +486,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
         12,
         ServerEvent::SideChatPromoted { question_seq: 10 },
     ));
-    assert!(state.right_pane.side_chat.entries[0].promoted);
+    assert!(state.right_pane.active_side().entries[0].promoted);
 
     // Checkpoints
     state.apply_event(global_env(ServerEvent::CheckpointList {
@@ -792,6 +796,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             is_dir: false,
             size_bytes: Some(10),
         }],
+        request_id: None,
     }));
 
     // Events for another session must not mutate active session's panes
@@ -812,6 +817,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             is_dir: false,
             size_bytes: Some(20),
         }],
+        request_id: None,
     }));
     state.apply_event(global_env(ServerEvent::CheckpointList {
         session_id: "s2".to_string(),
@@ -824,20 +830,20 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
         }],
     }));
 
-    assert_eq!(state.right_pane.side_chat.entries.len(), 1);
+    assert_eq!(state.right_pane.active_side().entries.len(), 1);
     assert_eq!(
-        state.right_pane.side_chat.entries[0].question,
+        state.right_pane.active_side().entries[0].question,
         "s1 question"
     );
-    assert_eq!(state.right_pane.files.entries.len(), 1);
-    assert_eq!(state.right_pane.files.entries[0].path, "a.rs");
+    assert_eq!(state.right_pane.active_files().entries.len(), 1);
+    assert_eq!(state.right_pane.active_files().entries[0].path, "a.rs");
     assert!(state.right_pane.checkpoints.checkpoints.is_empty());
 
     // Switching sessions clears previous session's right-pane views
     state.select_session("s2".to_string());
-    assert!(state.right_pane.side_chat.entries.is_empty());
-    assert!(state.right_pane.files.entries.is_empty());
-    assert!(state.right_pane.diffs.files.is_empty());
+    assert!(state.right_pane.active_side().entries.is_empty());
+    assert!(state.right_pane.active_files().entries.is_empty());
+    assert!(state.right_pane.active_diffs().files.is_empty());
     assert!(state.right_pane.checkpoints.checkpoints.is_empty());
 }
 
@@ -1108,7 +1114,7 @@ fn merged_hunks_cannot_be_selected_again() {
     let show = |state: &mut GuiState| {
         state
             .right_pane
-            .diffs
+            .active_diffs_mut()
             .expect_worktree(Some("wt-1".to_string()));
         state.apply_event(global_env(ServerEvent::DiffUpdated {
             worktree_id: "wt-1".to_string(),
@@ -1116,7 +1122,7 @@ fn merged_hunks_cannot_be_selected_again() {
         }));
     };
     show(&mut state);
-    state.right_pane.diffs.set_hunk_accepted("h2", false);
+    state.right_pane.active_diffs_mut().set_hunk_accepted("h2", false);
     state.request_confirmation(PendingConfirmation::MergeWorktreeHunks {
         worktree_id: "wt-1".to_string(),
         hunk_ids: vec!["h1".to_string()],
@@ -1142,7 +1148,7 @@ fn merged_hunks_cannot_be_selected_again() {
     state.select_session("s2".to_string());
     state.select_session("s1".to_string());
     show(&mut state);
-    let diffs = &mut state.right_pane.diffs;
+    let diffs = state.right_pane.active_diffs_mut();
     assert!(diffs.is_hunk_merged("h1"));
     assert!(!diffs.is_hunk_accepted("h1"));
     diffs.toggle_hunk("h1");
@@ -1166,7 +1172,7 @@ fn worktrees_of_other_sessions_are_not_shown() {
     assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
     state
         .right_pane
-        .diffs
+        .active_diffs_mut()
         .expect_worktree(Some("wt-1".to_string()));
     state.apply_event(global_env(ServerEvent::DiffUpdated {
         worktree_id: "wt-1".to_string(),
@@ -1178,11 +1184,11 @@ fn worktrees_of_other_sessions_are_not_shown() {
         worktree: worktree("wt-9", "s9", WorktreeStatus::Active),
     }));
     assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
-    assert_eq!(state.right_pane.diffs.files.len(), 1);
+    assert_eq!(state.right_pane.active_diffs().files.len(), 1);
 
     state.apply_event(list(vec![worktree("wt-1", "s1", WorktreeStatus::Merged)]));
     assert_eq!(state.active_worktree_id, None);
-    assert!(state.right_pane.diffs.files.is_empty());
+    assert!(state.right_pane.active_diffs().files.is_empty());
 }
 
 #[test]
@@ -1264,14 +1270,14 @@ fn a_diff_shows_hidden_characters_and_whole_lines() {
     files[0].hunks[1].lines[1].content = long.clone();
     state
         .right_pane
-        .diffs
+        .active_diffs_mut()
         .expect_worktree(Some("wt-1".to_string()));
     state.apply_event(global_env(ServerEvent::DiffUpdated {
         worktree_id: "wt-1".to_string(),
         files,
     }));
 
-    let rows = state.right_pane.diffs.rows(30);
+    let rows = state.right_pane.active_diffs_mut().rows(30);
     let mut added = String::new();
     for row in &rows[rows.len() - 4..] {
         let DiffRow::Line { kind, text } = row else {
@@ -1285,9 +1291,9 @@ fn a_diff_shows_hidden_characters_and_whole_lines() {
     assert_eq!(added, long.replace('\u{202E}', "<U+202E>"));
 
     // A selection changes no row, so the list keeps its place.
-    state.right_pane.diffs.toggle_hunk("h1");
-    assert_eq!(state.right_pane.diffs.rows(30), rows);
-    assert!(state.right_pane.diffs.rows(200).len() < rows.len());
+    state.right_pane.active_diffs_mut().toggle_hunk("h1");
+    assert_eq!(state.right_pane.active_diffs_mut().rows(30), rows);
+    assert!(state.right_pane.active_diffs_mut().rows(200).len() < rows.len());
 }
 
 #[test]
@@ -1330,7 +1336,7 @@ fn opening_a_session_loads_what_the_panes_show() {
     // The replay of the session must not drop what was requested with it.
     state.right_pane.open_tab(RightPaneTab::Files);
     let _ = commands_for_session(&mut state, "s1", 24, 80);
-    state.right_pane.files.entries = vec![WorkspaceFileEntry {
+    state.right_pane.active_files_mut().entries = vec![WorkspaceFileEntry {
         path: "a.rs".to_string(),
         is_dir: false,
         size_bytes: None,
@@ -1343,7 +1349,7 @@ fn opening_a_session_loads_what_the_panes_show() {
             title: "First".to_string(),
         },
     ));
-    assert_eq!(state.right_pane.files.entries.len(), 1);
+    assert_eq!(state.right_pane.active_files().entries.len(), 1);
 }
 
 #[test]
@@ -1405,7 +1411,7 @@ fn palette_shows_the_files_found_for_its_query() {
 #[test]
 fn file_viewer_pages_through_long_files() {
     let mut state = session_state();
-    let files = &mut state.right_pane.files;
+    let files = state.right_pane.active_files_mut();
     let total = 2 * FILE_PAGE_LINES + 5;
     let mut show = |start: usize| {
         let command = files.read_page("s1", "a.rs".to_string(), start);
@@ -2325,4 +2331,149 @@ fn activity_keyboard_toggle_pin_collapse_escape_and_close_transitions() {
     assert!(!state.activity.pinned);
     assert!(!state.activity.collapsed);
     assert_eq!(state.key_target(), KeyTarget::ActivityTrigger);
+}
+
+#[test]
+fn drafts_follow_tab_ids() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    let tab_a = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    let thread_a = state
+        .right_pane
+        .side(tab_a)
+        .and_then(|s| s.thread_id.clone())
+        .expect("tab A thread_id");
+    {
+        let a = state.right_pane.side_mut(tab_a).expect("tab A");
+        a.draft = "First tab draft".to_string();
+        a.scroll_offset = 42;
+    }
+    state.attach_side_files_for_tab(tab_a, vec![std::path::PathBuf::from("src/lib.rs")]);
+
+    let tab_b = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    let thread_b = state
+        .right_pane
+        .side(tab_b)
+        .and_then(|s| s.thread_id.clone())
+        .expect("tab B thread_id");
+    assert_ne!(thread_a, thread_b);
+    let b = state.right_pane.side(tab_b).expect("tab B");
+    assert!(b.draft.is_empty() && b.attachments.is_empty());
+
+    // Deliver A's question and answer while B has focus.
+    state.apply_event(env(
+        "s1",
+        20,
+        ServerEvent::SideChatQuestion {
+            content: "Question for A".to_string(),
+            fresh: false,
+            thread_id: Some(thread_a.clone()),
+        },
+    ));
+    assert!(state.right_pane.is_any_side_chat_busy());
+    assert_eq!(state.right_pane.busy_side_chat_tab(), Some(tab_a));
+    // B can still edit its own draft while A is running.
+    state.right_pane.side_mut(tab_b).expect("tab B").draft = "Draft in B".to_string();
+    state.apply_event(env(
+        "s1",
+        21,
+        ServerEvent::SideChatAnswer {
+            question_seq: 20,
+            content: "Answer for A".to_string(),
+            error: None,
+        },
+    ));
+    assert!(state.right_pane.side(tab_b).expect("tab B").entries.is_empty());
+    assert_eq!(
+        state.right_pane.side(tab_a).expect("tab A").entries[0].answer,
+        Some(Ok("Answer for A".to_string()))
+    );
+
+    // Switching back to A preserves draft, attachment, and scroll offset.
+    state.right_pane.activate_tab_id(tab_a);
+    let a = state.right_pane.side(tab_a).expect("tab A");
+    assert_eq!(a.draft, "First tab draft");
+    assert_eq!(a.attachments.len(), 1);
+    assert_eq!(a.scroll_offset, 42);
+
+    // Start another question in A, close A, and ensure late reply is never donated to B.
+    state.apply_event(env(
+        "s1",
+        22,
+        ServerEvent::SideChatQuestion {
+            content: "In-flight in A".to_string(),
+            fresh: false,
+            thread_id: Some(thread_a),
+        },
+    ));
+    assert_eq!(
+        state.right_pane.side(tab_a).expect("tab A").running_question_seq(),
+        Some(22)
+    );
+    state.right_pane.close_tab_id(tab_a);
+    state.apply_event(env(
+        "s1",
+        23,
+        ServerEvent::SideChatAnswer {
+            question_seq: 22,
+            content: "Late reply from closed A".to_string(),
+            error: None,
+        },
+    ));
+    assert!(state.right_pane.side(tab_b).expect("tab B").entries.is_empty());
+    assert_eq!(state.right_pane.side(tab_b).expect("tab B").draft, "Draft in B");
+
+    // Concurrent Files tabs correlate async responses by session + tab + request_id.
+    let f1 = state.right_pane.open_new_tab(RightPaneTab::Files);
+    let f2 = state.right_pane.open_new_tab(RightPaneTab::Files);
+    let c1 = state.right_pane.files_mut(f1).unwrap().read_page("s1", "a.rs".to_string(), 1);
+    let c1 = state.track_file_command(Some(f1), c1);
+    let c2 = state.right_pane.files_mut(f2).unwrap().read_page("s1", "b.rs".to_string(), 1);
+    let c2 = state.track_file_command(Some(f2), c2);
+    let r1 = match c1 {
+        ClientCommand::ReadWorkspaceFile { request_id, .. } => request_id,
+        other => panic!("expected ReadWorkspaceFile, got {other:?}"),
+    };
+    let r2 = match c2 {
+        ClientCommand::ReadWorkspaceFile { request_id, .. } => request_id,
+        other => panic!("expected ReadWorkspaceFile, got {other:?}"),
+    };
+    assert_ne!(r1, r2);
+    // Deliver r2 then r1; each lands strictly in its owning tab.
+    state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
+        session_id: "s1".to_string(),
+        path: "b.rs".to_string(),
+        start_line: 1,
+        total_lines: 1,
+        truncated: false,
+        content: "fn b() {}".to_string(),
+        request_id: r2,
+    }));
+    state.apply_event(global_env(ServerEvent::WorkspaceFileContent {
+        session_id: "s1".to_string(),
+        path: "a.rs".to_string(),
+        start_line: 1,
+        total_lines: 1,
+        truncated: false,
+        content: "fn a() {}".to_string(),
+        request_id: r1,
+    }));
+    assert_eq!(state.right_pane.files(f1).unwrap().open_path.as_deref(), Some("a.rs"));
+    assert_eq!(state.right_pane.files(f2).unwrap().open_path.as_deref(), Some("b.rs"));
+
+    // Confirming CloseRunningSideChat emits CancelSideChat with the exact sequence.
+    let cancel_cmds = PendingConfirmation::CloseRunningSideChat {
+        session_id: "s1".to_string(),
+        tab_id: tab_b,
+        question_seq: 99,
+    }
+    .into_commands();
+    assert_eq!(
+        cancel_cmds,
+        vec![ClientCommand::CancelSideChat {
+            session_id: "s1".to_string(),
+            question_seq: Some(99),
+        }]
+    );
 }

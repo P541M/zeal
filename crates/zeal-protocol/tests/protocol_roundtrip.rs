@@ -1444,6 +1444,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
             ClientCommand::ListWorkspaceFiles {
                 session_id: "sess-4b".to_string(),
                 path: Some("src".to_string()),
+                request_id: Some(7),
             },
             false,
         ),
@@ -1453,6 +1454,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
                 path: "src/lib.rs".to_string(),
                 start_line: Some(10),
                 end_line: Some(40),
+                request_id: Some(8),
             },
             false,
         ),
@@ -1506,6 +1508,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
         ClientCommand::ListWorkspaceFiles {
             session_id: "sess-4b".to_string(),
             path: None,
+            request_id: None,
         }
     );
 
@@ -1518,6 +1521,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
             path: "Cargo.toml".to_string(),
             start_line: None,
             end_line: None,
+            request_id: None,
         }
     );
 
@@ -1538,6 +1542,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
             session_id: "sess-4b".to_string(),
             path: Some("src".to_string()),
             entries,
+            request_id: Some(7),
         },
         ServerEvent::WorkspaceFileContent {
             session_id: "sess-4b".to_string(),
@@ -1546,6 +1551,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
             total_lines: 120,
             truncated: false,
             content: "pub fn demo() {}\n".to_string(),
+            request_id: Some(8),
         },
         ServerEvent::TerminalStarted {
             session_id: "sess-4b".to_string(),

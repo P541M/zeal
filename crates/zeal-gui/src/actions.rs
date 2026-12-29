@@ -124,6 +124,11 @@ pub enum PendingConfirmation {
         display_name: String,
         session_ids: Vec<String>,
     },
+    CloseRunningSideChat {
+        session_id: String,
+        tab_id: u64,
+        question_seq: u64,
+    },
     DiscardSettingsChanges,
 }
 
@@ -143,6 +148,7 @@ impl PendingConfirmation {
             Self::DeleteMemory { .. } => "Delete Memory",
             Self::EnableAutoMode { .. } => "Enable Auto Workspace Mode?",
             Self::DeleteProject { .. } => "Delete Project",
+            Self::CloseRunningSideChat { .. } => "Close Running Side Chat?",
             Self::DiscardSettingsChanges => "Discard Unsaved Changes",
         }
     }
@@ -153,6 +159,7 @@ impl PendingConfirmation {
         match self {
             Self::EnableAutoMode { .. } => "I Understand, Enable Auto",
             Self::DeleteProject { .. } => "Delete Project",
+            Self::CloseRunningSideChat { .. } => "Cancel & Close",
             _ => "Confirm",
         }
     }
@@ -212,6 +219,10 @@ impl PendingConfirmation {
                 sanitize_single_line(display_name),
                 session_ids.len()
             ),
+            Self::CloseRunningSideChat { .. } => {
+                "This Side Chat is still waiting for an answer. Cancelling and closing it discards this draft and stops the request. Keep it open to continue waiting."
+                    .to_string()
+            }
             Self::DiscardSettingsChanges => {
                 "You have unsaved edits in Settings. Close and discard them?".to_string()
             }
@@ -305,6 +316,14 @@ impl PendingConfirmation {
                     .map(|session_id| ClientCommand::DeleteSession { session_id })
                     .collect();
             }
+            Self::CloseRunningSideChat {
+                session_id,
+                question_seq,
+                ..
+            } => ClientCommand::CancelSideChat {
+                session_id,
+                question_seq: Some(question_seq),
+            },
             Self::DiscardSettingsChanges => return Vec::new(),
         };
         vec![command]
@@ -605,18 +624,24 @@ pub fn commands_for_right_tab(
                 cmds.push(cmd);
             }
             if let Some(wt) = state.active_worktree_id.clone() {
-                state.right_pane.diffs.expect_worktree(Some(wt.clone()));
+                state.right_pane.active_diffs_mut().expect_worktree(Some(wt.clone()));
                 cmds.push(ClientCommand::GetWorktreeDiff { worktree_id: wt });
             }
             cmds
         }
         RightPaneTab::Files => {
-            let dir = state.right_pane.files.current_dir.clone();
-            state.right_pane.files.expect_dir(dir.clone());
-            vec![ClientCommand::ListWorkspaceFiles {
-                session_id,
-                path: dir,
-            }]
+            let tab_id = state.right_pane.active_files_tab_id();
+            let dir = state.right_pane.active_files().current_dir.clone();
+            state.right_pane.active_files_mut().expect_dir(dir.clone());
+            let cmd = state.track_file_command(
+                tab_id,
+                ClientCommand::ListWorkspaceFiles {
+                    session_id,
+                    path: dir,
+                    request_id: None,
+                },
+            );
+            vec![cmd]
         }
         RightPaneTab::Checkpoints => vec![ClientCommand::ListCheckpoints { session_id }],
         RightPaneTab::Terminal => {
@@ -862,7 +887,9 @@ pub fn apply_palette_action(
             state.saved_panes_before_focus = None;
             state.right_pane.open_tab(RightPaneTab::Files);
             if let Some(session_id) = state.active_session_id.clone() {
-                let command = state.right_pane.files.read_page(&session_id, path, 1);
+                let tab_id = state.right_pane.active_files_tab_id();
+                let command = state.right_pane.active_files_mut().read_page(&session_id, path, 1);
+                let command = state.track_file_command(tab_id, command);
                 dispatch.commands.push(command);
             }
         }

@@ -95,6 +95,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
             ClientCommand::ListWorkspaceFiles {
                 session_id: session_id.clone(),
                 path: None,
+                request_id: None,
             },
             true,
         )
@@ -148,6 +149,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
             ClientCommand::ListWorkspaceFiles {
                 session_id: session_id.clone(),
                 path: Some("src".to_string()),
+                request_id: None,
             },
             true,
         )
@@ -174,6 +176,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
                 path: "src/main.rs".to_string(),
                 start_line: Some(2),
                 end_line: Some(2),
+                request_id: None,
             },
             true,
         )
@@ -205,6 +208,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
                 path: "big.txt".to_string(),
                 start_line: None,
                 end_line: None,
+                request_id: None,
             },
             true,
         )
@@ -234,6 +238,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
                 path: ".env.local".to_string(),
                 start_line: None,
                 end_line: None,
+                request_id: None,
             },
             true,
         )
@@ -250,6 +255,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
                 path: ".env.doesnotexist".to_string(),
                 start_line: None,
                 end_line: None,
+                request_id: None,
             },
             true,
         )
@@ -281,6 +287,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
                     path: bad_path.to_string(),
                     start_line: None,
                     end_line: None,
+                    request_id: None,
                 },
                 true,
             )
@@ -298,6 +305,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
             ClientCommand::ListWorkspaceFiles {
                 session_id: session_id.clone(),
                 path: Some(".git".to_string()),
+                request_id: None,
             },
             true,
         )
@@ -331,6 +339,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
                 ClientCommand::ListWorkspaceFiles {
                     session_id: session_id.clone(),
                     path: None,
+                    request_id: None,
                 },
                 true,
             )
@@ -354,6 +363,7 @@ async fn workspace_file_browser_lists_non_secret_files_and_blocks_env_and_traver
                     path: "escape_link/leak.txt".to_string(),
                     start_line: None,
                     end_line: None,
+                    request_id: None,
                 },
                 true,
             )
@@ -379,6 +389,7 @@ async fn read_file(
                 path: path.to_string(),
                 start_line: lines.0,
                 end_line: lines.1,
+                request_id: None,
             },
             true,
         )
@@ -821,6 +832,7 @@ async fn workspace_files_handle_spaces_unicode_and_long_paths_on_windows() {
             ClientCommand::ListWorkspaceFiles {
                 session_id: session_id.clone(),
                 path: Some(rel_dir.clone()),
+                request_id: None,
             },
             true,
         )
@@ -843,6 +855,7 @@ async fn workspace_files_handle_spaces_unicode_and_long_paths_on_windows() {
                 path: rel_file,
                 start_line: None,
                 end_line: None,
+                request_id: None,
             },
             true,
         )

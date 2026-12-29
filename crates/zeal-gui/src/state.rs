@@ -1,5 +1,6 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
+use std::collections::HashMap;
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
 use crate::browser_model::{complete_url, key_to_input};
 use crate::models::{
@@ -100,6 +101,14 @@ impl ToolRowKind {
             Self::Other => "Tool",
         }
     }
+}
+
+/// Correlation metadata for an in-flight workspace file list/read request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingFileRequest {
+    session_id: String,
+    tab_id: Option<u64>,
+    generation: u64,
 }
 
 fn has_word(lower: &str, needle: &str) -> bool {
@@ -786,7 +795,6 @@ pub struct GuiState {
     pub context_gauge: ContextGauge,
     pub composer_text: String,
     pub attached_files: Vec<AttachedFile>,
-    pub side_attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
@@ -811,7 +819,8 @@ pub struct GuiState {
     pub right_pane_open: bool,
     pub saved_panes_before_focus: Option<(bool, bool)>,
     pub input_focus: InputFocus,
-    pub side_chat_input: String,
+    next_file_request_id: u64,
+    pending_file_requests: HashMap<u64, PendingFileRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
     /// Confirmed action whose result is not known yet.
     pub in_flight: Option<PendingConfirmation>,
@@ -893,7 +902,6 @@ impl GuiState {
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
             attached_files: Vec::new(),
-            side_attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
             mention_selected: 0,
             mention_query_in_flight: None,
@@ -915,7 +923,8 @@ impl GuiState {
             right_pane_open: false,
             saved_panes_before_focus: None,
             input_focus: InputFocus::Composer,
-            side_chat_input: String::new(),
+            next_file_request_id: 1,
+            pending_file_requests: HashMap::new(),
             pending_confirmation: None,
             in_flight: None,
             new_project_modal: NewProjectModalState::default(),
@@ -1052,7 +1061,7 @@ impl GuiState {
         self.sync_context_window_for_active_model();
         self.composer_text.clear();
         self.attached_files.clear();
-        self.side_attached_files.clear();
+        self.pending_file_requests.clear();
         self.mention_suggestions.clear();
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
@@ -1697,7 +1706,7 @@ impl GuiState {
             elapsed_secs: self.active_elapsed_secs(now),
         });
 
-        let checkout_identity = self.right_pane.diffs.checkout.as_ref();
+        let checkout_identity = self.right_pane.active_diffs().checkout.as_ref();
         let checkout_path = checkout_identity
             .and_then(|c| c.path.as_deref())
             .filter(|p| !p.trim().is_empty())
@@ -1738,9 +1747,9 @@ impl GuiState {
         }
 
         if let Some((file_count, added_lines, removed_lines)) =
-            self.right_pane.diffs.net_change_totals()
+            self.right_pane.active_diffs().net_change_totals()
         {
-            let index_only_count = self.right_pane.diffs.index_only_count();
+            let index_only_count = self.right_pane.active_diffs().index_only_count();
             if file_count > 0 || index_only_count > 0 {
                 rows.push(ActivityRow::Changes {
                     file_count,
@@ -2048,6 +2057,9 @@ impl GuiState {
                     screen.set_exited(None);
                 }
             }
+            PendingConfirmation::CloseRunningSideChat { tab_id, .. } => {
+                self.right_pane.close_tab_id(*tab_id);
+            }
             PendingConfirmation::DiscardSettingsChanges => {
                 self.close_settings_force();
             }
@@ -2251,19 +2263,119 @@ impl GuiState {
         }
     }
 
-    /// Appends local file paths to the side chat attachment list, deduplicating by path.
-    pub fn attach_side_files(&mut self, paths: Vec<std::path::PathBuf>) {
-        for path in paths {
-            if !self.side_attached_files.iter().any(|f| f.path == path) {
-                self.side_attached_files.push(AttachedFile::from_path(path));
+    /// Stamps `request_id` on a `ListWorkspaceFiles` or `ReadWorkspaceFile` command
+    /// and tracks its initiating session, tab, and generation so concurrent tabs never collide.
+    pub fn track_file_command(
+        &mut self,
+        tab_id: Option<u64>,
+        cmd: ClientCommand,
+    ) -> ClientCommand {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return cmd;
+        };
+        let generation = tab_id
+            .and_then(|id| self.right_pane.files(id))
+            .map_or_else(|| self.right_pane.active_files().generation, |f| f.generation);
+        let req_id = self.next_file_request_id;
+        self.next_file_request_id = self.next_file_request_id.wrapping_add(1).max(1);
+        match cmd {
+            ClientCommand::ListWorkspaceFiles {
+                session_id: cmd_sid,
+                path,
+                ..
+            } => {
+                self.pending_file_requests.insert(
+                    req_id,
+                    PendingFileRequest {
+                        session_id,
+                        tab_id,
+                        generation,
+                    },
+                );
+                ClientCommand::ListWorkspaceFiles {
+                    session_id: cmd_sid,
+                    path,
+                    request_id: Some(req_id),
+                }
             }
+            ClientCommand::ReadWorkspaceFile {
+                session_id: cmd_sid,
+                path,
+                start_line,
+                end_line,
+                ..
+            } => {
+                self.pending_file_requests.insert(
+                    req_id,
+                    PendingFileRequest {
+                        session_id,
+                        tab_id,
+                        generation,
+                    },
+                );
+                ClientCommand::ReadWorkspaceFile {
+                    session_id: cmd_sid,
+                    path,
+                    start_line,
+                    end_line,
+                    request_id: Some(req_id),
+                }
+            }
+            other => other,
         }
     }
 
-    /// Removes the side chat attached file at `index` if present.
+    fn resolve_file_response_target(
+        &mut self,
+        session_id: &str,
+        request_id: Option<u64>,
+    ) -> Option<Option<u64>> {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            if let Some(req_id) = request_id {
+                self.pending_file_requests.remove(&req_id);
+            }
+            return None;
+        }
+        let Some(req_id) = request_id else {
+            return Some(None);
+        };
+        let pending = self.pending_file_requests.remove(&req_id)?;
+        if pending.session_id != session_id {
+            return None;
+        }
+        match pending.tab_id {
+            Some(tab_id) => {
+                let files = self.right_pane.files(tab_id)?;
+                if files.generation != pending.generation {
+                    return None;
+                }
+                Some(Some(tab_id))
+            }
+            None => Some(None),
+        }
+    }
+
+    /// Appends local file paths to the active Side Chat tab's attachment list.
+    pub fn attach_side_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.right_pane.active_side_mut().attach_files(paths);
+    }
+
+    /// Appends local file paths to a specific Side Chat tab's attachment list.
+    pub fn attach_side_files_for_tab(&mut self, tab_id: u64, paths: Vec<std::path::PathBuf>) {
+        if let Some(side) = self.right_pane.side_mut(tab_id) {
+            side.attach_files(paths);
+        }
+    }
+
+    /// Removes the side chat attached file at `index` from the active Side Chat tab.
     pub fn remove_side_attached_file(&mut self, index: usize) {
-        if index < self.side_attached_files.len() {
-            self.side_attached_files.remove(index);
+        self.right_pane.active_side_mut().remove_attachment(index);
+    }
+
+    /// Removes the side chat attached file at `index` from tab `tab_id`.
+    pub fn remove_side_attached_file_for_tab(&mut self, tab_id: u64, index: usize) {
+        if let Some(side) = self.right_pane.side_mut(tab_id) {
+            side.remove_attachment(index);
         }
     }
 
@@ -2554,7 +2666,7 @@ impl GuiState {
                     self.context_gauge = ContextGauge::default();
                     if matches_active {
                         // A replay. Only the side chat comes again with it.
-                        self.right_pane.side_chat.clear();
+                        self.right_pane.clear_all_side_entries();
                     } else {
                         self.right_pane.reset_session_views();
                     }
@@ -2872,8 +2984,10 @@ impl GuiState {
                                 .to_string(),
                         );
                     }
-                    if self.right_pane.diffs.worktree_id.as_deref() == Some(worktree.id.as_str()) {
-                        self.right_pane.diffs.reset();
+                    for diffs in self.right_pane.iter_diffs_mut() {
+                        if diffs.worktree_id.as_deref() == Some(worktree.id.as_str()) {
+                            diffs.reset();
+                        }
                     }
                 }
             }
@@ -2901,9 +3015,11 @@ impl GuiState {
                         self.checkout_mode = CheckoutMode::Local;
                     }
                 }
-                let shown = &self.right_pane.diffs.worktree_id;
-                if shown.is_some() && *shown != self.active_worktree_id {
-                    self.right_pane.diffs.reset();
+                let active_wt = self.active_worktree_id.clone();
+                for diffs in self.right_pane.iter_diffs_mut() {
+                    if diffs.worktree_id.is_some() && diffs.worktree_id != active_wt {
+                        diffs.reset();
+                    }
                 }
             }
             ServerEvent::HandoffCreated {
@@ -3066,10 +3182,13 @@ impl GuiState {
                 self.blocks
                     .push(ChatBlock::SystemNotice(format!("[{source}] {message}")));
             }
-            ServerEvent::SideChatQuestion { content, fresh, .. } => {
+            ServerEvent::SideChatQuestion {
+                content,
+                fresh,
+                thread_id,
+            } => {
                 self.right_pane
-                    .side_chat
-                    .push_question(envelope.seq, content, fresh);
+                    .route_side_question(envelope.seq, content, fresh, thread_id);
             }
             ServerEvent::SideChatAnswer {
                 question_seq,
@@ -3077,11 +3196,10 @@ impl GuiState {
                 error,
             } => {
                 self.right_pane
-                    .side_chat
-                    .apply_answer(question_seq, content, error);
+                    .route_side_answer(question_seq, content, error);
             }
             ServerEvent::SideChatPromoted { question_seq } => {
-                self.right_pane.side_chat.mark_promoted(question_seq);
+                self.right_pane.route_side_promoted(question_seq);
             }
             ServerEvent::DiffUpdated { worktree_id, files } => {
                 if !envelope.session_id.is_empty()
@@ -3090,10 +3208,14 @@ impl GuiState {
                     return;
                 }
                 // An answer does not say which session asked, and the user can have left it.
-                if envelope.session_id.is_empty() && !self.right_pane.diffs.awaits(&worktree_id) {
+                if envelope.session_id.is_empty()
+                    && !self.right_pane.active_diffs().awaits(&worktree_id)
+                {
                     return;
                 }
-                self.right_pane.diffs.apply_diff(worktree_id, files);
+                for diffs in self.right_pane.iter_diffs_mut() {
+                    diffs.apply_diff(worktree_id.clone(), files.clone());
+                }
             }
             ServerEvent::WorktreeMerged {
                 worktree_id,
@@ -3105,12 +3227,14 @@ impl GuiState {
                 {
                     self.in_flight = None;
                 }
-                self.right_pane.diffs.record_merged(
-                    &worktree_id,
-                    applied_hunk_ids,
-                    &applied_files,
-                    applied_hunks,
-                );
+                for diffs in self.right_pane.iter_diffs_mut() {
+                    diffs.record_merged(
+                        &worktree_id,
+                        applied_hunk_ids.clone(),
+                        &applied_files,
+                        applied_hunks,
+                    );
+                }
                 self.status_message = Some(format!(
                     "Merged {applied_hunks} hunk(s) across {} file(s)",
                     applied_files.len()
@@ -3118,16 +3242,32 @@ impl GuiState {
             }
             ServerEvent::CrossReviewCompleted { review } => {
                 if self.active_session_id.as_deref() == Some(review.session_id.as_str()) {
-                    self.right_pane.diffs.apply_review(review);
+                    for diffs in self.right_pane.iter_diffs_mut() {
+                        diffs.apply_review(review.clone());
+                    }
                 }
             }
             ServerEvent::WorkspaceFileList {
                 session_id,
                 path,
                 entries,
+                request_id,
             } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.right_pane.files.apply_file_list(path, entries);
+                let Some(target) = self.resolve_file_response_target(&session_id, request_id)
+                else {
+                    return;
+                };
+                match target {
+                    Some(tab_id) => {
+                        if let Some(files) = self.right_pane.files_mut(tab_id) {
+                            files.apply_file_list(path, entries);
+                        }
+                    }
+                    None => {
+                        self.right_pane
+                            .active_files_mut()
+                            .apply_file_list(path, entries);
+                    }
                 }
             }
             ServerEvent::WorkspaceFileContent {
@@ -3137,15 +3277,33 @@ impl GuiState {
                 total_lines,
                 truncated,
                 content,
+                request_id,
             } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.right_pane.files.apply_file_content(
-                        path,
-                        start_line,
-                        total_lines,
-                        truncated,
-                        content,
-                    );
+                let Some(target) = self.resolve_file_response_target(&session_id, request_id)
+                else {
+                    return;
+                };
+                match target {
+                    Some(tab_id) => {
+                        if let Some(files) = self.right_pane.files_mut(tab_id) {
+                            files.apply_file_content(
+                                path,
+                                start_line,
+                                total_lines,
+                                truncated,
+                                content,
+                            );
+                        }
+                    }
+                    None => {
+                        self.right_pane.active_files_mut().apply_file_content(
+                            path,
+                            start_line,
+                            total_lines,
+                            truncated,
+                            content,
+                        );
+                    }
                 }
             }
             ServerEvent::TerminalStarted {
@@ -3372,7 +3530,7 @@ impl GuiState {
                         }
                         self.changes_expected_detail = None;
                         self.right_pane
-                            .diffs
+                            .active_diffs_mut()
                             .apply_session_changes(checkout, status);
                     }
                     zeal_protocol::SessionChangesStatus::Unavailable { reason } => {
@@ -3386,11 +3544,11 @@ impl GuiState {
                         );
                         if matches_detail {
                             self.changes_expected_detail = None;
-                            self.right_pane.diffs.detail_error = Some(reason.clone());
+                            self.right_pane.active_diffs_mut().detail_error = Some(reason.clone());
                         } else if matches_summary {
                             self.changes_expected_summary = None;
                             self.right_pane
-                                .diffs
+                                .active_diffs_mut()
                                 .apply_session_changes(checkout, status);
                         }
                     }
@@ -3404,7 +3562,7 @@ impl GuiState {
                         }
                         self.changes_expected_summary = None;
                         self.right_pane
-                            .diffs
+                            .active_diffs_mut()
                             .apply_session_changes(checkout, status);
                     }
                 }

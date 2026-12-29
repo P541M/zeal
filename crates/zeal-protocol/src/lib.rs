@@ -1532,6 +1532,8 @@ pub enum ClientCommand {
         session_id: String,
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        request_id: Option<u64>,
     },
     /// Reads a line range from a workspace file, enforcing protected-path checks.
     ReadWorkspaceFile {
@@ -1541,6 +1543,8 @@ pub enum ClientCommand {
         start_line: Option<usize>,
         #[serde(default)]
         end_line: Option<usize>,
+        #[serde(default)]
+        request_id: Option<u64>,
     },
     /// Starts an interactive daemon-managed PTY terminal for `session_id`.
     StartTerminal {
@@ -1990,6 +1994,8 @@ pub enum ServerEvent {
         session_id: String,
         path: Option<String>,
         entries: Vec<WorkspaceFileEntry>,
+        #[serde(default)]
+        request_id: Option<u64>,
     },
     WorkspaceFileContent {
         session_id: String,
@@ -1998,6 +2004,8 @@ pub enum ServerEvent {
         total_lines: usize,
         truncated: bool,
         content: String,
+        #[serde(default)]
+        request_id: Option<u64>,
     },
     /// Answers `StartTerminal`, for a new terminal and for one that was already running.
     /// Also sent again when a client missed output.

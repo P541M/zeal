@@ -66,16 +66,87 @@ pub struct SideChatEntry {
     pub promoted: bool,
 }
 
+/// Generates a collision-resistant thread identifier for a Side Chat tab.
+#[must_use]
+pub fn new_side_thread_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u32(pid);
+    format!("side-{pid}-{seq}-{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
 /// Pure state for the Side Chat tab (mirrors `zeal-tui`'s `SideChatView`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SideChatPanelState {
+    /// Collision-resistant thread ID (`None` = legacy default thread).
+    pub thread_id: Option<String>,
     pub entries: Vec<SideChatEntry>,
+    /// Unsent composer text owned by this tab instance.
+    pub draft: String,
+    /// Local files/images attached to this tab's unsent draft.
+    pub attachments: Vec<crate::state::AttachedFile>,
+    /// Optional removable quoted excerpt from a main chat message.
+    pub quote: Option<String>,
+    /// Main chat message sequence this side chat was opened from.
+    pub source_seq: Option<u64>,
+    /// True between emitting a send command and receiving its question event.
+    pub pending_send: bool,
+    /// Preserved scroll position for this tab's transcript.
+    pub scroll_offset: u32,
 }
 
 impl SideChatPanelState {
-    /// Clears all side chat entries.
+    /// Creates a fresh Side Chat tab state with a unique thread identifier.
+    #[must_use]
+    pub fn new_thread(thread_id: String) -> Self {
+        Self {
+            thread_id: Some(thread_id),
+            ..Self::default()
+        }
+    }
+
+    /// Clears all side chat entries and pending state.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.pending_send = false;
+    }
+
+    /// Clears transcript, draft, attachments, quote, and pending state for a session switch.
+    pub fn reset_for_session(&mut self) {
+        self.entries.clear();
+        self.draft.clear();
+        self.attachments.clear();
+        self.quote = None;
+        self.source_seq = None;
+        self.pending_send = false;
+        self.scroll_offset = 0;
+        if self.thread_id.is_some() {
+            self.thread_id = Some(new_side_thread_id());
+        }
+    }
+
+    /// Appends a local file attachment to this tab, deduplicating by path.
+    pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        for path in paths {
+            if !self.attachments.iter().any(|f| f.path == path) {
+                self.attachments
+                    .push(crate::state::AttachedFile::from_path(path));
+            }
+        }
+    }
+
+    /// Removes the attachment at `index` if present.
+    pub fn remove_attachment(&mut self, index: usize) {
+        if index < self.attachments.len() {
+            self.attachments.remove(index);
+        }
     }
 
     /// Records a side chat question; clears prior entries when `fresh` is true.
@@ -83,6 +154,7 @@ impl SideChatPanelState {
         if fresh {
             self.entries.clear();
         }
+        self.pending_send = false;
         self.entries.push(SideChatEntry {
             question_seq: seq,
             question: content,
@@ -97,6 +169,7 @@ impl SideChatPanelState {
             Some(err) => Err(err),
             None => Ok(content),
         };
+        self.pending_send = false;
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -114,6 +187,22 @@ impl SideChatPanelState {
         }
     }
 
+    /// Returns `true` if this state owns `question_seq`.
+    #[must_use]
+    pub fn owns_question(&self, question_seq: u64) -> bool {
+        self.entries.iter().any(|e| e.question_seq == question_seq)
+    }
+
+    /// Returns the sequence number of an unanswered question owned by this tab.
+    #[must_use]
+    pub fn running_question_seq(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.answer.is_none())
+            .map(|e| e.question_seq)
+    }
+
     /// Marks the matching side chat exchange as promoted to the next main turn.
     pub fn mark_promoted(&mut self, question_seq: u64) {
         if let Some(entry) = self
@@ -126,13 +215,13 @@ impl SideChatPanelState {
         }
     }
 
-    /// Returns `true` while the latest side chat question is awaiting an answer.
+    /// Returns `true` while a question in this tab is awaiting an answer.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        self.entries.last().is_some_and(|e| e.answer.is_none())
+        self.pending_send || self.entries.last().is_some_and(|e| e.answer.is_none())
     }
 
-    /// Builds a `SendSideChatMessage` command.
+    /// Builds a `SendSideChatMessage` command scoped to this tab's thread.
     #[must_use]
     pub fn build_send_command(
         &self,
@@ -144,16 +233,16 @@ impl SideChatPanelState {
             session_id: session_id.to_string(),
             content,
             fresh,
-            thread_id: None,
+            thread_id: self.thread_id.clone(),
         }
     }
 
-    /// Builds a `CancelSideChat` command.
+    /// Builds a `CancelSideChat` command targeting this tab's running question.
     #[must_use]
     pub fn build_cancel_command(&self, session_id: &str) -> ClientCommand {
         ClientCommand::CancelSideChat {
             session_id: session_id.to_string(),
-            question_seq: None,
+            question_seq: self.running_question_seq(),
         }
     }
 
@@ -792,6 +881,8 @@ pub struct FileViewerState {
     pub truncated: bool,
     pub content: String,
     pub selected_lines: Option<(usize, usize)>,
+    /// Monotonic generation bumped on `reset()` to discard stale async replies.
+    pub generation: u64,
     rows: CachedRows<FileRow>,
 }
 
@@ -812,6 +903,7 @@ impl Default for FileViewerState {
             truncated: false,
             content: String::new(),
             selected_lines: None,
+            generation: 0,
             rows: None,
         }
     }
@@ -820,6 +912,7 @@ impl Default for FileViewerState {
 impl FileViewerState {
     /// Clears all directory, open file, and selection state.
     pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.current_dir = None;
         self.requested_dir = None;
         self.entries.clear();
@@ -850,6 +943,7 @@ impl FileViewerState {
             path,
             start_line: Some(start_line),
             end_line: Some(start_line + FILE_PAGE_LINES - 1),
+            request_id: None,
         }
     }
 
@@ -1593,7 +1687,7 @@ fn normalize_workspace_key(path: &str) -> String {
 }
 
 /// Aggregate state for the tabbed Right Pane, including per-session terminals
-/// and multi-instance tabs for Terminal, Side Chat, Files, and Review.
+/// and ID-keyed multi-instance tabs for Terminal, Side Chat, Files, and Review.
 #[derive(Debug)]
 pub struct RightPaneState {
     pub active_tab: RightPaneTab,
@@ -1601,20 +1695,21 @@ pub struct RightPaneState {
     pub open_tabs: Vec<RightPaneTab>,
     /// Ordered open tab instances in the right pane's tab strip.
     pub tab_entries: Vec<RightPaneTabEntry>,
-    /// Currently active tab instance ID (if any).
+    /// Currently active (focused) tab instance ID (if any).
     pub active_tab_id: Option<u64>,
     next_tab_id: u64,
     /// Whether the right pane is showing the centered tool launcher list instead
     /// of an open tab's view (e.g. on initial open or after clicking `+`).
     pub launcher_open: bool,
-    pub side_chat: SideChatPanelState,
-    pub diffs: DiffPanelState,
-    pub files: FileViewerState,
     pub checkpoints: CheckpointsPanelState,
-    /// Saved per-tab-instance state for inactive tabs of multi-instance kinds.
-    side_chats_by_tab: HashMap<u64, SideChatPanelState>,
-    files_by_tab: HashMap<u64, FileViewerState>,
-    diffs_by_tab: HashMap<u64, DiffPanelState>,
+    /// ID-keyed per-tab state for repeatable tools (never swapped on focus).
+    side_chats: HashMap<u64, SideChatPanelState>,
+    files_map: HashMap<u64, FileViewerState>,
+    diffs_map: HashMap<u64, DiffPanelState>,
+    /// Legacy/fallback owners used when no tab of that kind is open (e.g. legacy replay).
+    default_side_chat: SideChatPanelState,
+    default_files: FileViewerState,
+    default_diffs: DiffPanelState,
     pub terminals: HashMap<String, TerminalScreen>,
     pub browser: BrowserView,
     /// Which output each terminal screen shows.
@@ -1630,13 +1725,13 @@ impl Default for RightPaneState {
             active_tab_id: None,
             next_tab_id: 1,
             launcher_open: true,
-            side_chat: SideChatPanelState::default(),
-            diffs: DiffPanelState::default(),
-            files: FileViewerState::default(),
             checkpoints: CheckpointsPanelState::default(),
-            side_chats_by_tab: HashMap::new(),
-            files_by_tab: HashMap::new(),
-            diffs_by_tab: HashMap::new(),
+            side_chats: HashMap::new(),
+            files_map: HashMap::new(),
+            diffs_map: HashMap::new(),
+            default_side_chat: SideChatPanelState::default(),
+            default_files: FileViewerState::default(),
+            default_diffs: DiffPanelState::default(),
             terminals: HashMap::new(),
             browser: BrowserView::default(),
             terminal_positions: HashMap::new(),
@@ -1660,42 +1755,265 @@ impl RightPaneState {
         }
     }
 
-    fn save_active_tab_state(&mut self) {
-        let Some(active_id) = self.active_tab_id else {
-            return;
-        };
-        let Some(entry) = self.tab_entries.iter().find(|e| e.id == active_id).copied() else {
-            return;
-        };
+    fn init_tab_state(&mut self, entry: RightPaneTabEntry) {
         match entry.kind {
             RightPaneTab::SideChat => {
-                let state = std::mem::take(&mut self.side_chat);
-                self.side_chats_by_tab.insert(active_id, state);
+                self.side_chats
+                    .entry(entry.id)
+                    .or_insert_with(|| SideChatPanelState::new_thread(new_side_thread_id()));
             }
             RightPaneTab::Files => {
-                let state = std::mem::take(&mut self.files);
-                self.files_by_tab.insert(active_id, state);
+                self.files_map.entry(entry.id).or_default();
             }
             RightPaneTab::Diffs => {
-                let state = std::mem::take(&mut self.diffs);
-                self.diffs_by_tab.insert(active_id, state);
+                self.diffs_map.entry(entry.id).or_default();
             }
             RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
         }
     }
 
-    fn load_tab_state(&mut self, entry: RightPaneTabEntry) {
-        match entry.kind {
-            RightPaneTab::SideChat => {
-                self.side_chat = self.side_chats_by_tab.remove(&entry.id).unwrap_or_default();
+    /// Returns the Side Chat state owned by tab `id`.
+    #[must_use]
+    pub fn side(&self, id: u64) -> Option<&SideChatPanelState> {
+        self.side_chats.get(&id)
+    }
+
+    /// Returns mutable Side Chat state owned by tab `id`.
+    pub fn side_mut(&mut self, id: u64) -> Option<&mut SideChatPanelState> {
+        self.side_chats.get_mut(&id)
+    }
+
+    /// Returns the Files state owned by tab `id`.
+    #[must_use]
+    pub fn files(&self, id: u64) -> Option<&FileViewerState> {
+        self.files_map.get(&id)
+    }
+
+    /// Returns mutable Files state owned by tab `id`.
+    pub fn files_mut(&mut self, id: u64) -> Option<&mut FileViewerState> {
+        self.files_map.get_mut(&id)
+    }
+
+    /// Returns the Review/Diff state owned by tab `id`.
+    #[must_use]
+    pub fn diffs(&self, id: u64) -> Option<&DiffPanelState> {
+        self.diffs_map.get(&id)
+    }
+
+    /// Returns mutable Review/Diff state owned by tab `id`.
+    pub fn diffs_mut(&mut self, id: u64) -> Option<&mut DiffPanelState> {
+        self.diffs_map.get_mut(&id)
+    }
+
+    /// Active Side Chat tab ID, if the active tab is a Side Chat.
+    #[must_use]
+    pub fn active_side_tab_id(&self) -> Option<u64> {
+        self.active_entry()
+            .filter(|e| e.kind == RightPaneTab::SideChat)
+            .map(|e| e.id)
+    }
+
+    /// Active Files tab ID, if the active tab is Files.
+    #[must_use]
+    pub fn active_files_tab_id(&self) -> Option<u64> {
+        self.active_entry()
+            .filter(|e| e.kind == RightPaneTab::Files)
+            .map(|e| e.id)
+    }
+
+    /// Active Review tab ID, if the active tab is Review.
+    #[must_use]
+    pub fn active_diffs_tab_id(&self) -> Option<u64> {
+        self.active_entry()
+            .filter(|e| e.kind == RightPaneTab::Diffs)
+            .map(|e| e.id)
+    }
+
+    /// Returns the active Side Chat state, or the legacy default thread.
+    #[must_use]
+    pub fn active_side(&self) -> &SideChatPanelState {
+        self.active_side_tab_id()
+            .and_then(|id| self.side_chats.get(&id))
+            .unwrap_or(&self.default_side_chat)
+    }
+
+    /// Returns mutable active Side Chat state, or the legacy default thread.
+    pub fn active_side_mut(&mut self) -> &mut SideChatPanelState {
+        if let Some(id) = self.active_side_tab_id()
+            && self.side_chats.contains_key(&id)
+        {
+            return self
+                .side_chats
+                .get_mut(&id)
+                .unwrap_or(&mut self.default_side_chat);
+        }
+        &mut self.default_side_chat
+    }
+
+    /// Returns the active Files state, or the fallback state if none is active.
+    #[must_use]
+    pub fn active_files(&self) -> &FileViewerState {
+        self.active_files_tab_id()
+            .and_then(|id| self.files_map.get(&id))
+            .unwrap_or(&self.default_files)
+    }
+
+    /// Returns mutable active Files state, or the fallback state if none is active.
+    pub fn active_files_mut(&mut self) -> &mut FileViewerState {
+        if let Some(id) = self.active_files_tab_id()
+            && self.files_map.contains_key(&id)
+        {
+            return self
+                .files_map
+                .get_mut(&id)
+                .unwrap_or(&mut self.default_files);
+        }
+        &mut self.default_files
+    }
+
+    /// Returns the active Review state, or the fallback state if none is active.
+    #[must_use]
+    pub fn active_diffs(&self) -> &DiffPanelState {
+        self.active_diffs_tab_id()
+            .and_then(|id| self.diffs_map.get(&id))
+            .unwrap_or(&self.default_diffs)
+    }
+
+    /// Returns mutable active Review state, or the fallback state if none is active.
+    pub fn active_diffs_mut(&mut self) -> &mut DiffPanelState {
+        if let Some(id) = self.active_diffs_tab_id()
+            && self.diffs_map.contains_key(&id)
+        {
+            return self
+                .diffs_map
+                .get_mut(&id)
+                .unwrap_or(&mut self.default_diffs);
+        }
+        &mut self.default_diffs
+    }
+
+    /// Iterates mutably over all open Review tabs plus the fallback state.
+    pub fn iter_diffs_mut(&mut self) -> impl Iterator<Item = &mut DiffPanelState> {
+        std::iter::once(&mut self.default_diffs).chain(self.diffs_map.values_mut())
+    }
+
+    /// Returns all open Side Chat tab `(id, instance)` pairs in strip order.
+    #[must_use]
+    pub fn side_chat_tabs(&self) -> Vec<(u64, u32)> {
+        self.tab_entries
+            .iter()
+            .filter(|e| e.kind == RightPaneTab::SideChat)
+            .map(|e| (e.id, e.instance))
+            .collect()
+    }
+
+    /// Returns the running `(owner_tab_id, question_seq)` across this session's side chats.
+    #[must_use]
+    pub fn running_side_chat(&self) -> Option<(Option<u64>, u64)> {
+        for entry in &self.tab_entries {
+            if entry.kind == RightPaneTab::SideChat
+                && let Some(side) = self.side_chats.get(&entry.id)
+                && let Some(seq) = side.running_question_seq()
+            {
+                return Some((Some(entry.id), seq));
             }
-            RightPaneTab::Files => {
-                self.files = self.files_by_tab.remove(&entry.id).unwrap_or_default();
+        }
+        self.default_side_chat
+            .running_question_seq()
+            .map(|seq| (None, seq))
+    }
+
+    /// Returns `true` if any side chat in this session is currently sending or streaming.
+    #[must_use]
+    pub fn is_any_side_chat_busy(&self) -> bool {
+        self.default_side_chat.is_streaming() || self.side_chats.values().any(|s| s.is_streaming())
+    }
+
+    /// Returns the owner tab ID of a running side chat, or `None` if busy in legacy/no tab.
+    #[must_use]
+    pub fn busy_side_chat_tab(&self) -> Option<u64> {
+        self.tab_entries
+            .iter()
+            .filter(|e| e.kind == RightPaneTab::SideChat)
+            .find(|e| self.side_chats.get(&e.id).is_some_and(|s| s.is_streaming()))
+            .map(|e| e.id)
+    }
+
+    /// Routes a `SideChatQuestion` to its exact thread owner.
+    /// Returns `true` if a live owner received it; dropped if the owner tab closed.
+    pub fn route_side_question(
+        &mut self,
+        seq: u64,
+        content: String,
+        fresh: bool,
+        thread_id: Option<String>,
+    ) -> bool {
+        match thread_id {
+            Some(tid) => {
+                if let Some(side) = self
+                    .side_chats
+                    .values_mut()
+                    .find(|s| s.thread_id.as_deref() == Some(tid.as_str()))
+                {
+                    side.push_question(seq, content, fresh);
+                    true
+                } else {
+                    false
+                }
             }
-            RightPaneTab::Diffs => {
-                self.diffs = self.diffs_by_tab.remove(&entry.id).unwrap_or_default();
+            None => {
+                self.default_side_chat.push_question(seq, content, fresh);
+                true
             }
-            RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
+        }
+    }
+
+    /// Routes a `SideChatAnswer` to whichever live owner holds `question_seq`.
+    /// Never donates a late reply to another tab after its owner closed.
+    pub fn route_side_answer(
+        &mut self,
+        question_seq: u64,
+        content: String,
+        error: Option<String>,
+    ) -> bool {
+        if let Some(side) = self
+            .side_chats
+            .values_mut()
+            .find(|s| s.owns_question(question_seq))
+        {
+            side.apply_answer(question_seq, content, error);
+            return true;
+        }
+        if self.default_side_chat.owns_question(question_seq) {
+            self.default_side_chat
+                .apply_answer(question_seq, content, error);
+            return true;
+        }
+        false
+    }
+
+    /// Routes a `SideChatPromoted` event to whichever live owner holds `question_seq`.
+    pub fn route_side_promoted(&mut self, question_seq: u64) -> bool {
+        if let Some(side) = self
+            .side_chats
+            .values_mut()
+            .find(|s| s.owns_question(question_seq))
+        {
+            side.mark_promoted(question_seq);
+            return true;
+        }
+        if self.default_side_chat.owns_question(question_seq) {
+            self.default_side_chat.mark_promoted(question_seq);
+            return true;
+        }
+        false
+    }
+
+    /// Clears transcript entries across all side chats (used on same-session replay).
+    pub fn clear_all_side_entries(&mut self) {
+        self.default_side_chat.clear();
+        for side in self.side_chats.values_mut() {
+            side.clear();
         }
     }
 
@@ -1732,7 +2050,6 @@ impl RightPaneState {
             self.activate_tab_id(existing.id);
             return existing.id;
         }
-        self.save_active_tab_state();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let instance = self.next_instance_number(tab);
@@ -1745,7 +2062,7 @@ impl RightPaneState {
         self.active_tab_id = Some(id);
         self.active_tab = tab;
         self.launcher_open = false;
-        self.load_tab_state(entry);
+        self.init_tab_state(entry);
         self.sync_open_tabs();
         id
     }
@@ -1755,12 +2072,8 @@ impl RightPaneState {
         let Some(entry) = self.tab_entries.iter().find(|e| e.id == id).copied() else {
             return;
         };
-        if self.active_tab_id != Some(id) {
-            self.save_active_tab_state();
-            self.active_tab_id = Some(id);
-            self.active_tab = entry.kind;
-            self.load_tab_state(entry);
-        }
+        self.active_tab_id = Some(id);
+        self.active_tab = entry.kind;
         self.launcher_open = false;
     }
 
@@ -1794,16 +2107,10 @@ impl RightPaneState {
         let pos = self.tab_entries.iter().position(|e| e.id == id)?;
         let was_active = self.active_tab_id == Some(id);
         let removed = self.tab_entries.remove(pos);
-        self.side_chats_by_tab.remove(&id);
-        self.files_by_tab.remove(&id);
-        self.diffs_by_tab.remove(&id);
+        self.side_chats.remove(&id);
+        self.files_map.remove(&id);
+        self.diffs_map.remove(&id);
         if was_active {
-            match removed.kind {
-                RightPaneTab::SideChat => self.side_chat.clear(),
-                RightPaneTab::Files => self.files.reset(),
-                RightPaneTab::Diffs => self.diffs.reset(),
-                RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
-            }
             self.active_tab_id = None;
         }
         self.sync_open_tabs();
@@ -1814,7 +2121,6 @@ impl RightPaneState {
             let next = self.tab_entries[pos.min(self.tab_entries.len() - 1)];
             self.active_tab_id = Some(next.id);
             self.active_tab = next.kind;
-            self.load_tab_state(next);
         }
         Some(removed)
     }
@@ -1862,13 +2168,9 @@ impl RightPaneState {
         if entry.kind != RightPaneTab::Files {
             return None;
         }
-        if self.active_tab_id == Some(entry.id) {
-            self.files.open_path.as_deref()
-        } else {
-            self.files_by_tab
-                .get(&entry.id)
-                .and_then(|f| f.open_path.as_deref())
-        }
+        self.files_map
+            .get(&entry.id)
+            .and_then(|f| f.open_path.as_deref())
     }
 
     /// Returns `true` when `tab` is currently active and visible (not hidden
@@ -1891,13 +2193,19 @@ impl RightPaneState {
     /// Clears session-scoped panel views when switching sessions while keeping
     /// per-session [`TerminalScreen`] buffers intact.
     pub fn reset_session_views(&mut self) {
-        self.side_chat.clear();
-        self.diffs.reset();
-        self.files.reset();
+        self.default_side_chat.reset_for_session();
+        self.default_diffs.reset();
+        self.default_files.reset();
         self.checkpoints.reset();
-        self.side_chats_by_tab.clear();
-        self.files_by_tab.clear();
-        self.diffs_by_tab.clear();
+        for side in self.side_chats.values_mut() {
+            side.reset_for_session();
+        }
+        for files in self.files_map.values_mut() {
+            files.reset();
+        }
+        for diffs in self.diffs_map.values_mut() {
+            diffs.reset();
+        }
         self.reset_browser();
     }
 
@@ -2175,15 +2483,21 @@ mod tests {
 
         // Open two Files tabs -> independent open_path preserved across switches.
         let f1 = right.open_new_tab(RightPaneTab::Files);
-        right.files.open_path = Some("src/main.rs".to_string());
+        right.files_mut(f1).unwrap().open_path = Some("src/main.rs".to_string());
         let f2 = right.open_new_tab(RightPaneTab::Files);
-        assert_eq!(right.files.open_path, None);
-        right.files.open_path = Some("src/theme.rs".to_string());
+        assert_eq!(right.files(f2).unwrap().open_path, None);
+        right.files_mut(f2).unwrap().open_path = Some("src/theme.rs".to_string());
 
         right.activate_tab_id(f1);
-        assert_eq!(right.files.open_path.as_deref(), Some("src/main.rs"));
+        assert_eq!(
+            right.active_files().open_path.as_deref(),
+            Some("src/main.rs")
+        );
         right.activate_tab_id(f2);
-        assert_eq!(right.files.open_path.as_deref(), Some("src/theme.rs"));
+        assert_eq!(
+            right.active_files().open_path.as_deref(),
+            Some("src/theme.rs")
+        );
 
         // History (Checkpoints) remains singleton.
         let h1 = right.open_new_tab(RightPaneTab::Checkpoints);

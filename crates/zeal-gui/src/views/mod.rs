@@ -641,11 +641,11 @@ impl ZealGuiApp {
         if self.state.right_pane_open
             && self.state.right_pane.is_showing_tab(RightPaneTab::Diffs)
             && let Some(worktree_id) = self.state.active_worktree_id.clone()
-            && !self.state.right_pane.diffs.awaits(&worktree_id)
+            && !self.state.right_pane.active_diffs().awaits(&worktree_id)
         {
             self.state
                 .right_pane
-                .diffs
+                .active_diffs_mut()
                 .expect_worktree(Some(worktree_id.clone()));
             self.send(ClientCommand::GetWorktreeDiff { worktree_id });
         }
@@ -680,7 +680,9 @@ impl ZealGuiApp {
                 self._poller = Self::spawn_event_loop(wake, cx);
                 self.state.right_pane.forget_terminals();
                 self.state.forget_browser();
-                self.state.right_pane.diffs.mark_outdated();
+                for diffs in self.state.right_pane.iter_diffs_mut() {
+                    diffs.mark_outdated();
+                }
                 self.send(ClientCommand::ListSessions);
                 if let Some(session_id) = self.state.active_session_id.clone() {
                     self.load_session(&session_id);
@@ -1419,7 +1421,11 @@ impl ZealGuiApp {
         .detach();
     }
 
-    pub(crate) fn open_side_attach_file_picker(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_side_attach_file_picker_for_tab(
+        &mut self,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1429,7 +1435,7 @@ impl ZealGuiApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    app.state.attach_side_files(paths);
+                    app.state.attach_side_files_for_tab(tab_id, paths);
                     cx.notify();
                 });
             }
@@ -1950,6 +1956,19 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn close_right_tab_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(side) = self.state.right_pane.side(id)
+            && let Some(question_seq) = side.running_question_seq()
+            && let Some(session_id) = self.state.active_session_id.clone()
+        {
+            self.state
+                .request_confirmation(PendingConfirmation::CloseRunningSideChat {
+                    session_id,
+                    tab_id: id,
+                    question_seq,
+                });
+            cx.notify();
+            return;
+        }
         if let Some(removed) = self.state.right_pane.close_tab_id(id)
             && removed.kind == RightPaneTab::Terminal
             && removed.instance > 1
@@ -2120,26 +2139,50 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn submit_side_chat(&mut self, cx: &mut Context<Self>) {
-        let raw = self.state.side_chat_input.trim().to_string();
-        if raw.is_empty() && self.state.side_attached_files.is_empty() {
+        if let Some(tab_id) = self.state.right_pane.active_side_tab_id() {
+            self.submit_side_chat_tab(tab_id, cx);
+        }
+    }
+
+    pub(crate) fn submit_side_chat_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if self.state.right_pane.is_any_side_chat_busy() {
+            self.state.status_message = Some(
+                "Another Side Chat is waiting for an answer; keep editing or wait to send."
+                    .to_string(),
+            );
+            cx.notify();
             return;
         }
-        let content = format_prompt_with_attachments(
-            &raw,
-            &self.state.side_attached_files,
-            &self.state.workspace_root,
-        );
-        let Some(sid) = self.state.active_session_id.as_deref() else {
-            return;
-        };
-        let cmd = self
+        let Some((raw, attachments)) = self
             .state
             .right_pane
-            .side_chat
-            .build_send_command(sid, content, false);
-        if self.send(cmd) {
-            self.state.side_chat_input.clear();
-            self.state.side_attached_files.clear();
+            .side(tab_id)
+            .map(|s| (s.draft.trim().to_string(), s.attachments.clone()))
+        else {
+            return;
+        };
+        if raw.is_empty() && attachments.is_empty() {
+            return;
+        }
+        let content =
+            format_prompt_with_attachments(&raw, &attachments, &self.state.workspace_root);
+        let Some(sid) = self.state.active_session_id.clone() else {
+            return;
+        };
+        let Some(cmd) = self
+            .state
+            .right_pane
+            .side(tab_id)
+            .map(|s| s.build_send_command(&sid, content, false))
+        else {
+            return;
+        };
+        if self.send(cmd)
+            && let Some(side) = self.state.right_pane.side_mut(tab_id)
+        {
+            side.pending_send = true;
+            side.draft.clear();
+            side.attachments.clear();
         }
         cx.notify();
     }
@@ -2167,7 +2210,7 @@ impl ZealGuiApp {
                 edit(&mut self.state.search_query);
                 self.schedule_search_refresh();
             }
-            KeyTarget::SideChat => edit(&mut self.state.side_chat_input),
+            KeyTarget::SideChat => edit(&mut self.state.right_pane.active_side_mut().draft),
             KeyTarget::ThreadFilter => edit(&mut self.state.left_pane.thread_filter),
             KeyTarget::ThreadRename => edit(&mut self.state.left_pane.rename_draft),
             KeyTarget::ProjectRename => edit(&mut self.state.left_pane.project_rename_draft),
