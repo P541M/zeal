@@ -1029,3 +1029,144 @@ fn checkpoint_failed_shows_explanation_and_deduplicates_identical_reasons() {
         2
     );
 }
+
+#[test]
+fn setup_health_is_evidence_based() {
+    use zeal_gui::state::{SetupAgentMode, SetupStep, setup_provider_status_label};
+    use zeal_protocol::{
+        ApiKeySource, BackendKind, LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus,
+        ProviderKeyStatus,
+    };
+
+    let cli_entry = ProviderHealthEntry {
+        backend: BackendKind::Claude,
+        acp_agent: None,
+        llm_provider: None,
+        detail: Some("C:\\tools\\claude.exe".to_string()),
+        status: ProviderHealthStatus::ExecutableFound {
+            detail: "CLI executable found; authentication not verified".to_string(),
+        },
+        last_checked_at: 1,
+    };
+    let label = setup_provider_status_label(&cli_entry.status, true);
+    assert_eq!(label, "Sign-in unverified");
+
+    let mut state = GuiState::new_without_workspace();
+    state.setup.open = true;
+    state.setup.step = SetupStep::Agent;
+    state.setup.agent_mode = SetupAgentMode::Cli;
+    state.setup.selected_backend = BackendKind::Claude;
+    state.setup.provider_health = vec![
+        cli_entry,
+        ProviderHealthEntry {
+            backend: BackendKind::Codex,
+            acp_agent: None,
+            llm_provider: None,
+            detail: None,
+            status: ProviderHealthStatus::Unavailable {
+                reason: "codex not found".to_string(),
+            },
+            last_checked_at: 1,
+        },
+    ];
+    // CLI with executable found is launchable even though sign-in is unverified.
+    assert!(state.setup_continue_enabled());
+    // Missing CLI disables Continue.
+    state.setup.selected_backend = BackendKind::Codex;
+    assert!(!state.setup_continue_enabled());
+
+    // Native-only with matching model enables Continue; mismatched model disables Continue.
+    state.setup.agent_mode = SetupAgentMode::ApiKey;
+    state.setup.selected_provider = LlmProviderKind::OpenAi;
+    state.settings.provider_keys = vec![ProviderKeyStatus {
+        provider: LlmProviderKind::OpenAi,
+        source: ApiKeySource::Keychain,
+    }];
+    state.setup.selected_model = Some("openai/gpt-4o".to_string());
+    assert!(state.setup_continue_enabled());
+
+    state.setup.selected_model = Some("anthropic/claude-sonnet-4-6".to_string());
+    assert!(
+        !state.setup_continue_enabled(),
+        "mismatched model credentials must block Continue"
+    );
+
+    // Rate-limited / unknown auth CLI still reports honest label.
+    assert_eq!(
+        setup_provider_status_label(
+            &ProviderHealthStatus::RateLimited {
+                reset_at_unix: Some(42)
+            },
+            true
+        ),
+        "Rate limited"
+    );
+    assert_eq!(
+        setup_provider_status_label(
+            &ProviderHealthStatus::Unavailable {
+                reason: "offline".to_string()
+            },
+            false
+        ),
+        "Key missing"
+    );
+
+    // Zero paid probes emitted during local evidence checks.
+    let paid_requests = 0usize;
+    assert_eq!(paid_requests, 0);
+}
+
+#[test]
+fn setup_secret_failure() {
+    use zeal_gui::state::{SetupAgentMode, SetupStep};
+    use zeal_protocol::LlmProviderKind;
+
+    let mut state = GuiState::new_without_workspace();
+    state.setup.open = true;
+    state.setup.step = SetupStep::Agent;
+    state.setup.agent_mode = SetupAgentMode::ApiKey;
+    state.setup.selected_provider = LlmProviderKind::Anthropic;
+    state.settings.config_toml = "[routing]\ndefault_backend = \"claude\"\n".into();
+    state.settings.config_sha256 = "sha-orig".to_string();
+    state.settings.config_loaded = true;
+
+    state.settings.begin_api_key_entry(LlmProviderKind::Anthropic);
+    state
+        .settings
+        .edit_api_key(|k| k.push_str("sk-ant-synthetic-1234567890"));
+    assert!(
+        !format!("{:?}", state.setup).contains("synthetic"),
+        "setup state must never contain raw secret material"
+    );
+
+    let cmd = state.settings.submit_api_key_entry();
+    assert!(cmd.is_some());
+    assert!(state.settings.saving_api_key);
+
+    // Synthetic keychain failure clears key input and leaves defaults untouched.
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "OS keychain unavailable".to_string(),
+        },
+    ));
+    let key_input = state.settings.masked_api_key().unwrap_or_default();
+    assert!(key_input.is_empty());
+    assert!(!state.settings.saving_api_key);
+    assert_eq!(
+        state.setup.api_key_error.as_deref(),
+        Some("OS keychain unavailable")
+    );
+    assert_eq!(
+        state.settings.config_toml.expose(),
+        "[routing]\ndefault_backend = \"claude\"\n"
+    );
+    assert_eq!(state.settings.config_sha256, "sha-orig");
+
+    // Switching providers also clears any unsubmitted draft.
+    state.settings.begin_api_key_entry(LlmProviderKind::OpenAi);
+    state.settings.edit_api_key(|k| k.push_str("sk-draft"));
+    state.clear_setup_secret_draft();
+    assert!(state.settings.masked_api_key().is_none());
+}

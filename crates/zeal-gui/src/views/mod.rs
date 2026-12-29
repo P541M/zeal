@@ -6,6 +6,7 @@ mod chat;
 mod composer;
 mod launchpad;
 mod left_pane;
+mod onboarding;
 mod palette_modal;
 mod profile;
 mod right_pane;
@@ -33,7 +34,8 @@ use crate::right_pane::RightPaneTab;
 use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
 use crate::shortcuts::{Movement, ShortcutAction, scrolled};
 use crate::state::{
-    ActivityAction, GuiState, NewProjectField, NewProjectMode, format_prompt_with_attachments,
+    ActivityAction, GuiState, NewProjectField, NewProjectMode, SetupAgentMode, SetupFocus,
+    SetupStep, format_prompt_with_attachments,
 };
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{CursorStep, TextCursor};
@@ -53,7 +55,7 @@ use std::time::{Duration, Instant};
 use zeal_core::ZealPaths;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, MemoryChange,
-    ServerEvent, WorkspaceRef, WorktreeStatus,
+    ServerEvent, SetupStatus, WorkspaceRef, WorktreeStatus,
 };
 
 const MENTION_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -206,6 +208,8 @@ pub struct ZealGuiApp {
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
     activity_anim: SmoothValue,
+    onboarding_anim: SmoothValue,
+    onboarding_progress_val: f32,
     context_gauge_anim: SmoothValue,
     pub(crate) context_ring_fill: f32,
     reasoning_thumb_anim: SmoothValue,
@@ -362,6 +366,8 @@ impl ZealGuiApp {
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             activity_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            onboarding_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            onboarding_progress_val: 0.0,
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
             context_ring_fill: gauge_init,
             reasoning_thumb_anim: SmoothValue::new(0.0, REASONING_THUMB_DURATION),
@@ -569,6 +575,17 @@ impl ZealGuiApp {
                     acp_agent: self.launch_acp_agent.clone(),
                     reasoning_effort: None,
                 });
+            }
+        }
+        if self.state.setup.session_confirmed && self.state.setup.awaiting_status_save.is_none() {
+            if self.state.setup.manual_reopen {
+                self.state.setup.session_confirmed = false;
+                self.state.close_setup_preserving_session();
+            } else if let Some(cmd) = self
+                .state
+                .build_save_setup_status_command(SetupStatus::Complete)
+            {
+                self.send(cmd);
             }
         }
         let active = self.state.active_session_id.clone();
@@ -1497,6 +1514,227 @@ impl ZealGuiApp {
         .detach();
     }
 
+    pub(crate) fn onboarding_progress(&self) -> f32 {
+        self.onboarding_progress_val
+    }
+
+    pub(crate) fn skip_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.state.clear_setup_secret_draft();
+        if self.state.setup.manual_reopen {
+            self.state.close_setup_preserving_session();
+            cx.notify();
+            return;
+        }
+        if self.state.setup.resolving {
+            self.state.setup.skip_requested_while_resolving = true;
+            self.state.setup.open = false;
+            self.state.setup.step = SetupStep::Done;
+            cx.notify();
+            return;
+        }
+        if let Some(cmd) = self
+            .state
+            .build_save_setup_status_command(SetupStatus::Dismissed)
+        {
+            self.send(cmd);
+        } else {
+            self.state.setup.open = false;
+            self.state.setup.step = SetupStep::Done;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_back(&mut self, cx: &mut Context<Self>) {
+        match self.state.setup.step {
+            SetupStep::Agent => self.state.set_setup_step(SetupStep::Welcome),
+            SetupStep::Project => self.state.set_setup_step(SetupStep::Agent),
+            SetupStep::Welcome => {
+                if self.state.setup.manual_reopen {
+                    self.state.close_setup_preserving_session();
+                }
+            }
+            SetupStep::Pending | SetupStep::Done => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_continue(&mut self, cx: &mut Context<Self>) {
+        match self.state.setup.step {
+            SetupStep::Welcome => {
+                self.state.set_setup_step(SetupStep::Agent);
+                self.send(ClientCommand::CheckProviderHealth);
+            }
+            SetupStep::Agent => {
+                if !self.state.setup_continue_enabled() {
+                    cx.notify();
+                    return;
+                }
+                if self.state.setup.save_as_default {
+                    if let Some(cmd) = self.state.build_save_setup_default_command() {
+                        self.state.setup.pending_advance_to_project = true;
+                        self.send(cmd);
+                    }
+                } else {
+                    self.state.active_backend = match self.state.setup.agent_mode {
+                        SetupAgentMode::Cli => self.state.setup.selected_backend,
+                        SetupAgentMode::ApiKey => BackendKind::Native,
+                    };
+                    self.state.acp_agent = if self.state.active_backend == BackendKind::Acp {
+                        self.state.setup.selected_acp_agent.clone()
+                    } else {
+                        None
+                    };
+                    self.state.model = self.state.setup.selected_model.clone();
+                    self.state.set_setup_step(SetupStep::Project);
+                }
+            }
+            SetupStep::Project => {
+                self.submit_new_project(cx);
+                return;
+            }
+            SetupStep::Pending | SetupStep::Done => {}
+        }
+        cx.notify();
+    }
+
+    fn handle_onboarding_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let primary_mod = ks.modifiers.control || ks.modifiers.platform;
+
+        if self.state.setup.resolving {
+            if key == "escape" {
+                self.skip_onboarding(cx);
+            }
+            return;
+        }
+        if self.state.setup.step == SetupStep::Pending {
+            return;
+        }
+        match self.state.setup.step {
+            SetupStep::Welcome => {
+                if key == "escape" {
+                    self.skip_onboarding(cx);
+                } else if key == "enter" && !event.is_held {
+                    self.onboarding_continue(cx);
+                }
+            }
+            SetupStep::Agent => {
+                if key == "escape" {
+                    if self
+                        .state
+                        .settings
+                        .masked_api_key()
+                        .is_some_and(|m| !m.is_empty())
+                    {
+                        self.state.clear_setup_secret_draft();
+                        cx.notify();
+                    } else {
+                        self.onboarding_back(cx);
+                    }
+                    return;
+                }
+                if self.state.setup.agent_mode == SetupAgentMode::ApiKey
+                    && self.state.setup.focus == SetupFocus::ApiKey
+                {
+                    if key == "backspace" {
+                        self.state.settings.edit_api_key(|k| {
+                            k.pop();
+                        });
+                        self.state.setup.api_key_error = None;
+                        cx.notify();
+                        return;
+                    }
+                    if key.eq_ignore_ascii_case("v") && primary_mod {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            let clean: String =
+                                text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                            if self.state.settings.api_key_entry.is_none() {
+                                self.state
+                                    .settings
+                                    .begin_api_key_entry(self.state.setup.selected_provider);
+                            }
+                            self.state.settings.edit_api_key(|k| k.push_str(&clean));
+                            self.state.setup.api_key_error = None;
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if key == "enter" && !event.is_held {
+                        if self
+                            .state
+                            .settings
+                            .masked_api_key()
+                            .is_some_and(|m| !m.is_empty())
+                        {
+                            self.submit_api_key(cx);
+                        } else {
+                            self.onboarding_continue(cx);
+                        }
+                        return;
+                    }
+                    if !primary_mod
+                        && !ks.modifiers.alt
+                        && let Some(ch) = ks.key_char.as_deref()
+                        && !ch.is_empty()
+                        && !ch.chars().all(char::is_control)
+                    {
+                        if self.state.settings.api_key_entry.is_none() {
+                            self.state
+                                .settings
+                                .begin_api_key_entry(self.state.setup.selected_provider);
+                        }
+                        self.state.settings.edit_api_key(|k| k.push_str(ch));
+                        self.state.setup.api_key_error = None;
+                        cx.notify();
+                        return;
+                    }
+                }
+                if key == "enter" && !event.is_held {
+                    self.onboarding_continue(cx);
+                }
+            }
+            SetupStep::Project => {
+                if key == "escape" {
+                    self.onboarding_back(cx);
+                } else if key == "enter" && !event.is_held {
+                    self.onboarding_continue(cx);
+                } else if key == "tab" {
+                    self.state.new_project_modal.focus = match self.state.new_project_modal.focus {
+                        NewProjectField::Name => NewProjectField::Folder,
+                        NewProjectField::Folder => NewProjectField::Name,
+                    };
+                    cx.notify();
+                } else if key == "backspace" {
+                    self.state.new_project_modal.active_field_mut().pop();
+                    self.state.new_project_modal.error = None;
+                    cx.notify();
+                } else if key.eq_ignore_ascii_case("v") && primary_mod {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let clean: String =
+                            text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                        self.state
+                            .new_project_modal
+                            .active_field_mut()
+                            .push_str(&clean);
+                        self.state.new_project_modal.error = None;
+                        cx.notify();
+                    }
+                } else if !primary_mod
+                    && !ks.modifiers.alt
+                    && let Some(ch) = ks.key_char.as_deref()
+                    && !ch.is_empty()
+                    && !ch.chars().all(char::is_control)
+                {
+                    self.state.new_project_modal.active_field_mut().push_str(ch);
+                    self.state.new_project_modal.error = None;
+                    cx.notify();
+                }
+            }
+            SetupStep::Pending | SetupStep::Done => {}
+        }
+    }
+
     pub(crate) fn submit_new_project(&mut self, cx: &mut Context<Self>) {
         let mode = self.state.new_project_modal.mode;
         let name = self.state.new_project_modal.name.trim().to_string();
@@ -2422,6 +2660,10 @@ impl ZealGuiApp {
             }
             return;
         }
+        if target == KeyTarget::Onboarding || self.state.setup.resolving {
+            self.handle_onboarding_key(event, cx);
+            return;
+        }
         if target == KeyTarget::NewProjectModal {
             if key == "escape" {
                 self.state.new_project_modal.close();
@@ -2978,10 +3220,20 @@ impl Render for ZealGuiApp {
             reduced_motion,
         );
         let activity_progress = self.activity_anim.value_at(now);
+        let onboarding_dialog_target =
+            if self.state.setup.open && self.state.setup.step != SetupStep::Welcome {
+                1.0
+            } else {
+                0.0
+            };
+        self.onboarding_anim
+            .set_target_at(onboarding_dialog_target, now, reduced_motion);
+        self.onboarding_progress_val = self.onboarding_anim.value_at(now);
 
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.activity_anim.is_animating(now)
+            || self.onboarding_anim.is_animating(now)
             || self.context_gauge_anim.is_animating(now)
             || self.reasoning_thumb_anim.is_animating(now)
             || wave_active
@@ -2989,6 +3241,7 @@ impl Render for ZealGuiApp {
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.activity_anim.settle_if_done(now);
+        self.onboarding_anim.settle_if_done(now);
         self.context_gauge_anim.settle_if_done(now);
         self.reasoning_thumb_anim.settle_if_done(now);
         if any_animating {
@@ -3007,6 +3260,18 @@ impl Render for ZealGuiApp {
         }
 
         let ui_font_family = self.state.appearance.ui_font_family();
+        if self.state.setup.open || self.state.setup.resolving {
+            return div()
+                .id("zeal-root")
+                .when_some(ui_font_family, |el, family| el.font_family(family))
+                .relative()
+                .size_full()
+                .bg(ThemeTokens::color(tokens.surface_canvas))
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .child(onboarding::render_onboarding(self, &tokens, cx))
+                .into_any_element();
+        }
         let body = if self.state.is_launchpad() {
             launchpad::render_launchpad(self, &tokens, cx).into_any_element()
         } else {
@@ -3532,6 +3797,7 @@ impl Render for ZealGuiApp {
                 palette_modal::render_confirmation_modal(self, &tokens, cx),
                 |el, modal| el.child(modal),
             )
+            .into_any_element()
     }
 }
 
