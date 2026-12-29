@@ -456,6 +456,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
         ServerEvent::SideChatQuestion {
             content: "What does apply_event do?".to_string(),
             fresh: false,
+            thread_id: None,
         },
     ));
     assert!(state.right_pane.side_chat.is_streaming());
@@ -780,6 +781,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
         ServerEvent::SideChatQuestion {
             content: "s1 question".to_string(),
             fresh: false,
+            thread_id: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
@@ -799,6 +801,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
         ServerEvent::SideChatQuestion {
             content: "s2 question".to_string(),
             fresh: false,
+            thread_id: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {

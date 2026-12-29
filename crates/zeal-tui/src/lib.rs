@@ -1530,6 +1530,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 content: "what does foo do?".to_string(),
                 fresh: false,
+                thread_id: None,
             })
         );
         assert_eq!(
@@ -1538,6 +1539,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 content: "start fresh".to_string(),
                 fresh: true,
+                thread_id: None,
             })
         );
         assert!(matches!(
@@ -1562,6 +1564,7 @@ mod tests {
             parse("/side stop", "s1", BackendKind::Native),
             SlashInput::Command(ClientCommand::CancelSideChat {
                 session_id: "s1".to_string(),
+                question_seq: None,
             })
         );
         assert_eq!(
@@ -1619,6 +1622,7 @@ mod tests {
                 ServerEvent::SideChatQuestion {
                     content: "why?".to_string(),
                     fresh: false,
+                    thread_id: None,
                 },
             ),
             (

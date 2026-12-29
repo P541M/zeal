@@ -38,10 +38,10 @@ pub fn side_request(
     question: &SideQuestion,
     model: &str,
 ) -> Option<LlmRequest> {
-    let current_fresh = events.iter().find_map(|env| match &env.event {
-        ServerEvent::SideChatQuestion { fresh, .. } if env.seq == question.question_seq => {
-            Some(*fresh)
-        }
+    let (current_fresh, current_thread) = events.iter().find_map(|env| match &env.event {
+        ServerEvent::SideChatQuestion {
+            fresh, thread_id, ..
+        } if env.seq == question.question_seq => Some((*fresh, thread_id.as_deref())),
         _ => None,
     })?;
 
@@ -56,7 +56,7 @@ pub fn side_request(
     }
 
     if !current_fresh {
-        let side_history = render_side_history(events, question.question_seq);
+        let side_history = render_side_history(events, question.question_seq, current_thread);
         if !side_history.is_empty() {
             blocks.push(ContentBlock::Text {
                 text: frame("side-chat", Trust::Data, &side_history),
@@ -379,12 +379,20 @@ fn render_main_conversation(events: &[EventEnvelope]) -> String {
     lines.join("\n")
 }
 
-fn render_side_history(events: &[EventEnvelope], current_question_seq: u64) -> String {
+fn render_side_history(
+    events: &[EventEnvelope],
+    current_question_seq: u64,
+    current_thread: Option<&str>,
+) -> String {
     let start_seq = events
         .iter()
         .rev()
         .find_map(|env| match &env.event {
-            ServerEvent::SideChatQuestion { fresh: true, .. } if env.seq < current_question_seq => {
+            ServerEvent::SideChatQuestion {
+                fresh: true,
+                thread_id,
+                ..
+            } if env.seq < current_question_seq && thread_id.as_deref() == current_thread => {
                 Some(env.seq)
             }
             _ => None,
@@ -412,7 +420,10 @@ fn render_side_history(events: &[EventEnvelope], current_question_seq: u64) -> S
         if env.seq < start_seq || env.seq >= current_question_seq {
             continue;
         }
-        if let ServerEvent::SideChatQuestion { content, .. } = &env.event
+        if let ServerEvent::SideChatQuestion {
+            content, thread_id, ..
+        } = &env.event
+            && thread_id.as_deref() == current_thread
             && let Some(ans) = answers.get(&env.seq)
         {
             exchanges.push(format!("Q: {content}\nA: {ans}"));

@@ -21,8 +21,18 @@ use tracing::warn;
 use zeal_agents::{AgentBackend, AgentError, SideQuestion};
 use zeal_protocol::{BackendKind, ServerEvent};
 
+/// Running side question state for one session.
+pub(super) struct RunningSideChat {
+    cancel: CancellationToken,
+    question_seq: Option<u64>,
+    thread_id: Option<String>,
+}
+
 /// The running side question of each session.
-pub(super) type SideChats = Arc<Mutex<HashMap<String, CancellationToken>>>;
+pub(super) type SideChats = Arc<Mutex<HashMap<String, RunningSideChat>>>;
+
+/// Maximum allowed length for a client-supplied side chat thread id.
+const MAX_THREAD_ID_LEN: usize = 128;
 
 /// Longest wait for cancelled side questions to store their end.
 const END_WAIT: Duration = Duration::from_secs(2);
@@ -38,18 +48,33 @@ struct SideClaim {
 }
 
 impl SideClaim {
-    fn new(running: &SideChats, session_id: &str) -> Option<Self> {
+    fn new(running: &SideChats, session_id: &str, thread_id: Option<String>) -> Option<Self> {
         let mut map = running.lock().ok()?;
         if map.contains_key(session_id) {
             return None;
         }
         let cancel = CancellationToken::new();
-        map.insert(session_id.to_string(), cancel.clone());
+        map.insert(
+            session_id.to_string(),
+            RunningSideChat {
+                cancel: cancel.clone(),
+                question_seq: None,
+                thread_id,
+            },
+        );
         Some(Self {
             running: Arc::clone(running),
             session_id: session_id.to_string(),
             cancel,
         })
+    }
+
+    fn set_question_seq(&self, seq: u64) {
+        if let Ok(mut map) = self.running.lock()
+            && let Some(entry) = map.get_mut(&self.session_id)
+        {
+            entry.question_seq = Some(seq);
+        }
     }
 }
 
@@ -73,9 +98,19 @@ impl CoreEngine {
         session_id: String,
         content: String,
         fresh: bool,
+        thread_id: Option<String>,
     ) -> Result<CommandOutcome, CoreError> {
         if content.trim().is_empty() {
             return Ok(rejected("a side question must not be empty"));
+        }
+        let thread_id = thread_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        if thread_id
+            .as_deref()
+            .is_some_and(|id| id.len() > MAX_THREAD_ID_LEN)
+        {
+            return Ok(rejected("side chat thread id is too long"));
         }
         let content = redact_secrets(&content);
         let Some(backend) = self.backends.get(BackendKind::Native) else {
@@ -88,7 +123,7 @@ impl CoreEngine {
             Ok(root_use) => root_use,
             Err(reason) => return Ok(rejected(reason)),
         };
-        let Some(claim) = SideClaim::new(&self.side_chats, &session_id) else {
+        let Some(claim) = SideClaim::new(&self.side_chats, &session_id, thread_id.clone()) else {
             return Ok(rejected(
                 "a side question is still running; cancel it or wait for its answer",
             ));
@@ -98,6 +133,7 @@ impl CoreEngine {
         let question = ServerEvent::SideChatQuestion {
             content: content.clone(),
             fresh,
+            thread_id,
         };
         let sid = session_id.clone();
         let question_seq = shared
@@ -107,6 +143,7 @@ impl CoreEngine {
             })
             .await?
             .ok_or_else(|| CoreError::Internal("side question was not stored".to_string()))?;
+        claim.set_question_seq(question_seq);
 
         let model = shared
             .config
@@ -143,11 +180,23 @@ impl CoreEngine {
         })
     }
 
-    pub(super) fn cancel_side_question(&self, session_id: String) -> CommandOutcome {
+    pub(super) fn cancel_side_question(
+        &self,
+        session_id: String,
+        question_seq: Option<u64>,
+    ) -> CommandOutcome {
         if let Ok(map) = self.side_chats.lock()
-            && let Some(cancel) = map.get(&session_id)
+            && let Some(entry) = map.get(&session_id)
         {
-            cancel.cancel();
+            match question_seq {
+                Some(expected) if entry.question_seq != Some(expected) => {
+                    return rejected("running side chat question does not match that sequence");
+                }
+                None if entry.thread_id.is_some() => {
+                    return rejected("running side chat belongs to a specific thread");
+                }
+                _ => entry.cancel.cancel(),
+            }
         }
         CommandOutcome::Accepted {
             session_id: Some(session_id),
@@ -157,8 +206,8 @@ impl CoreEngine {
     /// Cancels all side questions and waits a moment until their end is stored.
     pub(super) async fn end_side_questions(&self) {
         if let Ok(map) = self.side_chats.lock() {
-            for cancel in map.values() {
-                cancel.cancel();
+            for entry in map.values() {
+                entry.cancel.cancel();
             }
         }
         let Ok(mut tasks) = self.side_tasks.lock().map(|mut t| std::mem::take(&mut *t)) else {

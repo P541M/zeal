@@ -3066,7 +3066,7 @@ impl GuiState {
                 self.blocks
                     .push(ChatBlock::SystemNotice(format!("[{source}] {message}")));
             }
-            ServerEvent::SideChatQuestion { content, fresh } => {
+            ServerEvent::SideChatQuestion { content, fresh, .. } => {
                 self.right_pane
                     .side_chat
                     .push_question(envelope.seq, content, fresh);

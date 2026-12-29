@@ -392,6 +392,7 @@ impl Harness {
             session_id: self.session_id.clone(),
             content: content.to_string(),
             fresh: false,
+            thread_id: None,
         }
     }
 
@@ -1121,11 +1122,55 @@ async fn second_side_question_is_refused() {
 
     h.accept(ClientCommand::CancelSideChat {
         session_id: h.session_id.clone(),
+        question_seq: None,
     })
     .await;
     let (_, error) = h.answer().await;
     assert_eq!(error.as_deref(), Some("cancelled"));
     assert_eq!(h.ask("third").await, ("ok".to_string(), None));
+
+    // Named-thread side request must reject wrong-sequence and legacy (None) cancels.
+    h.accept(ClientCommand::SendSideChatMessage {
+        session_id: h.session_id.clone(),
+        content: "thread A".to_string(),
+        fresh: false,
+        thread_id: Some("thread-a".to_string()),
+    })
+    .await;
+    h.request_arrives().await;
+    let mismatch = h
+        .rejection(ClientCommand::CancelSideChat {
+            session_id: h.session_id.clone(),
+            question_seq: Some(u64::MAX),
+        })
+        .await;
+    assert!(mismatch.contains("does not match"), "{mismatch}");
+    let legacy = h
+        .rejection(ClientCommand::CancelSideChat {
+            session_id: h.session_id.clone(),
+            question_seq: None,
+        })
+        .await;
+    assert!(legacy.contains("specific thread"), "{legacy}");
+    let q_events = h
+        .until(|e| matches!(e, ServerEvent::SideChatQuestion { thread_id: Some(t), .. } if t == "thread-a"))
+        .await;
+    let q_seq = q_events
+        .iter()
+        .find_map(|env| match &env.event {
+            ServerEvent::SideChatQuestion {
+                thread_id: Some(t), ..
+            } if t == "thread-a" => Some(env.seq),
+            _ => None,
+        })
+        .expect("thread-a question seq");
+    h.accept(ClientCommand::CancelSideChat {
+        session_id: h.session_id.clone(),
+        question_seq: Some(q_seq),
+    })
+    .await;
+    let (_, error) = h.answer().await;
+    assert_eq!(error.as_deref(), Some("cancelled"));
     h.stop().await;
 }
 

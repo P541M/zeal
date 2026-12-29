@@ -3154,11 +3154,16 @@ impl CoreEngine {
                 session_id,
                 content,
                 fresh,
-            } => self.ask_side_question(session_id, content, fresh).await,
-
-            ClientCommand::CancelSideChat { session_id } => {
-                Ok(self.cancel_side_question(session_id))
+                thread_id,
+            } => {
+                self.ask_side_question(session_id, content, fresh, thread_id)
+                    .await
             }
+
+            ClientCommand::CancelSideChat {
+                session_id,
+                question_seq,
+            } => Ok(self.cancel_side_question(session_id, question_seq)),
 
             ClientCommand::PromoteSideChatToMain {
                 session_id,

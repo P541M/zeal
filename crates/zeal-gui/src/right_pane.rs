@@ -144,6 +144,7 @@ impl SideChatPanelState {
             session_id: session_id.to_string(),
             content,
             fresh,
+            thread_id: None,
         }
     }
 
@@ -152,6 +153,7 @@ impl SideChatPanelState {
     pub fn build_cancel_command(&self, session_id: &str) -> ClientCommand {
         ClientCommand::CancelSideChat {
             session_id: session_id.to_string(),
+            question_seq: None,
         }
     }
 

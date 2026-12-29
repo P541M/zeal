@@ -9,7 +9,7 @@ pub use redact::{StreamRedactor, redact_secrets};
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// Kind of client connecting to `zeal-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1438,6 +1438,8 @@ pub enum ClientCommand {
         content: String,
         #[serde(default)]
         fresh: bool,
+        #[serde(default)]
+        thread_id: Option<String>,
     },
     /// Promotes a side chat exchange into the next main turn as data.
     PromoteSideChatToMain {
@@ -1448,6 +1450,8 @@ pub enum ClientCommand {
     /// Cancels an in-flight side chat question for `session_id`.
     CancelSideChat {
         session_id: String,
+        #[serde(default)]
+        question_seq: Option<u64>,
     },
     /// Lists MCP servers, plugins, and skills visible to `session_id`.
     ListExtensions {
@@ -1943,6 +1947,8 @@ pub enum ServerEvent {
     SideChatQuestion {
         content: String,
         fresh: bool,
+        #[serde(default)]
+        thread_id: Option<String>,
     },
     SideChatAnswer {
         question_seq: u64,
