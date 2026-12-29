@@ -83,6 +83,8 @@ Install the stable **Rust** toolchain via [rustup](https://rustup.rs/) (edition 
 
   The compiled binary is at `target/release/zeal` (or `target\release\zeal.exe` on Windows). Put it on your `PATH` or run it directly.
 
+  For CLI/TUI-only builds without GPUI desktop dependencies (`cargo build --release -p zeal-cli --no-default-features`), `cargo install` workflows, size/build-time measurements, and crates.io status, see [Build Options](docs/BUILD_OPTIONS.md).
+
 ### 3. Connect an AI Provider (API Billing vs. Subscriptions)
 
 Zeal supports two billing models—use whichever you already have:
@@ -233,6 +235,7 @@ Uninstalling keeps your settings, session database, and stored keys. To remove e
 - [Contributing Guide](CONTRIBUTING.md) — Contributor setup, verification commands, and pull request expectations.
 - [Architecture & Feature Specification](docs/ARCHITECTURE_SPEC.md) — Full design, security model, protocol, and data schema.
 - [Releasing](docs/RELEASING.md) — How releases are built, signed, tested and published.
+- [Build Options](docs/BUILD_OPTIONS.md) — Full desktop vs. lightweight CLI/TUI builds (`--no-default-features`), `cargo install`, measurements, and crates.io readiness.
 - [Engineering Guidelines](AGENTS.md) — Crate boundaries, coding conventions, Windows-first rules, and testing standards.
 - [Phase 0 Implementation Plan](docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md) — Completed task-by-task plan for Phase 0.
 - [Phase 1A Design](docs/superpowers/specs/2026-12-23-phase-1a-design.md) & [Phase 1A Implementation Plan](docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md) — Completed design and task-by-task plan for Phase 1A.
