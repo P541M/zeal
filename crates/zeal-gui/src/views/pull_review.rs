@@ -436,7 +436,7 @@ fn render_feedback_preview_panel(
                         el.child(
                             div()
                                 .text_size(px(font_size::CAPTION))
-                                .text_color(ThemeTokens::color(tokens.warning))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child("Excerpt truncated to safe size/line limits."),
                         )
                     }),
@@ -1184,7 +1184,7 @@ fn render_proposed_diff(
                     .px(px(space::XS))
                     .rounded(px(4.0))
                     .bg(ThemeTokens::color(tokens.status_danger_bg))
-                    .text_color(ThemeTokens::color(tokens.danger))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
                     .child(format!("- Title: {}", sanitize_single_line(orig))),
             )
             .child(
@@ -1220,7 +1220,7 @@ fn render_proposed_diff(
                         .px(px(space::XS))
                         .rounded(px(4.0))
                         .bg(ThemeTokens::color(tokens.status_danger_bg))
-                        .text_color(ThemeTokens::color(tokens.danger))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
                         .child(format!("- {}", sanitize_untrusted_text(old_line))),
                 );
             }
@@ -1693,7 +1693,7 @@ fn render_draft_view(
                         div()
                             .text_size(px(font_size::CAPTION))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.warning))
+                            .text_color(ThemeTokens::color(tokens.text_primary))
                             .child("Unsaved edits"),
                     )
                 }),
@@ -2393,7 +2393,7 @@ fn render_checks_section(
         col = col.child(
             div()
                 .text_size(px(font_size::CAPTION))
-                .text_color(ThemeTokens::color(tokens.warning))
+                .text_color(ThemeTokens::color(tokens.text_primary))
                 .child("Results truncated by size limit. Open on GitHub for the full list."),
         );
     }
@@ -2592,7 +2592,7 @@ fn render_check_run_row(
                             div()
                                 .text_size(px(font_size::CAPTION))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(color))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child(label),
                         )
                         .child(lucide_icon(
@@ -2834,7 +2834,7 @@ fn render_legacy_status_row(
                     div()
                         .text_size(px(font_size::CAPTION))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(color))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
                         .child(label),
                 )
                 .when_some(status.safe_url.as_deref(), |el, url| {
@@ -2905,7 +2905,7 @@ fn render_unmatched_job_row(
                 .child(
                     div()
                         .text_size(px(font_size::CAPTION))
-                        .text_color(ThemeTokens::color(color))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
                         .child(label),
                 ),
         )
@@ -3063,7 +3063,7 @@ fn render_job_log_state(
             .child(
                 div()
                     .text_size(px(font_size::CAPTION))
-                    .text_color(ThemeTokens::color(tokens.warning))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
                     .child(failure_label(failure)),
             )
             .when_some(ls.message.as_deref(), |el, m| {
@@ -3141,7 +3141,7 @@ fn render_discussion_section(
         col = col.child(
             div()
                 .text_size(px(font_size::CAPTION))
-                .text_color(ThemeTokens::color(tokens.warning))
+                .text_color(ThemeTokens::color(tokens.text_primary))
                 .child("Results truncated by size limit. Open on GitHub for the full discussion."),
         );
     }
@@ -3357,7 +3357,7 @@ fn render_submitted_review(
                             div()
                                 .text_size(px(font_size::CAPTION))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(color))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child(decision),
                         ),
                 )
@@ -3624,7 +3624,7 @@ fn render_review_thread(
                             .bg(ThemeTokens::color(tokens.status_warning_bg))
                             .text_size(px(font_size::CAPTION))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.warning))
+                            .text_color(ThemeTokens::color(tokens.text_primary))
                             .child("Outdated"),
                     )
                 }),

@@ -3461,6 +3461,13 @@ impl GuiState {
         };
         match pending {
             Some(PendingDraftDiscard::CloseReview) => {
+                if let Some(key) = self
+                    .pull_review
+                    .as_ref()
+                    .and_then(|r| r.return_to_review.clone())
+                {
+                    return self.open_pull_review(key);
+                }
                 let _ = self.close_pull_review();
                 Vec::new()
             }

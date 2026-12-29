@@ -532,6 +532,17 @@ Your own plugins go in `plugins/<id>/plugin.toml` in the Zeal config directory. 
 
 A plugin mention contacts its server without another prompt, because you typed it. Protected files are never attached.
 
+### GitHub Review & PR Management (Desktop)
+
+Users who only want existing PR cards need no new credentials, and first-chat onboarding is never gated on GitHub.
+
+To inspect checks, job log excerpts, review discussion, send selected feedback to the agent, or create/update/merge PRs from the desktop app's Right Pane:
+
+- **Read-only setup first:** In **Settings**, add and verify a dedicated read credential stored in the OS keychain (separate from the read-only GitHub MCP preset). Zeal uses fixed HTTPS GitHub.com REST routes, disables automatic redirects on log downloads (allowing only approved unauthenticated download hosts with bounded, sanitized excerpts), and keeps private review payloads out of SQLite, replay, logs, and agent tools.
+- **Optional separate write grants:** Write access is disabled by default. To enable PR creation, updates, or merges, configure a **distinct** write token for the same verified GitHub identity and explicitly allow selected `owner/repo` targets. Token reuse across read and write roles is rejected, failed reads never fall back to write credentials, and project configuration cannot supply credentials or grants.
+- **Explicit feedback disclosure:** Selecting review comments or log lines never submits them automatically. Before sending, Zeal previews the exact bounded, quoted excerpt, destination session, and backend—and explains that the sent text becomes normal conversation content that may reach that provider.
+- **Single-use confirmations & recovery:** Drafting a PR description works locally without write access and lists only safe session changes (omitting protected files and secrets; unverified tests are labeled explicitly). Each **Create PR**, **Update PR**, or **Merge PR** action requires a dedicated confirmation (60-second expiry, Cancel focused by default, consumed atomically before network dispatch). Ambiguous failures (timeouts or disconnects after dispatch) never auto-retry—Zeal shows **Outcome unknown** and provides **Reconcile** to verify remote state before preparing a new intent.
+
 **Side Chat.** `/side <question>` asks a quick question while a turn runs, without tools and without changing the main conversation. `/side add` passes the answer to your next message, `/side new` starts afresh, and `/side stop` cancels. It needs an API key; choose a model with `model` under `[side_chat]`.
 
 ## Development

@@ -2397,6 +2397,39 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    fn escape_pull_review(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.active_review().is_none() {
+            return false;
+        }
+        if let Some(opt_cmd) = self.state.cancel_pull_mutation() {
+            if let Some(cmd) = opt_cmd {
+                self.send(cmd);
+            }
+            cx.notify();
+            return true;
+        }
+        if let Some(key_back) = self
+            .state
+            .active_review()
+            .filter(|r| {
+                r.draft_mode
+                    && !r.draft_dirty
+                    && !r.draft.discard_confirm
+                    && !r.feedback.open
+                    && !r.mutation.has_active_preview()
+            })
+            .and_then(|r| r.return_to_review.clone())
+        {
+            self.open_pull_review(key_back, cx);
+            return true;
+        }
+        if self.state.handle_pull_review_escape() {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn handle_pull_review_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
@@ -2404,31 +2437,7 @@ impl ZealGuiApp {
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
 
         if key == "escape" {
-            if let Some(opt_cmd) = self.state.cancel_pull_mutation() {
-                if let Some(cmd) = opt_cmd {
-                    self.send(cmd);
-                }
-                cx.notify();
-                return;
-            }
-            if let Some(key_back) = self
-                .state
-                .active_review()
-                .filter(|r| {
-                    r.draft_mode
-                        && !r.draft_dirty
-                        && !r.draft.discard_confirm
-                        && !r.feedback.open
-                        && !r.mutation.has_active_preview()
-                })
-                .and_then(|r| r.return_to_review.clone())
-            {
-                self.open_pull_review(key_back, cx);
-                return;
-            }
-            if self.state.handle_pull_review_escape() {
-                cx.notify();
-            }
+            let _ = self.escape_pull_review(cx);
             return;
         }
 
@@ -3391,18 +3400,8 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
-        if key == "escape" {
-            if let Some(opt_cmd) = self.state.cancel_pull_mutation() {
-                if let Some(cmd) = opt_cmd {
-                    self.send(cmd);
-                }
-                cx.notify();
-                return;
-            }
-            if self.state.handle_pull_review_escape() {
-                cx.notify();
-                return;
-            }
+        if key == "escape" && self.escape_pull_review(cx) {
+            return;
         }
         if target == KeyTarget::ActivityTrigger {
             if matches!(key, "enter" | "space") && !event.is_held {
