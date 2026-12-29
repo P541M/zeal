@@ -2265,8 +2265,161 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn open_edit_pull_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.open_edit_pull_draft() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn rebuild_pull_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.rebuild_pull_draft() {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_draft_remote(
+        &mut self,
+        owner: String,
+        repo: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.state.select_draft_remote(owner, repo) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn focus_draft_field(
+        &mut self,
+        field: crate::state::PullDraftField,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.focus_draft_field(field);
+        cx.notify();
+    }
+
+    pub(crate) fn keep_editing_draft(&mut self, cx: &mut Context<Self>) {
+        if self.state.keep_editing_draft() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_discard_draft(&mut self, cx: &mut Context<Self>) {
+        let cmds = self.state.confirm_discard_draft();
+        self.send_commands(cmds);
+        cx.notify();
+    }
+
     pub(crate) fn close_pull_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self
+            .state
+            .active_review()
+            .filter(|r| r.draft_mode && !r.draft_dirty)
+            .and_then(|r| r.return_to_review.clone())
+        {
+            self.open_pull_review(key, cx);
+            return;
+        }
         if self.state.close_pull_review() {
+            cx.notify();
+        }
+    }
+
+    fn handle_pull_review_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let shift = ks.modifiers.shift;
+        let primary_mod = ks.modifiers.control || ks.modifiers.platform;
+
+        if key == "escape" {
+            if let Some(key_back) = self
+                .state
+                .active_review()
+                .filter(|r| {
+                    r.draft_mode && !r.draft_dirty && !r.draft.discard_confirm && !r.feedback.open
+                })
+                .and_then(|r| r.return_to_review.clone())
+            {
+                self.open_pull_review(key_back, cx);
+                return;
+            }
+            if self.state.handle_pull_review_escape() {
+                cx.notify();
+            }
+            return;
+        }
+
+        let in_draft = self.state.active_review().is_some_and(|r| r.draft_mode);
+        if !in_draft {
+            return;
+        }
+
+        if key == "tab" {
+            self.state.cycle_draft_field(shift);
+            cx.notify();
+            return;
+        }
+
+        if !self.state.is_draft_field_focused() {
+            return;
+        }
+
+        let focused = self
+            .state
+            .active_review()
+            .map(|r| r.draft.focused_field)
+            .unwrap_or_default();
+        let is_body = focused == crate::state::PullDraftField::Body;
+
+        if primary_mod && !ks.modifiers.alt {
+            if key.eq_ignore_ascii_case("v")
+                && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            {
+                let insert = if is_body {
+                    text
+                } else {
+                    sanitize_single_line(&text)
+                };
+                if self
+                    .state
+                    .edit_draft_at_cursor(|cursor, input| cursor.insert(input, &insert))
+                {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        let step = match key {
+            "left" => Some(CursorStep::Left),
+            "right" => Some(CursorStep::Right),
+            "up" if is_body => Some(CursorStep::Up),
+            "down" if is_body => Some(CursorStep::Down),
+            "home" => Some(CursorStep::LineStart),
+            "end" => Some(CursorStep::LineEnd),
+            _ => None,
+        };
+        let edited = self
+            .state
+            .edit_draft_at_cursor(|cursor, input| match (key, step) {
+                (_, Some(step)) => cursor.step(input, step),
+                ("backspace", _) => cursor.backspace(input),
+                ("delete", _) => cursor.delete(input),
+                ("enter", _) if is_body => cursor.insert(input, "\n"),
+                ("enter", _) => {}
+                ("space", _) => cursor.insert(input, " "),
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref()
+                        && !ch.is_empty()
+                        && !ch.chars().all(char::is_control)
+                    {
+                        cursor.insert(input, ch);
+                    }
+                }
+            });
+        if edited {
             cx.notify();
         }
     }
@@ -3149,7 +3302,11 @@ impl ZealGuiApp {
             }
             return;
         }
-        if target == KeyTarget::ActivityPanel || target == KeyTarget::PullReview {
+        if target == KeyTarget::ActivityPanel {
+            return;
+        }
+        if target == KeyTarget::PullReview {
+            self.handle_pull_review_key(event, cx);
             return;
         }
 

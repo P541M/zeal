@@ -1428,6 +1428,95 @@ pub struct ReviewFeedbackPanelState {
     pub sent_notice: Option<String>,
 }
 
+/// Editable field currently focused inside the PR draft view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PullDraftField {
+    #[default]
+    None,
+    Title,
+    Body,
+    BaseBranch,
+    HeadBranch,
+}
+
+/// Deferred navigation action held behind an inline discard-draft confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDraftDiscard {
+    CloseReview,
+    OpenPull(zeal_protocol::PullKey),
+    RebuildDraft,
+    SelectRemote(String, String),
+    OpenPreparePr,
+}
+
+/// Editable in-memory PR draft state (works without write credentials; never touches composer).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullDraftState {
+    pub loading: bool,
+    pub pending_request_id: Option<u64>,
+    pub error: Option<String>,
+    pub evidence: Option<zeal_protocol::PullDraftEvidence>,
+    pub existing_pull: Option<zeal_protocol::PullKey>,
+    pub selected_remote: Option<(String, String)>,
+    pub base_branch: String,
+    pub head_owner: String,
+    pub head_repo: String,
+    pub head_branch: String,
+    pub title: String,
+    pub body: String,
+    pub initial_title: String,
+    pub initial_body: String,
+    pub original_title: Option<String>,
+    pub original_body: Option<String>,
+    pub focused_field: PullDraftField,
+    pub cursor: crate::text_cursor::TextCursor,
+    pub discard_confirm: bool,
+    pub pending_discard_action: Option<PendingDraftDiscard>,
+}
+
+impl PullDraftState {
+    /// Returns `true` when title or body differs from the loaded draft baseline.
+    #[must_use]
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.title != self.initial_title || self.body != self.initial_body
+    }
+
+    /// Returns `true` in update mode when the edited draft differs from remote PR text.
+    #[must_use]
+    pub fn has_remote_diff(&self) -> bool {
+        self.original_title
+            .as_deref()
+            .is_some_and(|orig| orig != self.title)
+            || self
+                .original_body
+                .as_deref()
+                .is_some_and(|orig| orig != self.body)
+    }
+
+    /// Returns a mutable reference to the currently focused text field, if any.
+    pub fn focused_text_mut(&mut self) -> Option<&mut String> {
+        match self.focused_field {
+            PullDraftField::None => None,
+            PullDraftField::Title => Some(&mut self.title),
+            PullDraftField::Body => Some(&mut self.body),
+            PullDraftField::BaseBranch => Some(&mut self.base_branch),
+            PullDraftField::HeadBranch => Some(&mut self.head_branch),
+        }
+    }
+
+    /// Returns an immutable reference to the specified draft text field.
+    #[must_use]
+    pub fn field_text(&self, field: PullDraftField) -> &str {
+        match field {
+            PullDraftField::None => "",
+            PullDraftField::Title => &self.title,
+            PullDraftField::Body => &self.body,
+            PullDraftField::BaseBranch => &self.base_branch,
+            PullDraftField::HeadBranch => &self.head_branch,
+        }
+    }
+}
+
 /// Ephemeral in-memory state for the Right Pane GitHub PR Review view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullReviewState {
@@ -1450,6 +1539,8 @@ pub struct PullReviewState {
     pub draft_dirty: bool,
     pub draft_origin: Option<(String, String)>,
     pub draft_branch: Option<String>,
+    pub draft: PullDraftState,
+    pub return_to_review: Option<zeal_protocol::PullKey>,
     pub prior_return: PullReviewReturnSnapshot,
 }
 
@@ -2913,8 +3004,13 @@ impl GuiState {
         let Some(pull) = key.validated() else {
             return Vec::new();
         };
-        if self.pull_review.as_ref().is_some_and(|r| r.draft_dirty) {
+        if let Some(review) = self.pull_review.as_mut()
+            && review.draft_mode
+            && review.draft_dirty
+        {
             // Never discard an edited draft silently.
+            review.draft.discard_confirm = true;
+            review.draft.pending_discard_action = Some(PendingDraftDiscard::OpenPull(pull));
             return Vec::new();
         }
         let prior_return = self
@@ -2968,6 +3064,8 @@ impl GuiState {
             draft_dirty: false,
             draft_origin: None,
             draft_branch: None,
+            draft: PullDraftState::default(),
+            return_to_review: None,
             prior_return,
         });
         self.right_pane_open = true;
@@ -2995,7 +3093,12 @@ impl GuiState {
         let Some(session_id) = self.active_session_id.clone() else {
             return Vec::new();
         };
-        if self.pull_review.as_ref().is_some_and(|r| r.draft_dirty) {
+        if let Some(review) = self.pull_review.as_mut()
+            && review.draft_mode
+            && review.draft_dirty
+        {
+            review.draft.discard_confirm = true;
+            review.draft.pending_discard_action = Some(PendingDraftDiscard::OpenPreparePr);
             return Vec::new();
         }
         let prior_return = self
@@ -3009,8 +3112,11 @@ impl GuiState {
             None => (None, None, false),
         };
         let generation = self.next_review_generation();
+        let request_id = self.next_review_request_id();
+        let origin = self.pull_origin.clone();
+        let branch = self.pull_branch.clone();
         self.pull_review = Some(PullReviewState {
-            session_id,
+            session_id: session_id.clone(),
             account_id,
             account_label,
             target: None,
@@ -3027,21 +3133,302 @@ impl GuiState {
             unlinked: false,
             draft_mode: true,
             draft_dirty: false,
-            draft_origin: self.pull_origin.clone(),
-            draft_branch: self.pull_branch.clone(),
+            draft_origin: origin.clone(),
+            draft_branch: branch.clone(),
+            draft: PullDraftState {
+                loading: true,
+                pending_request_id: Some(request_id),
+                head_branch: branch.clone().unwrap_or_default(),
+                ..PullDraftState::default()
+            },
+            return_to_review: None,
             prior_return,
         });
         self.right_pane_open = true;
         self.saved_panes_before_focus = None;
         self.input_focus = InputFocus::PullReview;
-        Vec::new()
+        vec![ClientCommand::BuildPullDraft {
+            request_id,
+            session_id,
+            target_repo: None,
+            base_branch: None,
+            head_owner: None,
+            head_repo: None,
+            head_branch: branch,
+            existing_pull: None,
+        }]
+    }
+
+    /// Opens the PR draft view in Edit/Update mode for the currently reviewed PR.
+    pub fn open_edit_pull_draft(&mut self) -> Option<ClientCommand> {
+        let (session_id, pull, prior_return) = {
+            let review = self.pull_review.as_ref()?;
+            if review.draft_mode {
+                return None;
+            }
+            let target = review.target.as_ref()?;
+            (
+                review.session_id.clone(),
+                target.pull.clone(),
+                review.prior_return.clone(),
+            )
+        };
+        let account_info = self
+            .pull_review
+            .as_ref()
+            .map(|r| {
+                (
+                    r.account_id.clone(),
+                    r.account_label.clone(),
+                    r.disconnected,
+                )
+            })
+            .unwrap_or((None, None, false));
+        let generation = self.next_review_generation();
+        let request_id = self.next_review_request_id();
+        let target_repo = (pull.owner.clone(), pull.repo.clone());
+        self.pull_review = Some(PullReviewState {
+            session_id: session_id.clone(),
+            account_id: account_info.0,
+            account_label: account_info.1,
+            target: None,
+            request_generation: generation,
+            active_section: zeal_protocol::ReviewSection::Checks,
+            checks: ReviewChecksPageState::default(),
+            discussion: ReviewDiscussionPageState::default(),
+            resolved_head_sha: None,
+            expanded_check_ids: std::collections::BTreeSet::new(),
+            job_logs: std::collections::BTreeMap::new(),
+            selected_feedback: Vec::new(),
+            feedback: ReviewFeedbackPanelState::default(),
+            disconnected: account_info.2,
+            unlinked: false,
+            draft_mode: true,
+            draft_dirty: false,
+            draft_origin: Some(target_repo.clone()),
+            draft_branch: self.pull_branch.clone(),
+            draft: PullDraftState {
+                loading: true,
+                pending_request_id: Some(request_id),
+                existing_pull: Some(pull.clone()),
+                selected_remote: Some(target_repo.clone()),
+                ..PullDraftState::default()
+            },
+            return_to_review: Some(pull.clone()),
+            prior_return,
+        });
+        self.input_focus = InputFocus::PullReview;
+        Some(ClientCommand::BuildPullDraft {
+            request_id,
+            session_id,
+            target_repo: Some(Box::new(target_repo)),
+            base_branch: None,
+            head_owner: None,
+            head_repo: None,
+            head_branch: None,
+            existing_pull: Some(Box::new(pull)),
+        })
+    }
+
+    /// Rebuilds the active PR draft from session evidence, prompting first if edits exist.
+    pub fn rebuild_pull_draft(&mut self) -> Option<ClientCommand> {
+        let should_confirm = self
+            .pull_review
+            .as_ref()
+            .is_some_and(|r| r.draft_mode && r.draft_dirty);
+        if should_confirm {
+            if let Some(review) = self.pull_review.as_mut() {
+                review.draft.discard_confirm = true;
+                review.draft.pending_discard_action = Some(PendingDraftDiscard::RebuildDraft);
+            }
+            return None;
+        }
+        self.build_draft_command_from_state()
+    }
+
+    /// Selects an explicit target GitHub remote `(owner, repo)` in the PR draft view.
+    pub fn select_draft_remote(&mut self, owner: String, repo: String) -> Option<ClientCommand> {
+        let should_confirm = self
+            .pull_review
+            .as_ref()
+            .is_some_and(|r| r.draft_mode && r.draft_dirty);
+        if should_confirm {
+            if let Some(review) = self.pull_review.as_mut() {
+                review.draft.discard_confirm = true;
+                review.draft.pending_discard_action =
+                    Some(PendingDraftDiscard::SelectRemote(owner, repo));
+            }
+            return None;
+        }
+        if let Some(review) = self.pull_review.as_mut()
+            && review.draft_mode
+        {
+            review.draft.selected_remote = Some((owner, repo));
+        }
+        self.build_draft_command_from_state()
+    }
+
+    fn build_draft_command_from_state(&mut self) -> Option<ClientCommand> {
+        let request_id = self.next_review_request_id();
+        let review = self.pull_review.as_mut()?;
+        if !review.draft_mode {
+            return None;
+        }
+        let non_empty = |s: &str| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        review.draft.loading = true;
+        review.draft.pending_request_id = Some(request_id);
+        review.draft.error = None;
+        review.draft.discard_confirm = false;
+        review.draft.pending_discard_action = None;
+        Some(ClientCommand::BuildPullDraft {
+            request_id,
+            session_id: review.session_id.clone(),
+            target_repo: review.draft.selected_remote.clone().map(Box::new),
+            base_branch: non_empty(&review.draft.base_branch),
+            head_owner: non_empty(&review.draft.head_owner),
+            head_repo: non_empty(&review.draft.head_repo),
+            head_branch: non_empty(&review.draft.head_branch),
+            existing_pull: review.draft.existing_pull.clone().map(Box::new),
+        })
+    }
+
+    /// Returns `true` when an editable field inside PR draft mode currently owns focus.
+    #[must_use]
+    pub fn is_draft_field_focused(&self) -> bool {
+        self.pull_review
+            .as_ref()
+            .is_some_and(|r| r.draft_mode && r.draft.focused_field != PullDraftField::None)
+    }
+
+    /// Focuses one editable field inside the PR draft view and places the cursor at its end.
+    pub fn focus_draft_field(&mut self, field: PullDraftField) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if !review.draft_mode {
+            return;
+        }
+        review.draft.focused_field = field;
+        let text = review.draft.field_text(field);
+        let last_line = text.split('\n').count().saturating_sub(1);
+        review.draft.cursor = crate::text_cursor::TextCursor::at_line_end(text, last_line);
+        self.input_focus = InputFocus::PullReview;
+    }
+
+    /// Cycles keyboard focus across editable PR draft fields (`Tab` / `Shift+Tab`).
+    pub fn cycle_draft_field(&mut self, backwards: bool) {
+        const ORDER: [PullDraftField; 4] = [
+            PullDraftField::BaseBranch,
+            PullDraftField::HeadBranch,
+            PullDraftField::Title,
+            PullDraftField::Body,
+        ];
+        let current = self
+            .pull_review
+            .as_ref()
+            .filter(|r| r.draft_mode)
+            .map(|r| r.draft.focused_field)
+            .unwrap_or(PullDraftField::None);
+        let idx = ORDER.iter().position(|f| *f == current);
+        let next = match (idx, backwards) {
+            (None, false) => ORDER[0],
+            (None, true) => ORDER[ORDER.len() - 1],
+            (Some(i), false) => ORDER[(i + 1) % ORDER.len()],
+            (Some(i), true) => ORDER[(i + ORDER.len() - 1) % ORDER.len()],
+        };
+        self.focus_draft_field(next);
+    }
+
+    /// Edits the currently focused PR draft field via `TextCursor` and updates `draft_dirty`.
+    pub fn edit_draft_at_cursor(
+        &mut self,
+        edit: impl FnOnce(&mut crate::text_cursor::TextCursor, &mut String),
+    ) -> bool {
+        let Some(review) = self.pull_review.as_mut() else {
+            return false;
+        };
+        if !review.draft_mode || review.draft.discard_confirm {
+            return false;
+        }
+        let field = review.draft.focused_field;
+        let mut cursor = review.draft.cursor;
+        let Some(buf) = review.draft.focused_text_mut() else {
+            return false;
+        };
+        edit(&mut cursor, buf);
+        review.draft.cursor = cursor;
+        if matches!(field, PullDraftField::Title | PullDraftField::Body) {
+            review.draft_dirty = review.draft.has_unsaved_edits();
+        }
+        true
+    }
+
+    /// Dismisses the inline discard-draft confirmation and keeps editing.
+    pub fn keep_editing_draft(&mut self) -> bool {
+        let Some(review) = self.pull_review.as_mut() else {
+            return false;
+        };
+        if !review.draft.discard_confirm {
+            return false;
+        }
+        review.draft.discard_confirm = false;
+        review.draft.pending_discard_action = None;
+        true
+    }
+
+    /// Confirms discarding unsaved PR draft edits and executes the deferred action.
+    pub fn confirm_discard_draft(&mut self) -> Vec<ClientCommand> {
+        let pending = {
+            let Some(review) = self.pull_review.as_mut() else {
+                return Vec::new();
+            };
+            review.draft.discard_confirm = false;
+            review.draft_dirty = false;
+            review.draft.pending_discard_action.take()
+        };
+        match pending {
+            Some(PendingDraftDiscard::CloseReview) => {
+                let _ = self.close_pull_review();
+                Vec::new()
+            }
+            Some(PendingDraftDiscard::OpenPull(key)) => self.open_pull_review(key),
+            Some(PendingDraftDiscard::OpenPreparePr) => self.open_prepare_pr(),
+            Some(PendingDraftDiscard::RebuildDraft) => {
+                self.build_draft_command_from_state().into_iter().collect()
+            }
+            Some(PendingDraftDiscard::SelectRemote(owner, repo)) => {
+                if let Some(review) = self.pull_review.as_mut()
+                    && review.draft_mode
+                {
+                    review.draft.selected_remote = Some((owner, repo));
+                }
+                self.build_draft_command_from_state().into_iter().collect()
+            }
+            None => Vec::new(),
+        }
     }
 
     /// Closes GitHub PR Review and restores the prior Right Pane tab/split/focus snapshot.
     /// Returns `false` if Review is not open or holds an unsaved dirty draft.
     pub fn close_pull_review(&mut self) -> bool {
-        if self.pull_review.as_ref().is_some_and(|r| r.draft_dirty) {
+        if let Some(review) = self.pull_review.as_mut()
+            && review.draft_mode
+            && review.draft_dirty
+        {
+            review.draft.discard_confirm = true;
+            review.draft.pending_discard_action = Some(PendingDraftDiscard::CloseReview);
             return false;
+        }
+        let return_to = self
+            .pull_review
+            .as_ref()
+            .and_then(|r| r.return_to_review.clone());
+        if let Some(key) = return_to {
+            let _ = self.open_pull_review(key);
+            return true;
         }
         let Some(review) = self.pull_review.take() else {
             return false;
@@ -3056,15 +3443,25 @@ impl GuiState {
     }
 
     /// Handles `Escape` while GitHub PR Review is open, unwinding one level
-    /// (dismissing the feedback preview before closing the Review view itself).
+    /// (dismissing discard confirmation, then feedback preview, before closing the view).
     pub fn handle_pull_review_escape(&mut self) -> bool {
         if self.pull_review.is_none() {
             return false;
         }
+        if self.keep_editing_draft() {
+            return true;
+        }
         if self.cancel_feedback_preview() {
             return true;
         }
-        self.close_pull_review()
+        if !self.close_pull_review() {
+            // Dirty draft triggered inline discard confirmation — consume Escape.
+            return self
+                .pull_review
+                .as_ref()
+                .is_some_and(|r| r.draft.discard_confirm);
+        }
+        true
     }
 
     /// Toggles selection of one feedback source for explicit preview/send.
@@ -3615,6 +4012,43 @@ impl GuiState {
         review.feedback.pending_request_id = None;
         review.feedback.preview = preview;
         review.feedback.error = error;
+    }
+
+    fn apply_pull_draft_built(
+        &mut self,
+        request_id: u64,
+        session_id: String,
+        draft: Option<zeal_protocol::PullDraftEvidence>,
+        error: Option<String>,
+    ) {
+        let Some(review) = self.pull_review.as_mut() else {
+            return;
+        };
+        if !review.draft_mode || review.session_id != session_id {
+            return;
+        }
+        if review.draft.pending_request_id != Some(request_id) {
+            return;
+        }
+        review.draft.loading = false;
+        review.draft.pending_request_id = None;
+        review.draft.error = error;
+        if let Some(evidence) = draft {
+            review.draft.selected_remote = evidence.target_repo.clone();
+            review.draft.base_branch = evidence.base_branch.clone().unwrap_or_default();
+            review.draft.head_owner = evidence.head_owner.clone().unwrap_or_default();
+            review.draft.head_repo = evidence.head_repo.clone().unwrap_or_default();
+            review.draft.head_branch = evidence.head_branch.clone().unwrap_or_default();
+            review.draft.title = evidence.suggested_title.clone();
+            review.draft.body = evidence.suggested_body.clone();
+            review.draft.initial_title = evidence.suggested_title.clone();
+            review.draft.initial_body = evidence.suggested_body.clone();
+            review.draft.original_title = evidence.original_title.clone();
+            review.draft.original_body = evidence.original_body.clone();
+            review.draft.existing_pull = evidence.existing_pull.clone();
+            review.draft.evidence = Some(evidence);
+            review.draft_dirty = false;
+        }
     }
 
     fn apply_review_feedback_sent(
@@ -6524,8 +6958,15 @@ impl GuiState {
             } => {
                 self.apply_review_feedback_sent(preview_id, sent, error);
             }
+            ServerEvent::PullDraftBuilt {
+                request_id,
+                session_id,
+                draft,
+                error,
+            } => {
+                self.apply_pull_draft_built(request_id, session_id, draft.map(|b| *b), error);
+            }
             ServerEvent::BrowserInfo { .. }
-            | ServerEvent::PullDraftBuilt { .. }
             | ServerEvent::PullMutationPrepared { .. }
             | ServerEvent::PullMutationCancelled { .. }
             | ServerEvent::PullMutationResult { .. }

@@ -2729,3 +2729,469 @@ async fn review_feedback_is_explicit() {
     assert!(error.is_some());
     assert_eq!(prompts.lock().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn review_draft_scope() {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zeal_core::github::{
+        GitHubError, GitHubMethod, GitHubRequest, GitHubResponse, GitHubTransport,
+    };
+    use zeal_llm::{InMemorySecretStore, LlmError, SecretStore, SecretString};
+    use zeal_protocol::{
+        GitHubCredentialRole, GitHubTokenInput, LlmProviderKind, PullKey, PullSource,
+        ToolCallStatus,
+    };
+
+    struct WriteTrackingSecrets {
+        inner: InMemorySecretStore,
+        write_secret_reads: AtomicUsize,
+    }
+
+    impl SecretStore for WriteTrackingSecrets {
+        fn get_api_key(&self, provider: LlmProviderKind) -> Result<Option<SecretString>, LlmError> {
+            self.inner.get_api_key(provider)
+        }
+        fn set_api_key(
+            &self,
+            provider: LlmProviderKind,
+            key: &SecretString,
+        ) -> Result<(), LlmError> {
+            self.inner.set_api_key(provider, key)
+        }
+        fn delete_api_key(&self, provider: LlmProviderKind) -> Result<(), LlmError> {
+            self.inner.delete_api_key(provider)
+        }
+        fn get_named(&self, name: &str) -> Result<Option<SecretString>, LlmError> {
+            self.inner.get_named(name)
+        }
+        fn set_named(&self, name: &str, value: &SecretString) -> Result<(), LlmError> {
+            self.inner.set_named(name, value)
+        }
+        fn delete_named(&self, name: &str) -> Result<(), LlmError> {
+            self.inner.delete_named(name)
+        }
+        fn get_github_review_token(
+            &self,
+            account_id: &str,
+            role: GitHubCredentialRole,
+        ) -> Result<Option<SecretString>, LlmError> {
+            if role == GitHubCredentialRole::Write {
+                self.write_secret_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_github_review_token(account_id, role)
+        }
+        fn set_github_review_token(
+            &self,
+            account_id: &str,
+            role: GitHubCredentialRole,
+            token: &SecretString,
+        ) -> Result<(), LlmError> {
+            self.inner.set_github_review_token(account_id, role, token)
+        }
+        fn delete_github_review_token(
+            &self,
+            account_id: &str,
+            role: GitHubCredentialRole,
+        ) -> Result<(), LlmError> {
+            self.inner.delete_github_review_token(account_id, role)
+        }
+    }
+
+    type Handler = Box<dyn Fn(&GitHubRequest) -> Result<GitHubResponse, GitHubError> + Send + Sync>;
+
+    struct FakeTransport {
+        handler: Handler,
+        mutations: AtomicUsize,
+    }
+
+    impl GitHubTransport for FakeTransport {
+        fn send<'a>(
+            &'a self,
+            req: GitHubRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<GitHubResponse, GitHubError>> + Send + 'a>>
+        {
+            if req.method != GitHubMethod::Get {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+            }
+            let res = (self.handler)(&req);
+            Box::pin(async move { res })
+        }
+    }
+
+    fn json_resp(status: u16, value: serde_json::Value) -> GitHubResponse {
+        GitHubResponse {
+            status,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&value).expect("serialize json"),
+            truncated: false,
+        }
+    }
+
+    let state_dir = TempDir::new().expect("state dir");
+    let config_dir = TempDir::new().expect("config dir");
+    let repo_a = TempDir::new().expect("repo a");
+    let repo_b = TempDir::new().expect("repo b");
+
+    // Set up repo A with initial commit on main, then feature branch with safe + protected changes.
+    git::run_git(repo_a.path(), &["init", "-b", "main"]);
+    git::run_git(repo_a.path(), &["config", "user.name", "Test User"]);
+    git::run_git(repo_a.path(), &["config", "user.email", "test@example.com"]);
+    std::fs::create_dir_all(repo_a.path().join("src")).expect("mkdir src");
+    std::fs::write(repo_a.path().join("src/lib.rs"), "pub fn old() {}\n").expect("write lib.rs");
+    git::run_git(repo_a.path(), &["add", "src/lib.rs"]);
+    git::run_git(repo_a.path(), &["commit", "-m", "initial"]);
+    git::run_git(repo_a.path(), &["checkout", "-b", "feat/draft-scope"]);
+    git::run_git(
+        repo_a.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/alice-fork/app.git",
+        ],
+    );
+    git::run_git(
+        repo_a.path(),
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/app.git",
+        ],
+    );
+
+    // Safe local modification (not committed or pushed).
+    std::fs::write(
+        repo_a.path().join("src/lib.rs"),
+        "pub fn old() {}\npub fn new_helper() {}\n",
+    )
+    .expect("modify lib.rs");
+    // Protected files that MUST be omitted from the draft.
+    std::fs::write(repo_a.path().join(".env"), "API_KEY=super_secret_env\n").expect("write .env");
+    std::fs::create_dir_all(repo_a.path().join(".zeal")).expect("mkdir .zeal");
+    std::fs::write(repo_a.path().join(".zeal/config.toml"), "danger = true\n")
+        .expect("write .zeal/config.toml");
+
+    // Unrelated repo B with a distinct file that MUST NOT leak into repo A's draft.
+    git::run_git(repo_b.path(), &["init", "-b", "main"]);
+    git::run_git(repo_b.path(), &["config", "user.name", "Test User"]);
+    git::run_git(repo_b.path(), &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_b.path().join("unrelated_b.rs"), "pub fn b() {}\n")
+        .expect("write unrelated_b.rs");
+    git::run_git(repo_b.path(), &["add", "unrelated_b.rs"]);
+    git::run_git(repo_b.path(), &["commit", "-m", "repo b init"]);
+
+    let secrets = Arc::new(WriteTrackingSecrets {
+        inner: InMemorySecretStore::new(),
+        write_secret_reads: AtomicUsize::new(0),
+    });
+    let transport = Arc::new(FakeTransport {
+        handler: Box::new(|req| {
+            let path: Vec<&str> = req.path_segments.iter().map(String::as_str).collect();
+            match path.as_slice() {
+                ["user"] => Ok(json_resp(200, serde_json::json!({ "login": "alice" }))),
+                ["repos", "acme", "app", "pulls", "12"] => Ok(json_resp(
+                    200,
+                    serde_json::json!({
+                        "number": 12,
+                        "state": "open",
+                        "draft": false,
+                        "title": "Existing remote title",
+                        "body": "Existing remote body line 1\nExisting remote body line 2",
+                        "html_url": "https://github.com/acme/app/pull/12",
+                        "head": {
+                            "sha": "cccccccccccccccccccccccccccccccccccccccc",
+                            "ref": "feat/draft-scope",
+                            "repo": { "name": "app", "owner": { "login": "alice-fork" } }
+                        },
+                        "base": { "ref": "main" },
+                        "requested_reviewers": [],
+                        "requested_teams": []
+                    }),
+                )),
+                _ => Ok(json_resp(
+                    404,
+                    serde_json::json!({ "message": "not found" }),
+                )),
+            }
+        }),
+        mutations: AtomicUsize::new(0),
+    });
+
+    let store = Arc::new(EventStore::open(&state_dir.path().join("zeal.db")).expect("open store"));
+    let engine = Arc::new(
+        CoreEngine::with_shared_store(
+            Arc::clone(&store),
+            ZealConfig::default(),
+            state_dir.path().to_path_buf(),
+            BackendRegistry::echo_only(),
+            BackendKind::Echo,
+        )
+        .with_extensions(config_dir.path().to_path_buf(), Arc::clone(&secrets) as _)
+        .with_github_transport(Arc::clone(&transport) as _),
+    );
+
+    let session = store
+        .create_session(&repo_a.path().to_string_lossy(), Some("Draft scope test"))
+        .expect("create session");
+
+    // Append a raw transcript event containing a secret token and conversational noise,
+    // plus NO passing test run (only a failed cargo test or none).
+    store
+        .append_event(
+            &session.id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "RAW_TRANSCRIPT_DO_NOT_DUMP sk-ant-api03-DRAFTSECRET9876543210abcdefghij"
+                    .to_string(),
+            },
+        )
+        .expect("append user message");
+    store
+        .append_event(
+            &session.id,
+            None,
+            &ServerEvent::TokenDelta {
+                text: "ASSISTANT_RAW_CHUNK_SHOULD_NOT_APPEAR".to_string(),
+            },
+        )
+        .expect("append assistant delta");
+    store
+        .append_event(
+            &session.id,
+            None,
+            &ServerEvent::ToolCallStarted {
+                call_id: "c1".to_string(),
+                tool_name: "bash".to_string(),
+                input_summary: "cat .env # ghp_SECRETINCOMMAND1234567890abcdefghij".to_string(),
+                target: Some(".env".to_string()),
+                detail: None,
+            },
+        )
+        .expect("append tool start");
+    store
+        .append_event(
+            &session.id,
+            None,
+            &ServerEvent::ToolCallCompleted {
+                call_id: "c1".to_string(),
+                is_error: false,
+                summary: "output".to_string(),
+                status: Some(ToolCallStatus::Completed),
+                duration_ms: None,
+                output_preview: None,
+                total_output_bytes: None,
+                truncated: false,
+                has_more_output: false,
+            },
+        )
+        .expect("append tool complete");
+
+    // 1. Multi-remote repo WITHOUT explicit target_repo MUST require selection
+    //    and expose both fork (origin) and upstream remotes without write credentials.
+    let CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+        draft: multi_draft,
+        error: multi_err,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::BuildPullDraft {
+                request_id: 1,
+                session_id: session.id.clone(),
+                target_repo: None,
+                base_branch: None,
+                head_owner: None,
+                head_repo: None,
+                head_branch: None,
+                existing_pull: None,
+            },
+            true,
+        )
+        .await
+        .expect("build multi-remote draft")
+    else {
+        panic!("expected PullDraftBuilt");
+    };
+    assert!(multi_err.is_none(), "unexpected error: {multi_err:?}");
+    let multi = multi_draft.expect("draft evidence");
+    assert!(
+        multi.target_repo.is_none(),
+        "multiple remotes must require explicit target_repo selection, got {:?}",
+        multi.target_repo
+    );
+    assert_eq!(multi.available_remotes.len(), 2);
+    assert!(
+        multi
+            .available_remotes
+            .iter()
+            .any(|r| r.remote_name == "origin" && r.owner == "alice-fork" && r.repo == "app")
+    );
+    assert!(
+        multi
+            .available_remotes
+            .iter()
+            .any(|r| r.remote_name == "upstream" && r.owner == "acme" && r.repo == "app")
+    );
+
+    // 2. Explicit target_repo (upstream acme/app) while origin is alice-fork/app (fork case).
+    let CommandOutcome::Direct(ServerEvent::PullDraftBuilt { draft, error, .. }) = engine
+        .handle_command(
+            ClientCommand::BuildPullDraft {
+                request_id: 2,
+                session_id: session.id.clone(),
+                target_repo: Some(Box::new(("acme".to_string(), "app".to_string()))),
+                base_branch: Some("main".to_string()),
+                head_owner: None,
+                head_repo: None,
+                head_branch: Some("feat/draft-scope".to_string()),
+                existing_pull: None,
+            },
+            true,
+        )
+        .await
+        .expect("build scoped draft")
+    else {
+        panic!("expected PullDraftBuilt");
+    };
+    assert!(error.is_none(), "unexpected error: {error:?}");
+    let d = draft.expect("scoped draft");
+    assert_eq!(d.target_repo, Some(("acme".to_string(), "app".to_string())));
+    assert_eq!(d.head_owner.as_deref(), Some("alice-fork"));
+    assert_eq!(d.head_repo.as_deref(), Some("app"));
+    assert!(d.is_fork, "fork head owner differs from base owner");
+    assert!(
+        !d.head_published,
+        "branch has not been pushed to remote; drafting must still succeed"
+    );
+    assert!(
+        d.changed_paths.contains(&"src/lib.rs".to_string()),
+        "expected src/lib.rs in {:?}",
+        d.changed_paths
+    );
+    for p in &d.changed_paths {
+        assert!(
+            !p.contains(".env")
+                && !p.contains(".zeal")
+                && !p.contains(".git")
+                && !p.contains("unrelated_b"),
+            "protected or unrelated path leaked into draft: {p}"
+        );
+    }
+    assert!(
+        d.omitted_protected_count >= 2,
+        "expected .env and .zeal/config.toml to be counted as omitted, got {}",
+        d.omitted_protected_count
+    );
+    assert!(!d.tests_verified, "no passing test run occurred");
+    assert!(
+        d.verification_summary
+            .to_ascii_lowercase()
+            .contains("not verified"),
+        "verification summary should explicitly label unverified tests: {}",
+        d.verification_summary
+    );
+    let combined = format!(
+        "{}\n{}\n{}",
+        d.suggested_title, d.suggested_body, d.verification_summary
+    );
+    for forbidden in [
+        ".env",
+        ".zeal/config.toml",
+        "unrelated_b.rs",
+        "RAW_TRANSCRIPT_DO_NOT_DUMP",
+        "ASSISTANT_RAW_CHUNK_SHOULD_NOT_APPEAR",
+        "DRAFTSECRET9876543210",
+        "SECRETINCOMMAND1234567890",
+        "super_secret_env",
+    ] {
+        assert!(
+            !combined.contains(forbidden),
+            "forbidden text {forbidden:?} leaked into draft:\n{combined}"
+        );
+    }
+    assert!(
+        d.suggested_body
+            .to_ascii_lowercase()
+            .contains("not published")
+            || d.suggested_body
+                .to_ascii_lowercase()
+                .contains("unpublished"),
+        "draft must note local vs published state: {}",
+        d.suggested_body
+    );
+    assert_eq!(secrets.write_secret_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.mutations.load(Ordering::SeqCst), 0);
+
+    // 3. Update mode with a read-only account starts from remote title/body and preserves originals.
+    engine
+        .handle_command(
+            ClientCommand::ConfigureGitHubAccount {
+                account_id: "primary".to_string(),
+                label: Some("Work".to_string()),
+                role: GitHubCredentialRole::Read,
+                token: GitHubTokenInput::new("ghp_read_alice"),
+            },
+            true,
+        )
+        .await
+        .expect("configure read account");
+    let pull = PullKey {
+        owner: "acme".to_string(),
+        repo: "app".to_string(),
+        number: 12,
+    };
+    engine
+        .handle_command(
+            ClientCommand::SetSessionPull {
+                session_id: session.id.clone(),
+                key: pull.clone(),
+                linked: true,
+                source: Some(PullSource::Manual),
+            },
+            true,
+        )
+        .await
+        .expect("link pull");
+
+    let CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+        draft: update_draft,
+        error: update_err,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::BuildPullDraft {
+                request_id: 3,
+                session_id: session.id.clone(),
+                target_repo: None,
+                base_branch: None,
+                head_owner: None,
+                head_repo: None,
+                head_branch: None,
+                existing_pull: Some(Box::new(pull)),
+            },
+            true,
+        )
+        .await
+        .expect("build update draft")
+    else {
+        panic!("expected PullDraftBuilt for update mode");
+    };
+    assert!(update_err.is_none(), "unexpected error: {update_err:?}");
+    let u = update_draft.expect("update draft evidence");
+    assert_eq!(u.original_title.as_deref(), Some("Existing remote title"));
+    assert_eq!(
+        u.original_body.as_deref(),
+        Some("Existing remote body line 1\nExisting remote body line 2")
+    );
+    assert_eq!(u.suggested_title, "Existing remote title");
+    assert_eq!(
+        u.suggested_body,
+        "Existing remote body line 1\nExisting remote body line 2"
+    );
+    assert!(u.is_fork);
+    assert_eq!(secrets.write_secret_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.mutations.load(Ordering::SeqCst), 0);
+}

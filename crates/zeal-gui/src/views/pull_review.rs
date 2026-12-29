@@ -6,7 +6,9 @@
 use crate::actions::{sanitize_single_line, sanitize_untrusted_text};
 use crate::icons::{Icon, lucide_icon};
 use crate::settings_model::SettingsSection;
-use crate::state::{PullReviewState, ReviewChecksPageState, ReviewDiscussionPageState};
+use crate::state::{
+    PullDraftField, PullReviewState, ReviewChecksPageState, ReviewDiscussionPageState,
+};
 use crate::theme::{ThemeTokens, font_size, radius, space};
 use crate::views::right_pane::middle_elide;
 use crate::views::{ZealGuiApp, text_tooltip};
@@ -555,7 +557,7 @@ pub(crate) fn render_pull_review(
             .flex_col()
             .overflow_hidden()
             .child(header)
-            .child(render_draft_placeholder(&review, mono_family, tokens, cx))
+            .child(render_draft_view(&review, mono_family, tokens, cx))
             .into_any_element();
     }
 
@@ -625,7 +627,16 @@ fn render_header(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
     let title = if review.draft_mode {
-        "Prepare PR".to_string()
+        if let Some(ref pull) = review.draft.existing_pull {
+            format!(
+                "Edit PR · {}/{} #{}",
+                sanitize_single_line(&pull.owner),
+                sanitize_single_line(&pull.repo),
+                pull.number
+            )
+        } else {
+            "Prepare PR".to_string()
+        }
     } else if let Some(target) = &review.target {
         format!(
             "{}/{} #{}",
@@ -741,6 +752,26 @@ fn render_header(
                         .flex()
                         .items_center()
                         .gap(px(space::XS))
+                        .when(
+                            !review.draft_mode && !review.unlinked && review.target.is_some(),
+                            |el| {
+                                el.child(
+                                    action_button(
+                                        "pull-review-edit-pr",
+                                        "Edit PR",
+                                        false,
+                                        tokens,
+                                    )
+                                    .tooltip(text_tooltip(
+                                        "Edit PR title and description (no write credentials needed to draft)",
+                                        tokens,
+                                    ))
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.open_edit_pull_draft(cx);
+                                    })),
+                                )
+                            },
+                        )
                         .when(
                             !review.draft_mode && !review.unlinked && review.account_id.is_some(),
                             |el| {
@@ -1036,64 +1067,205 @@ fn render_no_account_state(
     )
 }
 
-fn render_draft_placeholder(
+fn render_draft_text_with_caret(
+    text: &str,
+    focused: bool,
+    cursor: crate::text_cursor::TextCursor,
+) -> String {
+    if !focused {
+        return text.to_string();
+    }
+    let (line_idx, col) = cursor.line_and_offset(text);
+    let mut out = String::with_capacity(text.len() + 1);
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if i == line_idx {
+            let safe_col = col.min(line.len());
+            let mut split = safe_col;
+            while split > 0 && !line.is_char_boundary(split) {
+                split -= 1;
+            }
+            out.push_str(&line[..split]);
+            out.push('|');
+            out.push_str(&line[split..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn draft_field_container(
+    id: impl Into<gpui::ElementId>,
+    focused: bool,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .cursor_text()
+        .w_full()
+        .px(px(space::SM))
+        .py(px(space::XS))
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(ThemeTokens::color(if focused {
+            tokens.border_focus
+        } else {
+            tokens.border_subtle
+        }))
+        .bg(ThemeTokens::color(tokens.surface_input_subtle))
+}
+
+fn render_proposed_diff(
+    original_title: Option<&str>,
+    original_body: Option<&str>,
+    current_title: &str,
+    current_body: &str,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+) -> gpui::AnyElement {
+    let title_changed = original_title.is_some_and(|orig| orig != current_title);
+    let orig_lines: Vec<&str> = original_body.unwrap_or_default().lines().collect();
+    let curr_lines: Vec<&str> = current_body.lines().collect();
+    let body_changed = original_body.is_some_and(|orig| orig != current_body);
+
+    if !title_changed && !body_changed {
+        return div()
+            .text_size(px(font_size::TRIGGER))
+            .text_color(ThemeTokens::color(tokens.text_secondary))
+            .child("No changes compared to the current remote PR.")
+            .into_any_element();
+    }
+
+    let mut diff_box = div()
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.surface_canvas))
+        .p(px(space::SM))
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .font_family(mono_family)
+        .text_size(px(font_size::CAPTION));
+
+    if title_changed {
+        let orig = original_title.unwrap_or_default();
+        diff_box = diff_box
+            .child(
+                div()
+                    .px(px(space::XS))
+                    .rounded(px(4.0))
+                    .bg(ThemeTokens::color(tokens.status_danger_bg))
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(format!("- Title: {}", sanitize_single_line(orig))),
+            )
+            .child(
+                div()
+                    .px(px(space::XS))
+                    .rounded(px(4.0))
+                    .bg(ThemeTokens::color(tokens.status_ready_bg))
+                    .text_color(ThemeTokens::color(tokens.status_ready_text))
+                    .child(format!("+ Title: {}", sanitize_single_line(current_title))),
+            );
+    }
+
+    if body_changed {
+        let max_len = orig_lines.len().max(curr_lines.len());
+        let mut shown = 0usize;
+        for i in 0..max_len {
+            let a = orig_lines.get(i).copied();
+            let b = curr_lines.get(i).copied();
+            if a == b {
+                continue;
+            }
+            if shown >= 20 {
+                diff_box = diff_box.child(
+                    div()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("…more changed lines omitted from preview"),
+                );
+                break;
+            }
+            if let Some(old_line) = a {
+                diff_box = diff_box.child(
+                    div()
+                        .px(px(space::XS))
+                        .rounded(px(4.0))
+                        .bg(ThemeTokens::color(tokens.status_danger_bg))
+                        .text_color(ThemeTokens::color(tokens.danger))
+                        .child(format!("- {}", sanitize_untrusted_text(old_line))),
+                );
+            }
+            if let Some(new_line) = b {
+                diff_box = diff_box.child(
+                    div()
+                        .px(px(space::XS))
+                        .rounded(px(4.0))
+                        .bg(ThemeTokens::color(tokens.status_ready_bg))
+                        .text_color(ThemeTokens::color(tokens.status_ready_text))
+                        .child(format!("+ {}", sanitize_untrusted_text(new_line))),
+                );
+            }
+            shown += 1;
+        }
+    }
+
+    diff_box.into_any_element()
+}
+
+fn render_draft_view(
     review: &PullReviewState,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
-    let repo_info = review
-        .draft_origin
-        .as_ref()
-        .map(|(o, r)| format!("{}/{}", sanitize_single_line(o), sanitize_single_line(r)));
-    let branch_info = review.draft_branch.as_deref().map(sanitize_single_line);
+    let draft = &review.draft;
+    let evidence = draft.evidence.as_ref();
+    let is_update = draft.existing_pull.is_some();
 
-    div()
+    let mut scroll_body = div()
+        .id("pull-draft-scroll")
         .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
         .p(px(space::MD))
         .flex()
         .flex_col()
-        .gap(px(space::MD))
-        .child(
+        .gap(px(space::MD));
+
+    // Inline confirmation before discarding unsaved edits.
+    if draft.discard_confirm {
+        scroll_body = scroll_body.child(
             div()
+                .id("pull-draft-discard-banner")
                 .rounded(px(radius::ROW))
-                .bg(ThemeTokens::color(tokens.surface_raised))
                 .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .p(px(space::MD))
+                .border_color(ThemeTokens::color(tokens.warning))
+                .bg(ThemeTokens::color(tokens.status_warning_bg))
+                .p(px(space::SM))
                 .flex()
                 .flex_col()
                 .gap(px(space::SM))
                 .child(
                     div()
-                        .text_size(px(font_size::BASE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Prepare pull request draft"),
-                )
-                .when_some(repo_info, |el, repo| {
-                    el.child(
-                        div()
-                            .font_family(mono_family)
-                            .text_size(px(font_size::TRIGGER))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!("Repository: {repo}")),
-                    )
-                })
-                .when_some(branch_info, |el, branch| {
-                    el.child(
-                        div()
-                            .font_family(mono_family)
-                            .text_size(px(font_size::TRIGGER))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!("Branch: {branch}")),
-                    )
-                })
-                .child(
-                    div()
-                        .text_size(px(font_size::TRIGGER))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("Draft generation from session changes and verification evidence will appear here. No changes are published automatically."),
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .child(lucide_icon(
+                            Icon::TriangleExclamationPoint,
+                            14.0,
+                            tokens.warning,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Discard unsaved draft edits?"),
+                        ),
                 )
                 .child(
                     div()
@@ -1101,14 +1273,539 @@ fn render_draft_placeholder(
                         .items_center()
                         .gap(px(space::SM))
                         .child(
-                            action_button("pull-draft-back", "Back", false, tokens).on_click(
-                                cx.listener(|app, _ev, _w, cx| {
-                                    app.close_pull_review(cx);
-                                }),
-                            ),
+                            action_button("pull-draft-keep", "Keep editing", true, tokens)
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.keep_editing_draft(cx);
+                                })),
+                        )
+                        .child(
+                            action_button("pull-draft-discard", "Discard draft", false, tokens)
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.confirm_discard_draft(cx);
+                                })),
                         ),
                 ),
+        );
+    }
+
+    if draft.loading {
+        scroll_body = scroll_body.child(
+            div()
+                .text_size(px(font_size::TRIGGER))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("Collecting session file changes and verification evidence…"),
+        );
+    }
+
+    if let Some(err) = draft.error.as_deref() {
+        scroll_body = scroll_body.child(
+            div()
+                .rounded(px(radius::ROW))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.danger))
+                .bg(ThemeTokens::color(tokens.status_danger_bg))
+                .p(px(space::SM))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(sanitize_untrusted_text(err)),
+                )
+                .child(
+                    action_button("pull-draft-retry", "Retry", false, tokens).on_click(
+                        cx.listener(|app, _ev, _w, cx| {
+                            app.rebuild_pull_draft(cx);
+                        }),
+                    ),
+                ),
+        );
+    }
+
+    // Repository & branches group.
+    let mut repo_group = div()
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .p(px(space::SM))
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .child(section_heading("Repository & branches", tokens));
+
+    if let Some(ev) = evidence {
+        if ev.available_remotes.len() > 1 {
+            let needs_selection = draft.selected_remote.is_none();
+            repo_group = repo_group.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::XS))
+                    .child(
+                        div()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(if needs_selection {
+                                tokens.warning
+                            } else {
+                                tokens.text_secondary
+                            }))
+                            .child(if needs_selection {
+                                "Multiple GitHub remotes detected — select target repository:"
+                            } else {
+                                "Target repository remote:"
+                            }),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(space::XS)).children(
+                        ev.available_remotes.iter().enumerate().map(|(idx, rem)| {
+                            let selected = draft.selected_remote.as_ref().is_some_and(|(o, r)| {
+                                o.eq_ignore_ascii_case(&rem.owner)
+                                    && r.eq_ignore_ascii_case(&rem.repo)
+                            });
+                            let owner = rem.owner.clone();
+                            let repo = rem.repo.clone();
+                            let label = format!(
+                                "{}: {}/{}",
+                                sanitize_single_line(&rem.remote_name),
+                                sanitize_single_line(&rem.owner),
+                                sanitize_single_line(&rem.repo)
+                            );
+                            action_button(("pull-draft-remote", idx), label, selected, tokens)
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    app.select_draft_remote(owner.clone(), repo.clone(), cx);
+                                }))
+                        }),
+                    )),
+            );
+        } else if let Some((o, r)) = draft.selected_remote.as_ref().or(ev.target_repo.as_ref()) {
+            repo_group = repo_group.child(
+                div()
+                    .font_family(mono_family)
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(format!(
+                        "Target: {}/{}",
+                        sanitize_single_line(o),
+                        sanitize_single_line(r)
+                    )),
+            );
+        }
+
+        if ev.is_fork {
+            let head_label = format!(
+                "{}/{}:{}",
+                sanitize_single_line(ev.head_owner.as_deref().unwrap_or("unknown")),
+                sanitize_single_line(ev.head_repo.as_deref().unwrap_or("unknown")),
+                sanitize_single_line(&draft.head_branch)
+            );
+            let base_label = match draft.selected_remote.as_ref().or(ev.target_repo.as_ref()) {
+                Some((o, r)) => format!(
+                    "{}/{}:{}",
+                    sanitize_single_line(o),
+                    sanitize_single_line(r),
+                    sanitize_single_line(&draft.base_branch)
+                ),
+                None => sanitize_single_line(&draft.base_branch),
+            };
+            repo_group = repo_group.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .font_family(mono_family)
+                    .child(format!("Fork: {head_label} → {base_label}")),
+            );
+        }
+    }
+
+    // Base & Head branch inputs.
+    let base_focused = draft.focused_field == PullDraftField::BaseBranch;
+    let head_focused = draft.focused_field == PullDraftField::HeadBranch;
+    let base_display = if draft.base_branch.is_empty() && !base_focused {
+        "main".to_string()
+    } else {
+        render_draft_text_with_caret(&draft.base_branch, base_focused, draft.cursor)
+    };
+    let head_display = if draft.head_branch.is_empty() && !head_focused {
+        "current branch".to_string()
+    } else {
+        render_draft_text_with_caret(&draft.head_branch, head_focused, draft.cursor)
+    };
+
+    repo_group = repo_group.child(
+        div()
+            .flex()
+            .items_start()
+            .gap(px(space::SM))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("Base branch"),
+                    )
+                    .child(
+                        draft_field_container("pull-draft-base-input", base_focused, tokens)
+                            .font_family(mono_family)
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(
+                                if draft.base_branch.is_empty() && !base_focused {
+                                    tokens.text_secondary
+                                } else {
+                                    tokens.text_primary
+                                },
+                            ))
+                            .child(base_display)
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.focus_draft_field(PullDraftField::BaseBranch, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("Head branch"),
+                    )
+                    .child(
+                        draft_field_container("pull-draft-head-input", head_focused, tokens)
+                            .font_family(mono_family)
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(
+                                if draft.head_branch.is_empty() && !head_focused {
+                                    tokens.text_secondary
+                                } else {
+                                    tokens.text_primary
+                                },
+                            ))
+                            .child(head_display)
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.focus_draft_field(PullDraftField::HeadBranch, cx);
+                            })),
+                    ),
+            ),
+    );
+
+    if let Some(ev) = evidence {
+        let (pub_icon, pub_color, pub_text) = if ev.head_published {
+            let sha = ev.head_sha.as_deref().map(short_sha).unwrap_or_default();
+            (
+                Icon::Check,
+                tokens.status_ready_text,
+                format!("Published branch matches local HEAD ({sha})."),
+            )
+        } else {
+            (
+                Icon::TriangleExclamationPoint,
+                tokens.warning,
+                "Local changes or branch are not published yet. Drafting only — Zeal never pushes implicitly.".to_string(),
+            )
+        };
+        repo_group = repo_group.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .child(lucide_icon(pub_icon, 13.0, pub_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(pub_text),
+                ),
+        );
+    }
+
+    scroll_body = scroll_body.child(repo_group);
+
+    // Supporting evidence group (verification + safe changed paths).
+    if let Some(ev) = evidence {
+        let (v_icon, v_color, v_badge) = if ev.tests_verified {
+            (Icon::Check, tokens.status_ready_text, "Verified")
+        } else {
+            (Icon::TriangleExclamationPoint, tokens.warning, "Unverified")
+        };
+        let mut ev_group = div()
+            .rounded(px(radius::ROW))
+            .bg(ThemeTokens::color(tokens.surface_raised))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .p(px(space::SM))
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .child(section_heading("Session evidence", tokens))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::XS))
+                    .child(lucide_icon(v_icon, 13.0, v_color))
+                    .child(
+                        div()
+                            .text_size(px(font_size::CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(v_color))
+                            .child(v_badge),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(sanitize_untrusted_text(&ev.verification_summary)),
+                    ),
+            );
+
+        if ev.changed_paths.is_empty() {
+            ev_group = ev_group.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("No eligible changed files detected in this checkout."),
+            );
+        } else {
+            let mut list = div().flex().flex_col().gap(px(2.0));
+            for (idx, path) in ev.changed_paths.iter().take(12).enumerate() {
+                let full = sanitize_single_line(path);
+                let elided = middle_elide(&full, 44);
+                list = list.child(
+                    div()
+                        .id(("pull-draft-path", idx))
+                        .font_family(mono_family)
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .truncate()
+                        .tooltip(text_tooltip(full, tokens))
+                        .child(elided),
+                );
+            }
+            if ev.changed_paths.len() > 12 {
+                list = list.child(
+                    div()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(format!("…and {} more file(s)", ev.changed_paths.len() - 12)),
+                );
+            }
+            ev_group = ev_group.child(list);
+        }
+
+        if ev.omitted_protected_count > 0 {
+            ev_group = ev_group.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(format!(
+                        "{} protected file(s) omitted from draft evidence.",
+                        ev.omitted_protected_count
+                    )),
+            );
+        }
+
+        scroll_body = scroll_body.child(ev_group);
+    }
+
+    // Editable Title & Body group.
+    let title_focused = draft.focused_field == PullDraftField::Title;
+    let body_focused = draft.focused_field == PullDraftField::Body;
+    let title_display = if draft.title.is_empty() && !title_focused {
+        "Pull request title".to_string()
+    } else {
+        render_draft_text_with_caret(&draft.title, title_focused, draft.cursor)
+    };
+    let body_display = if draft.body.is_empty() && !body_focused {
+        "Describe your changes…".to_string()
+    } else {
+        render_draft_text_with_caret(&draft.body, body_focused, draft.cursor)
+    };
+
+    let edit_group = div()
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .p(px(space::SM))
+        .flex()
+        .flex_col()
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(section_heading(
+                    if is_update {
+                        "Edit PR title & description"
+                    } else {
+                        "Draft title & description"
+                    },
+                    tokens,
+                ))
+                .when(review.draft_dirty, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(font_size::CAPTION))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .child("Unsaved edits"),
+                    )
+                }),
         )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("Title"),
+                )
+                .child(
+                    draft_field_container("pull-draft-title-input", title_focused, tokens)
+                        .text_size(px(font_size::BASE))
+                        .text_color(ThemeTokens::color(if draft.title.is_empty() && !title_focused {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_primary
+                        }))
+                        .child(title_display)
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.focus_draft_field(PullDraftField::Title, cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("Description"),
+                )
+                .child(
+                    draft_field_container("pull-draft-body-input", body_focused, tokens)
+                        .min_h(px(120.0))
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
+                        .font_family(mono_family)
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(if draft.body.is_empty() && !body_focused {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_primary
+                        }))
+                        .child(body_display)
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.focus_draft_field(PullDraftField::Body, cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("Editing works without write credentials. Publishing or updating requires explicit confirmation."),
+        );
+
+    scroll_body = scroll_body.child(edit_group);
+
+    // Proposed diff preview in Edit/Update PR mode.
+    if is_update && (draft.original_title.is_some() || draft.original_body.is_some()) {
+        scroll_body = scroll_body.child(
+            div()
+                .rounded(px(radius::ROW))
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .p(px(space::SM))
+                .flex()
+                .flex_col()
+                .gap(px(space::XS))
+                .child(section_heading("Proposed changes", tokens))
+                .child(render_proposed_diff(
+                    draft.original_title.as_deref(),
+                    draft.original_body.as_deref(),
+                    &draft.title,
+                    &draft.body,
+                    mono_family,
+                    tokens,
+                )),
+        );
+    }
+
+    let footer = div()
+        .id("pull-draft-footer")
+        .flex_shrink_0()
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .border_t_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .child(
+                    action_button("pull-draft-back", "Back", false, tokens).on_click(cx.listener(
+                        |app, _ev, _w, cx| {
+                            app.close_pull_review(cx);
+                        },
+                    )),
+                )
+                .child(
+                    action_button("pull-draft-refresh", "Refresh evidence", false, tokens)
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.rebuild_pull_draft(cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("No write sent · confirm before publish"),
+        );
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(scroll_body)
+        .child(footer)
 }
 
 fn render_checks_section(

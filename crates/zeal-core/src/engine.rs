@@ -2765,6 +2765,7 @@ impl CoreEngine {
                 existing_pull,
             } => {
                 pull_requests::handle_build_pull_draft(
+                    self,
                     request_id,
                     session_id,
                     target_repo,

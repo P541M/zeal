@@ -1,7 +1,8 @@
 //! Durable session pull request links, canonical validation, and read-only GitHub lookups.
 
+use super::changes::WorktreeCreationState;
 use super::turn_context::without_mentions;
-use super::{CallerId, CommandOutcome, CoreEngine, blocking};
+use super::{CallerId, CommandOutcome, CoreEngine, blocking, workspace_globs};
 use crate::CoreError;
 use crate::github::{
     CachedReviewSnapshot, map_github_error, sanitize_multiline_text, strip_ansi_and_controls,
@@ -10,17 +11,22 @@ use crate::github::{
 use crate::store::now_unix_secs;
 use crate::trust::WorkspaceTrust;
 use serde_json::Value;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeal_protocol::{
     BackendKind, EventEnvelope, FeedbackPreview, FeedbackSourceId, GitHubCredentialRole,
-    GitHubTokenInput, PullIntent, PullKey, PullLookupOutcome, PullMutationOutcome, PullRecord,
-    PullSource, ReviewFailureKind, ReviewSection, ReviewTarget, ServerEvent, redact_secrets,
+    GitHubTokenInput, HookStage, PullDraftEvidence, PullIntent, PullKey, PullLookupOutcome,
+    PullMutationOutcome, PullRecord, PullRemoteOption, PullSource, ReviewFailureKind,
+    ReviewSection, ReviewTarget, ServerEvent, ToolCallStatus, WorktreeStatus, redact_secrets,
 };
-use zeal_workspace::{find_git, github_origin, workspace_git_info};
+use zeal_workspace::{
+    GitBinary, find_git, github_origin, is_builtin_secret, matches_protected_glob,
+    review_changes_summary, workspace_git_info,
+};
 
 const MAX_FEEDBACK_BYTES: usize = 16 * 1024;
 const MAX_FEEDBACK_LINES: usize = 200;
@@ -1317,22 +1323,1091 @@ pub(super) async fn handle_send_review_feedback(
     }
 }
 
+const DRAFT_CONTROL_DIRS: &[&str] = &[
+    ".git",
+    ".zeal",
+    ".claude",
+    ".codex",
+    ".agent",
+    ".agents",
+    ".gemini",
+    ".opencode",
+];
+const DRAFT_CONTROL_FILES: &[&str] = &[
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "bunfig.toml",
+];
+const MAX_DRAFT_TITLE_CHARS: usize = 72;
+const MAX_DRAFT_PATHS_IN_BODY: usize = 40;
+const MAX_DRAFT_BODY_BYTES: usize = 32 * 1024;
+
+fn is_valid_gh_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn validate_repo_pair(owner: &str, repo: &str) -> Option<(String, String)> {
+    let o = owner.trim();
+    let r = repo.trim();
+    if is_valid_gh_segment(o) && is_valid_gh_segment(r) {
+        Some((o.to_string(), r.to_string()))
+    } else {
+        None
+    }
+}
+
+fn parse_github_remote_url(url: &str) -> Option<(String, String)> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let path_part = if let Some((scheme, rest)) = url.split_once("://") {
+        if !(scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("ssh")
+            || scheme.eq_ignore_ascii_case("git"))
+        {
+            return None;
+        }
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        let host = host_port.split_once(':').map_or(host_port, |(h, _)| h);
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path
+    } else if let Some((left, path)) = url.split_once(':') {
+        if left.contains('/') {
+            return None;
+        }
+        let host = left.rsplit_once('@').map_or(left, |(_, h)| h);
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path
+    } else {
+        return None;
+    };
+    if path_part.contains('?') || path_part.contains('#') {
+        return None;
+    }
+    let trimmed = path_part.trim_start_matches('/').trim_end_matches('/');
+    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let mut parts = stripped.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    validate_repo_pair(owner, repo)
+}
+
+fn find_work_tree(root: &Path) -> Option<PathBuf> {
+    root.ancestors()
+        .find(|dir| {
+            let marker = dir.join(".git");
+            marker.is_file() || marker.join("HEAD").is_file()
+        })
+        .map(Path::to_path_buf)
+}
+
+fn run_readonly_git(git: &GitBinary, work_tree: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(git.path());
+    cmd.current_dir(work_tree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("ZEAL_")
+        {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.external=",
+        "-c",
+        "protocol.file.allow=never",
+    ]);
+    cmd.args(args);
+    let output = cmd.output().ok()?;
+    if output.status.success() {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}
+
+fn git_rev_parse_commit(git: &GitBinary, work_tree: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = run_readonly_git(git, work_tree, &["rev-parse", "--verify", "-q", &spec])?;
+    let sha = String::from_utf8_lossy(&out).trim().to_string();
+    validate_commit_sha(&sha).ok()
+}
+
+fn discover_github_remotes(git: &GitBinary, work_tree: &Path) -> Vec<PullRemoteOption> {
+    let Some(out) = run_readonly_git(
+        git,
+        work_tree,
+        &["config", "--get-regexp", r"^remote\..*\.url$"],
+    ) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out);
+    let mut by_name: HashMap<String, PullRemoteOption> = HashMap::new();
+    for line in text.lines() {
+        let Some((key, url)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some(rest) = key.strip_prefix("remote.") else {
+            continue;
+        };
+        let Some(remote_name) = rest.strip_suffix(".url") else {
+            continue;
+        };
+        if remote_name.is_empty() {
+            continue;
+        }
+        if let Some((owner, repo)) = parse_github_remote_url(url) {
+            by_name
+                .entry(remote_name.to_string())
+                .or_insert_with(|| PullRemoteOption {
+                    remote_name: remote_name.to_string(),
+                    owner,
+                    repo,
+                });
+        }
+    }
+    let mut remotes: Vec<PullRemoteOption> = by_name.into_values().collect();
+    remotes.sort_by(|a, b| {
+        let a_origin = a.remote_name != "origin";
+        let b_origin = b.remote_name != "origin";
+        (a_origin, a.remote_name.as_str()).cmp(&(b_origin, b.remote_name.as_str()))
+    });
+    remotes
+}
+
+fn normalize_draft_rel_path(raw: &str) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains(':') {
+        return None;
+    }
+    if trimmed
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_protected_draft_path(rel: &str, protected: &[String]) -> bool {
+    if is_builtin_secret(rel) {
+        return true;
+    }
+    let lower = rel.to_ascii_lowercase();
+    let mut parts = lower.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let name = part.trim_end_matches(['.', ' ']);
+        if DRAFT_CONTROL_DIRS.contains(&name) {
+            return true;
+        }
+        if parts.peek().is_none() && DRAFT_CONTROL_FILES.contains(&name) {
+            return true;
+        }
+        if name == ".env" || name.starts_with(".env.") {
+            return true;
+        }
+    }
+    protected.iter().any(|g| matches_protected_glob(g, rel))
+}
+
+fn parse_porcelain_z_paths(bytes: &[u8]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut iter = bytes.split(|b| *b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let status = &entry[..2];
+        let path_bytes = &entry[3..];
+        if let Some(p) = normalize_draft_rel_path(&String::from_utf8_lossy(path_bytes)) {
+            paths.push(p);
+        }
+        if (status.contains(&b'R') || status.contains(&b'C'))
+            && let Some(orig) = iter.next()
+            && let Some(p) = normalize_draft_rel_path(&String::from_utf8_lossy(orig))
+        {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+fn resolve_default_base_branch(
+    git: &GitBinary,
+    work_tree: &Path,
+    target_remote: Option<&str>,
+) -> Option<String> {
+    if let Some(remote) = target_remote {
+        let sym_ref = format!("refs/remotes/{remote}/HEAD");
+        if let Some(out) = run_readonly_git(git, work_tree, &["symbolic-ref", "-q", &sym_ref]) {
+            let full = String::from_utf8_lossy(&out).trim().to_string();
+            let prefix = format!("refs/remotes/{remote}/");
+            if let Some(branch) = full.strip_prefix(&prefix)
+                && !branch.is_empty()
+            {
+                return Some(branch.to_string());
+            }
+        }
+        for candidate in ["main", "master"] {
+            let remote_ref = format!("refs/remotes/{remote}/{candidate}");
+            if git_rev_parse_commit(git, work_tree, &remote_ref).is_some() {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    for candidate in ["main", "master"] {
+        let local_ref = format!("refs/heads/{candidate}");
+        if git_rev_parse_commit(git, work_tree, &local_ref).is_some() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_head_remote_name(
+    git: &GitBinary,
+    work_tree: &Path,
+    branch: Option<&str>,
+    remotes: &[PullRemoteOption],
+    head_repo_override: Option<(&str, &str)>,
+) -> Option<String> {
+    if let Some((h_owner, h_repo)) = head_repo_override {
+        return remotes
+            .iter()
+            .find(|r| r.owner.eq_ignore_ascii_case(h_owner) && r.repo.eq_ignore_ascii_case(h_repo))
+            .map(|r| r.remote_name.clone());
+    }
+    if let Some(branch_name) = branch {
+        for key in [
+            format!("branch.{branch_name}.pushRemote"),
+            format!("branch.{branch_name}.remote"),
+        ] {
+            if let Some(out) = run_readonly_git(git, work_tree, &["config", "--get", &key]) {
+                let name = String::from_utf8_lossy(&out).trim().to_string();
+                if remotes.iter().any(|r| r.remote_name == name) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    remotes
+        .iter()
+        .find(|r| r.remote_name == "origin")
+        .or_else(|| remotes.first())
+        .map(|r| r.remote_name.clone())
+}
+
+fn sanitize_single_line_draft(raw: &str, max_chars: usize) -> String {
+    let cleaned = strip_ansi_and_controls(raw);
+    let redacted = redact_secrets(&cleaned);
+    let collapsed: String = redacted
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        })
+        .collect();
+    collapsed.trim().chars().take(max_chars).collect()
+}
+
+fn classify_verification_command(tool_name: &str, input_summary: &str) -> Option<String> {
+    let lower_tool = tool_name.to_ascii_lowercase();
+    if !matches!(
+        lower_tool.as_str(),
+        "bash" | "shell" | "run_command" | "execute" | "terminal"
+    ) && !lower_tool.contains("shell")
+        && !lower_tool.contains("command")
+    {
+        return None;
+    }
+    let lower = input_summary.to_ascii_lowercase();
+    for (needle, label) in [
+        ("cargo test", "cargo test"),
+        ("cargo clippy", "cargo clippy"),
+        ("cargo check", "cargo check"),
+        ("npm test", "npm test"),
+        ("pnpm test", "pnpm test"),
+        ("yarn test", "yarn test"),
+        ("pytest", "pytest"),
+        ("go test", "go test"),
+        ("vitest", "vitest"),
+        ("jest", "jest"),
+    ] {
+        if lower.contains(needle) {
+            return Some(label.to_string());
+        }
+    }
+    None
+}
+
+fn extract_verification_evidence(events: &[EventEnvelope]) -> (bool, String) {
+    let mut pending_checks: HashMap<String, String> = HashMap::new();
+    let mut latest_outcome: Option<(bool, String)> = None;
+    let mut passed_labels: BTreeSet<String> = BTreeSet::new();
+    let mut failed_labels: BTreeSet<String> = BTreeSet::new();
+
+    for env in events {
+        match &env.event {
+            ServerEvent::ToolCallStarted {
+                call_id,
+                tool_name,
+                input_summary,
+                ..
+            } => {
+                if let Some(label) = classify_verification_command(tool_name, input_summary) {
+                    pending_checks.insert(call_id.clone(), label);
+                }
+            }
+            ServerEvent::ToolCallCompleted {
+                call_id,
+                is_error,
+                status,
+                ..
+            } => {
+                if let Some(label) = pending_checks.remove(call_id) {
+                    let succeeded =
+                        !*is_error && matches!(status, None | Some(ToolCallStatus::Completed));
+                    if succeeded {
+                        passed_labels.insert(label.clone());
+                        latest_outcome = Some((true, label));
+                    } else {
+                        failed_labels.insert(label.clone());
+                        latest_outcome = Some((false, label));
+                    }
+                }
+            }
+            ServerEvent::HookCompleted {
+                stage, hook, ok, ..
+            } => {
+                let safe_hook = sanitize_single_line_draft(hook, 48);
+                if safe_hook.is_empty() {
+                    continue;
+                }
+                if !*ok {
+                    failed_labels.insert(safe_hook.clone());
+                    latest_outcome = Some((false, safe_hook));
+                } else if matches!(stage, HookStage::OnStop | HookStage::PreMerge) {
+                    passed_labels.insert(safe_hook.clone());
+                    latest_outcome = Some((true, safe_hook));
+                }
+            }
+            ServerEvent::VerificationFailed { hook, .. } => {
+                let safe_hook = sanitize_single_line_draft(hook, 48);
+                if !safe_hook.is_empty() {
+                    failed_labels.insert(safe_hook.clone());
+                    latest_outcome = Some((false, safe_hook));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match latest_outcome {
+        Some((true, _)) => {
+            let names: Vec<String> = passed_labels.into_iter().take(4).collect();
+            (
+                true,
+                format!("Verified in this session: {} passed.", names.join(", ")),
+            )
+        }
+        Some((false, latest)) => {
+            let names: Vec<String> = if failed_labels.is_empty() {
+                vec![latest]
+            } else {
+                failed_labels.into_iter().take(4).collect()
+            };
+            (
+                false,
+                format!("Not verified: {} failed in this session.", names.join(", ")),
+            )
+        }
+        None => (
+            false,
+            "Not verified: no passing test or verification run was recorded in this session."
+                .to_string(),
+        ),
+    }
+}
+
+fn suggest_title_from_evidence(
+    head_branch: Option<&str>,
+    session_title: Option<&str>,
+    changed_paths: &[String],
+) -> String {
+    if let Some(branch) = head_branch.map(str::trim).filter(|b| !b.is_empty()) {
+        let stripped = branch
+            .split_once('/')
+            .map_or(branch, |(_, rest)| rest)
+            .replace(['-', '_', '/'], " ");
+        let words: Vec<&str> = stripped.split_whitespace().collect();
+        if !words.is_empty() {
+            let joined = words.join(" ");
+            let mut chars = joined.chars();
+            if let Some(first) = chars.next() {
+                let cap: String = first.to_uppercase().chain(chars).collect();
+                let safe = sanitize_single_line_draft(&cap, MAX_DRAFT_TITLE_CHARS);
+                if !safe.is_empty() {
+                    return safe;
+                }
+            }
+        }
+    }
+    if let Some(title) = session_title {
+        let safe = sanitize_single_line_draft(title, MAX_DRAFT_TITLE_CHARS);
+        if !safe.is_empty() && !safe.eq_ignore_ascii_case("new session") {
+            return safe;
+        }
+    }
+    if let Some(first) = changed_paths.first() {
+        let safe_first = sanitize_single_line_draft(first, 56);
+        let title = if changed_paths.len() == 1 {
+            format!("Update {safe_first}")
+        } else {
+            format!(
+                "Update {safe_first} and {} other file(s)",
+                changed_paths.len() - 1
+            )
+        };
+        return sanitize_single_line_draft(&title, MAX_DRAFT_TITLE_CHARS);
+    }
+    "Draft pull request".to_string()
+}
+
+struct DraftBodyInputs<'a> {
+    target_repo: Option<&'a (String, String)>,
+    head_owner: Option<&'a str>,
+    head_repo: Option<&'a str>,
+    head_branch: Option<&'a str>,
+    base_branch: Option<&'a str>,
+    local_head_sha: Option<&'a str>,
+    remote_head_sha: Option<&'a str>,
+    head_published: bool,
+    is_fork: bool,
+    has_uncommitted_changes: bool,
+    changed_paths: &'a [String],
+    omitted_protected_count: u32,
+    verification_summary: &'a str,
+    remote_fetch_note: Option<&'a str>,
+}
+
+fn build_draft_body(input: &DraftBodyInputs<'_>) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("## Summary".to_string());
+    if input.changed_paths.is_empty() {
+        lines.push("- No eligible local changes detected.".to_string());
+    } else {
+        for path in input.changed_paths.iter().take(MAX_DRAFT_PATHS_IN_BODY) {
+            let safe_path = sanitize_single_line_draft(path, 240);
+            lines.push(format!("- `{safe_path}`"));
+        }
+        if input.changed_paths.len() > MAX_DRAFT_PATHS_IN_BODY {
+            lines.push(format!(
+                "- ...and {} more file(s).",
+                input.changed_paths.len() - MAX_DRAFT_PATHS_IN_BODY
+            ));
+        }
+    }
+    if input.omitted_protected_count > 0 {
+        lines.push(String::new());
+        lines.push(format!(
+            "Omitted {} protected file(s) from draft evidence.",
+            input.omitted_protected_count
+        ));
+    }
+
+    lines.push(String::new());
+    lines.push("## Verification".to_string());
+    lines.push(format!("- {}", input.verification_summary));
+
+    lines.push(String::new());
+    lines.push("## Local vs Published".to_string());
+    if input.is_fork {
+        let head_ref = format!(
+            "{}/{}:{}",
+            input.head_owner.unwrap_or("unknown"),
+            input.head_repo.unwrap_or("unknown"),
+            input.head_branch.unwrap_or("HEAD")
+        );
+        let base_ref = match input.target_repo {
+            Some((o, r)) => format!("{o}/{r}:{}", input.base_branch.unwrap_or("main")),
+            None => input.base_branch.unwrap_or("main").to_string(),
+        };
+        lines.push(format!("- Fork comparison: `{head_ref}` → `{base_ref}`."));
+    }
+    let short_local = input
+        .local_head_sha
+        .map(|s| s.chars().take(7).collect::<String>());
+    let short_remote = input
+        .remote_head_sha
+        .map(|s| s.chars().take(7).collect::<String>());
+    match (short_local, short_remote, input.head_published) {
+        (_, None, _) => {
+            lines.push(
+                "- Remote branch is not published yet. Drafting only; no changes have been pushed."
+                    .to_string(),
+            );
+        }
+        (Some(l), Some(r), false) => {
+            lines.push(format!(
+                "- Local HEAD (`{l}`) has unpublished changes differing from remote (`{r}`). No changes have been pushed."
+            ));
+        }
+        (Some(l), Some(_), true) => {
+            lines.push(format!(
+                "- Local HEAD (`{l}`) matches the published remote branch."
+            ));
+        }
+        (None, Some(r), _) => {
+            lines.push(format!(
+                "- Published remote branch is at `{r}`, but local HEAD could not be resolved."
+            ));
+        }
+    }
+    if input.has_uncommitted_changes {
+        lines.push(
+            "- Working tree has uncommitted local changes not reflected on the remote branch."
+                .to_string(),
+        );
+    }
+    if let Some(note) = input.remote_fetch_note {
+        lines.push(format!("- {note}"));
+    }
+
+    let raw = lines.join("\n");
+    sanitize_multiline_text(&raw, MAX_DRAFT_BODY_BYTES).0
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_build_pull_draft(
+    engine: &CoreEngine,
     request_id: u64,
     session_id: String,
-    _target_repo: Option<Box<(String, String)>>,
-    _base_branch: Option<String>,
-    _head_owner: Option<String>,
-    _head_repo: Option<String>,
-    _head_branch: Option<String>,
-    _existing_pull: Option<Box<PullKey>>,
+    target_repo: Option<Box<(String, String)>>,
+    base_branch: Option<String>,
+    head_owner: Option<String>,
+    head_repo: Option<String>,
+    head_branch: Option<String>,
+    existing_pull: Option<Box<PullKey>>,
 ) -> Result<CommandOutcome, CoreError> {
+    let valid_existing = match existing_pull {
+        Some(pk) => match pk.validated() {
+            Some(v) => Some(v),
+            None => {
+                return Ok(CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+                    request_id,
+                    session_id,
+                    draft: None,
+                    error: Some("Invalid pull request identity.".to_string()),
+                }));
+            }
+        },
+        None => None,
+    };
+
+    let explicit_target = match target_repo {
+        Some(pair) => match validate_repo_pair(&pair.0, &pair.1) {
+            Some(v) => Some(v),
+            None => {
+                return Ok(CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+                    request_id,
+                    session_id,
+                    draft: None,
+                    error: Some("Invalid target repository owner/repo.".to_string()),
+                }));
+            }
+        },
+        None => None,
+    };
+
+    let store = Arc::clone(&engine.store);
+    let sid_lookup = session_id.clone();
+    let (session, events, active_wt, trust, latest_globs) = match blocking(move || {
+        let session = store.get_session(&sid_lookup)?;
+        let events = store.events_since(&sid_lookup, 0)?;
+        let active_wt = store
+            .list_worktrees(&sid_lookup)?
+            .into_iter()
+            .find(|w| w.status == WorktreeStatus::Active);
+        let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+        let latest_globs = store
+            .latest_workspace_protected_globs(&session.workspace_root)
+            .unwrap_or_default();
+        Ok((session, events, active_wt, trust, latest_globs))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(CoreError::SessionNotFound(_)) => {
+            return Ok(CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+                request_id,
+                session_id,
+                draft: None,
+                error: Some("Session not found.".to_string()),
+            }));
+        }
+        Err(err) => return Err(err),
+    };
+
+    // Fail closed if an active worktree is pending, failed, or missing so we never
+    // silently draft from the local checkout instead.
+    let creation_state = engine
+        .checkout_states
+        .lock()
+        .await
+        .get(&session.id)
+        .cloned();
+    match creation_state {
+        Some(WorktreeCreationState::Pending) => {
+            return Ok(CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+                request_id,
+                session_id,
+                draft: None,
+                error: Some("Worktree is still being created; retry shortly.".to_string()),
+            }));
+        }
+        Some(WorktreeCreationState::Failed(reason)) => {
+            return Ok(CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+                request_id,
+                session_id,
+                draft: None,
+                error: Some(format!("Worktree unavailable: {reason}")),
+            }));
+        }
+        None => {}
+    }
+
+    let (target_root, base_oid_arg, _wt_use) = if let Some(rec) = active_wt {
+        match engine.resolve_session_worktree(&session).await {
+            Ok(Some((effective_dir, wt_use))) => (effective_dir, Some(rec.base_oid), Some(wt_use)),
+            Ok(None) => {
+                return Ok(CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+                    request_id,
+                    session_id,
+                    draft: None,
+                    error: Some("Active worktree changed; refresh to retry.".to_string()),
+                }));
+            }
+            Err(reason) => {
+                return Ok(CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+                    request_id,
+                    session_id,
+                    draft: None,
+                    error: Some(format!("Active worktree unavailable: {reason}")),
+                }));
+            }
+        }
+    } else {
+        (PathBuf::from(&session.workspace_root), None, None)
+    };
+
+    let (tests_verified, verification_summary) = extract_verification_evidence(&events);
+    let protected = workspace_globs(&engine.broker, &trust, latest_globs);
+    let git_bin = engine.config().checkpoints.git_binary.clone();
+    let req_base = base_branch
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let req_head_branch = head_branch
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let req_head_owner = head_owner
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let req_head_repo = head_repo
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let target_for_git = explicit_target.clone().or_else(|| {
+        valid_existing
+            .as_ref()
+            .map(|p| (p.owner.clone(), p.repo.clone()))
+    });
+    let session_root_for_git = target_root.clone();
+    let req_base_git = req_base.clone();
+    let req_head_branch_git = req_head_branch.clone();
+    let req_head_owner_git = req_head_owner.clone();
+    let req_head_repo_git = req_head_repo.clone();
+    let git_data = blocking(move || {
+        let mut available_remotes = Vec::new();
+        let mut detected_branch = None;
+        let mut local_head_sha = None;
+        let mut remote_head_sha = None;
+        let mut default_base = None;
+        let mut changed_set: BTreeSet<String> = BTreeSet::new();
+        let mut omitted_set: BTreeSet<String> = BTreeSet::new();
+        let mut has_uncommitted = false;
+
+        if session_root_for_git.is_dir()
+            && let Ok(git) = find_git(git_bin.as_deref(), &session_root_for_git)
+        {
+            let (is_repo, branch) = workspace_git_info(&git, &session_root_for_git);
+            if is_repo {
+                detected_branch = branch;
+                let work_tree = find_work_tree(&session_root_for_git)
+                    .unwrap_or_else(|| session_root_for_git.clone());
+                available_remotes = discover_github_remotes(&git, &work_tree);
+                local_head_sha = git_rev_parse_commit(&git, &work_tree, "HEAD");
+
+                let selected_target = target_for_git.clone().or_else(|| {
+                    if available_remotes.len() == 1 {
+                        Some((
+                            available_remotes[0].owner.clone(),
+                            available_remotes[0].repo.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let target_remote_name = selected_target.as_ref().and_then(|(o, r)| {
+                    available_remotes
+                        .iter()
+                        .find(|rem| {
+                            rem.owner.eq_ignore_ascii_case(o) && rem.repo.eq_ignore_ascii_case(r)
+                        })
+                        .map(|rem| rem.remote_name.clone())
+                });
+                default_base =
+                    resolve_default_base_branch(&git, &work_tree, target_remote_name.as_deref());
+
+                let head_branch_eff = req_head_branch_git
+                    .as_deref()
+                    .or(detected_branch.as_deref());
+                let head_override =
+                    match (req_head_owner_git.as_deref(), req_head_repo_git.as_deref()) {
+                        (Some(o), Some(r)) => Some((o, r)),
+                        _ => None,
+                    };
+                let head_remote_name = resolve_head_remote_name(
+                    &git,
+                    &work_tree,
+                    head_branch_eff,
+                    &available_remotes,
+                    head_override,
+                );
+                if let (Some(rem), Some(br)) = (head_remote_name.as_deref(), head_branch_eff) {
+                    let remote_ref = format!("refs/remotes/{rem}/{br}");
+                    remote_head_sha = git_rev_parse_commit(&git, &work_tree, &remote_ref);
+                }
+
+                // Working-tree / worktree changes scoped to the session checkout.
+                if let Ok(summary) = review_changes_summary(
+                    &git,
+                    &session_root_for_git,
+                    base_oid_arg.as_deref(),
+                    &protected,
+                ) {
+                    for f in summary.files {
+                        if let Some(norm) = normalize_draft_rel_path(&f.path) {
+                            if is_protected_draft_path(&norm, &protected) {
+                                omitted_set.insert(norm);
+                            } else {
+                                changed_set.insert(norm);
+                                has_uncommitted = true;
+                            }
+                        }
+                    }
+                }
+
+                // Count omitted protected paths from read-only porcelain status.
+                if let Some(porcelain) = run_readonly_git(
+                    &git,
+                    &work_tree,
+                    &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                ) {
+                    for p in parse_porcelain_z_paths(&porcelain) {
+                        if is_protected_draft_path(&p, &protected) {
+                            omitted_set.insert(p);
+                        }
+                    }
+                }
+
+                // Also include committed branch diff relative to resolved base branch.
+                let base_eff = req_base_git.as_deref().or(default_base.as_deref());
+                if let (Some(base_name), Some(_)) = (base_eff, local_head_sha.as_deref()) {
+                    let base_candidates: Vec<String> = match target_remote_name.as_deref() {
+                        Some(rem) => vec![
+                            format!("refs/remotes/{rem}/{base_name}"),
+                            format!("refs/heads/{base_name}"),
+                        ],
+                        None => vec![format!("refs/heads/{base_name}")],
+                    };
+                    let base_commit = base_candidates
+                        .iter()
+                        .find_map(|c| git_rev_parse_commit(&git, &work_tree, c));
+                    if let Some(base_sha) = base_commit
+                        && let Some(mb_out) =
+                            run_readonly_git(&git, &work_tree, &["merge-base", &base_sha, "HEAD"])
+                    {
+                        let mb = String::from_utf8_lossy(&mb_out).trim().to_string();
+                        if validate_commit_sha(&mb).is_ok()
+                            && let Some(diff_out) = run_readonly_git(
+                                &git,
+                                &work_tree,
+                                &[
+                                    "diff",
+                                    "--name-only",
+                                    "-z",
+                                    "--no-renames",
+                                    "--no-ext-diff",
+                                    "--no-textconv",
+                                    &mb,
+                                    "HEAD",
+                                ],
+                            )
+                        {
+                            for entry in diff_out.split(|b| *b == 0) {
+                                if entry.is_empty() {
+                                    continue;
+                                }
+                                let raw = String::from_utf8_lossy(entry);
+                                if let Some(norm) = normalize_draft_rel_path(&raw) {
+                                    if is_protected_draft_path(&norm, &protected) {
+                                        omitted_set.insert(norm);
+                                    } else {
+                                        changed_set.insert(norm);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((
+            available_remotes,
+            detected_branch,
+            local_head_sha,
+            remote_head_sha,
+            default_base,
+            changed_set.into_iter().collect::<Vec<_>>(),
+            u32::try_from(omitted_set.len()).unwrap_or(u32::MAX),
+            has_uncommitted,
+        ))
+    })
+    .await?;
+
+    let (
+        available_remotes,
+        detected_branch,
+        local_head_sha,
+        mut remote_head_sha,
+        default_base,
+        changed_paths,
+        omitted_protected_count,
+        has_uncommitted_changes,
+    ) = git_data;
+
+    // Resolve target repository: require explicit selection when multiple remotes match.
+    let mut final_target_repo = explicit_target
+        .or_else(|| {
+            valid_existing
+                .as_ref()
+                .map(|p| (p.owner.clone(), p.repo.clone()))
+        })
+        .or_else(|| {
+            if available_remotes.len() == 1 {
+                Some((
+                    available_remotes[0].owner.clone(),
+                    available_remotes[0].repo.clone(),
+                ))
+            } else {
+                None
+            }
+        });
+
+    let mut final_base_branch = req_base.or(default_base);
+    let mut final_head_branch = req_head_branch.or(detected_branch);
+    let mut final_head_owner = req_head_owner;
+    let mut final_head_repo = req_head_repo;
+    let mut original_title = None;
+    let mut original_body = None;
+    let mut remote_fetch_note: Option<String> = None;
+
+    // In update mode, load current remote PR title/body using READ credentials only.
+    if let Some(ref pull) = valid_existing {
+        let read_account = engine
+            .github
+            .summaries()
+            .into_iter()
+            .find(|a| a.read_configured && !a.disconnected);
+        if let Some(acc) = read_account {
+            match engine.github.read_client(&acc.account_id) {
+                Ok(reader) => match reader.fetch_pull_summary(pull).await {
+                    Ok(meta) => {
+                        original_title = Some(meta.title.clone());
+                        original_body = Some(meta.body.clone());
+                        if final_target_repo.is_none() {
+                            final_target_repo = Some((pull.owner.clone(), pull.repo.clone()));
+                        }
+                        if final_base_branch.is_none() && !meta.base_ref.is_empty() {
+                            final_base_branch = Some(meta.base_ref);
+                        }
+                        if final_head_branch.is_none() && !meta.head_ref.is_empty() {
+                            final_head_branch = Some(meta.head_ref);
+                        }
+                        if final_head_owner.is_none() {
+                            final_head_owner = meta.head_owner;
+                        }
+                        if final_head_repo.is_none() {
+                            final_head_repo = meta.head_repo;
+                        }
+                        remote_head_sha = Some(meta.head_sha);
+                    }
+                    Err(err) => {
+                        let (_, msg) = map_github_error(&err);
+                        remote_fetch_note = Some(format!(
+                            "Could not load current remote PR text ({msg}). Drafting locally."
+                        ));
+                    }
+                },
+                Err(err) => {
+                    let (_, msg) = map_github_error(&err);
+                    remote_fetch_note = Some(format!(
+                        "Could not load current remote PR text ({msg}). Drafting locally."
+                    ));
+                }
+            }
+        } else {
+            remote_fetch_note = Some(
+                "No connected read-only GitHub account; drafting locally without remote PR text."
+                    .to_string(),
+            );
+        }
+    }
+
+    // Default head repo from `origin` (for fork detection) or single matching remote.
+    if final_head_owner.is_none() || final_head_repo.is_none() {
+        let preferred_head = available_remotes
+            .iter()
+            .find(|r| r.remote_name == "origin")
+            .or_else(|| {
+                final_target_repo.as_ref().and_then(|(to, tr)| {
+                    available_remotes.iter().find(|r| {
+                        r.owner.eq_ignore_ascii_case(to) && r.repo.eq_ignore_ascii_case(tr)
+                    })
+                })
+            })
+            .or_else(|| available_remotes.first());
+        if let Some(rem) = preferred_head {
+            if final_head_owner.is_none() {
+                final_head_owner = Some(rem.owner.clone());
+            }
+            if final_head_repo.is_none() {
+                final_head_repo = Some(rem.repo.clone());
+            }
+        } else if let Some((ref to, ref tr)) = final_target_repo {
+            if final_head_owner.is_none() {
+                final_head_owner = Some(to.clone());
+            }
+            if final_head_repo.is_none() {
+                final_head_repo = Some(tr.clone());
+            }
+        }
+    }
+
+    let is_fork = match (&final_target_repo, &final_head_owner, &final_head_repo) {
+        (Some((to, tr)), Some(ho), Some(hr)) => {
+            !to.eq_ignore_ascii_case(ho) || !tr.eq_ignore_ascii_case(hr)
+        }
+        _ => false,
+    };
+
+    let head_published = matches!(
+        (local_head_sha.as_deref(), remote_head_sha.as_deref()),
+        (Some(l), Some(r)) if l.eq_ignore_ascii_case(r)
+    );
+
+    let (suggested_title, suggested_body) =
+        if let (Some(orig_t), Some(orig_b)) = (&original_title, &original_body) {
+            (orig_t.clone(), orig_b.clone())
+        } else {
+            let title = suggest_title_from_evidence(
+                final_head_branch.as_deref(),
+                Some(&session.title),
+                &changed_paths,
+            );
+            let body = build_draft_body(&DraftBodyInputs {
+                target_repo: final_target_repo.as_ref(),
+                head_owner: final_head_owner.as_deref(),
+                head_repo: final_head_repo.as_deref(),
+                head_branch: final_head_branch.as_deref(),
+                base_branch: final_base_branch.as_deref(),
+                local_head_sha: local_head_sha.as_deref(),
+                remote_head_sha: remote_head_sha.as_deref(),
+                head_published,
+                is_fork,
+                has_uncommitted_changes,
+                changed_paths: &changed_paths,
+                omitted_protected_count,
+                verification_summary: &verification_summary,
+                remote_fetch_note: remote_fetch_note.as_deref(),
+            });
+            (title, body)
+        };
+
+    let draft = PullDraftEvidence {
+        session_id: session_id.clone(),
+        target_repo: final_target_repo,
+        available_remotes,
+        base_branch: final_base_branch,
+        head_owner: final_head_owner,
+        head_repo: final_head_repo,
+        head_branch: final_head_branch,
+        head_sha: local_head_sha,
+        head_published,
+        is_fork,
+        changed_paths,
+        omitted_protected_count,
+        verification_summary,
+        tests_verified,
+        suggested_title,
+        suggested_body,
+        original_title,
+        original_body,
+        existing_pull: valid_existing,
+    };
+
     Ok(CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
         request_id,
         session_id,
-        draft: None,
-        error: Some("PR draft generation is not configured yet.".to_string()),
+        draft: Some(Box::new(draft)),
+        error: None,
     }))
 }
 
