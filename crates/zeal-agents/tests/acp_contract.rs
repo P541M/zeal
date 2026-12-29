@@ -1044,3 +1044,167 @@ async fn acp_injects_bridge_mcp_server_on_session_new_and_load() {
         assert_eq!(srv["headers"][0]["value"], "Bearer acp-bridge-tok");
     }
 }
+
+#[tokio::test]
+async fn acp_normalizes_cancelled_status_and_multi_chunk_output() {
+    use zeal_protocol::ToolCallStatus;
+
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\n")
+            .await
+            .expect("init");
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-norm\"}}\n")
+            .await
+            .expect("new");
+        let _ = read_json_line(&mut reader).await;
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc-r","kind":"read","locations":[{"path":"src/main.rs"}]}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-r","status":"completed","content":[{"text":"fn main() {}"},{"content":{"text":"// eof"}}]}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc-c","kind":"execute","rawInput":{"command":"sleep 99"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-c","status":"cancelled"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#,
+        ] {
+            server_write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("write");
+        }
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(32);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    run_acp_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(PathBuf::from("C:\\repo"), None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("acp ok");
+    mock.await.expect("mock");
+
+    let mut events = Vec::new();
+    while let Some(ev) = ev_rx.recv().await {
+        events.push(ev);
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BackendEvent::ToolCallStarted {
+            call_id,
+            tool_name,
+            target: Some(t),
+            ..
+        } if call_id == "tc-r" && tool_name == "Read" && t == "src/main.rs"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BackendEvent::ToolCallCompleted {
+            call_id,
+            status: ToolCallStatus::Completed,
+            output: Some(out),
+            ..
+        } if call_id == "tc-r" && out == "fn main() {}\n// eof"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BackendEvent::ToolCallCompleted {
+            call_id,
+            is_error: false,
+            status: ToolCallStatus::Cancelled,
+            ..
+        } if call_id == "tc-c"
+    )));
+}
+
+#[tokio::test]
+async fn acp_parses_structured_plan_updates() {
+    use zeal_protocol::PlanEntryStatus;
+
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await; // initialize
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await; // session/new
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-plan\"}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await; // session/prompt
+        server_write
+            .write_all(
+                br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-plan","update":{"sessionUpdate":"plan","explanation":"Working through steps","entries":[{"content":"Inspect store","status":"completed"},{"content":"Wire replay","status":"in_progress","activeForm":"Wiring replay"},{"content":"","status":"pending"},{"content":"Run tests","status":"pending"}]}}}"#,
+            )
+            .await
+            .unwrap();
+        server_write.write_all(b"\n").await.unwrap();
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n")
+            .await
+            .unwrap();
+    });
+
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let (ev_tx, mut ev_rx) = mpsc::channel(16);
+    run_acp_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(PathBuf::from("C:\\repo"), None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("acp ok");
+    mock.await.expect("mock");
+
+    let mut events = Vec::new();
+    while let Some(ev) = ev_rx.recv().await {
+        events.push(ev);
+    }
+    let plan = events.iter().find_map(|e| match e {
+        BackendEvent::PlanUpdated {
+            explanation,
+            entries,
+        } => Some((explanation.clone(), entries.clone())),
+        _ => None,
+    });
+    let (explanation, entries) = plan.expect("expected PlanUpdated");
+    assert_eq!(explanation.as_deref(), Some("Working through steps"));
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].status, PlanEntryStatus::Completed);
+    assert_eq!(entries[1].status, PlanEntryStatus::InProgress);
+    assert_eq!(entries[1].active_form.as_deref(), Some("Wiring replay"));
+    assert_eq!(entries[2].status, PlanEntryStatus::Pending);
+}

@@ -1,6 +1,7 @@
 //! Interactive ratatui terminal frontend for Zeal.
 
 pub mod app;
+mod approval_view;
 mod composer;
 pub mod diff_view;
 mod keys;
@@ -300,13 +301,36 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
             UiAction::None
         }
 
+        Event::Resize(_, _) => {
+            app.on_terminal_resize();
+            UiAction::None
+        }
+
         Event::Mouse(mouse) => match mouse.kind {
             MouseEventKind::ScrollUp => {
-                app.scroll_up_by(MOUSE_WHEEL_LINES);
+                if matches!(
+                    app.active_modal(),
+                    ActiveModal::PermissionReview { .. }
+                        | ActiveModal::Trust { .. }
+                        | ActiveModal::Help { .. }
+                ) {
+                    (0..MOUSE_WHEEL_LINES).for_each(|_| app.modal_move_up());
+                } else {
+                    app.scroll_up_by(MOUSE_WHEEL_LINES);
+                }
                 UiAction::None
             }
             MouseEventKind::ScrollDown => {
-                app.scroll_down_by(MOUSE_WHEEL_LINES);
+                if matches!(
+                    app.active_modal(),
+                    ActiveModal::PermissionReview { .. }
+                        | ActiveModal::Trust { .. }
+                        | ActiveModal::Help { .. }
+                ) {
+                    (0..MOUSE_WHEEL_LINES).for_each(|_| app.modal_move_down());
+                } else {
+                    app.scroll_down_by(MOUSE_WHEEL_LINES);
+                }
                 UiAction::None
             }
             _ => UiAction::None,
@@ -334,6 +358,27 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     app.settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
                 } else {
                     app.settings_key(key);
+                }
+                return UiAction::None;
+            }
+
+            // Ctrl+X always denies a pending permission request outside Settings text entry,
+            // including when another non-text modal or the small-terminal fallback is active.
+            if matches!(key.code, KeyCode::Char('x' | 'X'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && let Some(pending) = app.pending_approval()
+            {
+                return UiAction::SendCommand(ClientCommand::DenyPermission {
+                    request_id: pending.request_id.clone(),
+                    reason: Some("denied in TUI".to_string()),
+                });
+            }
+
+            if matches!(key.code, KeyCode::Char('o')) && key.modifiers.contains(KeyModifiers::ALT) {
+                if matches!(app.active_modal(), ActiveModal::ToolInspector { .. }) {
+                    app.close_modal();
+                } else {
+                    app.open_tool_inspector();
                 }
                 return UiAction::None;
             }
@@ -532,6 +577,71 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     return UiAction::None;
                 }
+                ActiveModal::PermissionReview { .. } => {
+                    if let Some(pending) = app.pending_approval() {
+                        let request_id = pending.request_id.clone();
+                        match key.code {
+                            KeyCode::Esc => app.close_permission_review_modal(),
+                            KeyCode::Char('e' | 'E')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                app.close_permission_review_modal();
+                            }
+                            KeyCode::Up => app.modal_move_up(),
+                            KeyCode::Down => app.modal_move_down(),
+                            KeyCode::PageUp => {
+                                (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                            }
+                            KeyCode::PageDown => {
+                                (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
+                            }
+                            KeyCode::Home => app.modal_move_first(),
+                            KeyCode::End => app.modal_move_last(),
+                            KeyCode::Tab if app.pending_approval_count() > 1 => {
+                                app.select_next_approval();
+                            }
+                            KeyCode::BackTab if app.pending_approval_count() > 1 => {
+                                app.select_prev_approval();
+                            }
+                            KeyCode::Char('y' | 'Y')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                if app.can_approve_pending() {
+                                    return UiAction::SendCommand(
+                                        ClientCommand::ApprovePermission {
+                                            request_id,
+                                            scope: PermissionScope::Once,
+                                        },
+                                    );
+                                }
+                            }
+                            KeyCode::Char('a' | 'A')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                if app.can_approve_session() {
+                                    return UiAction::SendCommand(
+                                        ClientCommand::ApprovePermission {
+                                            request_id,
+                                            scope: PermissionScope::Session,
+                                        },
+                                    );
+                                }
+                            }
+                            KeyCode::Char('x' | 'X')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                return UiAction::SendCommand(ClientCommand::DenyPermission {
+                                    request_id,
+                                    reason: Some("denied in TUI".to_string()),
+                                });
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        app.close_permission_review_modal();
+                    }
+                    return UiAction::None;
+                }
                 ActiveModal::DiffReview => {
                     match key.code {
                         KeyCode::Esc => app.close_modal(),
@@ -640,6 +750,28 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     return UiAction::None;
                 }
+                ActiveModal::ToolInspector { .. } => {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => app.close_modal(),
+                        KeyCode::Up => app.modal_move_up(),
+                        KeyCode::Down => app.modal_move_down(),
+                        KeyCode::PageUp => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                        }
+                        KeyCode::PageDown => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
+                        }
+                        KeyCode::Char('[') => app.tool_inspector_scroll_detail(-4),
+                        KeyCode::Char(']') => app.tool_inspector_scroll_detail(4),
+                        KeyCode::Char('m') => {
+                            if let Some(cmd) = app.request_more_selected_tool_output() {
+                                return UiAction::SendCommand(cmd);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return UiAction::None;
+                }
                 ActiveModal::None | ActiveModal::Settings => {}
             }
 
@@ -653,47 +785,54 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 return UiAction::None;
             }
 
-            // Inline permission approval hotkeys (y / a / n / Tab / arrows) when a card is active.
-            if let Some(pending) = app.pending_approval()
-                && !key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT)
-            {
+            // Permission approval controls require Ctrl (or Tab/BackTab for cycling),
+            // so typing or pasting into the composer can never approve or deny a request.
+            if let Some(pending) = app.pending_approval() {
                 let request_id = pending.request_id.clone();
-                let is_memory = pending.is_memory_save();
-                match key.code {
-                    KeyCode::Tab | KeyCode::Right if app.pending_approval_count() > 1 => {
-                        app.select_next_approval();
-                        return UiAction::None;
-                    }
-                    KeyCode::BackTab | KeyCode::Left if app.pending_approval_count() > 1 => {
-                        app.select_prev_approval();
-                        return UiAction::None;
-                    }
-                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        if app.can_approve_pending() {
-                            return UiAction::SendCommand(ClientCommand::ApprovePermission {
-                                request_id,
-                                scope: PermissionScope::Once,
-                            });
-                        }
-                        return UiAction::None;
-                    }
-                    KeyCode::Char('a') | KeyCode::Char('A') => {
-                        if is_memory {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('e' | 'E') => {
+                            app.open_permission_review_modal();
                             return UiAction::None;
                         }
-                        return UiAction::SendCommand(ClientCommand::ApprovePermission {
-                            request_id,
-                            scope: PermissionScope::Session,
-                        });
+                        KeyCode::Char('y' | 'Y') => {
+                            if app.can_approve_pending() {
+                                return UiAction::SendCommand(ClientCommand::ApprovePermission {
+                                    request_id,
+                                    scope: PermissionScope::Once,
+                                });
+                            }
+                            return UiAction::None;
+                        }
+                        KeyCode::Char('a' | 'A') => {
+                            if app.can_approve_session() {
+                                return UiAction::SendCommand(ClientCommand::ApprovePermission {
+                                    request_id,
+                                    scope: PermissionScope::Session,
+                                });
+                            }
+                            return UiAction::None;
+                        }
+                        KeyCode::Char('x' | 'X') => {
+                            return UiAction::SendCommand(ClientCommand::DenyPermission {
+                                request_id,
+                                reason: Some("denied in TUI".to_string()),
+                            });
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('n') | KeyCode::Char('N') => {
-                        return UiAction::SendCommand(ClientCommand::DenyPermission {
-                            request_id,
-                            reason: Some("denied in TUI".to_string()),
-                        });
+                } else if !key.modifiers.contains(KeyModifiers::ALT) {
+                    match key.code {
+                        KeyCode::Tab if app.pending_approval_count() > 1 => {
+                            app.select_next_approval();
+                            return UiAction::None;
+                        }
+                        KeyCode::BackTab if app.pending_approval_count() > 1 => {
+                            app.select_prev_approval();
+                            return UiAction::None;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
 
@@ -729,6 +868,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                             slash::SlashInput::OpenHelp => {
                                 app.take_input();
                                 app.open_help_modal();
+                                return UiAction::None;
+                            }
+                            slash::SlashInput::OpenToolInspector => {
+                                app.take_input();
+                                app.open_tool_inspector();
                                 return UiAction::None;
                             }
                             slash::SlashInput::OpenModelMode => {
@@ -816,7 +960,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     UiAction::None
                 }
                 KeyCode::End => {
-                    app.move_cursor_end();
+                    if app.input().is_empty() || key.modifiers.contains(KeyModifiers::CONTROL) {
+                        app.jump_to_bottom();
+                    } else {
+                        app.move_cursor_end();
+                    }
                     UiAction::None
                 }
                 KeyCode::Up => {
@@ -1053,6 +1201,8 @@ mod tests {
                 call_id: "c1".to_string(),
                 tool_name: "Bash".to_string(),
                 input_summary: "cargo test".to_string(),
+                target: Some("cargo test".to_string()),
+                detail: None,
             },
         });
 
@@ -1068,12 +1218,12 @@ mod tests {
         );
         assert_eq!(app.scroll_from_bottom(), 0);
 
-        assert!(app.is_tool_tree_expanded());
+        assert!(!app.is_tool_tree_expanded());
         assert_eq!(
             handle_terminal_event(&mut app, press(KeyCode::Char('o'), KeyModifiers::CONTROL)),
             UiAction::None
         );
-        assert!(!app.is_tool_tree_expanded());
+        assert!(app.is_tool_tree_expanded());
     }
 
     #[test]
@@ -1087,7 +1237,8 @@ mod tests {
         );
         assert_eq!(app.take_input(), "y");
 
-        // With pending approval, y/a/n emit privileged permission commands.
+        // With pending approval, plain typing/pasting stays in the composer and never
+        // approves or denies; Ctrl+Y / Ctrl+A / Ctrl+X emit privileged commands.
         app.apply_event(EventEnvelope {
             session_id: "s1".to_string(),
             seq: 1,
@@ -1097,28 +1248,54 @@ mod tests {
                 tool_name: "Bash".to_string(),
                 summary: "Run cargo test".to_string(),
                 detail: "{}".to_string(),
+                details: None,
             },
         });
 
+        // Typing plain y/a/n and pasting go to the composer and never decide the request.
+        for ch in ['y', 'a', 'n'] {
+            assert_eq!(
+                handle_terminal_event(&mut app, press(KeyCode::Char(ch), KeyModifiers::NONE)),
+                UiAction::None
+            );
+        }
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, Event::Paste("y\na\n".to_string())),
+            UiAction::None
+        );
+        assert_eq!(app.take_input(), "yany\na\n");
+
+        // Before rendering, Ctrl+Y and Ctrl+A are blocked; Ctrl+X always denies.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            UiAction::SendCommand(ClientCommand::DenyPermission {
+                request_id: "req-42".to_string(),
+                reason: Some("denied in TUI".to_string()),
+            })
+        );
+
+        // Once fully rendered inline, Ctrl+Y and Ctrl+A are enabled.
+        let _ = draw_app(&app, 80, 24);
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-42".to_string(),
                 scope: PermissionScope::Once,
             })
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-42".to_string(),
                 scope: PermissionScope::Session,
-            })
-        );
-        assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE)),
-            UiAction::SendCommand(ClientCommand::DenyPermission {
-                request_id: "req-42".to_string(),
-                reason: Some("denied in TUI".to_string()),
             })
         );
     }
@@ -1550,6 +1727,8 @@ mod tests {
                 session_id: "s1".to_string(),
                 content: "what does foo do?".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             })
         );
         assert_eq!(
@@ -1558,6 +1737,8 @@ mod tests {
                 session_id: "s1".to_string(),
                 content: "start fresh".to_string(),
                 fresh: true,
+                thread_id: None,
+                quote: None,
             })
         );
         assert!(matches!(
@@ -1582,6 +1763,7 @@ mod tests {
             parse("/side stop", "s1", BackendKind::Native),
             SlashInput::Command(ClientCommand::CancelSideChat {
                 session_id: "s1".to_string(),
+                question_seq: None,
             })
         );
         assert_eq!(
@@ -1639,6 +1821,8 @@ mod tests {
                 ServerEvent::SideChatQuestion {
                     content: "why?".to_string(),
                     fresh: false,
+                    thread_id: None,
+                    quote: None,
                 },
             ),
             (
@@ -1778,34 +1962,39 @@ mod tests {
                 tool_name: "save_memory".to_string(),
                 summary: "Save global memory".to_string(),
                 detail: detail.clone(),
+                details: None,
             },
         });
 
-        // Before the card is rendered, y and a must do nothing.
+        // Before the card is rendered, Ctrl+Y and Ctrl+A must do nothing.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::None
         );
 
         let rendered = draw_app(&app, 80, 24);
+        let unwrapped: String = rendered
+            .lines()
+            .map(|l| l.trim_matches(|c| c == '│' || c == ' '))
+            .collect();
         for word in &words {
             assert!(
-                rendered.contains(word.as_str()),
+                unwrapped.contains(word.as_str()),
                 "word {word} missing from 80x24 approval card:\n{rendered}"
             );
         }
-        assert!(rendered.contains("[y] Allow once"), "{rendered}");
-        assert!(!rendered.contains("[a]"), "{rendered}");
+        assert!(rendered.contains("[Ctrl+Y] Allow once"), "{rendered}");
+        assert!(!rendered.contains("[Ctrl+A]"), "{rendered}");
 
-        // `a` must do nothing for save_memory even when fully shown.
+        // `Ctrl+A` must do nothing for save_memory even when fully shown.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             UiAction::None
         );
 
-        // `y` emits ApprovePermission { scope: Once }.
+        // `Ctrl+Y` emits ApprovePermission { scope: Once }.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-mem-1".to_string(),
                 scope: PermissionScope::Once,
@@ -1818,7 +2007,7 @@ mod tests {
         let words: Vec<String> = (1..=30).map(|i| format!("token{i:02}xy")).collect();
         let detail = words.join(" ");
 
-        for (width, height) in [(40, 12), (80, 8), (35, 16), (25, 16), (30, 10)] {
+        for (width, height) in [(40, 12), (80, 8), (35, 16), (25, 16), (30, 10), (20, 6)] {
             let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
             app.apply_event(EventEnvelope {
                 session_id: "s1".to_string(),
@@ -1829,38 +2018,40 @@ mod tests {
                     tool_name: "save_memory".to_string(),
                     summary: "Save global memory".to_string(),
                     detail: detail.clone(),
+                    details: None,
                 },
             });
 
             let rendered = draw_app(&app, width, height);
-            if width >= 31 {
+            if width < MIN_TERMINAL_WIDTH || height < MIN_TERMINAL_HEIGHT {
                 assert!(
-                    rendered.contains("enlarge the window to approve"),
-                    "expected enlarge notice at {width}x{height}:\n{rendered}"
+                    rendered.contains("Deny"),
+                    "expected Deny hint in small fallback at {width}x{height}:\n{rendered}"
                 );
             } else {
                 assert!(
-                    rendered.contains("enlarge the window"),
-                    "expected enlarge notice at {width}x{height}:\n{rendered}"
+                    (rendered.contains("Ctrl+E") || rendered.contains("^E"))
+                        && rendered.contains("Deny"),
+                    "expected inspect + Deny hints at {width}x{height}:\n{rendered}"
                 );
             }
             assert_eq!(
-                handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+                handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
                 UiAction::None,
-                "y must do nothing at {width}x{height}"
+                "Ctrl+Y must do nothing at {width}x{height}"
             );
             assert_eq!(
-                handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+                handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
                 UiAction::None,
-                "a must do nothing at {width}x{height}"
+                "Ctrl+A must do nothing at {width}x{height}"
             );
             assert_eq!(
-                handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE)),
+                handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::CONTROL)),
                 UiAction::SendCommand(ClientCommand::DenyPermission {
                     request_id: "req-mem-small".to_string(),
                     reason: Some("denied in TUI".to_string()),
                 }),
-                "n must always deny at {width}x{height}"
+                "Ctrl+X must always deny at {width}x{height}"
             );
         }
 
@@ -1875,6 +2066,7 @@ mod tests {
                 tool_name: "save_memory".to_string(),
                 summary: "Save global memory".to_string(),
                 detail,
+                details: None,
             },
         });
         let _ = draw_app(&app, 80, 24);
@@ -1882,8 +2074,182 @@ mod tests {
         let _ = draw_app(&app, 40, 12);
         assert!(!app.can_approve_pending());
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::None
+        );
+    }
+
+    #[test]
+    fn permission_review_long_multiline_mcp_resize_and_skill_scope() {
+        // 1. Long 300-char shell command + 25-line multiline edit clips inline, blocks Ctrl+Y/Ctrl+A,
+        //    opens scrollable PermissionReview via Ctrl+E, unlocks at bottom, re-locks on Esc/Resize.
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let multiline_new = (1..=25)
+            .map(|i| format!("let line_{i:02} = \"value_{i:02}\";"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = serde_json::json!({
+            "file_path": "src/main.rs",
+            "old_str": "fn main() {}",
+            "new_str": multiline_new,
+        })
+        .to_string();
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-edit".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "edit_file".to_string(),
+                summary: "Edit src/main.rs".to_string(),
+                detail,
+                details: None,
+            },
+        });
+
+        let inline = draw_app(&app, 80, 24);
+        assert!(inline.contains("Ctrl+E"), "{inline}");
+        assert!(!app.can_approve_pending());
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+
+        // Open PermissionReview modal via Ctrl+E.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert!(matches!(
+            app.active_modal(),
+            ActiveModal::PermissionReview { scroll: 0 }
+        ));
+        let top = draw_app(&app, 80, 24);
+        assert!(top.contains("let line_01"), "{top}");
+        assert!(
+            !app.can_approve_pending(),
+            "must stay blocked before scrolling to end"
+        );
+
+        // Scroll to the end with End key, then render: unlocks Once and Session.
+        handle_terminal_event(&mut app, press(KeyCode::End, KeyModifiers::NONE));
+        let bottom = draw_app(&app, 80, 24);
+        assert!(bottom.contains("let line_25"), "{bottom}");
+        assert!(app.can_approve_pending());
+        assert!(app.can_approve_session());
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            UiAction::SendCommand(ClientCommand::ApprovePermission {
+                request_id: "req-edit".to_string(),
+                scope: PermissionScope::Session,
+            })
+        );
+
+        // Event::Resize immediately re-locks approval while Ctrl+X still denies.
+        handle_terminal_event(&mut app, Event::Resize(45, 12));
+        assert!(!app.can_approve_pending());
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            UiAction::SendCommand(ClientCommand::DenyPermission {
+                request_id: "req-edit".to_string(),
+                reason: Some("denied in TUI".to_string()),
+            })
+        );
+
+        // Esc closes modal back to clipped inline card, keeping approval blocked.
+        handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
+        let _ = draw_app(&app, 80, 24);
+        assert!(!app.can_approve_pending());
+
+        // 2. MCP project server request: badge appears before tool name, long args block inline.
+        let mut mcp_app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let long_mcp_args = serde_json::json!({
+            "query": "x".repeat(420),
+            "path": "/outside/secret.txt"
+        })
+        .to_string();
+        mcp_app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-mcp".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "mcp__project-docs__very_long_tool_name".to_string(),
+                summary: "Run MCP tool".to_string(),
+                detail: long_mcp_args,
+                details: None,
+            },
+        });
+        let mcp_inline = draw_app(&mcp_app, 80, 24);
+        let badge_pos = mcp_inline
+            .find("[server: project-docs, project server]")
+            .expect("project server badge must be rendered");
+        let tool_pos = mcp_inline
+            .find("mcp__project-docs__very_long_tool_name")
+            .expect("tool name must be rendered");
+        assert!(badge_pos < tool_pos, "badge must appear before tool name");
+        assert!(!mcp_app.can_approve_pending());
+
+        // 3. `skill` tool never permits Ctrl+A even when fully visible.
+        let mut skill_app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        skill_app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::PermissionRequested {
+                request_id: "req-skill".to_string(),
+                session_id: "s1".to_string(),
+                tool_name: "skill".to_string(),
+                summary: "Run deploy skill".to_string(),
+                detail: "{\"name\":\"deploy\"}".to_string(),
+                details: None,
+            },
+        });
+        let _ = draw_app(&skill_app, 80, 24);
+        assert!(skill_app.can_approve_pending());
+        assert!(!skill_app.can_approve_session());
+        assert_eq!(
+            handle_terminal_event(
+                &mut skill_app,
+                press(KeyCode::Char('a'), KeyModifiers::CONTROL)
+            ),
+            UiAction::None
+        );
+
+        // 4. Narrow 40x12 terminal keeps Deny visible in both inline card and PermissionReview
+        //    modal, and Ctrl+X denies even while another non-text modal (e.g. Help) is open.
+        let narrow_inline = draw_app(&app, 40, 12);
+        assert!(
+            narrow_inline.contains("Deny"),
+            "Deny must stay visible in clipped inline card at 40x12:\n{narrow_inline}"
+        );
+        handle_terminal_event(&mut app, press(KeyCode::Char('E'), KeyModifiers::CONTROL));
+        let narrow_modal_top = draw_app(&app, 40, 12);
+        assert!(
+            narrow_modal_top.contains("Deny"),
+            "Deny must stay visible in PermissionReview modal at 40x12:\n{narrow_modal_top}"
+        );
+        handle_terminal_event(&mut app, press(KeyCode::End, KeyModifiers::NONE));
+        let narrow_modal_bottom = draw_app(&app, 40, 12);
+        assert!(
+            narrow_modal_bottom.contains("Deny"),
+            "Deny must stay visible in PermissionReview modal footer after scrolling at 40x12:\n{narrow_modal_bottom}"
+        );
+        app.open_help_modal();
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('X'), KeyModifiers::CONTROL)),
+            UiAction::SendCommand(ClientCommand::DenyPermission {
+                request_id: "req-edit".to_string(),
+                reason: Some("denied in TUI".to_string()),
+            })
         );
     }
 
@@ -2071,6 +2437,7 @@ mod tests {
                     tool_name: tool.to_string(),
                     summary: format!("Summary {id}"),
                     detail: format!("Detail {id}"),
+                    details: None,
                 },
             });
         }
@@ -2080,7 +2447,7 @@ mod tests {
             Some("req-1")
         );
 
-        // Tab and Right cycle forward; BackTab and Left cycle backward with wrap-around.
+        // Tab cycles forward; BackTab cycles backward with wrap-around.
         assert_eq!(
             handle_terminal_event(&mut app, press(KeyCode::Tab, KeyModifiers::NONE)),
             UiAction::None
@@ -2090,25 +2457,25 @@ mod tests {
             Some("req-2")
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Right, KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Tab, KeyModifiers::NONE)),
             UiAction::None
         );
         assert_eq!(
             app.pending_approval().map(|p| p.request_id.as_str()),
             Some("req-3")
         );
-        // save_memory requires a full render before y is accepted, and never accepts a.
+        // save_memory requires a full render before Ctrl+Y is accepted, and never accepts Ctrl+A.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::None
         );
         let _ = draw_app(&app, 80, 24);
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             UiAction::None
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-3".to_string(),
                 scope: PermissionScope::Once,
@@ -2133,7 +2500,7 @@ mod tests {
             Some("req-3")
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Left, KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::BackTab, KeyModifiers::NONE)),
             UiAction::None
         );
         assert_eq!(
@@ -2141,23 +2508,28 @@ mod tests {
             Some("req-2")
         );
 
-        // y / a / n target only req-2.
+        // Switching reset review state; render req-2 before Ctrl+Y / Ctrl+A.
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            UiAction::None
+        );
+        let _ = draw_app(&app, 80, 24);
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::Char('y'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-2".to_string(),
                 scope: PermissionScope::Once,
             })
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::ApprovePermission {
                 request_id: "req-2".to_string(),
                 scope: PermissionScope::Session,
             })
         );
         assert_eq!(
-            handle_terminal_event(&mut app, press(KeyCode::Char('n'), KeyModifiers::NONE)),
+            handle_terminal_event(&mut app, press(KeyCode::Char('x'), KeyModifiers::CONTROL)),
             UiAction::SendCommand(ClientCommand::DenyPermission {
                 request_id: "req-2".to_string(),
                 reason: Some("denied in TUI".to_string()),
@@ -2359,7 +2731,7 @@ mod tests {
             app2.pending_approval().map(|p| p.request_id.as_str()),
             Some(second_id.as_str())
         );
-        match handle_terminal_event(&mut app2, press(KeyCode::Char('n'), KeyModifiers::NONE)) {
+        match handle_terminal_event(&mut app2, press(KeyCode::Char('x'), KeyModifiers::CONTROL)) {
             UiAction::SendCommand(cmd) => {
                 client2.send_command(cmd).await.expect("send deny");
             }
@@ -2375,8 +2747,9 @@ mod tests {
             Some(first_id.as_str())
         );
 
-        // Approve the remaining first request with 'y'.
-        match handle_terminal_event(&mut app2, press(KeyCode::Char('y'), KeyModifiers::NONE)) {
+        // Render so the full request is visible, then approve with Ctrl+Y.
+        let _ = draw_app(&app2, 80, 24);
+        match handle_terminal_event(&mut app2, press(KeyCode::Char('y'), KeyModifiers::CONTROL)) {
             UiAction::SendCommand(cmd) => {
                 client2.send_command(cmd).await.expect("send approve");
             }
@@ -2996,5 +3369,231 @@ mod tests {
                 OpCall::DisableRaw,
             ]
         );
+    }
+
+    #[test]
+    fn tui_scroll_stays_pinned_when_scrolled_up_during_streaming_and_end_re_pins() {
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            crate::Theme::monochrome(),
+        );
+        // Seed enough lines so the transcript overflows a 24-row viewport.
+        for i in 0..30 {
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq: i + 1,
+                event: ServerEvent::UserMessage {
+                    content: format!("prompt line {i}"),
+                },
+            });
+        }
+        let _ = draw_app(&app, 80, 24);
+        assert_eq!(app.scroll_from_bottom(), 0);
+
+        // User scrolls up 10 lines to read earlier context.
+        app.scroll_up_by(10);
+        let before = draw_app(&app, 80, 24);
+        assert!(
+            before.contains("[scrolled · End for latest]"),
+            "expected scrolled indicator:\n{before}"
+        );
+        let saved_top_line = before.lines().nth(2).unwrap_or("").to_string();
+
+        // Stream 15 deltas + tool activity while scrolled up.
+        let mut seq = 100u64;
+        for i in 0..15 {
+            seq += 1;
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq,
+                event: ServerEvent::TokenDelta {
+                    text: format!("streamed line {i}\n"),
+                },
+            });
+            let _ = draw_app(&app, 80, 24);
+        }
+        seq += 1;
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq,
+            event: ServerEvent::ToolCallStarted {
+                call_id: "c1".to_string(),
+                tool_name: "Bash".to_string(),
+                input_summary: "cargo test".to_string(),
+                target: Some("cargo test".to_string()),
+                detail: None,
+            },
+        });
+        let after = draw_app(&app, 80, 24);
+        assert!(
+            app.scroll_from_bottom() > 0,
+            "viewport must not jump back to bottom while streaming"
+        );
+        assert_eq!(
+            after.lines().nth(2).unwrap_or(""),
+            saved_top_line,
+            "reading position must stay anchored while streaming below"
+        );
+
+        // Pressing End with an empty composer jumps back to latest.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::End, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(app.scroll_from_bottom(), 0);
+        let repinned = draw_app(&app, 80, 24);
+        assert!(!repinned.contains("[scrolled · End for latest]"));
+    }
+
+    #[test]
+    fn tui_tool_inspector_shows_sanitized_output_statuses_and_loads_more_pages() {
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            crate::Theme::monochrome(),
+        );
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::ToolCallStarted {
+                call_id: "c-deny".to_string(),
+                tool_name: "Bash".to_string(),
+                input_summary: "rm -rf /".to_string(),
+                target: Some("rm -rf /".to_string()),
+                detail: None,
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 2,
+            event: ServerEvent::ToolCallCompleted {
+                call_id: "c-deny".to_string(),
+                is_error: true,
+                summary: "Permission denied: blocked".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Denied),
+                duration_ms: Some(4),
+                output_preview: Some("\x1b[31mPermission denied\x1b[0m".to_string()),
+                total_output_bytes: Some(128),
+                truncated: true,
+                has_more_output: true,
+            },
+        });
+
+        // Collapsed transcript keeps the denied call visible with monochrome [DENIED] token.
+        let collapsed = draw_app(&app, 100, 24);
+        assert!(collapsed.contains("[DENIED]"), "{collapsed}");
+        assert!(collapsed.contains("rm -rf /"), "{collapsed}");
+
+        // `/tools` opens the ToolInspector modal and renders ANSI-stripped output.
+        assert_eq!(type_and_enter(&mut app, "/tools"), UiAction::None);
+        assert!(matches!(
+            app.active_modal(),
+            ActiveModal::ToolInspector { .. }
+        ));
+        let modal_view = draw_app(&app, 100, 28);
+        assert!(modal_view.contains("Permission denied"), "{modal_view}");
+        assert!(
+            !modal_view.contains("\x1b["),
+            "ANSI must be stripped: {modal_view}"
+        );
+        assert!(
+            modal_view.contains("press 'm' to load more"),
+            "{modal_view}"
+        );
+
+        // Pressing `m` emits GetToolCallOutput.
+        let action = handle_terminal_event(&mut app, press(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            UiAction::SendCommand(ClientCommand::GetToolCallOutput {
+                ref session_id,
+                ref call_id,
+                ..
+            }) if session_id == "s1" && call_id == "c-deny"
+        ));
+
+        // Finding 4: CommandRejected clears loading_more so `m` can retry.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 0,
+            event: ServerEvent::CommandRejected {
+                reason: "temporary error".to_string(),
+            },
+        });
+        let retry_action =
+            handle_terminal_event(&mut app, press(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(matches!(
+            retry_action,
+            UiAction::SendCommand(ClientCommand::GetToolCallOutput { .. })
+        ));
+
+        // Receiving ToolCallOutputPage appends content cleanly.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 0,
+            event: ServerEvent::ToolCallOutputPage {
+                session_id: "s1".to_string(),
+                call_id: "c-deny".to_string(),
+                content: "\nsecond page detail".to_string(),
+                offset_bytes: 17,
+                next_offset_bytes: 35,
+                retained_bytes: 35,
+                total_bytes: 35,
+                truncated_at_capture: false,
+                has_more: false,
+            },
+        });
+        let updated = draw_app(&app, 100, 28);
+        assert!(updated.contains("second page detail"), "{updated}");
+
+        // Finding 1 & 3: stderr chunk does not flip Running to Failed, and tool-level
+        // truncation (truncated: true, has_more_output: false) renders the truncation note.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 3,
+            event: ServerEvent::ToolCallStarted {
+                call_id: "c-trunc".to_string(),
+                tool_name: "read_file".to_string(),
+                input_summary: "big.txt".to_string(),
+                target: Some("big.txt".to_string()),
+                detail: None,
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 4,
+            event: ServerEvent::ToolCallOutput {
+                call_id: "c-trunc".to_string(),
+                chunk: "stderr warning".to_string(),
+                is_error: true,
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 5,
+            event: ServerEvent::ToolCallCompleted {
+                call_id: "c-trunc".to_string(),
+                is_error: false,
+                summary: "Read lines 1–100 of 500".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Completed),
+                duration_ms: Some(9),
+                output_preview: None,
+                total_output_bytes: Some(14),
+                truncated: true,
+                has_more_output: false,
+            },
+        });
+        app.modal_move_down();
+        let trunc_view = draw_app(&app, 100, 28);
+        assert!(trunc_view.contains("✓ [OK]"), "{trunc_view}");
+        assert!(
+            trunc_view.contains("[output truncated (configured limit)]"),
+            "{trunc_view}"
+        );
+
+        // Esc closes the inspector.
+        handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
     }
 }

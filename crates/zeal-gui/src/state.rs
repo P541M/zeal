@@ -1,6 +1,9 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
+use crate::activity_model::{
+    SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
+};
 use crate::browser_model::{complete_url, key_to_input};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
@@ -14,6 +17,7 @@ use crate::terminal_model::TerminalScreen;
 use crate::theme::{
     GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
 };
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::Instant;
 use zeal_core::AppearanceConfig;
@@ -30,14 +34,21 @@ use zeal_protocol::{
 /// per-model metadata arrives from the daemon.
 const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
 
-/// Maximum buffered tool output retained per activity row in memory.
-const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+/// Default number of output lines shown inline when a tool call is expanded.
+const DEFAULT_INLINE_TOOL_LINES: usize = 8;
+
+/// Local line-expansion step when clicking "Show more".
+const SHOW_MORE_TOOL_LINES_STEP: usize = 24;
+
+/// Maximum buffered tool output retained per activity row in memory (matches core hard cap).
+const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Visual category badge for a tool activity row inside a collapsible group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolRowKind {
     Read,
     Search,
+    Edit,
     Run,
     Plugin,
     Subagent,
@@ -61,6 +72,16 @@ impl ToolRowKind {
             || has_word(&lower, "task")
         {
             return Self::Subagent;
+        }
+        if has_word(&lower, "edit")
+            || has_word(&lower, "write")
+            || has_word(&lower, "patch")
+            || lower == "apply_patch"
+            || lower == "filechange"
+            || lower == "create_file"
+            || lower == "delete_file"
+        {
+            return Self::Edit;
         }
         if has_word(&lower, "read")
             || has_word(&lower, "view")
@@ -96,12 +117,41 @@ impl ToolRowKind {
         match self {
             Self::Read => "Read",
             Self::Search => "Search",
+            Self::Edit => "Edit",
             Self::Run => "Run",
             Self::Plugin => "Plugin",
             Self::Subagent => "Subagent",
             Self::Other => "Tool",
         }
     }
+
+    /// Returns `true` for routine read-only exploration calls eligible for clustering.
+    #[must_use]
+    pub const fn is_exploration(self) -> bool {
+        matches!(self, Self::Read | Self::Search)
+    }
+
+    /// Present-participle verb used in live running summaries.
+    #[must_use]
+    pub const fn running_verb(self) -> &'static str {
+        match self {
+            Self::Read => "Reading",
+            Self::Search => "Searching",
+            Self::Edit => "Editing",
+            Self::Run => "Running",
+            Self::Plugin => "Calling",
+            Self::Subagent => "Running",
+            Self::Other => "Running",
+        }
+    }
+}
+
+/// Correlation metadata for an in-flight workspace file list/read request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingFileRequest {
+    session_id: String,
+    tab_id: Option<u64>,
+    generation: u64,
 }
 
 fn has_word(lower: &str, needle: &str) -> bool {
@@ -110,63 +160,209 @@ fn has_word(lower: &str, needle: &str) -> bool {
         .any(|word| word == needle)
 }
 
+/// Formats a millisecond duration compactly (`"42ms"`, `"1.8s"`, `"1m 12s"`).
+#[must_use]
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", (ms as f64) / 1000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+/// Formats a byte count compactly (`"512 B"`, `"4.0 KiB"`, `"1.2 MiB"`).
+#[must_use]
+pub fn format_bytes_compact(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{:.1} MiB", (bytes as f64) / (1024.0 * 1024.0))
+    }
+}
+
+fn elide_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 6 {
+        return s.to_string();
+    }
+    let head = (max_chars - 1) / 2;
+    let tail = max_chars - 1 - head;
+    let mut out = String::with_capacity(s.len());
+    for ch in &chars[..head] {
+        out.push(*ch);
+    }
+    out.push('…');
+    for ch in &chars[chars.len() - tail..] {
+        out.push(*ch);
+    }
+    out
+}
+
 /// One tool execution row grouped inside a [`ToolActivityGroup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolActivityItem {
     pub call_id: String,
     pub kind: ToolRowKind,
     pub tool_name: String,
-    pub summary: String,
+    /// Immutable primary target (path, command, or search query) from `ToolCallStarted`.
+    pub target: String,
+    /// Optional expanded detail (e.g. multiline command, cwd, or full path range).
+    pub detail: Option<String>,
+    /// Concise outcome summary from `ToolCallCompleted` (never clobbers `target`).
+    pub result_summary: Option<String>,
+    pub status: zeal_protocol::ToolCallStatus,
+    pub duration_ms: Option<u64>,
     pub output: String,
-    pub completed: bool,
-    pub is_error: bool,
+    pub total_output_bytes: u64,
+    pub truncated_at_capture: bool,
+    pub has_more_output: bool,
+    pub loading_more: bool,
+    pub expanded: bool,
+    pub inline_lines_shown: usize,
 }
 
-/// Contiguous run of tool calls that stays expanded during execution and
-/// auto-folds once assistant text streams cleanly.
+impl ToolActivityItem {
+    #[must_use]
+    pub const fn is_error(&self) -> bool {
+        matches!(
+            self.status,
+            zeal_protocol::ToolCallStatus::Failed | zeal_protocol::ToolCallStatus::Denied
+        )
+    }
+
+    #[must_use]
+    pub const fn is_completed(&self) -> bool {
+        !matches!(self.status, zeal_protocol::ToolCallStatus::Running)
+    }
+
+    #[must_use]
+    pub const fn status_label(&self) -> &'static str {
+        match self.status {
+            zeal_protocol::ToolCallStatus::Running => "Running",
+            zeal_protocol::ToolCallStatus::Completed => "Completed",
+            zeal_protocol::ToolCallStatus::Cancelled => "Cancelled",
+            zeal_protocol::ToolCallStatus::Denied => "Denied",
+            zeal_protocol::ToolCallStatus::Failed => "Failed",
+        }
+    }
+
+    #[must_use]
+    pub fn formatted_duration(&self) -> Option<String> {
+        self.duration_ms.map(format_duration_ms)
+    }
+
+    #[must_use]
+    pub fn output_line_count(&self) -> usize {
+        if self.output.is_empty() {
+            0
+        } else {
+            self.output.lines().count()
+        }
+    }
+
+    #[must_use]
+    pub fn is_output_truncated(&self) -> bool {
+        self.truncated_at_capture
+            || self.has_more_output
+            || self.output_line_count() > self.inline_lines_shown
+    }
+}
+
+/// Display entry inside an expanded [`ToolActivityGroup`], clustering consecutive
+/// routine exploration calls (`>= 3` completed `Read`/`Search` calls with no errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolDisplayEntry {
+    Single(usize),
+    ExplorationCluster {
+        start_idx: usize,
+        indices: Vec<usize>,
+        read_count: usize,
+        search_count: usize,
+    },
+}
+
+/// Contiguous run of tool calls rendered as a calm single-line live summary by default,
+/// with two-level disclosure (group -> individual calls) and inline actionable errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolActivityGroup {
     pub items: Vec<ToolActivityItem>,
     pub expanded: bool,
-    /// Prevents auto-fold from slamming shut a group the user manually re-opened.
-    pub auto_folded: bool,
+    /// Explicit user toggle preserved across subsequent streaming deltas.
+    pub user_expanded: Option<bool>,
+    /// Start indices of exploration clusters the user expanded inside this group.
+    pub expanded_exploration_clusters: std::collections::HashSet<usize>,
 }
 
 impl ToolActivityGroup {
-    /// Human-readable summary shown in the collapsed disclosure header, e.g.
-    /// `"Ran 1 command · read 2 files"`.
+    /// Human-readable summary shown in the disclosure header, leading with the live
+    /// operation while running and concise counts + error/denial/cancel cues when settled.
     #[must_use]
     pub fn summary_label(&self) -> String {
         let mut ran = 0usize;
         let mut read = 0usize;
         let mut searched = 0usize;
+        let mut edited = 0usize;
         let mut plugins = 0usize;
         let mut subagents = 0usize;
         let mut other = 0usize;
+        let mut failed = 0usize;
+        let mut denied = 0usize;
+        let mut cancelled = 0usize;
+        let mut running_item: Option<&ToolActivityItem> = None;
 
         for item in &self.items {
-            match item.kind {
-                ToolRowKind::Run => ran += 1,
-                ToolRowKind::Read => read += 1,
-                ToolRowKind::Search => searched += 1,
-                ToolRowKind::Plugin => plugins += 1,
-                ToolRowKind::Subagent => subagents += 1,
-                ToolRowKind::Other => other += 1,
+            match item.status {
+                zeal_protocol::ToolCallStatus::Running => running_item = Some(item),
+                zeal_protocol::ToolCallStatus::Failed => failed += 1,
+                zeal_protocol::ToolCallStatus::Denied => denied += 1,
+                zeal_protocol::ToolCallStatus::Cancelled => cancelled += 1,
+                zeal_protocol::ToolCallStatus::Completed => {}
+            }
+            if item.status != zeal_protocol::ToolCallStatus::Running {
+                match item.kind {
+                    ToolRowKind::Run => ran += 1,
+                    ToolRowKind::Read => read += 1,
+                    ToolRowKind::Search => searched += 1,
+                    ToolRowKind::Edit => edited += 1,
+                    ToolRowKind::Plugin => plugins += 1,
+                    ToolRowKind::Subagent => subagents += 1,
+                    ToolRowKind::Other => other += 1,
+                }
             }
         }
 
         let mut parts = Vec::new();
-        if ran > 0 {
-            let noun = if ran == 1 { "command" } else { "commands" };
-            parts.push(format!("Ran {ran} {noun}"));
+        if let Some(active) = running_item {
+            let verb = active.kind.running_verb();
+            let target = if active.target.is_empty() {
+                active.tool_name.clone()
+            } else {
+                elide_middle(&active.target, 48)
+            };
+            parts.push(format!("{verb} {target}…"));
         }
         if read > 0 {
             let noun = if read == 1 { "file" } else { "files" };
-            parts.push(format!("read {read} {noun}"));
+            parts.push(format!("Read {read} {noun}"));
         }
         if searched > 0 {
             let noun = if searched == 1 { "search" } else { "searches" };
             parts.push(format!("{searched} {noun}"));
+        }
+        if edited > 0 {
+            let noun = if edited == 1 { "file" } else { "files" };
+            let prefix = if parts.is_empty() { "Edited" } else { "edited" };
+            parts.push(format!("{prefix} {edited} {noun}"));
+        }
+        if ran > 0 {
+            let noun = if ran == 1 { "command" } else { "commands" };
+            let prefix = if parts.is_empty() { "Ran" } else { "ran" };
+            parts.push(format!("{prefix} {ran} {noun}"));
         }
         if plugins > 0 {
             let noun = if plugins == 1 {
@@ -188,6 +384,15 @@ impl ToolActivityGroup {
             let noun = if other == 1 { "tool" } else { "tools" };
             parts.push(format!("{other} {noun}"));
         }
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        if denied > 0 {
+            parts.push(format!("{denied} denied"));
+        }
+        if cancelled > 0 {
+            parts.push(format!("{cancelled} cancelled"));
+        }
 
         if parts.is_empty() {
             "Tool activity".to_string()
@@ -196,10 +401,146 @@ impl ToolActivityGroup {
         }
     }
 
-    /// Returns `true` if any item inside this group ended in error.
+    /// Returns `true` if any item inside this group is currently running.
+    #[must_use]
+    pub fn has_running(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.status == zeal_protocol::ToolCallStatus::Running)
+    }
+
+    /// Returns `true` if any item inside this group failed or was denied.
     #[must_use]
     pub fn has_error(&self) -> bool {
-        self.items.iter().any(|item| item.is_error)
+        self.items.iter().any(ToolActivityItem::is_error)
+    }
+
+    /// Returns `true` if any item inside this group was denied.
+    #[must_use]
+    pub fn has_denied(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.status == zeal_protocol::ToolCallStatus::Denied)
+    }
+
+    /// Returns `true` if any item inside this group was cancelled.
+    #[must_use]
+    pub fn has_cancelled(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.status == zeal_protocol::ToolCallStatus::Cancelled)
+    }
+
+    /// Returns indices of `Failed` / `Denied` items that should stay visible even when collapsed.
+    #[must_use]
+    pub fn actionable_items(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| item.is_error().then_some(idx))
+            .collect()
+    }
+
+    /// Sum of known item durations in milliseconds, if at least one item reported a duration.
+    #[must_use]
+    pub fn total_duration_ms(&self) -> Option<u64> {
+        let mut any = false;
+        let mut total = 0u64;
+        for item in &self.items {
+            if let Some(ms) = item.duration_ms {
+                any = true;
+                total = total.saturating_add(ms);
+            }
+        }
+        any.then_some(total)
+    }
+
+    /// Groups consecutive routine completed `Read`/`Search` runs (`>= 3` items, no errors)
+    /// into collapsible exploration clusters when the group is expanded.
+    #[must_use]
+    pub fn display_entries(&self) -> Vec<ToolDisplayEntry> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            let is_routine_explore = |item: &ToolActivityItem| {
+                item.kind.is_exploration()
+                    && item.status == zeal_protocol::ToolCallStatus::Completed
+                    && !item.expanded
+            };
+            if is_routine_explore(&self.items[i]) {
+                let start = i;
+                let mut read_count = 0usize;
+                let mut search_count = 0usize;
+                while i < self.items.len() && is_routine_explore(&self.items[i]) {
+                    if self.items[i].kind == ToolRowKind::Read {
+                        read_count += 1;
+                    } else {
+                        search_count += 1;
+                    }
+                    i += 1;
+                }
+                if i - start >= 3 {
+                    out.push(ToolDisplayEntry::ExplorationCluster {
+                        start_idx: start,
+                        indices: (start..i).collect(),
+                        read_count,
+                        search_count,
+                    });
+                } else {
+                    for idx in start..i {
+                        out.push(ToolDisplayEntry::Single(idx));
+                    }
+                }
+            } else {
+                out.push(ToolDisplayEntry::Single(i));
+                i += 1;
+            }
+        }
+        out
+    }
+}
+
+/// Sticky-bottom scroll discipline for the chat transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatScrollState {
+    pub pinned_to_bottom: bool,
+    pub unseen_while_scrolled: bool,
+}
+
+impl Default for ChatScrollState {
+    fn default() -> Self {
+        Self {
+            pinned_to_bottom: true,
+            unseen_while_scrolled: false,
+        }
+    }
+}
+
+impl ChatScrollState {
+    /// GPUI `ScrollHandle` uses `0.0` at the top and `-max_offset_height` at the bottom.
+    #[must_use]
+    pub fn is_near_bottom(offset_y: f32, max_offset_height: f32, threshold: f32) -> bool {
+        let max = max_offset_height.max(0.0);
+        (offset_y + max) <= threshold.max(0.0)
+    }
+
+    pub fn update_from_scroll(&mut self, offset_y: f32, max_offset_height: f32) {
+        let near = Self::is_near_bottom(offset_y, max_offset_height, 24.0);
+        self.pinned_to_bottom = near;
+        if near {
+            self.unseen_while_scrolled = false;
+        }
+    }
+
+    pub fn mark_streaming_content(&mut self) {
+        if !self.pinned_to_bottom {
+            self.unseen_while_scrolled = true;
+        }
+    }
+
+    pub fn pin_to_bottom(&mut self) {
+        self.pinned_to_bottom = true;
+        self.unseen_while_scrolled = false;
     }
 }
 
@@ -213,6 +554,10 @@ pub enum ChatBlock {
         streaming: bool,
     },
     ToolGroup(ToolActivityGroup),
+    SubagentCard {
+        agent_id: String,
+        expanded: bool,
+    },
     SystemNotice(String),
     HandoffDivider {
         from: BackendKind,
@@ -229,6 +574,107 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub summary: String,
     pub detail: String,
+    pub details: Option<zeal_protocol::PermissionRequestDetails>,
+    pub inline_fully_visible: bool,
+    pub reviewed_in_modal: bool,
+}
+
+impl PendingApproval {
+    /// Returns `true` when session-wide approval (`PermissionScope::Session`) is permitted.
+    #[must_use]
+    pub fn allows_session(&self) -> bool {
+        zeal_protocol::permission::allows_session_approval(&self.tool_name, self.details.as_ref())
+    }
+}
+
+/// Builds the full escaped, column-wrapped detail lines (`Paths`, `Command`, `Arguments`)
+/// for a pending approval.
+#[must_use]
+pub fn wrapped_permission_lines(approval: &PendingApproval, cols: usize) -> Vec<String> {
+    let view = zeal_protocol::permission::build_permission_view(
+        &approval.tool_name,
+        &approval.summary,
+        &approval.detail,
+        approval.details.as_ref(),
+    );
+    let mut raw = Vec::new();
+    if !view.paths.is_empty() {
+        raw.push("Paths:".to_string());
+        for p in &view.paths {
+            raw.push(format!("  {p}"));
+        }
+    }
+    if !view.command_lines.is_empty() {
+        raw.push("Command:".to_string());
+        for l in &view.command_lines {
+            raw.push(format!("  {l}"));
+        }
+    }
+    if !view.argument_lines.is_empty() {
+        let heading = if approval.tool_name == "save_memory" {
+            "Content:"
+        } else {
+            "Arguments:"
+        };
+        raw.push(heading.to_string());
+        for l in &view.argument_lines {
+            raw.push(format!("  {l}"));
+        }
+    }
+    wrap_text_lines(raw, cols)
+}
+
+/// Builds every visible line of a pending approval (header, summary, warning, scope, and
+/// details) wrapped to `cols`, used to determine whether the entire request fits inline.
+#[must_use]
+pub fn wrapped_permission_full_lines(approval: &PendingApproval, cols: usize) -> Vec<String> {
+    let view = zeal_protocol::permission::build_permission_view(
+        &approval.tool_name,
+        &approval.summary,
+        &approval.detail,
+        approval.details.as_ref(),
+    );
+    let mut raw = Vec::new();
+    if let Some(badge) = &view.mcp_badge {
+        raw.push(format!("{badge} {}", view.tool_label));
+    } else {
+        raw.push(view.tool_label);
+    }
+    for l in view.summary_lines {
+        if !l.is_empty() {
+            raw.push(l);
+        }
+    }
+    if let Some(w) = view.warning {
+        raw.push(w);
+    }
+    raw.extend(view.scope_lines);
+    let mut out = wrap_text_lines(raw, cols);
+    out.extend(wrapped_permission_lines(approval, cols));
+    out
+}
+
+fn wrap_text_lines(raw: Vec<String>, cols: usize) -> Vec<String> {
+    let width = cols.max(1);
+    let mut wrapped = Vec::new();
+    for line in raw {
+        if line.is_empty() {
+            wrapped.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut count = 0usize;
+        for c in line.chars() {
+            if count >= width {
+                wrapped.push(std::mem::take(&mut cur));
+                count = 0;
+            }
+            cur.push(c);
+            count += 1;
+        }
+        wrapped.push(cur);
+    }
+    wrapped
 }
 
 /// A newer release that the daemon found. `zeal update` installs it, never the window.
@@ -891,6 +1337,7 @@ impl ActivityState {
 pub enum ActivityStatusKind {
     WaitingApproval,
     Failed,
+    Cancelled,
     Working,
     Idle,
 }
@@ -902,6 +1349,7 @@ impl ActivityStatusKind {
         match self {
             Self::WaitingApproval => "Waiting for approval",
             Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
             Self::Working => "Working",
             Self::Idle => "Idle",
         }
@@ -950,11 +1398,28 @@ pub enum ActivityRow {
     },
     PullRequest(ActivityPullOverview),
     LinkPr,
+    Plan {
+        completed: usize,
+        total: usize,
+        failed: usize,
+        active_step: Option<String>,
+    },
     Subagent {
         agent_id: String,
+        session_id: String,
         label: String,
-        status: String,
-        is_waiting_or_failed: bool,
+        backend: String,
+        status: zeal_protocol::SubagentStatus,
+        can_cancel: bool,
+    },
+    BackgroundTask {
+        task_id: String,
+        session_id: Option<String>,
+        label: String,
+        backend: String,
+        status: TaskStatus,
+        error: Option<String>,
+        can_cancel: bool,
     },
     Tasks {
         completed: usize,
@@ -979,7 +1444,14 @@ pub enum ActivityAction {
     OpenReview,
     OpenPull(String),
     LinkPull,
+    TogglePlan,
     FocusAgent(String),
+    CancelAgent {
+        session_id: String,
+        agent_id: String,
+    },
+    OpenTaskSession(String),
+    CancelTask(String),
     Refresh,
 }
 
@@ -1033,17 +1505,28 @@ pub struct GuiState {
     pub worktree_pending: bool,
     pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
+    pub chat_scroll_state: ChatScrollState,
     pub streaming: bool,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
     pub pending_approvals: VecDeque<PendingApproval>,
     pub latest_verification: Option<ActivityVerification>,
+    pub session_plan: SessionPlanState,
+    pub session_subagents: Vec<zeal_protocol::SubagentSummary>,
+    pub turn_outcome: SessionTurnOutcome,
+    pub focused_agent_id: Option<String>,
     pub activity: ActivityState,
+    pub selected_approval: usize,
+    pub permission_review_open: bool,
+    pub permission_modal_layout_dirty: bool,
+    last_permission_viewport: Option<(u32, u32)>,
+    pub last_permission_inline_cols: usize,
+    pub last_permission_modal_cols: usize,
+    pub last_permission_max_inline_lines: usize,
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
     pub composer_text: String,
     pub attached_files: Vec<AttachedFile>,
-    pub side_attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
@@ -1068,7 +1551,10 @@ pub struct GuiState {
     pub right_pane_open: bool,
     pub saved_panes_before_focus: Option<(bool, bool)>,
     pub input_focus: InputFocus,
-    pub side_chat_input: String,
+    /// Open keyboard-accessible message actions menu target `(seq, display_text)`.
+    pub message_menu: Option<(u64, String)>,
+    next_file_request_id: u64,
+    pending_file_requests: HashMap<u64, PendingFileRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
     /// Confirmed action whose result is not known yet.
     pub in_flight: Option<PendingConfirmation>,
@@ -1141,17 +1627,28 @@ impl GuiState {
             worktree_pending: false,
             pending_worktree_prompt: None,
             blocks: Vec::new(),
+            chat_scroll_state: ChatScrollState::default(),
             streaming: false,
             turn_started_at: None,
             thinking_started_at: None,
             pending_approvals: VecDeque::new(),
             latest_verification: None,
+            session_plan: SessionPlanState::default(),
+            session_subagents: Vec::new(),
+            turn_outcome: SessionTurnOutcome::Idle,
+            focused_agent_id: None,
             activity: ActivityState::default(),
+            selected_approval: 0,
+            permission_review_open: false,
+            permission_modal_layout_dirty: false,
+            last_permission_viewport: None,
+            last_permission_inline_cols: 72,
+            last_permission_modal_cols: 72,
+            last_permission_max_inline_lines: 12,
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
             attached_files: Vec::new(),
-            side_attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
             mention_selected: 0,
             mention_query_in_flight: None,
@@ -1173,7 +1670,9 @@ impl GuiState {
             right_pane_open: false,
             saved_panes_before_focus: None,
             input_focus: InputFocus::Composer,
-            side_chat_input: String::new(),
+            message_menu: None,
+            next_file_request_id: 1,
+            pending_file_requests: HashMap::new(),
             pending_confirmation: None,
             in_flight: None,
             new_project_modal: NewProjectModalState::default(),
@@ -1284,11 +1783,170 @@ impl GuiState {
         Some(best)
     }
 
-    /// Returns `true` while the conversation has no blocks and the centered
-    /// launchpad canvas should be shown.
+    /// Returns `true` while the conversation has no blocks and no pending approvals,
+    /// so the centered launchpad canvas should be shown.
     #[must_use]
     pub fn is_launchpad(&self) -> bool {
-        self.blocks.is_empty()
+        self.blocks.is_empty() && self.pending_approvals.is_empty()
+    }
+
+    /// Returns the currently selected pending permission approval, if any.
+    #[must_use]
+    pub fn active_pending_approval(&self) -> Option<&PendingApproval> {
+        self.pending_approvals.get(self.selected_approval)
+    }
+
+    /// Advances selection to the next queued permission approval and resets its review state.
+    pub fn select_next_approval(&mut self) {
+        if self.pending_approvals.len() > 1 {
+            self.selected_approval = (self.selected_approval + 1) % self.pending_approvals.len();
+            if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
+                active.inline_fully_visible = false;
+                active.reviewed_in_modal = false;
+            }
+            self.permission_modal_layout_dirty = true;
+        }
+    }
+
+    /// Moves selection to the previous queued permission approval and resets its review state.
+    pub fn select_prev_approval(&mut self) {
+        if self.pending_approvals.len() > 1 {
+            self.selected_approval = (self.selected_approval + self.pending_approvals.len() - 1)
+                % self.pending_approvals.len();
+            if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
+                active.inline_fully_visible = false;
+                active.reviewed_in_modal = false;
+            }
+            self.permission_modal_layout_dirty = true;
+        }
+    }
+
+    /// Opens the full scrollable permission review modal for the active approval.
+    pub fn open_permission_review(&mut self) {
+        if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
+            active.reviewed_in_modal = false;
+            self.permission_review_open = true;
+            self.permission_modal_layout_dirty = true;
+        }
+    }
+
+    /// Closes the permission review modal without deciding, returning to inline visibility gating.
+    pub fn close_permission_review(&mut self) {
+        self.permission_review_open = false;
+        self.permission_modal_layout_dirty = false;
+        if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
+            active.reviewed_in_modal = false;
+        }
+    }
+
+    /// Consumes the modal layout-dirty flag. When `true`, the view must reset its
+    /// `ScrollHandle`, skip completion checks for this frame, and schedule a post-layout frame.
+    pub fn consume_permission_modal_layout_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.permission_modal_layout_dirty, false)
+    }
+
+    /// Updates inline visibility for the active pending approval based on current viewport geometry.
+    /// Any viewport resize resets `reviewed_in_modal` and marks modal layout dirty (fail-closed).
+    pub fn sync_permission_inline_viewport(
+        &mut self,
+        cols: usize,
+        max_inline_lines: usize,
+        viewport_px: (u32, u32),
+    ) {
+        self.last_permission_inline_cols = cols;
+        self.last_permission_max_inline_lines = max_inline_lines;
+        let resized = self.last_permission_viewport != Some(viewport_px);
+        self.last_permission_viewport = Some(viewport_px);
+        if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
+            if resized {
+                active.reviewed_in_modal = false;
+                if self.permission_review_open {
+                    self.permission_modal_layout_dirty = true;
+                }
+            }
+            if cols == 0 || max_inline_lines == 0 {
+                active.inline_fully_visible = false;
+            } else {
+                let lines = wrapped_permission_full_lines(active, cols);
+                active.inline_fully_visible = lines.len() <= max_inline_lines;
+            }
+        }
+    }
+
+    /// Updates modal review completion from the permission modal's post-layout scroll state.
+    /// Guards against dirty/stale frames and GPUI's unlaid-out first frame (`viewport_height_px <= 0.0`).
+    pub fn mark_permission_modal_viewport(
+        &mut self,
+        cols: usize,
+        viewport_height_px: f32,
+        scroll_offset_y: f32,
+        max_scroll_y: f32,
+    ) {
+        self.last_permission_modal_cols = cols;
+        if !self.permission_review_open
+            || self.permission_modal_layout_dirty
+            || cols == 0
+            || viewport_height_px <= 0.0
+        {
+            return;
+        }
+        if let Some(active) = self.pending_approvals.get_mut(self.selected_approval) {
+            let max_scroll = max_scroll_y.max(0.0);
+            if (-scroll_offset_y) + 2.0 >= max_scroll {
+                active.reviewed_in_modal = true;
+            }
+        }
+    }
+
+    /// Returns `true` when `request_id` may be approved with `scope`.
+    #[must_use]
+    pub fn can_approve_pending(
+        &self,
+        request_id: &str,
+        scope: zeal_protocol::PermissionScope,
+    ) -> bool {
+        let Some(active) = self.active_pending_approval() else {
+            return false;
+        };
+        if active.request_id != request_id {
+            return false;
+        }
+        if scope == zeal_protocol::PermissionScope::Session && !active.allows_session() {
+            return false;
+        }
+        active.inline_fully_visible || (self.permission_review_open && active.reviewed_in_modal)
+    }
+
+    /// Builds `ClientCommand::ApprovePermission` only when [`Self::can_approve_pending`] holds.
+    #[must_use]
+    pub fn approve_pending_command(
+        &self,
+        request_id: &str,
+        scope: zeal_protocol::PermissionScope,
+    ) -> Option<ClientCommand> {
+        if !self.can_approve_pending(request_id, scope) {
+            return None;
+        }
+        Some(ClientCommand::ApprovePermission {
+            request_id: request_id.to_string(),
+            scope,
+        })
+    }
+
+    /// Builds `ClientCommand::DenyPermission` whenever `request_id` is pending, at every window size.
+    #[must_use]
+    pub fn deny_pending_command(&self, request_id: &str) -> Option<ClientCommand> {
+        if !self
+            .pending_approvals
+            .iter()
+            .any(|p| p.request_id == request_id)
+        {
+            return None;
+        }
+        Some(ClientCommand::DenyPermission {
+            request_id: request_id.to_string(),
+            reason: Some("denied in zeal-gui".to_string()),
+        })
     }
 
     /// Prepares UI state for a newly requested session (`+` button).
@@ -1307,6 +1965,12 @@ impl GuiState {
         self.thinking_started_at = None;
         self.pending_approvals.clear();
         self.latest_verification = None;
+        self.selected_approval = 0;
+        self.permission_review_open = false;
+        self.session_plan.clear();
+        self.session_subagents.clear();
+        self.turn_outcome = SessionTurnOutcome::Idle;
+        self.focused_agent_id = None;
         self.active_worktree_id = None;
         self.active_worktree_path = None;
         self.active_worktree_branch = None;
@@ -1316,7 +1980,7 @@ impl GuiState {
         self.sync_context_window_for_active_model();
         self.composer_text.clear();
         self.attached_files.clear();
-        self.side_attached_files.clear();
+        self.pending_file_requests.clear();
         self.mention_suggestions.clear();
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
@@ -1454,6 +2118,9 @@ impl GuiState {
         }
         if self.settings.open {
             return KeyTarget::Settings;
+        }
+        if self.permission_review_open && self.active_pending_approval().is_some() {
+            return KeyTarget::PermissionReview;
         }
         if self.palette.is_open() {
             return KeyTarget::Palette;
@@ -2194,6 +2861,12 @@ impl GuiState {
         self.thinking_started_at = None;
         self.pending_approvals.clear();
         self.latest_verification = None;
+        self.selected_approval = 0;
+        self.permission_review_open = false;
+        self.session_plan.clear();
+        self.session_subagents.clear();
+        self.turn_outcome = SessionTurnOutcome::Idle;
+        self.focused_agent_id = None;
         self.context_gauge = ContextGauge::default();
         self.sync_context_window_for_active_model();
         self.right_pane.reset_session_views();
@@ -2202,6 +2875,7 @@ impl GuiState {
         self.replaying = true;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.chat_scroll_state.pin_to_bottom();
         self.invalidate_changes();
         self.invalidate_pulls();
     }
@@ -2262,7 +2936,7 @@ impl GuiState {
     }
 
     /// Computes the highest-priority session status for the Activity trigger
-    /// and header: approvals and failures always outrank running and idle states.
+    /// and header: approvals and failures always outrank cancelled, running, and idle states.
     #[must_use]
     pub fn activity_status(&self) -> (ActivityStatusKind, String) {
         if !self.pending_approvals.is_empty() {
@@ -2274,6 +2948,15 @@ impl GuiState {
             };
             return (ActivityStatusKind::WaitingApproval, label);
         }
+        if self
+            .linked_session_task()
+            .is_some_and(|t| t.status == TaskStatus::Parked)
+        {
+            return (
+                ActivityStatusKind::WaitingApproval,
+                "Waiting for approval".to_string(),
+            );
+        }
         if let Some(ref verif) = self.latest_verification
             && verif.failed
         {
@@ -2282,12 +2965,20 @@ impl GuiState {
                 format!("Failed: {}", verif.label),
             );
         }
+        if matches!(self.turn_outcome, SessionTurnOutcome::Failed { .. }) {
+            return (ActivityStatusKind::Failed, "Turn failed".to_string());
+        }
         if let Some(active) = self.active_session_id.as_deref() {
             let failed_agent = self
-                .left_pane
-                .subagents
+                .session_subagents
                 .iter()
-                .any(|a| a.session_id == active && a.status.eq_ignore_ascii_case("failed"));
+                .chain(
+                    self.left_pane
+                        .subagents
+                        .iter()
+                        .filter(|a| a.session_id == active),
+                )
+                .any(|a| a.status == zeal_protocol::SubagentStatus::Failed);
             if failed_agent {
                 return (ActivityStatusKind::Failed, "Subagent failed".to_string());
             }
@@ -2305,8 +2996,19 @@ impl GuiState {
         {
             return (ActivityStatusKind::Failed, "Tool call failed".to_string());
         }
-        if self.streaming {
+        let any_running_agent = self.session_subagents.iter().any(|a| a.status.is_running());
+        let running_task = self
+            .linked_session_task()
+            .is_some_and(|t| t.status == TaskStatus::Running);
+        if self.streaming || any_running_agent || running_task {
             return (ActivityStatusKind::Working, "Working".to_string());
+        }
+        if matches!(self.turn_outcome, SessionTurnOutcome::Cancelled)
+            || self
+                .linked_session_task()
+                .is_some_and(|t| t.status == TaskStatus::Cancelled)
+        {
+            return (ActivityStatusKind::Cancelled, "Cancelled".to_string());
         }
         (ActivityStatusKind::Idle, "Idle".to_string())
     }
@@ -2334,7 +3036,7 @@ impl GuiState {
             elapsed_secs: self.active_elapsed_secs(now),
         });
 
-        let checkout_identity = self.right_pane.diffs.checkout.as_ref();
+        let checkout_identity = self.right_pane.active_diffs().checkout.as_ref();
         let checkout_path = checkout_identity
             .and_then(|c| c.path.as_deref())
             .filter(|p| !p.trim().is_empty())
@@ -2375,9 +3077,9 @@ impl GuiState {
         }
 
         if let Some((file_count, added_lines, removed_lines)) =
-            self.right_pane.diffs.net_change_totals()
+            self.right_pane.active_diffs().net_change_totals()
         {
-            let index_only_count = self.right_pane.diffs.index_only_count();
+            let index_only_count = self.right_pane.active_diffs().index_only_count();
             if file_count > 0 || index_only_count > 0 {
                 rows.push(ActivityRow::Changes {
                     file_count,
@@ -2393,38 +3095,98 @@ impl GuiState {
         }
         rows.push(ActivityRow::LinkPr);
 
-        let mut session_agents: Vec<&zeal_protocol::SubagentSummary> = self
-            .left_pane
-            .subagents
-            .iter()
-            .filter(|a| a.session_id == active_sid)
-            .collect();
-        session_agents.sort_by_key(|a| {
-            let s = a.status.to_ascii_lowercase();
-            let priority = if s.contains("wait") || s.contains("input") || s == "failed" {
-                0
-            } else if s == "running" {
-                1
+        if !self.session_plan.is_empty() {
+            let c = self.session_plan.counts();
+            rows.push(ActivityRow::Plan {
+                completed: c.completed,
+                total: c.total,
+                failed: c.failed,
+                active_step: self
+                    .session_plan
+                    .active_step_label()
+                    .map(|s| first_line_preview(s, 48)),
+            });
+        }
+
+        let mut session_agents: Vec<&zeal_protocol::SubagentSummary> =
+            if !self.session_subagents.is_empty() {
+                self.session_subagents.iter().collect()
             } else {
-                2
+                self.left_pane
+                    .subagents
+                    .iter()
+                    .filter(|a| a.session_id == active_sid)
+                    .collect()
             };
-            (priority, a.agent_id.as_str())
+        session_agents.sort_by_key(|a| {
+            let priority = match a.status {
+                zeal_protocol::SubagentStatus::Failed => 0,
+                zeal_protocol::SubagentStatus::Running => 1,
+                zeal_protocol::SubagentStatus::Cancelled => 2,
+                zeal_protocol::SubagentStatus::Completed => 3,
+            };
+            (priority, a.created_at, a.agent_id.as_str())
         });
         for agent in session_agents {
-            let lower = agent.status.to_ascii_lowercase();
-            let is_waiting_or_failed =
-                lower.contains("wait") || lower.contains("input") || lower == "failed";
-            let label = agent
-                .branch
-                .as_deref()
-                .filter(|b| !b.is_empty())
-                .unwrap_or(agent.agent_id.as_str())
-                .to_string();
+            let label = if !agent.prompt.trim().is_empty() {
+                first_line_preview(&agent.prompt, 48)
+            } else {
+                agent
+                    .branch
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or(agent.agent_id.as_str())
+                    .to_string()
+            };
             rows.push(ActivityRow::Subagent {
                 agent_id: agent.agent_id.clone(),
+                session_id: agent.session_id.clone(),
                 label,
-                status: agent.status.clone(),
-                is_waiting_or_failed,
+                backend: backend_display_label(agent.backend, agent.acp_agent.as_deref()),
+                status: agent.status,
+                can_cancel: agent.status.is_running(),
+            });
+        }
+
+        let mut visible_tasks: Vec<&zeal_protocol::TaskSummary> = self
+            .left_pane
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.session_id.as_deref() == Some(active_sid)
+                    || matches!(
+                        t.status,
+                        TaskStatus::Parked | TaskStatus::Failed | TaskStatus::Running
+                    )
+            })
+            .collect();
+        visible_tasks.sort_by_key(|t| {
+            let rank = match t.status {
+                TaskStatus::Parked => 0,
+                TaskStatus::Failed => 1,
+                TaskStatus::Running => 2,
+                TaskStatus::Queued => 3,
+                TaskStatus::Cancelled => 4,
+                TaskStatus::Done => 5,
+            };
+            (rank, std::cmp::Reverse(t.created_at))
+        });
+        for task in visible_tasks.into_iter().take(4) {
+            let backend = task
+                .backend
+                .map(|b| backend_display_label(b, task.acp_agent.as_deref()))
+                .unwrap_or_else(|| "auto".to_string());
+            rows.push(ActivityRow::BackgroundTask {
+                task_id: task.id.clone(),
+                session_id: task.session_id.clone(),
+                label: first_line_preview(&task.prompt, 44),
+                backend,
+                status: task.status,
+                error: task.error.clone(),
+                can_cancel: matches!(
+                    task.status,
+                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Parked
+                ),
             });
         }
 
@@ -2583,9 +3345,36 @@ impl GuiState {
                 self.open_link_pr();
                 None
             }
+            ActivityAction::TogglePlan => {
+                self.toggle_session_plan();
+                None
+            }
             ActivityAction::FocusAgent(agent_id) => {
-                if self.sessions.iter().any(|s| s.session_id == agent_id) {
+                if self.active_session_subagent(&agent_id).is_some() {
+                    self.open_agent_detail(&agent_id);
+                    if !self.activity.pinned {
+                        self.activity.open = false;
+                        self.activity.collapsed = false;
+                    }
+                } else if let Some(target_sid) = self
+                    .left_pane
+                    .subagents
+                    .iter()
+                    .find(|a| a.agent_id == agent_id)
+                    .map(|a| a.session_id.clone())
+                {
+                    self.select_session(target_sid);
+                    self.focused_agent_id = Some(agent_id);
+                    if !self.activity.pinned {
+                        self.activity.open = false;
+                        self.activity.collapsed = false;
+                    }
+                } else if self.sessions.iter().any(|s| s.session_id == agent_id) {
                     self.select_session(agent_id);
+                    if !self.activity.pinned {
+                        self.activity.open = false;
+                        self.activity.collapsed = false;
+                    }
                 } else {
                     self.left_pane_open = true;
                     self.saved_panes_before_focus = None;
@@ -2593,7 +3382,125 @@ impl GuiState {
                 }
                 None
             }
+            ActivityAction::CancelAgent {
+                session_id,
+                agent_id,
+            } => Some(ClientCommand::CancelAgent {
+                session_id,
+                agent_id,
+            }),
+            ActivityAction::OpenTaskSession(session_id) => {
+                self.select_session(session_id);
+                if !self.activity.pinned {
+                    self.activity.open = false;
+                    self.activity.collapsed = false;
+                }
+                None
+            }
+            ActivityAction::CancelTask(task_id) => Some(ClientCommand::CancelTask { task_id }),
             ActivityAction::Refresh => self.request_summary_refresh(),
+        }
+    }
+
+    /// Returns the background task linked to the currently active session, if any.
+    #[must_use]
+    pub fn linked_session_task(&self) -> Option<&zeal_protocol::TaskSummary> {
+        let active = self.active_session_id.as_deref()?;
+        self.left_pane
+            .tasks
+            .iter()
+            .find(|t| t.session_id.as_deref() == Some(active))
+    }
+
+    /// Looks up a delegated subagent belonging to the active session.
+    #[must_use]
+    pub fn active_session_subagent(
+        &self,
+        agent_id: &str,
+    ) -> Option<&zeal_protocol::SubagentSummary> {
+        if let Some(found) = self
+            .session_subagents
+            .iter()
+            .find(|a| a.agent_id == agent_id)
+        {
+            return Some(found);
+        }
+        let active = self.active_session_id.as_deref()?;
+        self.left_pane
+            .subagents
+            .iter()
+            .find(|a| a.session_id == active && a.agent_id == agent_id)
+    }
+
+    /// Toggles expansion of the docked structured plan strip.
+    pub fn toggle_session_plan(&mut self) {
+        if !self.session_plan.is_empty() {
+            self.session_plan.expanded = !self.session_plan.expanded;
+        }
+    }
+
+    /// Toggles expansion of an inline [`ChatBlock::SubagentCard`].
+    pub fn toggle_subagent_card(&mut self, agent_id: &str) {
+        for block in &mut self.blocks {
+            if let ChatBlock::SubagentCard {
+                agent_id: id,
+                expanded,
+            } = block
+                && id == agent_id
+            {
+                *expanded = !*expanded;
+                return;
+            }
+        }
+    }
+
+    /// Ensures a deduplicated inline [`ChatBlock::SubagentCard`] exists for `agent_id`
+    /// and expands it for inspection.
+    pub fn open_agent_detail(&mut self, agent_id: &str) {
+        self.focused_agent_id = Some(agent_id.to_string());
+        for block in &mut self.blocks {
+            if let ChatBlock::SubagentCard {
+                agent_id: id,
+                expanded,
+            } = block
+                && id == agent_id
+            {
+                *expanded = true;
+                return;
+            }
+        }
+        self.blocks.push(ChatBlock::SubagentCard {
+            agent_id: agent_id.to_string(),
+            expanded: true,
+        });
+    }
+
+    fn upsert_session_subagent(&mut self, agent: zeal_protocol::SubagentSummary) {
+        let should_expand = agent.status == zeal_protocol::SubagentStatus::Failed
+            || self.focused_agent_id.as_deref() == Some(agent.agent_id.as_str());
+        let agent_id = agent.agent_id.clone();
+        if let Some(existing) = self
+            .session_subagents
+            .iter_mut()
+            .find(|a| a.agent_id == agent.agent_id)
+        {
+            *existing = agent;
+        } else {
+            self.session_subagents.push(agent);
+        }
+        if let Some(ChatBlock::SubagentCard { expanded, .. }) = self
+            .blocks
+            .iter_mut()
+            .find(|b| matches!(b, ChatBlock::SubagentCard { agent_id: id, .. } if id == &agent_id))
+        {
+            if should_expand {
+                *expanded = true;
+            }
+        } else {
+            self.blocks.push(ChatBlock::SubagentCard {
+                agent_id,
+                expanded: should_expand,
+            });
         }
     }
 
@@ -2601,7 +3508,67 @@ impl GuiState {
     pub fn toggle_tool_group(&mut self, block_index: usize) {
         if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index) {
             group.expanded = !group.expanded;
+            group.user_expanded = Some(group.expanded);
         }
+    }
+
+    /// Toggles the expanded detail state of an individual tool call.
+    pub fn toggle_tool_item(&mut self, block_index: usize, item_index: usize) {
+        if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index)
+            && let Some(item) = group.items.get_mut(item_index)
+        {
+            item.expanded = !item.expanded;
+        }
+    }
+
+    /// Opens the tool group and expands a specific call (e.g. from an inline error callout).
+    pub fn open_tool_item(&mut self, block_index: usize, item_index: usize) {
+        if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index) {
+            group.expanded = true;
+            group.user_expanded = Some(true);
+            if let Some(item) = group.items.get_mut(item_index) {
+                item.expanded = true;
+            }
+        }
+    }
+
+    /// Toggles an exploration sub-cluster inside an expanded tool group.
+    pub fn toggle_exploration_cluster(&mut self, block_index: usize, cluster_start: usize) {
+        if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index)
+            && !group.expanded_exploration_clusters.remove(&cluster_start)
+        {
+            group.expanded_exploration_clusters.insert(cluster_start);
+        }
+    }
+
+    /// Reveals additional buffered output lines locally, or requests the next retained
+    /// page from the daemon via `ClientCommand::GetToolCallOutput`.
+    pub fn show_more_tool_output(
+        &mut self,
+        block_index: usize,
+        item_index: usize,
+    ) -> Option<ClientCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let ChatBlock::ToolGroup(group) = self.blocks.get_mut(block_index)? else {
+            return None;
+        };
+        let item = group.items.get_mut(item_index)?;
+        if item.output_line_count() > item.inline_lines_shown {
+            item.inline_lines_shown = item
+                .inline_lines_shown
+                .saturating_add(SHOW_MORE_TOOL_LINES_STEP);
+            return None;
+        }
+        if item.has_more_output && !item.loading_more {
+            item.loading_more = true;
+            return Some(ClientCommand::GetToolCallOutput {
+                session_id,
+                call_id: item.call_id.clone(),
+                offset_bytes: item.output.len() as u64,
+                max_bytes: 0,
+            });
+        }
+        None
     }
 
     /// Toggles the left sidebar pane state.
@@ -2684,6 +3651,9 @@ impl GuiState {
                 if let Some(screen) = self.right_pane.terminal_for_session_mut(session_id) {
                     screen.set_exited(None);
                 }
+            }
+            PendingConfirmation::CloseRunningSideChat { tab_id, .. } => {
+                self.right_pane.close_tab_id(*tab_id);
             }
             PendingConfirmation::DiscardSettingsChanges => {
                 self.close_settings_force();
@@ -2881,6 +3851,48 @@ impl GuiState {
         }
     }
 
+    /// Closes the message actions menu if open.
+    pub fn close_message_menu(&mut self) -> bool {
+        self.message_menu.take().is_some()
+    }
+
+    /// Opens a fresh focused Side Chat tab quoting `excerpt` (or the message
+    /// text at `source_seq`). Never modifies main draft, scroll, or active turn,
+    /// and never auto-sends.
+    pub fn open_side_from_message(&mut self, source_seq: u64, excerpt: Option<String>) -> u64 {
+        let fallback_text = excerpt.or_else(|| {
+            let idx = self.block_seqs.iter().position(|&s| s == source_seq)?;
+            match self.blocks.get(idx)? {
+                ChatBlock::User(text) => Some(text.clone()),
+                ChatBlock::Assistant { markdown, .. } => Some(markdown.clone()),
+                _ => None,
+            }
+        });
+        let quote = fallback_text
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
+        self.message_menu = None;
+        self.right_pane_open = true;
+        self.saved_panes_before_focus = None;
+        let tab_id = self.right_pane.open_new_tab(RightPaneTab::SideChat);
+        if let Some(side) = self.right_pane.side_mut(tab_id) {
+            side.quote = quote;
+            side.source_seq = Some(source_seq);
+        }
+        self.input_focus = InputFocus::SideChatInput;
+        tab_id
+    }
+
+    /// Returns focus to the main transcript at `source_seq` if still present.
+    pub fn return_to_source_message(&mut self, source_seq: u64) -> Option<usize> {
+        if self.can_focus_conversation() {
+            self.focus_conversation();
+        } else {
+            self.focus_composer();
+        }
+        self.block_seqs.iter().position(|&s| s == source_seq)
+    }
+
     /// Removes the attached file at `index` if present.
     pub fn remove_attached_file(&mut self, index: usize) {
         if index < self.attached_files.len() {
@@ -2888,19 +3900,116 @@ impl GuiState {
         }
     }
 
-    /// Appends local file paths to the side chat attachment list, deduplicating by path.
-    pub fn attach_side_files(&mut self, paths: Vec<std::path::PathBuf>) {
-        for path in paths {
-            if !self.side_attached_files.iter().any(|f| f.path == path) {
-                self.side_attached_files.push(AttachedFile::from_path(path));
+    /// Stamps `request_id` on a `ListWorkspaceFiles` or `ReadWorkspaceFile` command
+    /// and tracks its initiating session, tab, and generation so concurrent tabs never collide.
+    pub fn track_file_command(&mut self, tab_id: Option<u64>, cmd: ClientCommand) -> ClientCommand {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return cmd;
+        };
+        let generation = tab_id.and_then(|id| self.right_pane.files(id)).map_or_else(
+            || self.right_pane.active_files().generation,
+            |f| f.generation,
+        );
+        let req_id = self.next_file_request_id;
+        self.next_file_request_id = self.next_file_request_id.wrapping_add(1).max(1);
+        match cmd {
+            ClientCommand::ListWorkspaceFiles {
+                session_id: cmd_sid,
+                path,
+                ..
+            } => {
+                self.pending_file_requests.insert(
+                    req_id,
+                    PendingFileRequest {
+                        session_id,
+                        tab_id,
+                        generation,
+                    },
+                );
+                ClientCommand::ListWorkspaceFiles {
+                    session_id: cmd_sid,
+                    path,
+                    request_id: Some(req_id),
+                }
             }
+            ClientCommand::ReadWorkspaceFile {
+                session_id: cmd_sid,
+                path,
+                start_line,
+                end_line,
+                ..
+            } => {
+                self.pending_file_requests.insert(
+                    req_id,
+                    PendingFileRequest {
+                        session_id,
+                        tab_id,
+                        generation,
+                    },
+                );
+                ClientCommand::ReadWorkspaceFile {
+                    session_id: cmd_sid,
+                    path,
+                    start_line,
+                    end_line,
+                    request_id: Some(req_id),
+                }
+            }
+            other => other,
         }
     }
 
-    /// Removes the side chat attached file at `index` if present.
+    fn resolve_file_response_target(
+        &mut self,
+        session_id: &str,
+        request_id: Option<u64>,
+    ) -> Option<Option<u64>> {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            if let Some(req_id) = request_id {
+                self.pending_file_requests.remove(&req_id);
+            }
+            return None;
+        }
+        let Some(req_id) = request_id else {
+            return Some(None);
+        };
+        let pending = self.pending_file_requests.remove(&req_id)?;
+        if pending.session_id != session_id {
+            return None;
+        }
+        match pending.tab_id {
+            Some(tab_id) => {
+                let files = self.right_pane.files(tab_id)?;
+                if files.generation != pending.generation {
+                    return None;
+                }
+                Some(Some(tab_id))
+            }
+            None => Some(None),
+        }
+    }
+
+    /// Appends local file paths to the active Side Chat tab's attachment list.
+    pub fn attach_side_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.right_pane.active_side_mut().attach_files(paths);
+    }
+
+    /// Appends local file paths to a specific Side Chat tab's attachment list.
+    pub fn attach_side_files_for_tab(&mut self, tab_id: u64, paths: Vec<std::path::PathBuf>) {
+        if let Some(side) = self.right_pane.side_mut(tab_id) {
+            side.attach_files(paths);
+        }
+    }
+
+    /// Removes the side chat attached file at `index` from the active Side Chat tab.
     pub fn remove_side_attached_file(&mut self, index: usize) {
-        if index < self.side_attached_files.len() {
-            self.side_attached_files.remove(index);
+        self.right_pane.active_side_mut().remove_attachment(index);
+    }
+
+    /// Removes the side chat attached file at `index` from tab `tab_id`.
+    pub fn remove_side_attached_file_for_tab(&mut self, tab_id: u64, index: usize) {
+        if let Some(side) = self.right_pane.side_mut(tab_id) {
+            side.remove_attachment(index);
         }
     }
 
@@ -3138,6 +4247,7 @@ impl GuiState {
                 | ServerEvent::ProviderHealthUpdated { .. }
                 | ServerEvent::TaskQueueUpdated { .. }
                 | ServerEvent::SubagentUpdated { .. }
+                | ServerEvent::SubagentList { .. }
                 | ServerEvent::DiffUpdated { .. }
                 | ServerEvent::SessionChanges { .. }
                 | ServerEvent::SessionPulls { .. }
@@ -3201,10 +4311,18 @@ impl GuiState {
                     self.thinking_started_at = None;
                     self.pending_approvals.clear();
                     self.latest_verification = None;
+                    self.selected_approval = 0;
+                    self.permission_review_open = false;
+                    self.session_plan.clear();
+                    self.session_subagents.clear();
+                    self.turn_outcome = SessionTurnOutcome::Idle;
+                    if !matches_active {
+                        self.focused_agent_id = None;
+                    }
                     self.context_gauge = ContextGauge::default();
                     if matches_active {
                         // A replay. Only the side chat comes again with it.
-                        self.right_pane.side_chat.clear();
+                        self.right_pane.clear_all_side_entries();
                     } else {
                         self.right_pane.reset_session_views();
                     }
@@ -3265,9 +4383,12 @@ impl GuiState {
             }
             ServerEvent::UserMessage { content } => {
                 self.finish_streaming_assistant();
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
                 self.streaming = true;
+                self.turn_outcome = SessionTurnOutcome::Working;
                 self.turn_started_at = Some(Instant::now());
                 self.thinking_started_at = None;
+                self.chat_scroll_state.pin_to_bottom();
                 self.blocks.push(ChatBlock::User(content));
             }
             ServerEvent::AgentStateChanged { state } => {
@@ -3276,6 +4397,7 @@ impl GuiState {
                     self.turn_started_at = None;
                     self.thinking_started_at = None;
                     self.finish_streaming_assistant();
+                    self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
                 }
             }
             ServerEvent::ThinkingDelta { text } => {
@@ -3283,6 +4405,7 @@ impl GuiState {
                 if self.turn_started_at.is_none() {
                     self.turn_started_at = Some(Instant::now());
                 }
+                self.chat_scroll_state.mark_streaming_content();
                 if self.thinking_started_at.is_none() {
                     self.thinking_started_at = Some(Instant::now());
                 }
@@ -3304,8 +4427,7 @@ impl GuiState {
             ServerEvent::TokenDelta { text } => {
                 self.streaming = true;
                 self.thinking_started_at = None;
-                // Auto-fold contiguous tool groups once when assistant text resumes cleanly.
-                self.auto_fold_trailing_tool_groups();
+                self.chat_scroll_state.mark_streaming_content();
                 if let Some(ChatBlock::Assistant {
                     markdown,
                     streaming: true,
@@ -3325,52 +4447,129 @@ impl GuiState {
                 call_id,
                 tool_name,
                 input_summary,
+                target,
+                detail,
             } => {
                 self.finish_streaming_assistant();
+                self.chat_scroll_state.mark_streaming_content();
+                let clean_name = zeal_protocol::sanitize_single_line_text(&tool_name);
+                let clean_target = zeal_protocol::sanitize_single_line_text(
+                    target.as_deref().unwrap_or(&input_summary),
+                );
+                let clean_detail = detail
+                    .map(|d| zeal_protocol::sanitize_terminal_text(&d))
+                    .filter(|d| !d.trim().is_empty());
                 let item = ToolActivityItem {
                     call_id,
-                    kind: ToolRowKind::from_tool_name(&tool_name),
-                    tool_name,
-                    summary: input_summary,
+                    kind: ToolRowKind::from_tool_name(&clean_name),
+                    tool_name: clean_name,
+                    target: clean_target,
+                    detail: clean_detail,
+                    result_summary: None,
+                    status: zeal_protocol::ToolCallStatus::Running,
+                    duration_ms: None,
                     output: String::new(),
-                    completed: false,
-                    is_error: false,
+                    total_output_bytes: 0,
+                    truncated_at_capture: false,
+                    has_more_output: false,
+                    loading_more: false,
+                    expanded: false,
+                    inline_lines_shown: DEFAULT_INLINE_TOOL_LINES,
                 };
                 if let Some(ChatBlock::ToolGroup(group)) = self.blocks.last_mut() {
                     group.items.push(item);
-                    group.expanded = true;
-                    group.auto_folded = false;
+                    if let Some(user_pref) = group.user_expanded {
+                        group.expanded = user_pref;
+                    }
                 } else {
                     self.blocks.push(ChatBlock::ToolGroup(ToolActivityGroup {
                         items: vec![item],
-                        expanded: true,
-                        auto_folded: false,
+                        expanded: false,
+                        user_expanded: None,
+                        expanded_exploration_clusters: std::collections::HashSet::new(),
                     }));
                 }
             }
             ServerEvent::ToolCallOutput {
                 call_id,
                 chunk,
-                is_error,
+                is_error: _,
             } => {
+                self.chat_scroll_state.mark_streaming_content();
                 if let Some(item) = self.find_tool_item_mut(&call_id) {
-                    append_bounded(&mut item.output, &chunk, MAX_TOOL_OUTPUT_BYTES);
-                    if is_error {
-                        item.is_error = true;
-                    }
+                    let clean = zeal_protocol::sanitize_terminal_text(&chunk);
+                    append_bounded(&mut item.output, &clean, MAX_TOOL_OUTPUT_BYTES);
+                    item.total_output_bytes = item.total_output_bytes.max(item.output.len() as u64);
                 }
             }
             ServerEvent::ToolCallCompleted {
                 call_id,
                 is_error,
                 summary,
+                status,
+                duration_ms,
+                output_preview,
+                total_output_bytes,
+                truncated,
+                has_more_output,
             } => {
+                self.chat_scroll_state.mark_streaming_content();
                 if let Some(item) = self.find_tool_item_mut(&call_id) {
-                    item.completed = true;
-                    item.is_error = item.is_error || is_error;
-                    if !summary.is_empty() {
-                        item.summary = summary;
+                    let resolved = status.unwrap_or(if is_error || item.is_error() {
+                        zeal_protocol::ToolCallStatus::Failed
+                    } else {
+                        zeal_protocol::ToolCallStatus::Completed
+                    });
+                    item.status = resolved;
+                    if duration_ms.is_some() {
+                        item.duration_ms = duration_ms;
                     }
+                    let clean_summary = zeal_protocol::sanitize_single_line_text(&summary);
+                    if !clean_summary.is_empty() {
+                        item.result_summary = Some(clean_summary);
+                    }
+                    if item.output.is_empty()
+                        && let Some(preview) = output_preview
+                    {
+                        let clean_preview = zeal_protocol::sanitize_terminal_text(&preview);
+                        append_bounded(&mut item.output, &clean_preview, MAX_TOOL_OUTPUT_BYTES);
+                    }
+                    if let Some(total) = total_output_bytes {
+                        item.total_output_bytes = total.max(item.output.len() as u64);
+                    } else {
+                        item.total_output_bytes =
+                            item.total_output_bytes.max(item.output.len() as u64);
+                    }
+                    item.has_more_output = has_more_output;
+                    item.truncated_at_capture = truncated && !has_more_output;
+                }
+            }
+            ServerEvent::ToolCallOutputPage {
+                session_id,
+                call_id,
+                content,
+                offset_bytes,
+                retained_bytes: _,
+                total_bytes,
+                truncated_at_capture,
+                has_more,
+                ..
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                if let Some(item) = self.find_tool_item_mut(&call_id) {
+                    item.loading_more = false;
+                    let clean = zeal_protocol::sanitize_terminal_text(&content);
+                    if offset_bytes as usize == item.output.len()
+                        || (offset_bytes == 0 && item.output.is_empty())
+                    {
+                        append_bounded(&mut item.output, &clean, MAX_TOOL_OUTPUT_BYTES);
+                    }
+                    item.total_output_bytes = total_bytes.max(item.output.len() as u64);
+                    item.truncated_at_capture = truncated_at_capture;
+                    item.has_more_output = has_more;
+                    item.inline_lines_shown = item.inline_lines_shown.max(item.output_line_count());
                 }
             }
             ServerEvent::PermissionRequested {
@@ -3379,28 +4578,90 @@ impl GuiState {
                 tool_name,
                 summary,
                 detail,
+                details,
             } => {
-                if !self
+                self.session_plan.expanded = false;
+                if let Some(pos) = self
                     .pending_approvals
                     .iter()
-                    .any(|p| p.request_id == request_id)
+                    .position(|p| p.request_id == request_id)
                 {
+                    if let Some(existing) = self.pending_approvals.get_mut(pos) {
+                        let changed = existing.tool_name != tool_name
+                            || existing.summary != summary
+                            || existing.detail != detail
+                            || existing.details != details;
+                        existing.session_id = session_id;
+                        existing.tool_name = tool_name;
+                        existing.summary = summary;
+                        existing.detail = detail;
+                        existing.details = details;
+                        if changed {
+                            existing.inline_fully_visible = false;
+                            existing.reviewed_in_modal = false;
+                            if pos == self.selected_approval {
+                                self.permission_modal_layout_dirty = true;
+                            }
+                        }
+                    }
+                } else {
+                    let was_empty = self.pending_approvals.is_empty();
                     self.pending_approvals.push_back(PendingApproval {
                         request_id,
                         session_id,
                         tool_name,
                         summary,
                         detail,
+                        details,
+                        inline_fully_visible: false,
+                        reviewed_in_modal: false,
                     });
+                    if was_empty {
+                        self.selected_approval = 0;
+                    }
                 }
+                self.turn_outcome = SessionTurnOutcome::WaitingApproval {
+                    count: self.pending_approvals.len(),
+                };
             }
             ServerEvent::PermissionResolved {
                 request_id,
                 decision,
                 ..
             } => {
-                self.pending_approvals
-                    .retain(|p| p.request_id != request_id);
+                if let Some(pos) = self
+                    .pending_approvals
+                    .iter()
+                    .position(|p| p.request_id == request_id)
+                {
+                    self.pending_approvals.remove(pos);
+                    if pos < self.selected_approval {
+                        self.selected_approval -= 1;
+                    } else if pos == self.selected_approval {
+                        self.selected_approval = self
+                            .selected_approval
+                            .min(self.pending_approvals.len().saturating_sub(1));
+                        if let Some(active) = self.pending_approvals.get_mut(self.selected_approval)
+                        {
+                            active.inline_fully_visible = false;
+                            active.reviewed_in_modal = false;
+                        }
+                        self.permission_modal_layout_dirty = true;
+                    }
+                    if self.pending_approvals.is_empty() {
+                        self.permission_review_open = false;
+                        self.permission_modal_layout_dirty = false;
+                    }
+                }
+                self.turn_outcome = if !self.pending_approvals.is_empty() {
+                    SessionTurnOutcome::WaitingApproval {
+                        count: self.pending_approvals.len(),
+                    }
+                } else if self.streaming {
+                    SessionTurnOutcome::Working
+                } else {
+                    SessionTurnOutcome::Idle
+                };
                 let label = match decision {
                     PermissionDecision::AllowOnce => "Allowed once",
                     PermissionDecision::AllowSession => "Allowed for session",
@@ -3435,23 +4696,47 @@ impl GuiState {
                     backend.as_str()
                 )));
             }
+            ServerEvent::PlanUpdated {
+                explanation,
+                entries,
+            } => {
+                self.session_plan.explanation = explanation;
+                self.session_plan.entries = entries;
+                if !self.pending_approvals.is_empty() {
+                    self.session_plan.expanded = false;
+                }
+            }
             ServerEvent::TurnCompleted => {
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.thinking_started_at = None;
+                self.turn_outcome = SessionTurnOutcome::Completed;
                 self.finish_streaming_assistant();
-                self.auto_fold_trailing_tool_groups();
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
+            }
+            ServerEvent::TurnCancelled => {
+                self.streaming = false;
+                self.turn_started_at = None;
+                self.thinking_started_at = None;
+                self.turn_outcome = SessionTurnOutcome::Cancelled;
+                self.finish_streaming_assistant();
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
             }
             ServerEvent::Error { message } => {
                 self.in_flight = None;
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.thinking_started_at = None;
+                self.turn_outcome = SessionTurnOutcome::Failed {
+                    message: message.clone(),
+                };
                 self.finish_streaming_assistant();
+                self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Failed);
                 self.blocks.push(ChatBlock::SystemNotice(message));
             }
             ServerEvent::CommandRejected { reason } => {
                 self.in_flight = None;
+                self.clear_tool_loading_flags();
                 let failed_worktree = std::mem::take(&mut self.worktree_pending);
                 let was_saving_api_key = self.settings.saving_api_key;
                 self.settings.apply_rejection(&reason);
@@ -3544,8 +4829,10 @@ impl GuiState {
                                 .to_string(),
                         );
                     }
-                    if self.right_pane.diffs.worktree_id.as_deref() == Some(worktree.id.as_str()) {
-                        self.right_pane.diffs.reset();
+                    for diffs in self.right_pane.iter_diffs_mut() {
+                        if diffs.worktree_id.as_deref() == Some(worktree.id.as_str()) {
+                            diffs.reset();
+                        }
                     }
                 }
             }
@@ -3573,9 +4860,11 @@ impl GuiState {
                         self.checkout_mode = CheckoutMode::Local;
                     }
                 }
-                let shown = &self.right_pane.diffs.worktree_id;
-                if shown.is_some() && *shown != self.active_worktree_id {
-                    self.right_pane.diffs.reset();
+                let active_wt = self.active_worktree_id.clone();
+                for diffs in self.right_pane.iter_diffs_mut() {
+                    if diffs.worktree_id.is_some() && diffs.worktree_id != active_wt {
+                        diffs.reset();
+                    }
                 }
             }
             ServerEvent::HandoffCreated {
@@ -3738,10 +5027,14 @@ impl GuiState {
                 self.blocks
                     .push(ChatBlock::SystemNotice(format!("[{source}] {message}")));
             }
-            ServerEvent::SideChatQuestion { content, fresh } => {
+            ServerEvent::SideChatQuestion {
+                content,
+                fresh,
+                thread_id,
+                ..
+            } => {
                 self.right_pane
-                    .side_chat
-                    .push_question(envelope.seq, content, fresh);
+                    .route_side_question(envelope.seq, content, fresh, thread_id);
             }
             ServerEvent::SideChatAnswer {
                 question_seq,
@@ -3749,11 +5042,10 @@ impl GuiState {
                 error,
             } => {
                 self.right_pane
-                    .side_chat
-                    .apply_answer(question_seq, content, error);
+                    .route_side_answer(question_seq, content, error);
             }
             ServerEvent::SideChatPromoted { question_seq } => {
-                self.right_pane.side_chat.mark_promoted(question_seq);
+                self.right_pane.route_side_promoted(question_seq);
             }
             ServerEvent::DiffUpdated { worktree_id, files } => {
                 if !envelope.session_id.is_empty()
@@ -3762,10 +5054,14 @@ impl GuiState {
                     return;
                 }
                 // An answer does not say which session asked, and the user can have left it.
-                if envelope.session_id.is_empty() && !self.right_pane.diffs.awaits(&worktree_id) {
+                if envelope.session_id.is_empty()
+                    && !self.right_pane.active_diffs().awaits(&worktree_id)
+                {
                     return;
                 }
-                self.right_pane.diffs.apply_diff(worktree_id, files);
+                for diffs in self.right_pane.iter_diffs_mut() {
+                    diffs.apply_diff(worktree_id.clone(), files.clone());
+                }
             }
             ServerEvent::WorktreeMerged {
                 worktree_id,
@@ -3777,12 +5073,14 @@ impl GuiState {
                 {
                     self.in_flight = None;
                 }
-                self.right_pane.diffs.record_merged(
-                    &worktree_id,
-                    applied_hunk_ids,
-                    &applied_files,
-                    applied_hunks,
-                );
+                for diffs in self.right_pane.iter_diffs_mut() {
+                    diffs.record_merged(
+                        &worktree_id,
+                        applied_hunk_ids.clone(),
+                        &applied_files,
+                        applied_hunks,
+                    );
+                }
                 self.status_message = Some(format!(
                     "Merged {applied_hunks} hunk(s) across {} file(s)",
                     applied_files.len()
@@ -3790,16 +5088,32 @@ impl GuiState {
             }
             ServerEvent::CrossReviewCompleted { review } => {
                 if self.active_session_id.as_deref() == Some(review.session_id.as_str()) {
-                    self.right_pane.diffs.apply_review(review);
+                    for diffs in self.right_pane.iter_diffs_mut() {
+                        diffs.apply_review(review.clone());
+                    }
                 }
             }
             ServerEvent::WorkspaceFileList {
                 session_id,
                 path,
                 entries,
+                request_id,
             } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.right_pane.files.apply_file_list(path, entries);
+                let Some(target) = self.resolve_file_response_target(&session_id, request_id)
+                else {
+                    return;
+                };
+                match target {
+                    Some(tab_id) => {
+                        if let Some(files) = self.right_pane.files_mut(tab_id) {
+                            files.apply_file_list(path, entries);
+                        }
+                    }
+                    None => {
+                        self.right_pane
+                            .active_files_mut()
+                            .apply_file_list(path, entries);
+                    }
                 }
             }
             ServerEvent::WorkspaceFileContent {
@@ -3809,15 +5123,33 @@ impl GuiState {
                 total_lines,
                 truncated,
                 content,
+                request_id,
             } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.right_pane.files.apply_file_content(
-                        path,
-                        start_line,
-                        total_lines,
-                        truncated,
-                        content,
-                    );
+                let Some(target) = self.resolve_file_response_target(&session_id, request_id)
+                else {
+                    return;
+                };
+                match target {
+                    Some(tab_id) => {
+                        if let Some(files) = self.right_pane.files_mut(tab_id) {
+                            files.apply_file_content(
+                                path,
+                                start_line,
+                                total_lines,
+                                truncated,
+                                content,
+                            );
+                        }
+                    }
+                    None => {
+                        self.right_pane.active_files_mut().apply_file_content(
+                            path,
+                            start_line,
+                            total_lines,
+                            truncated,
+                            content,
+                        );
+                    }
                 }
             }
             ServerEvent::TerminalStarted {
@@ -3850,7 +5182,22 @@ impl GuiState {
                 self.left_pane.set_tasks(tasks);
             }
             ServerEvent::SubagentUpdated { agent } => {
-                self.left_pane.upsert_subagent(agent);
+                let matches_active =
+                    self.active_session_id.as_deref() == Some(agent.session_id.as_str());
+                self.left_pane.upsert_subagent(agent.clone());
+                if matches_active {
+                    self.upsert_session_subagent(agent);
+                }
+            }
+            ServerEvent::SubagentList { session_id, agents } => {
+                let matches_active = session_id.is_some()
+                    && self.active_session_id.as_deref() == session_id.as_deref();
+                for agent in agents {
+                    self.left_pane.upsert_subagent(agent.clone());
+                    if matches_active {
+                        self.upsert_session_subagent(agent);
+                    }
+                }
             }
             ServerEvent::ProviderHealthUpdated { providers } => {
                 self.setup.provider_health = providers.clone();
@@ -4075,7 +5422,7 @@ impl GuiState {
                         }
                         self.changes_expected_detail = None;
                         self.right_pane
-                            .diffs
+                            .active_diffs_mut()
                             .apply_session_changes(checkout, status);
                     }
                     zeal_protocol::SessionChangesStatus::Unavailable { reason } => {
@@ -4089,11 +5436,11 @@ impl GuiState {
                         );
                         if matches_detail {
                             self.changes_expected_detail = None;
-                            self.right_pane.diffs.detail_error = Some(reason.clone());
+                            self.right_pane.active_diffs_mut().detail_error = Some(reason.clone());
                         } else if matches_summary {
                             self.changes_expected_summary = None;
                             self.right_pane
-                                .diffs
+                                .active_diffs_mut()
                                 .apply_session_changes(checkout, status);
                         }
                     }
@@ -4107,7 +5454,7 @@ impl GuiState {
                         }
                         self.changes_expected_summary = None;
                         self.right_pane
-                            .diffs
+                            .active_diffs_mut()
                             .apply_session_changes(checkout, status);
                     }
                 }
@@ -4217,18 +5564,24 @@ impl GuiState {
         }
     }
 
-    fn auto_fold_trailing_tool_groups(&mut self) {
-        for block in self.blocks.iter_mut().rev() {
-            match block {
-                ChatBlock::ToolGroup(group) => {
-                    if !group.auto_folded && !group.has_error() {
-                        group.expanded = false;
-                        group.auto_folded = true;
+    fn finalize_orphan_running_tools(&mut self, fallback_status: zeal_protocol::ToolCallStatus) {
+        for block in &mut self.blocks {
+            if let ChatBlock::ToolGroup(group) = block {
+                for item in &mut group.items {
+                    if item.status == zeal_protocol::ToolCallStatus::Running {
+                        item.status = fallback_status;
                     }
-                    break;
                 }
-                ChatBlock::Assistant { .. } => continue,
-                _ => break,
+            }
+        }
+    }
+
+    fn clear_tool_loading_flags(&mut self) {
+        for block in &mut self.blocks {
+            if let ChatBlock::ToolGroup(group) = block {
+                for item in &mut group.items {
+                    item.loading_more = false;
+                }
             }
         }
     }

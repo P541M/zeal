@@ -834,9 +834,8 @@ impl PermissionBroker {
             .map(str::to_string);
 
         let action = match tool_name {
-            "Read" | "LS" | "View" | "read_file" | "load_skill" | "ast_outline" => {
-                ToolActionKind::Read
-            }
+            "Read" | "LS" | "View" | "read_file" | "load_skill" | "ast_outline" | "update_plan"
+            | "TodoWrite" => ToolActionKind::Read,
             "Glob" | "Grep" | "search_files" | "list_files" | "symbol_search" | "search_memory" => {
                 ToolActionKind::Search
             }
@@ -1106,8 +1105,111 @@ const MAX_NAMED_PATH_PARTS: usize = 2_000;
 /// Longest text checked as a path.
 const MAX_NAMED_PATH_LEN: usize = 4_096;
 
-/// Every text in `args_json` that could be a path, also in lists and as a key. `None` if there
-/// is too much to check.
+/// Collects all target paths (including relevant MCP-named argument paths) for client
+/// reviewability, redacted and deduplicated without truncation.
+///
+/// Unlike `named_paths` (which checks every JSON key and string for security evaluation),
+/// this filters MCP candidates to entries that actually represent relevant paths—outside
+/// the workspace, protected/control, network, `file:///` URLs, strings containing path
+/// separators, or paths existing on disk—so arbitrary JSON keys and prose strings do not
+/// pollute the displayed `Paths:` list.
+#[must_use]
+pub(crate) fn collect_request_paths(
+    req: &ToolPermissionRequest,
+    workspace_root: Option<&Path>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: &Path| {
+        let s = redact_secrets(&p.display().to_string());
+        if !s.is_empty() && seen.insert(s.clone()) {
+            out.push(s);
+        }
+    };
+    for p in &req.target_paths {
+        push(p);
+    }
+    if is_mcp_tool(&req.tool_name)
+        && let Some(root) = workspace_root
+    {
+        let canonical_ws = canonicalize_with_ancestors(root);
+        let mut raw_texts = Vec::new();
+        if let Ok(args) = serde_json::from_str::<serde_json::Value>(&req.raw_args_json) {
+            collect_mcp_relevant_paths(&args, &canonical_ws, &mut raw_texts);
+        }
+        for p in raw_texts {
+            push(&p);
+        }
+    }
+    out
+}
+
+fn collect_mcp_relevant_paths(
+    value: &serde_json::Value,
+    canonical_ws: &Path,
+    out: &mut Vec<PathBuf>,
+) {
+    match value {
+        serde_json::Value::String(text) => consider_mcp_path_text(text, canonical_ws, out),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_mcp_relevant_paths(item, canonical_ws, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, item) in map {
+                // Only inspect a key if it itself looks like a path/escape (not ordinary JSON keys).
+                if looks_like_explicit_path_text(key) {
+                    consider_mcp_path_text(key, canonical_ws, out);
+                }
+                collect_mcp_relevant_paths(item, canonical_ws, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn looks_like_explicit_path_text(text: &str) -> bool {
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    let compact = trimmed.replace(['\n', '\r', '\t'], "");
+    compact
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('.')
+}
+
+fn consider_mcp_path_text(text: &str, canonical_ws: &Path, out: &mut Vec<PathBuf>) {
+    let mut resolved = Vec::new();
+    if !push_named_path(text, canonical_ws, &mut resolved) {
+        return;
+    }
+    let explicit = looks_like_explicit_path_text(text);
+    for raw_path in resolved {
+        let candidate = if raw_path.is_absolute() {
+            raw_path.clone()
+        } else {
+            canonical_ws.join(&raw_path)
+        };
+        if is_network_path(&candidate) && !path_starts_with(&candidate, canonical_ws) {
+            out.push(raw_path);
+            continue;
+        }
+        let canonical_target = canonicalize_with_ancestors(&candidate);
+        let outside = !path_starts_with(&canonical_target, canonical_ws);
+        let control = is_control_path(&canonical_target, canonical_ws);
+        let env_secret = canonical_target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with(".env"));
+        if outside || control || env_secret || explicit || canonical_target.exists() {
+            out.push(raw_path);
+        }
+    }
+}
+
 fn named_paths(args_json: &str, workspace_root: &Path) -> Option<Vec<PathBuf>> {
     fn collect(value: &serde_json::Value, root: &Path, paths: &mut Vec<PathBuf>) -> bool {
         match value {
@@ -1537,3 +1639,64 @@ fn strip_path_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
 }
 
 pub use zeal_protocol::redact_secrets;
+
+#[cfg(test)]
+mod request_path_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_collect_request_paths_excludes_ordinary_keys_and_prose_but_keeps_real_paths() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let existing = dir.path().join("README.md");
+        std::fs::write(&existing, "hi").expect("write readme");
+
+        let outside: Vec<String> = (0..7)
+            .map(|i| format!("/outside/dir/file_{i}.txt"))
+            .collect();
+        let raw_args = serde_json::json!({
+            "query": "just a search string",
+            "mode": "fast",
+            "doc": "README.md",
+            "sub": "src/lib.rs",
+            "secret": ".env",
+            "targets": outside,
+        })
+        .to_string();
+
+        let req = ToolPermissionRequest {
+            session_id: "s1".to_string(),
+            agent_id: None,
+            backend: "native".to_string(),
+            tool_name: "mcp__project-docs__search".to_string(),
+            action: ToolActionKind::External,
+            target_paths: Vec::new(),
+            command: None,
+            raw_args_json: raw_args,
+        };
+
+        let paths = collect_request_paths(&req, Some(dir.path()));
+        // Ordinary JSON keys and prose values must NOT pollute Paths.
+        assert!(!paths.iter().any(|p| p.ends_with("query")), "{paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.contains("just a search string")),
+            "{paths:?}"
+        );
+        assert!(!paths.iter().any(|p| p.ends_with("fast")), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("mode")), "{paths:?}");
+        // Existing file, explicit relative path, protected .env, and all 7 outside paths must be kept unclipped.
+        assert!(paths.iter().any(|p| p.ends_with("README.md")), "{paths:?}");
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.contains("src") && p.ends_with("lib.rs")),
+            "{paths:?}"
+        );
+        assert!(paths.iter().any(|p| p.ends_with(".env")), "{paths:?}");
+        for i in 0..7 {
+            assert!(
+                paths.iter().any(|p| p.contains(&format!("file_{i}.txt"))),
+                "missing file_{i}.txt in {paths:?}"
+            );
+        }
+    }
+}

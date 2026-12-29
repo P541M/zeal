@@ -524,30 +524,91 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
                     let cmd = item
                         .get("command")
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
+                        .unwrap_or_default();
+                    let cwd = item
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(|c| crate::truncate_single_line(c, 200))
+                        .filter(|c| !c.is_empty());
+                    let summary = crate::truncate_single_line(cmd, 120);
+                    let detail = if cmd.contains('\n') || cmd.len() > 120 || cwd.is_some() {
+                        let mut body = crate::truncate_multiline_detail(cmd, 4096);
+                        if let Some(dir) = cwd {
+                            body = format!("cwd: {dir}\n{body}");
+                        }
+                        Some(body)
+                    } else {
+                        None
+                    };
                     vec![BackendEvent::ToolCallStarted {
                         call_id,
                         tool_name: "Bash".to_string(),
-                        input_summary: truncate_chars(&cmd, 120),
+                        input_summary: summary.clone(),
+                        target: (!summary.is_empty()).then_some(summary),
+                        detail,
                     }]
                 }
                 "mcpToolCall" => {
                     let name =
                         |key: &str| item.get(key).and_then(Value::as_str).unwrap_or("unknown");
+                    let tool_name = format!("mcp__{}__{}", name("server"), name("tool"));
                     let arguments = item.get("arguments").unwrap_or(&Value::Null);
+                    let (arg_summary, _, arg_detail) =
+                        crate::summarize_json_tool_input(&tool_name, arguments);
+                    let target = if arg_summary.is_empty() {
+                        Some(format!("{}/{}", name("server"), name("tool")))
+                    } else {
+                        Some(arg_summary.clone())
+                    };
                     vec![BackendEvent::ToolCallStarted {
                         call_id,
-                        tool_name: format!("mcp__{}__{}", name("server"), name("tool")),
-                        input_summary: truncate_chars(&arguments.to_string(), 120),
+                        tool_name,
+                        input_summary: arg_summary,
+                        target,
+                        detail: arg_detail,
                     }]
                 }
                 "fileChange" => {
-                    let paths = extract_change_paths(item.get("changes").unwrap_or(&Value::Null));
+                    let changes = item.get("changes").unwrap_or(&Value::Null);
+                    let paths = extract_change_paths(changes);
+                    let joined = paths.join(", ");
+                    let summary = crate::truncate_single_line(&joined, 120);
+                    let detail = format_change_detail(changes);
                     vec![BackendEvent::ToolCallStarted {
                         call_id,
                         tool_name: "Edit".to_string(),
-                        input_summary: truncate_chars(&paths.join(", "), 120),
+                        input_summary: summary.clone(),
+                        target: (!summary.is_empty()).then_some(summary),
+                        detail,
+                    }]
+                }
+                "webSearch" => {
+                    let query = item
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let summary = crate::truncate_single_line(query, 120);
+                    vec![BackendEvent::ToolCallStarted {
+                        call_id,
+                        tool_name: "WebSearch".to_string(),
+                        input_summary: summary.clone(),
+                        target: (!summary.is_empty()).then_some(summary),
+                        detail: None,
+                    }]
+                }
+                "fileRead" => {
+                    let path = item
+                        .get("path")
+                        .or_else(|| item.get("filePath"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let summary = crate::truncate_single_line(path, 120);
+                    vec![BackendEvent::ToolCallStarted {
+                        call_id,
+                        tool_name: "Read".to_string(),
+                        input_summary: summary.clone(),
+                        target: (!summary.is_empty()).then_some(summary),
+                        detail: None,
                     }]
                 }
                 _ => Vec::new(),
@@ -579,7 +640,10 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
                 return Vec::new();
             };
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if !matches!(item_type, "commandExecution" | "fileChange" | "mcpToolCall") {
+            if !matches!(
+                item_type,
+                "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" | "fileRead"
+            ) {
                 return Vec::new();
             }
             let call_id = item
@@ -588,18 +652,75 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
                 .unwrap_or("unknown")
                 .to_string();
             let exit_code = item.get("exitCode").and_then(Value::as_i64);
-            let status = item.get("status").and_then(Value::as_str).unwrap_or("");
-            let is_error = exit_code.is_some_and(|c| c != 0) || status == "failed";
-            let summary = item
+            let raw_status = item.get("status").and_then(Value::as_str).unwrap_or("");
+            let status = match raw_status {
+                "declined" => zeal_protocol::ToolCallStatus::Denied,
+                "cancelled" | "canceled" | "interrupted" => {
+                    zeal_protocol::ToolCallStatus::Cancelled
+                }
+                "failed" => zeal_protocol::ToolCallStatus::Failed,
+                _ if exit_code.is_some_and(|c| c != 0) => zeal_protocol::ToolCallStatus::Failed,
+                _ => zeal_protocol::ToolCallStatus::Completed,
+            };
+            let is_error = matches!(
+                status,
+                zeal_protocol::ToolCallStatus::Failed | zeal_protocol::ToolCallStatus::Denied
+            );
+            let raw_output = item
                 .get("aggregatedOutput")
                 .or_else(|| item.pointer("/error/message"))
+                .or_else(|| item.get("output"))
                 .and_then(Value::as_str)
-                .map(|s| truncate_chars(s, 120))
-                .unwrap_or_else(|| status.to_string());
+                .map(str::to_string);
+            let summary = match status {
+                zeal_protocol::ToolCallStatus::Denied => raw_output
+                    .as_deref()
+                    .map(|s| crate::truncate_single_line(s, 120))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Declined".to_string()),
+                zeal_protocol::ToolCallStatus::Cancelled => "Cancelled".to_string(),
+                zeal_protocol::ToolCallStatus::Failed => {
+                    let first = raw_output
+                        .as_deref()
+                        .map(|s| crate::truncate_single_line(s, 100))
+                        .filter(|s| !s.is_empty());
+                    match (exit_code, first) {
+                        (Some(code), Some(msg)) => format!("Exit {code}: {msg}"),
+                        (Some(code), None) => format!("Exit {code}"),
+                        (None, Some(msg)) => msg,
+                        (None, None) => "Failed".to_string(),
+                    }
+                }
+                _ => {
+                    if let Some(code) = exit_code {
+                        format!("Exit {code}")
+                    } else if item_type == "fileChange" {
+                        let n =
+                            extract_change_paths(item.get("changes").unwrap_or(&Value::Null)).len();
+                        if n == 1 {
+                            "1 file changed".to_string()
+                        } else if n > 1 {
+                            format!("{n} files changed")
+                        } else {
+                            "Completed".to_string()
+                        }
+                    } else {
+                        raw_output
+                            .as_deref()
+                            .map(|s| crate::truncate_single_line(s, 120))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| raw_status.to_string())
+                    }
+                }
+            };
             vec![BackendEvent::ToolCallCompleted {
                 call_id,
                 is_error,
                 summary,
+                status,
+                output: raw_output.filter(|s| !s.is_empty()),
+                total_output_bytes: None,
+                truncated: false,
             }]
         }
 
@@ -649,6 +770,48 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
             }
         }
 
+        "turn/plan/updated" => {
+            let explanation = crate::normalize_plan_explanation(
+                params.get("explanation").and_then(Value::as_str),
+            );
+            let raw_entries = params
+                .get("plan")
+                .or_else(|| params.get("entries"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let content = item
+                                .get("step")
+                                .or_else(|| item.get("content"))
+                                .and_then(Value::as_str)?
+                                .to_string();
+                            let status = item
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending")
+                                .to_string();
+                            let active = item
+                                .get("activeForm")
+                                .or_else(|| item.get("active_form"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            Some((content, status, active))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let entries = crate::normalize_plan_entries(raw_entries);
+            if entries.is_empty() {
+                Vec::new()
+            } else {
+                vec![BackendEvent::PlanUpdated {
+                    explanation,
+                    entries,
+                }]
+            }
+        }
+
         "turn/completed" => vec![BackendEvent::TurnCompleted],
 
         other => {
@@ -666,6 +829,32 @@ fn extract_change_paths(changes: &Value) -> Vec<String> {
             .collect(),
         Value::Object(map) => map.keys().cloned().collect(),
         _ => Vec::new(),
+    }
+}
+
+fn format_change_detail(changes: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    match changes {
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(path) = item.get("path").and_then(Value::as_str) {
+                    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("update");
+                    lines.push(format!("{kind}: {path}"));
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (path, info) in map {
+                let kind = info.get("kind").and_then(Value::as_str).unwrap_or("update");
+                lines.push(format!("{kind}: {path}"));
+            }
+        }
+        _ => {}
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(crate::truncate_multiline_detail(&lines.join("\n"), 2048))
     }
 }
 
@@ -700,18 +889,6 @@ async fn write_jsonrpc<W: AsyncWrite + Unpin>(
     writer.write_all(encoded.as_bytes()).await?;
     writer.flush().await?;
     Ok(())
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let redacted = zeal_protocol::redact_secrets(s);
-    let first_line = redacted.lines().next().unwrap_or("");
-    let mut iter = first_line.chars();
-    let collected: String = iter.by_ref().take(max_chars).collect();
-    if iter.next().is_some() {
-        format!("{collected}...")
-    } else {
-        collected
-    }
 }
 
 fn is_projects_override(value: &str) -> bool {

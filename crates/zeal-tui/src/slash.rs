@@ -18,6 +18,7 @@ pub(crate) enum SlashInput {
     ToggleSidePanel,
     OpenSettings(SettingsTab),
     OpenHelp,
+    OpenToolInspector,
     OpenModelMode,
     ShowTheme,
     SetTheme(String),
@@ -202,6 +203,8 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                             session_id: session_id.to_string(),
                             content: tail.to_string(),
                             fresh: true,
+                            thread_id: None,
+                            quote: None,
                         })
                     }
                 }
@@ -225,6 +228,7 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                     if tail.is_empty() {
                         SlashInput::Command(ClientCommand::CancelSideChat {
                             session_id: session_id.to_string(),
+                            question_seq: None,
                         })
                     } else {
                         SlashInput::Usage("usage: /side stop")
@@ -234,6 +238,8 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                     session_id: session_id.to_string(),
                     content: rest.to_string(),
                     fresh: false,
+                    thread_id: None,
+                    quote: None,
                 }),
             }
         }
@@ -242,6 +248,13 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
                 SlashInput::OpenHelp
             } else {
                 SlashInput::Usage("usage: /help")
+            }
+        }
+        "/tools" => {
+            if rest.is_empty() {
+                SlashInput::OpenToolInspector
+            } else {
+                SlashInput::Usage("usage: /tools")
             }
         }
         "/settings" => {

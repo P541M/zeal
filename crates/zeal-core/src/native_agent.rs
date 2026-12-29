@@ -1081,6 +1081,33 @@ async fn execute_single_tool(
         return Err(AgentError::Cancelled);
     }
     if let BackendPermissionReply::Deny { message } = perm_reply {
+        let (input_summary, target, detail) = summarize_native_input(&tool_name, &input);
+        let _ = event_tx
+            .send(BackendEvent::ToolCallStarted {
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                input_summary,
+                target,
+                detail,
+            })
+            .await;
+        let clean_msg = zeal_protocol::sanitize_single_line_text(&redact_secrets(&message));
+        let summary = format!("Permission denied: {clean_msg}");
+        let output_text = format!(
+            "Permission denied: {}",
+            zeal_protocol::sanitize_terminal_text(&redact_secrets(&message))
+        );
+        let _ = event_tx
+            .send(BackendEvent::ToolCallCompleted {
+                call_id: call_id.clone(),
+                is_error: true,
+                summary,
+                status: zeal_protocol::ToolCallStatus::Denied,
+                output: Some(output_text),
+                total_output_bytes: None,
+                truncated: false,
+            })
+            .await;
         return Ok((
             ContentBlock::ToolResult {
                 tool_use_id: call_id,
@@ -1099,8 +1126,7 @@ async fn execute_single_tool(
         _ => input,
     };
 
-    let input_summary = browser_summary(&tool_name, &effective_input)
-        .unwrap_or_else(|| summarize_input(&effective_input));
+    let (input_summary, target, detail) = summarize_native_input(&tool_name, &effective_input);
     let mut call_tainted = {
         let (name, input, root) = (
             tool_name.clone(),
@@ -1123,10 +1149,12 @@ async fn execute_single_tool(
             call_id: call_id.clone(),
             tool_name: tool_name.clone(),
             input_summary,
+            target,
+            detail,
         })
         .await;
 
-    let (mut output, is_error, result_tainted, image) = run_tool_dispatch(
+    let (mut output, is_error, result_tainted, image, display, was_cancelled) = run_tool_dispatch(
         &call_id,
         &tool_name,
         &effective_input,
@@ -1146,7 +1174,6 @@ async fn execute_single_tool(
     )
     .await;
 
-    let summary = truncate_first_line(&output, 120);
     if result_tainted {
         call_tainted = true;
         if !taint_emitted.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -1159,20 +1186,44 @@ async fn execute_single_tool(
     }
     if let Some(after_tool) = after_tool
         && !is_error
+        && !was_cancelled
+        && !cancel.is_cancelled()
         && let Some(note) = (after_tool.0)(tool_name, effective_input).await
     {
         output.push_str("\n\n");
         output.push_str(&note);
     }
+
+    let cancelled = was_cancelled || cancel.is_cancelled();
+    let (status, completed_is_error, completed_summary) = if cancelled {
+        (
+            zeal_protocol::ToolCallStatus::Cancelled,
+            false,
+            "Cancelled".to_string(),
+        )
+    } else if is_error {
+        (zeal_protocol::ToolCallStatus::Failed, true, display.summary)
+    } else {
+        (
+            zeal_protocol::ToolCallStatus::Completed,
+            false,
+            display.summary,
+        )
+    };
+
     let _ = event_tx
         .send(BackendEvent::ToolCallCompleted {
             call_id: call_id.clone(),
-            is_error,
-            summary,
+            is_error: completed_is_error,
+            summary: completed_summary,
+            status,
+            output: display.output,
+            total_output_bytes: display.total_bytes,
+            truncated: display.truncated,
         })
         .await;
 
-    if cancel.is_cancelled() {
+    if cancelled {
         return Err(AgentError::Cancelled);
     }
 
@@ -1188,6 +1239,24 @@ async fn execute_single_tool(
         }),
         call_tainted,
     ))
+}
+
+struct NativeToolDisplay {
+    summary: String,
+    output: Option<String>,
+    total_bytes: Option<u64>,
+    truncated: bool,
+}
+
+impl NativeToolDisplay {
+    fn from_text(text: &str) -> Self {
+        Self {
+            summary: truncate_first_line(text, 120),
+            output: (!text.is_empty()).then(|| text.to_string()),
+            total_bytes: None,
+            truncated: false,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1208,12 +1277,21 @@ async fn run_tool_dispatch(
     on_spawn: &Option<ChildPidCallback>,
     sandbox_policy: Option<&zeal_sandbox::SandboxPolicy>,
     cancel: &CancellationToken,
-) -> (String, bool, bool, Option<ToolImage>) {
+) -> (
+    String,
+    bool,
+    bool,
+    Option<ToolImage>,
+    NativeToolDisplay,
+    bool,
+) {
     let ws = workspace_root.to_path_buf();
     let input_owned = input.clone();
     if tool_name == "search_memory" {
         if !memory_enabled {
-            return ("memory tools are disabled".to_string(), true, false, None);
+            let msg = "memory tools are disabled".to_string();
+            let disp = NativeToolDisplay::from_text(&msg);
+            return (msg, true, false, None, disp, false);
         }
         let store = Arc::clone(store);
         let (output, is_error, tainted) = tokio::task::spawn_blocking(move || {
@@ -1264,83 +1342,251 @@ async fn run_tool_dispatch(
         })
         .await
         .unwrap_or_else(|err| (format!("tool task failed: {err}"), true, false));
-        return (output, is_error, tainted, None);
+        let disp = NativeToolDisplay::from_text(&output);
+        return (output, is_error, tainted, None, disp, false);
     }
 
     let mut image = None;
-    let (output, is_error) = match tool_name {
+    let mut cancelled = false;
+    let (output, is_error, display) = match tool_name {
         "read_file" => {
-            spawn_tool_blocking(
-                move || match serde_json::from_value::<ReadFileArgs>(input_owned) {
+            spawn_tool_blocking_display(move || {
+                match serde_json::from_value::<ReadFileArgs>(input_owned) {
                     Ok(args) => match read_file(&ws, &args) {
-                        Ok(out) => serde_json::to_string_pretty(&out)
-                            .map(|s| (s, false))
-                            .unwrap_or_else(|e| (e.to_string(), true)),
-                        Err(e) => (e.to_string(), true),
+                        Ok(out) => {
+                            let summary = if out.total_lines == 0 {
+                                "Read empty file".to_string()
+                            } else {
+                                format!(
+                                    "Read lines {}–{} of {}",
+                                    out.start_line, out.end_line, out.total_lines
+                                )
+                            };
+                            let disp = NativeToolDisplay {
+                                summary,
+                                output: (!out.content.is_empty()).then(|| out.content.clone()),
+                                total_bytes: None,
+                                truncated: out.truncated,
+                            };
+                            match serde_json::to_string_pretty(&out) {
+                                Ok(s) => (s, false, disp),
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    let d = NativeToolDisplay::from_text(&msg);
+                                    (msg, true, d)
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let d = NativeToolDisplay::from_text(&msg);
+                            (msg, true, d)
+                        }
                     },
-                    Err(e) => (format!("invalid read_file arguments: {e}"), true),
-                },
-            )
+                    Err(e) => {
+                        let msg = format!("invalid read_file arguments: {e}");
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    }
+                }
+            })
             .await
         }
         "edit_file" => {
-            spawn_tool_blocking(
-                move || match serde_json::from_value::<EditFileArgs>(input_owned) {
+            spawn_tool_blocking_display(move || {
+                match serde_json::from_value::<EditFileArgs>(input_owned) {
                     Ok(args) => match edit_file(&ws, &args) {
-                        Ok(out) => serde_json::to_string_pretty(&out)
-                            .map(|s| (s, false))
-                            .unwrap_or_else(|e| (e.to_string(), true)),
-                        Err(e) => (e.to_string(), true),
+                        Ok(out) => {
+                            let (add, del) = count_diff_lines(&out.unified_diff);
+                            let summary = if add > 0 || del > 0 {
+                                format!("Edited {} (+{add} −{del})", args.path)
+                            } else {
+                                format!("Edited {}", args.path)
+                            };
+                            let disp = NativeToolDisplay {
+                                summary,
+                                output: (!out.unified_diff.is_empty())
+                                    .then(|| out.unified_diff.clone()),
+                                total_bytes: None,
+                                truncated: false,
+                            };
+                            match serde_json::to_string_pretty(&out) {
+                                Ok(s) => (s, false, disp),
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    let d = NativeToolDisplay::from_text(&msg);
+                                    (msg, true, d)
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let d = NativeToolDisplay::from_text(&msg);
+                            (msg, true, d)
+                        }
                     },
-                    Err(e) => (format!("invalid edit_file arguments: {e}"), true),
-                },
-            )
+                    Err(e) => {
+                        let msg = format!("invalid edit_file arguments: {e}");
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    }
+                }
+            })
             .await
         }
         "write_file" => {
-            spawn_tool_blocking(move || {
+            spawn_tool_blocking_display(move || {
                 match serde_json::from_value::<WriteFileArgs>(input_owned) {
-                    Ok(args) => match write_file(&ws, &args) {
-                        Ok(out) => serde_json::to_string_pretty(&out)
-                            .map(|s| (s, false))
-                            .unwrap_or_else(|e| (e.to_string(), true)),
-                        Err(e) => (e.to_string(), true),
-                    },
-                    Err(e) => (format!("invalid write_file arguments: {e}"), true),
+                    Ok(args) => {
+                        let lines = args.content.lines().count();
+                        match write_file(&ws, &args) {
+                            Ok(out) => {
+                                let summary = format!("Wrote {} ({lines} lines)", args.path);
+                                let diff_or_content = if !out.unified_diff.is_empty() {
+                                    Some(out.unified_diff.clone())
+                                } else if !args.content.is_empty() {
+                                    Some(args.content.clone())
+                                } else {
+                                    None
+                                };
+                                let disp = NativeToolDisplay {
+                                    summary,
+                                    output: diff_or_content,
+                                    total_bytes: None,
+                                    truncated: false,
+                                };
+                                match serde_json::to_string_pretty(&out) {
+                                    Ok(s) => (s, false, disp),
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        let d = NativeToolDisplay::from_text(&msg);
+                                        (msg, true, d)
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let d = NativeToolDisplay::from_text(&msg);
+                                (msg, true, d)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("invalid write_file arguments: {e}");
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    }
                 }
             })
             .await
         }
         "search_files" => {
             let globs = protected_globs.to_vec();
-            spawn_tool_blocking(move || {
+            spawn_tool_blocking_display(move || {
                 match serde_json::from_value::<SearchFilesArgs>(input_owned) {
                     Ok(args) => {
                         match search_files_excluding(&ws, &args, &|rel| is_excluded(rel, &globs)) {
-                            Ok(out) => serde_json::to_string_pretty(&out)
-                                .map(|s| (s, false))
-                                .unwrap_or_else(|e| (e.to_string(), true)),
-                            Err(e) => (e.to_string(), true),
+                            Ok(out) => {
+                                let files: std::collections::HashSet<&str> =
+                                    out.iter().map(|m| m.path.as_str()).collect();
+                                let summary = if out.is_empty() {
+                                    "No matches".to_string()
+                                } else {
+                                    format!(
+                                        "{} {} in {} {}",
+                                        out.len(),
+                                        if out.len() == 1 { "match" } else { "matches" },
+                                        files.len(),
+                                        if files.len() == 1 { "file" } else { "files" }
+                                    )
+                                };
+                                let formatted = out
+                                    .iter()
+                                    .map(|m| {
+                                        format!(
+                                            "{}:{}: {}",
+                                            m.path,
+                                            m.line_number,
+                                            m.line_text.trim_end()
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let disp = NativeToolDisplay {
+                                    summary,
+                                    output: (!formatted.is_empty()).then_some(formatted),
+                                    total_bytes: None,
+                                    truncated: args.max_results.is_some_and(|cap| out.len() >= cap),
+                                };
+                                match serde_json::to_string_pretty(&out) {
+                                    Ok(s) => (s, false, disp),
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        let d = NativeToolDisplay::from_text(&msg);
+                                        (msg, true, d)
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let d = NativeToolDisplay::from_text(&msg);
+                                (msg, true, d)
+                            }
                         }
                     }
-                    Err(e) => (format!("invalid search_files arguments: {e}"), true),
+                    Err(e) => {
+                        let msg = format!("invalid search_files arguments: {e}");
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    }
                 }
             })
             .await
         }
         "list_files" => {
             let globs = protected_globs.to_vec();
-            spawn_tool_blocking(move || {
+            spawn_tool_blocking_display(move || {
                 match serde_json::from_value::<ListFilesArgs>(input_owned) {
                     Ok(args) => {
                         match list_files_excluding(&ws, &args, &|rel| is_excluded(rel, &globs)) {
-                            Ok(out) => serde_json::to_string_pretty(&out)
-                                .map(|s| (s, false))
-                                .unwrap_or_else(|e| (e.to_string(), true)),
-                            Err(e) => (e.to_string(), true),
+                            Ok(out) => {
+                                let truncated =
+                                    args.max_results.is_some_and(|cap| out.len() >= cap);
+                                let summary = if truncated {
+                                    format!("{} files, truncated", out.len())
+                                } else if out.len() == 1 {
+                                    "1 file".to_string()
+                                } else {
+                                    format!("{} files", out.len())
+                                };
+                                let formatted = out.join("\n");
+                                let disp = NativeToolDisplay {
+                                    summary,
+                                    output: (!formatted.is_empty()).then_some(formatted),
+                                    total_bytes: None,
+                                    truncated,
+                                };
+                                match serde_json::to_string_pretty(&out) {
+                                    Ok(s) => (s, false, disp),
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        let d = NativeToolDisplay::from_text(&msg);
+                                        (msg, true, d)
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let d = NativeToolDisplay::from_text(&msg);
+                                (msg, true, d)
+                            }
                         }
                     }
-                    Err(e) => (format!("invalid list_files arguments: {e}"), true),
+                    Err(e) => {
+                        let msg = format!("invalid list_files arguments: {e}");
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    }
                 }
             })
             .await
@@ -1348,31 +1594,69 @@ async fn run_tool_dispatch(
         "symbol_search" => match serde_json::from_value::<SymbolSearchArgs>(input_owned) {
             Ok(args) => match symbol_indexes.search(&ws, protected_globs, args).await {
                 Ok(found) => {
+                    let count = found.symbols.len();
                     let note = (!found.complete).then(|| {
                         "The index is not complete, so symbols may be missing.".to_string()
                     });
-                    render_symbols(&found.symbols, note)
+                    let (text, is_err) = render_symbols(&found.symbols, note);
+                    let disp = NativeToolDisplay {
+                        summary: format!(
+                            "{count} {}",
+                            if count == 1 { "symbol" } else { "symbols" }
+                        ),
+                        output: (!text.is_empty()).then(|| text.clone()),
+                        total_bytes: None,
+                        truncated: false,
+                    };
+                    (text, is_err, disp)
                 }
-                Err(e) => (redact_secrets(&e.to_string()), true),
+                Err(e) => {
+                    let msg = redact_secrets(&e.to_string());
+                    let d = NativeToolDisplay::from_text(&msg);
+                    (msg, true, d)
+                }
             },
-            Err(e) => (format!("invalid symbol_search arguments: {e}"), true),
+            Err(e) => {
+                let msg = format!("invalid symbol_search arguments: {e}");
+                let d = NativeToolDisplay::from_text(&msg);
+                (msg, true, d)
+            }
         },
         "ast_outline" => {
             let globs = protected_globs.to_vec();
-            spawn_tool_blocking(move || {
+            spawn_tool_blocking_display(move || {
                 match serde_json::from_value::<AstOutlineArgs>(input_owned) {
                     Ok(args) => match ast_outline(&ws, &args, &|rel| is_excluded(rel, &globs)) {
                         Ok(symbols) => {
+                            let count = symbols.len();
                             let shown = &symbols[..symbols.len().min(MAX_OUTLINE_SYMBOLS)];
                             let omitted = symbols.len() - shown.len();
                             let note = (omitted > 0).then(|| {
                                 format!("{omitted} more symbols not shown. Use `symbol_search` with this path.")
                             });
-                            render_symbols(shown, note)
+                            let (text, is_err) = render_symbols(shown, note);
+                            let disp = NativeToolDisplay {
+                                summary: format!(
+                                    "{count} {}",
+                                    if count == 1 { "symbol" } else { "symbols" }
+                                ),
+                                output: (!text.is_empty()).then(|| text.clone()),
+                                total_bytes: None,
+                                truncated: omitted > 0,
+                            };
+                            (text, is_err, disp)
                         }
-                        Err(e) => (redact_secrets(&e.to_string()), true),
+                        Err(e) => {
+                            let msg = redact_secrets(&e.to_string());
+                            let d = NativeToolDisplay::from_text(&msg);
+                            (msg, true, d)
+                        }
                     },
-                    Err(e) => (format!("invalid ast_outline arguments: {e}"), true),
+                    Err(e) => {
+                        let msg = format!("invalid ast_outline arguments: {e}");
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    }
                 }
             })
             .await
@@ -1383,12 +1667,9 @@ async fn run_tool_dispatch(
                 .and_then(Value::as_str)
                 .map(str::to_string)
             else {
-                return (
-                    "invalid load_skill arguments: missing 'name'".to_string(),
-                    true,
-                    false,
-                    None,
-                );
+                let msg = "invalid load_skill arguments: missing 'name'".to_string();
+                let d = NativeToolDisplay::from_text(&msg);
+                return (msg, true, false, None, d, false);
             };
             match project_ctx.load_skill_body(&name) {
                 Some(body) => {
@@ -1400,9 +1681,19 @@ async fn run_tool_dispatch(
                         BackendKind::Native,
                     )
                     .await;
-                    (body.to_string(), false)
+                    let disp = NativeToolDisplay {
+                        summary: format!("Loaded skill {name}"),
+                        output: Some(body.to_string()),
+                        total_bytes: None,
+                        truncated: false,
+                    };
+                    (body.to_string(), false, disp)
                 }
-                None => (format!("skill '{name}' not found"), true),
+                None => {
+                    let msg = format!("skill '{name}' not found");
+                    let d = NativeToolDisplay::from_text(&msg);
+                    (msg, true, d)
+                }
             }
         }
         "run_shell" => match serde_json::from_value::<RunShellArgs>(input_owned) {
@@ -1427,22 +1718,63 @@ async fn run_tool_dispatch(
                 )
                 .await
                 {
-                    Ok(out) => match serde_json::to_string_pretty(&out) {
-                        Ok(s) => (s, out.timed_out || out.exit_code.is_some_and(|c| c != 0)),
-                        Err(e) => (e.to_string(), true),
-                    },
-                    Err(e) => (e.to_string(), true),
+                    Ok(out) => {
+                        let is_err = out.timed_out || out.exit_code.is_some_and(|c| c != 0);
+                        let summary = if out.timed_out {
+                            "Timed out".to_string()
+                        } else if let Some(code) = out.exit_code {
+                            format!("Exit {code}")
+                        } else {
+                            "Completed".to_string()
+                        };
+                        let disp = NativeToolDisplay {
+                            summary,
+                            output: (!out.output.is_empty()).then(|| out.output.clone()),
+                            total_bytes: None,
+                            truncated: false,
+                        };
+                        match serde_json::to_string_pretty(&out) {
+                            Ok(s) => (s, is_err, disp),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let d = NativeToolDisplay::from_text(&msg);
+                                (msg, true, d)
+                            }
+                        }
+                    }
+                    Err(zeal_tools::ToolError::Cancelled) => {
+                        cancelled = true;
+                        let msg = "Cancelled".to_string();
+                        let disp = NativeToolDisplay {
+                            summary: msg.clone(),
+                            output: None,
+                            total_bytes: None,
+                            truncated: false,
+                        };
+                        (msg, false, disp)
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    }
                 }
             }
-            Err(e) => (format!("invalid run_shell arguments: {e}"), true),
+            Err(e) => {
+                let msg = format!("invalid run_shell arguments: {e}");
+                let d = NativeToolDisplay::from_text(&msg);
+                (msg, true, d)
+            }
         },
         "save_memory" => {
             if !memory_enabled {
-                return ("memory tools are disabled".to_string(), true, false, None);
+                let msg = "memory tools are disabled".to_string();
+                let d = NativeToolDisplay::from_text(&msg);
+                return (msg, true, false, None, d, false);
             }
             let store = Arc::clone(store);
             let sid = session_id.to_string();
-            spawn_tool_blocking(move || {
+            spawn_tool_blocking_display(move || {
                 match serde_json::from_value::<SaveMemoryArgs>(input_owned) {
                     Ok(args) => {
                         let ws_str = ws.to_string_lossy();
@@ -1463,27 +1795,122 @@ async fn run_tool_dispatch(
                             source_session_id: Some(&sid),
                         };
                         match store.save_memory(&new) {
-                            Ok(entry) => serde_json::to_string_pretty(&entry)
-                                .map(|s| (s, false))
-                                .unwrap_or_else(|e| (e.to_string(), true)),
-                            Err(e) => (redact_secrets(&e.to_string()), true),
+                            Ok(entry) => {
+                                let disp = NativeToolDisplay {
+                                    summary: "Saved memory".to_string(),
+                                    output: Some(entry.content.clone()),
+                                    total_bytes: None,
+                                    truncated: false,
+                                };
+                                serde_json::to_string_pretty(&entry)
+                                    .map(|s| (s, false, disp))
+                                    .unwrap_or_else(|e| {
+                                        let msg = e.to_string();
+                                        let d = NativeToolDisplay::from_text(&msg);
+                                        (msg, true, d)
+                                    })
+                            }
+                            Err(e) => {
+                                let msg = redact_secrets(&e.to_string());
+                                let d = NativeToolDisplay::from_text(&msg);
+                                (msg, true, d)
+                            }
                         }
                     }
-                    Err(e) => (format!("invalid save_memory arguments: {e}"), true),
+                    Err(e) => {
+                        let msg = format!("invalid save_memory arguments: {e}");
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    }
                 }
             })
             .await
+        }
+        "update_plan" => {
+            #[derive(Deserialize)]
+            struct UpdatePlanEntryArg {
+                content: String,
+                #[serde(default)]
+                status: String,
+                #[serde(default, alias = "activeForm")]
+                active_form: Option<String>,
+            }
+            #[derive(Deserialize)]
+            struct UpdatePlanArgs {
+                #[serde(default)]
+                explanation: Option<String>,
+                entries: Vec<UpdatePlanEntryArg>,
+            }
+            match serde_json::from_value::<UpdatePlanArgs>(input_owned) {
+                Ok(args) => {
+                    let explanation =
+                        zeal_agents::normalize_plan_explanation(args.explanation.as_deref());
+                    let entries = zeal_agents::normalize_plan_entries(
+                        args.entries
+                            .into_iter()
+                            .map(|e| (e.content, e.status, e.active_form)),
+                    );
+                    if entries.is_empty() {
+                        let msg = "update_plan requires at least one non-empty entry".to_string();
+                        let d = NativeToolDisplay::from_text(&msg);
+                        (msg, true, d)
+                    } else {
+                        let count = entries.len();
+                        let _ = event_tx
+                            .send(BackendEvent::PlanUpdated {
+                                explanation,
+                                entries,
+                            })
+                            .await;
+                        let msg = format!(
+                            "Plan updated ({count} {})",
+                            if count == 1 { "step" } else { "steps" }
+                        );
+                        let d = NativeToolDisplay {
+                            summary: msg.clone(),
+                            output: None,
+                            total_bytes: None,
+                            truncated: false,
+                        };
+                        (msg, false, d)
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("invalid update_plan arguments: {e}");
+                    let d = NativeToolDisplay::from_text(&msg);
+                    (msg, true, d)
+                }
+            }
         }
         other => match external_tool(external_tools, other) {
             Some(tools) => {
                 let result = tools.call(other, input_owned, cancel.clone()).await;
                 image = result.image;
-                (result.content, result.is_error)
+                let is_browser = crate::permissions::BROWSER_TOOLS.contains(&other);
+                let disp = if is_browser {
+                    NativeToolDisplay {
+                        summary: if result.is_error {
+                            truncate_first_line(&result.content, 120)
+                        } else {
+                            "Completed".to_string()
+                        },
+                        output: None,
+                        total_bytes: None,
+                        truncated: false,
+                    }
+                } else {
+                    NativeToolDisplay::from_text(&result.content)
+                };
+                (result.content, result.is_error, disp)
             }
-            None => (format!("unknown native tool: '{other}'"), true),
+            None => {
+                let msg = format!("unknown native tool: '{other}'");
+                let d = NativeToolDisplay::from_text(&msg);
+                (msg, true, d)
+            }
         },
     };
-    (output, is_error, false, image)
+    (output, is_error, false, image, display, cancelled)
 }
 
 /// The set of this turn if it has a tool called `name`.
@@ -1494,13 +1921,31 @@ fn external_tool<'a>(
     external_tools.filter(|set| set.definitions().iter().any(|tool| tool.name == name))
 }
 
-async fn spawn_tool_blocking<F>(f: F) -> (String, bool)
+async fn spawn_tool_blocking_display<F>(f: F) -> (String, bool, NativeToolDisplay)
 where
-    F: FnOnce() -> (String, bool) + Send + 'static,
+    F: FnOnce() -> (String, bool, NativeToolDisplay) + Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
-        .await
-        .unwrap_or_else(|err| (format!("tool task failed: {err}"), true))
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|err| {
+        let msg = format!("tool task failed: {err}");
+        let d = NativeToolDisplay::from_text(&msg);
+        (msg, true, d)
+    })
+}
+
+fn count_diff_lines(diff: &str) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in diff.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
 }
 
 pub(crate) fn is_read_only_tool(name: &str) -> bool {
@@ -1513,6 +1958,7 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
             | "symbol_search"
             | "ast_outline"
             | "search_memory"
+            | "update_plan"
     )
 }
 
@@ -1544,23 +1990,104 @@ fn browser_summary(tool_name: &str, input: &Value) -> Option<String> {
     Some(summary.unwrap_or_default())
 }
 
-fn summarize_input(input: &Value) -> String {
+fn summarize_native_input(
+    tool_name: &str,
+    input: &Value,
+) -> (String, Option<String>, Option<String>) {
+    if let Some(summary) = browser_summary(tool_name, input) {
+        let clean = truncate_first_line(&summary, 120);
+        return (clean.clone(), (!clean.is_empty()).then_some(clean), None);
+    }
     if let Some(cmd) = input.get("command").and_then(Value::as_str) {
-        return truncate_first_line(cmd, 120);
+        let summary = truncate_first_line(cmd, 120);
+        let cwd = input
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(|c| truncate_first_line(c, 200))
+            .filter(|c| !c.is_empty());
+        let detail = if cmd.contains('\n') || cmd.len() > 120 || cwd.is_some() {
+            let clean = zeal_protocol::sanitize_terminal_text(&redact_secrets(cmd));
+            let body = if let Some(dir) = cwd {
+                format!("cwd: {dir}\n{}", clean.trim())
+            } else {
+                clean.trim().to_string()
+            };
+            Some(body)
+        } else {
+            None
+        };
+        return (
+            summary.clone(),
+            (!summary.is_empty()).then_some(summary),
+            detail,
+        );
+    }
+    if let Some(query) = input
+        .get("query")
+        .or_else(|| input.get("pattern"))
+        .and_then(Value::as_str)
+    {
+        let q = truncate_first_line(query, 100);
+        let scope = input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|p| truncate_first_line(p, 80))
+            .filter(|p| !p.is_empty());
+        let combined = match scope.as_deref() {
+            Some(dir) if !q.is_empty() => format!("{q} in {dir}"),
+            _ => q,
+        };
+        let target_text = truncate_first_line(&combined, 120);
+        // Preserve `path` (or JSON when path is absent) in `input_summary` so
+        // `context::taints` never mistakes a query like `"/api/users"` for an
+        // out-of-workspace path.
+        let legacy_summary = match scope {
+            Some(dir) => dir,
+            None => truncate_first_line(&input.to_string(), 120),
+        };
+        return (
+            legacy_summary,
+            (!target_text.is_empty()).then_some(target_text),
+            None,
+        );
     }
     if let Some(path) = input.get("path").and_then(Value::as_str) {
-        return truncate_first_line(path, 120);
+        let clean_path = truncate_first_line(path, 160);
+        let start = input.get("start_line").and_then(Value::as_u64);
+        let end = input.get("end_line").and_then(Value::as_u64);
+        let with_range = match (start, end) {
+            (Some(s), Some(e)) => format!("{clean_path}:{s}-{e}"),
+            (Some(s), None) => format!("{clean_path}:{s}"),
+            _ => clean_path.clone(),
+        };
+        let summary = truncate_first_line(&clean_path, 120);
+        let detail = (with_range != summary).then_some(with_range.clone());
+        return (
+            summary,
+            (!with_range.is_empty()).then_some(with_range),
+            detail,
+        );
     }
     if let Some(name) = input.get("name").and_then(Value::as_str) {
-        return truncate_first_line(name, 120);
+        let summary = truncate_first_line(name, 120);
+        return (
+            summary.clone(),
+            (!summary.is_empty()).then_some(summary),
+            None,
+        );
     }
-    truncate_first_line(&input.to_string(), 120)
+    let summary = truncate_first_line(&input.to_string(), 120);
+    (
+        summary.clone(),
+        (!summary.is_empty()).then_some(summary),
+        None,
+    )
 }
 
 fn truncate_first_line(s: &str, max_chars: usize) -> String {
     let redacted = crate::permissions::redact_secrets(s);
-    let first = redacted.lines().next().unwrap_or("");
-    let mut iter = first.chars();
+    let cleaned = zeal_protocol::sanitize_single_line_text(&redacted);
+    let mut iter = cleaned.chars();
     let head: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {
         format!("{head}...")
@@ -1695,6 +2222,32 @@ fn native_tool_definitions_for(memory_enabled: bool) -> Vec<ToolDefinition> {
                     "path": { "type": "string" }
                 },
                 "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "update_plan".to_string(),
+            description: "Publish or update a structured step-by-step task plan with discrete step statuses (pending, in_progress, completed, failed, cancelled).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "explanation": { "type": "string" },
+                    "entries": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string" },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "completed", "failed", "cancelled"]
+                                },
+                                "active_form": { "type": "string" }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["entries"]
             }),
         },
     ];

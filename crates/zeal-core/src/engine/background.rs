@@ -134,7 +134,10 @@ impl Permissions {
             .evaluate(&req, safe_input.as_ref().unwrap_or(&query.input), hooks)
             .await;
         let target = match &self.role {
-            Role::Queue(queue) => PermissionTarget::Task(queue),
+            Role::Queue(queue) => PermissionTarget::Task {
+                queue,
+                workspace_root: &self.root,
+            },
             _ => PermissionTarget::Unattended,
         };
         resolve_permission(&self.store, req, query, verdict, &self.cancel, target).await
@@ -196,33 +199,59 @@ pub(crate) fn client_event(event: BackendEvent) -> Option<ServerEvent> {
             call_id,
             tool_name,
             input_summary,
-        } => ServerEvent::ToolCallStarted {
-            call_id,
-            // An external agent summarizes its input, typed text and all.
-            input_summary: if browser::bridge_tool(&tool_name).is_some() {
-                String::new()
-            } else {
-                redact_secrets(&input_summary)
-            },
-            tool_name,
-        },
+            target,
+            detail,
+        } => {
+            let is_browser = browser::bridge_tool(&tool_name).is_some();
+            ServerEvent::ToolCallStarted {
+                call_id,
+                // An external agent summarizes its input, typed text and all.
+                input_summary: if is_browser {
+                    String::new()
+                } else {
+                    zeal_protocol::sanitize_single_line_text(&redact_secrets(&input_summary))
+                },
+                target: if is_browser {
+                    None
+                } else {
+                    target.map(|t| zeal_protocol::sanitize_single_line_text(&redact_secrets(&t)))
+                },
+                detail: if is_browser {
+                    None
+                } else {
+                    detail.map(|d| zeal_protocol::sanitize_terminal_text(&redact_secrets(&d)))
+                },
+                tool_name,
+            }
+        }
         BackendEvent::ToolCallOutput {
             call_id,
             chunk,
             is_error,
         } => ServerEvent::ToolCallOutput {
             call_id,
-            chunk: redact_secrets(&chunk),
+            chunk: zeal_protocol::sanitize_terminal_text(&redact_secrets(&chunk)),
             is_error,
         },
         BackendEvent::ToolCallCompleted {
             call_id,
             is_error,
             summary,
+            status,
+            output,
+            total_output_bytes,
+            truncated,
         } => ServerEvent::ToolCallCompleted {
             call_id,
             is_error,
-            summary: redact_secrets(&summary),
+            summary: zeal_protocol::sanitize_single_line_text(&redact_secrets(&summary)),
+            status: Some(status),
+            duration_ms: None,
+            output_preview: output
+                .map(|o| zeal_protocol::sanitize_terminal_text(&redact_secrets(&o))),
+            total_output_bytes,
+            truncated,
+            has_more_output: false,
         },
         BackendEvent::UsageUpdated {
             input_tokens,
@@ -260,6 +289,32 @@ pub(crate) fn client_event(event: BackendEvent) -> Option<ServerEvent> {
         BackendEvent::ContextTainted { source } => ServerEvent::ContextTainted {
             source: redact_secrets(&source),
         },
+        BackendEvent::PlanUpdated {
+            explanation,
+            entries,
+        } => {
+            let entries: Vec<zeal_protocol::PlanEntry> = entries
+                .into_iter()
+                .map(|e| zeal_protocol::PlanEntry {
+                    content: zeal_protocol::sanitize_single_line_text(&redact_secrets(&e.content)),
+                    status: e.status,
+                    active_form: e
+                        .active_form
+                        .map(|s| zeal_protocol::sanitize_single_line_text(&redact_secrets(&s)))
+                        .filter(|s| !s.is_empty()),
+                })
+                .filter(|e| !e.content.is_empty())
+                .collect();
+            if entries.is_empty() {
+                return None;
+            }
+            ServerEvent::PlanUpdated {
+                explanation: explanation
+                    .map(|s| zeal_protocol::sanitize_single_line_text(&redact_secrets(&s)))
+                    .filter(|s| !s.is_empty()),
+                entries,
+            }
+        }
         BackendEvent::ExternalSessionId(_)
         | BackendEvent::RateLimitHit { .. }
         | BackendEvent::TurnCompleted => return None,

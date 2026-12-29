@@ -22,7 +22,6 @@ const DEFAULT_LEFT_WIDTH: f32 = 232.0;
 const MAX_LEFT_WIDTH: f32 = 380.0;
 const MIN_RIGHT_WIDTH: f32 = 240.0;
 const DEFAULT_MAX_RIGHT_WIDTH: f32 = 440.0;
-const MAX_RIGHT_WIDTH: f32 = 640.0;
 
 /// Which input target currently owns keyboard events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -62,6 +61,7 @@ pub enum KeyTarget {
     Onboarding,
     NewProjectModal,
     Settings,
+    PermissionReview,
     Palette,
     ModelSearch,
     Terminal,
@@ -104,8 +104,9 @@ pub enum PendingConfirmation {
         rows: u16,
         cols: u16,
     },
-    StopAgents {
+    StopAgent {
         session_id: String,
+        agent_id: String,
     },
     DeleteProviderApiKey {
         provider: LlmProviderKind,
@@ -125,6 +126,11 @@ pub enum PendingConfirmation {
         display_name: String,
         session_ids: Vec<String>,
     },
+    CloseRunningSideChat {
+        session_id: String,
+        tab_id: u64,
+        question_seq: u64,
+    },
     DiscardSettingsChanges,
 }
 
@@ -138,12 +144,13 @@ impl PendingConfirmation {
             Self::MergeWorktreeHunks { .. } => "Confirm Merge Hunks",
             Self::CloseTerminal { .. } => "Close Terminal",
             Self::RestartTerminal { .. } => "Restart Terminal",
-            Self::StopAgents { .. } => "Stop Subagents",
+            Self::StopAgent { .. } => "Stop Subagent",
             Self::DeleteProviderApiKey { .. } => "Delete API Key",
             Self::CleanupOrphanWorktrees { .. } => "Clean Up Orphan Worktrees",
             Self::DeleteMemory { .. } => "Delete Memory",
             Self::EnableAutoMode { .. } => "Enable Auto Workspace Mode?",
             Self::DeleteProject { .. } => "Delete Project",
+            Self::CloseRunningSideChat { .. } => "Close Running Side Chat?",
             Self::DiscardSettingsChanges => "Discard Unsaved Changes",
         }
     }
@@ -154,6 +161,7 @@ impl PendingConfirmation {
         match self {
             Self::EnableAutoMode { .. } => "I Understand, Enable Auto",
             Self::DeleteProject { .. } => "Delete Project",
+            Self::CloseRunningSideChat { .. } => "Cancel & Close",
             _ => "Confirm",
         }
     }
@@ -189,9 +197,10 @@ impl PendingConfirmation {
                 "A shell is running in this terminal. It ends, with everything it started."
                     .to_string()
             }
-            Self::StopAgents { .. } => {
-                "Stops the current turn of the session and all of its subagents.".to_string()
-            }
+            Self::StopAgent { agent_id, .. } => format!(
+                "Stops delegated subagent {} and any nested child agents without cancelling the parent turn.",
+                sanitize_single_line(agent_id)
+            ),
             Self::DeleteProviderApiKey { provider } => format!(
                 "Remove the stored {} API key from the OS keychain.",
                 provider_label(*provider)
@@ -213,6 +222,10 @@ impl PendingConfirmation {
                 sanitize_single_line(display_name),
                 session_ids.len()
             ),
+            Self::CloseRunningSideChat { .. } => {
+                "This Side Chat is still waiting for an answer. Cancelling and closing it discards this draft and stops the request. Keep it open to continue waiting."
+                    .to_string()
+            }
             Self::DiscardSettingsChanges => {
                 "You have unsaved edits in Settings. Close and discard them?".to_string()
             }
@@ -272,7 +285,13 @@ impl PendingConfirmation {
                     },
                 ];
             }
-            Self::StopAgents { session_id } => ClientCommand::CancelTurn { session_id },
+            Self::StopAgent {
+                session_id,
+                agent_id,
+            } => ClientCommand::CancelAgent {
+                session_id,
+                agent_id,
+            },
             Self::DeleteProviderApiKey { provider } => {
                 ClientCommand::DeleteProviderApiKey { provider }
             }
@@ -306,6 +325,14 @@ impl PendingConfirmation {
                     .map(|session_id| ClientCommand::DeleteSession { session_id })
                     .collect();
             }
+            Self::CloseRunningSideChat {
+                session_id,
+                question_seq,
+                ..
+            } => ClientCommand::CancelSideChat {
+                session_id,
+                question_seq: Some(question_seq),
+            },
             Self::DiscardSettingsChanges => return Vec::new(),
         };
         vec![command]
@@ -496,18 +523,19 @@ pub fn compute_pane_widths_with_overrides(
     } else {
         0.0
     };
+    let handle_overhead = if left_open { PANE_HANDLE_WIDTH } else { 0.0 }
+        + if right_open { PANE_HANDLE_WIDTH } else { 0.0 };
+    let available_for_panes = (window_width - MIN_CENTER_WIDTH - handle_overhead).max(0.0);
     let mut right = if right_open {
         let desired = right_override.unwrap_or_else(|| {
             (window_width * 0.34).clamp(MIN_RIGHT_WIDTH, DEFAULT_MAX_RIGHT_WIDTH)
         });
-        desired.clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
+        let max_for_right = (available_for_panes - if left_open { MIN_LEFT_WIDTH } else { 0.0 })
+            .max(MIN_RIGHT_WIDTH);
+        desired.clamp(MIN_RIGHT_WIDTH, max_for_right)
     } else {
         0.0
     };
-
-    let handle_overhead = if left_open { PANE_HANDLE_WIDTH } else { 0.0 }
-        + if right_open { PANE_HANDLE_WIDTH } else { 0.0 };
-    let available_for_panes = (window_width - MIN_CENTER_WIDTH - handle_overhead).max(0.0);
     let total = left + right;
     if total > available_for_panes && total > 0.0 {
         if left_open && right_open {
@@ -550,13 +578,19 @@ pub fn clamp_dragged_left_width(pointer_x: f32, window_width: f32, right_width: 
 }
 
 /// Clamps a dragged right-pane width given the pointer's X coordinate, window
-/// width, and current left-pane width so the center canvas stays usable.
+/// width, and current left-pane width so the center canvas and chrome stay usable.
+/// Allows dragging past 640 px when the window has room for dual-tool splits.
 #[must_use]
 pub fn clamp_dragged_right_width(pointer_x: f32, window_width: f32, left_width: f32) -> f32 {
     let desired = window_width - pointer_x;
-    let max_for_window = (window_width - MIN_CENTER_WIDTH - left_width).max(MIN_RIGHT_WIDTH);
-    let upper = MAX_RIGHT_WIDTH.min(max_for_window).max(MIN_RIGHT_WIDTH);
-    desired.clamp(MIN_RIGHT_WIDTH, upper).floor()
+    let handle_overhead = if left_width > 0.0 {
+        PANE_HANDLE_WIDTH * 2.0
+    } else {
+        PANE_HANDLE_WIDTH
+    };
+    let max_for_window =
+        (window_width - MIN_CENTER_WIDTH - left_width - handle_overhead).max(MIN_RIGHT_WIDTH);
+    desired.clamp(MIN_RIGHT_WIDTH, max_for_window).floor()
 }
 
 /// Computes terminal `(rows, cols)` from the available pane pixel dimensions
@@ -581,6 +615,7 @@ pub fn commands_for_left_pane_open(_state: &GuiState) -> Vec<ClientCommand> {
     vec![
         ClientCommand::ListSessions,
         ClientCommand::ListTasks,
+        ClientCommand::ListSubagents { session_id: None },
         ClientCommand::CheckProviderHealth,
     ]
 }
@@ -606,18 +641,27 @@ pub fn commands_for_right_tab(
                 cmds.push(cmd);
             }
             if let Some(wt) = state.active_worktree_id.clone() {
-                state.right_pane.diffs.expect_worktree(Some(wt.clone()));
+                state
+                    .right_pane
+                    .active_diffs_mut()
+                    .expect_worktree(Some(wt.clone()));
                 cmds.push(ClientCommand::GetWorktreeDiff { worktree_id: wt });
             }
             cmds
         }
         RightPaneTab::Files => {
-            let dir = state.right_pane.files.current_dir.clone();
-            state.right_pane.files.expect_dir(dir.clone());
-            vec![ClientCommand::ListWorkspaceFiles {
-                session_id,
-                path: dir,
-            }]
+            let tab_id = state.right_pane.active_files_tab_id();
+            let dir = state.right_pane.active_files().current_dir.clone();
+            state.right_pane.active_files_mut().expect_dir(dir.clone());
+            let cmd = state.track_file_command(
+                tab_id,
+                ClientCommand::ListWorkspaceFiles {
+                    session_id,
+                    path: dir,
+                    request_id: None,
+                },
+            );
+            vec![cmd]
         }
         RightPaneTab::Checkpoints => vec![ClientCommand::ListCheckpoints { session_id }],
         RightPaneTab::Terminal => {
@@ -661,7 +705,13 @@ pub fn commands_for_session(
                 session_id: session_id.clone(),
             },
         },
-        ClientCommand::ListWorktrees { session_id },
+        ClientCommand::ListWorktrees {
+            session_id: session_id.clone(),
+        },
+        ClientCommand::ListSubagents {
+            session_id: Some(session_id),
+        },
+        ClientCommand::ListTasks,
     ];
     if state.has_workspace() {
         commands.push(ClientCommand::GetWorkspaceInfo {
@@ -863,7 +913,12 @@ pub fn apply_palette_action(
             state.saved_panes_before_focus = None;
             state.right_pane.open_tab(RightPaneTab::Files);
             if let Some(session_id) = state.active_session_id.clone() {
-                let command = state.right_pane.files.read_page(&session_id, path, 1);
+                let tab_id = state.right_pane.active_files_tab_id();
+                let command = state
+                    .right_pane
+                    .active_files_mut()
+                    .read_page(&session_id, path, 1);
+                let command = state.track_file_command(tab_id, command);
                 dispatch.commands.push(command);
             }
         }
@@ -1011,11 +1066,9 @@ mod tests {
             clamp_dragged_right_width(1350.0, 1400.0, 232.0),
             MIN_RIGHT_WIDTH
         );
-        assert_eq!(
-            clamp_dragged_right_width(500.0, 1400.0, 232.0),
-            MAX_RIGHT_WIDTH
-        );
-        assert_eq!(clamp_dragged_right_width(200.0, 960.0, 232.0), 288.0);
+        // Wide window allows dragging past the old 640 px cap while keeping MIN_CENTER_WIDTH.
+        assert_eq!(clamp_dragged_right_width(500.0, 1400.0, 232.0), 716.0);
+        assert_eq!(clamp_dragged_right_width(200.0, 960.0, 232.0), 276.0);
 
         let (left, right) =
             compute_pane_widths_with_overrides(1400.0, true, true, Some(310.0), Some(520.0));

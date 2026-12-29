@@ -9,9 +9,9 @@ use zeal_protocol::{
     NamedCount, PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem,
     PluginInfo, ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus, ReviewFinding,
     ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
-    SkillState, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, UsageRow,
-    WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
-    read_frame, write_frame,
+    SkillState, SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation, TaskStatus,
+    TaskSummary, UsageRow, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
+    WorktreeSummary, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -70,7 +70,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -133,6 +133,8 @@ async fn roundtrip_phase_1a_commands_and_events() {
             call_id: "call-1".to_string(),
             tool_name: "Bash".to_string(),
             input_summary: "cargo test".to_string(),
+            target: Some("cargo test".to_string()),
+            detail: None,
         },
         ServerEvent::ToolCallOutput {
             call_id: "call-1".to_string(),
@@ -143,6 +145,12 @@ async fn roundtrip_phase_1a_commands_and_events() {
             call_id: "call-1".to_string(),
             is_error: false,
             summary: "ok".to_string(),
+            status: Some(zeal_protocol::ToolCallStatus::Completed),
+            duration_ms: Some(42),
+            output_preview: None,
+            total_output_bytes: Some(14),
+            truncated: false,
+            has_more_output: false,
         },
         ServerEvent::PermissionRequested {
             request_id: "req-1".to_string(),
@@ -150,6 +158,13 @@ async fn roundtrip_phase_1a_commands_and_events() {
             tool_name: "Bash".to_string(),
             summary: "Run cargo test".to_string(),
             detail: "{\"command\":\"cargo test\"}".to_string(),
+            details: Some(zeal_protocol::PermissionRequestDetails {
+                command: Some("cargo test".to_string()),
+                paths: vec!["/repo".to_string()],
+                allow_session: true,
+                session_scope: Some("All non-protected Bash (shell) calls in this session".into()),
+                rule: Some("supervised:shell".to_string()),
+            }),
         },
         ServerEvent::PermissionResolved {
             request_id: "req-1".to_string(),
@@ -177,6 +192,21 @@ async fn roundtrip_phase_1a_commands_and_events() {
         let decoded: Option<EventEnvelope> = read_frame(&mut client).await.unwrap();
         assert_eq!(decoded, Some(env));
     }
+
+    // Legacy PermissionRequested rows persisted without `details` still deserialize cleanly.
+    let legacy = r#"{"type":"permission_requested","request_id":"r-old","session_id":"s1","tool_name":"Bash","summary":"Run","detail":"ls"}"#;
+    let decoded: ServerEvent = serde_json::from_str(legacy).unwrap();
+    assert_eq!(
+        decoded,
+        ServerEvent::PermissionRequested {
+            request_id: "r-old".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run".to_string(),
+            detail: "ls".to_string(),
+            details: None,
+        }
+    );
 }
 
 #[tokio::test]
@@ -312,6 +342,8 @@ fn privileged_command_classification() {
             session_id: "sess-1".to_string(),
             content: "what does this do?".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
         ClientCommand::PromoteSideChatToMain {
             session_id: "sess-1".to_string(),
@@ -373,6 +405,7 @@ fn privileged_command_classification() {
         },
         ClientCommand::CancelSideChat {
             session_id: "sess-1".to_string(),
+            question_seq: None,
         },
         ClientCommand::ListExtensions {
             session_id: "sess-1".to_string(),
@@ -510,7 +543,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -690,7 +723,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -807,7 +840,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -977,7 +1010,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -988,6 +1021,8 @@ async fn phase_2b3_types_round_trip() {
             session_id: "sess-2b3".to_string(),
             content: "quick question".to_string(),
             fresh: true,
+            thread_id: Some("thread-a".to_string()),
+            quote: Some("quoted line".to_string()),
         },
         ClientCommand::PromoteSideChatToMain {
             session_id: "sess-2b3".to_string(),
@@ -995,6 +1030,7 @@ async fn phase_2b3_types_round_trip() {
         },
         ClientCommand::CancelSideChat {
             session_id: "sess-2b3".to_string(),
+            question_seq: Some(12),
         },
         ClientCommand::ListExtensions {
             session_id: "sess-2b3".to_string(),
@@ -1019,6 +1055,8 @@ async fn phase_2b3_types_round_trip() {
             session_id: "sess-2b3".to_string(),
             content: "hi".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         }
     );
 
@@ -1056,6 +1094,8 @@ async fn phase_2b3_types_round_trip() {
         ServerEvent::SideChatQuestion {
             content: "what does this do?".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
         ServerEvent::SideChatAnswer {
             question_seq: 10,
@@ -1129,7 +1169,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1154,10 +1194,20 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
         parent_agent_id: Some("ag-root".to_string()),
         session_id: "sess-1".to_string(),
         backend: BackendKind::Claude,
+        model: Some("sonnet".to_string()),
+        acp_agent: None,
         worktree_id: Some("wt-child".to_string()),
         branch: Some("zeal/sess-1/wt-child".to_string()),
         autonomy_mode: AutonomyMode::Supervised,
-        status: "running".to_string(),
+        status: SubagentStatus::Running,
+        prompt: "Audit authentication handlers".to_string(),
+        summary: None,
+        error: None,
+        diff_stat: None,
+        plan: Vec::new(),
+        recent_activity: Vec::new(),
+        created_at: 1_760_000_050,
+        finished_at: None,
     };
 
     let review = CrossReviewSummary {
@@ -1314,7 +1364,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1418,7 +1468,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1438,6 +1488,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
             ClientCommand::ListWorkspaceFiles {
                 session_id: "sess-4b".to_string(),
                 path: Some("src".to_string()),
+                request_id: Some(7),
             },
             false,
         ),
@@ -1447,6 +1498,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
                 path: "src/lib.rs".to_string(),
                 start_line: Some(10),
                 end_line: Some(40),
+                request_id: Some(8),
             },
             false,
         ),
@@ -1500,6 +1552,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
         ClientCommand::ListWorkspaceFiles {
             session_id: "sess-4b".to_string(),
             path: None,
+            request_id: None,
         }
     );
 
@@ -1512,6 +1565,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
             path: "Cargo.toml".to_string(),
             start_line: None,
             end_line: None,
+            request_id: None,
         }
     );
 
@@ -1532,6 +1586,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
             session_id: "sess-4b".to_string(),
             path: Some("src".to_string()),
             entries,
+            request_id: Some(7),
         },
         ServerEvent::WorkspaceFileContent {
             session_id: "sess-4b".to_string(),
@@ -1540,6 +1595,7 @@ async fn roundtrip_phase_4b_files_and_terminal_types() {
             total_lines: 120,
             truncated: false,
             content: "pub fn demo() {}\n".to_string(),
+            request_id: Some(8),
         },
         ServerEvent::TerminalStarted {
             session_id: "sess-4b".to_string(),
@@ -1598,7 +1654,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2061,8 +2117,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_17() {
-    assert_eq!(PROTOCOL_VERSION, 17);
+fn protocol_version_is_20() {
+    assert_eq!(PROTOCOL_VERSION, 20);
 }
 
 #[tokio::test]
@@ -2431,7 +2487,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2518,7 +2574,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -2660,7 +2716,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(PROTOCOL_VERSION, 20);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3117,4 +3173,216 @@ async fn review_commands() {
         let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
         assert_eq!(decoded, Some(event));
     }
+}
+
+#[tokio::test]
+async fn roundtrip_tool_activity_and_output_paging() {
+    use zeal_protocol::ToolCallStatus;
+
+    let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+
+    let cmd = ClientCommand::GetToolCallOutput {
+        session_id: "s1".to_string(),
+        call_id: "call-42".to_string(),
+        offset_bytes: 4096,
+        max_bytes: 16384,
+    };
+    assert!(cmd.is_privileged());
+    write_frame(&mut client, &cmd).await.unwrap();
+    let decoded_cmd: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+    assert_eq!(decoded_cmd, Some(cmd));
+
+    let page = ServerEvent::ToolCallOutputPage {
+        session_id: "s1".to_string(),
+        call_id: "call-42".to_string(),
+        content: "more output".to_string(),
+        offset_bytes: 4096,
+        next_offset_bytes: 4107,
+        retained_bytes: 8192,
+        total_bytes: 12000,
+        truncated_at_capture: true,
+        has_more: true,
+    };
+    assert!(page.is_privileged());
+    write_frame(&mut server, &page).await.unwrap();
+    let decoded_page: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+    assert_eq!(decoded_page, Some(page));
+
+    for status in [
+        ToolCallStatus::Running,
+        ToolCallStatus::Completed,
+        ToolCallStatus::Cancelled,
+        ToolCallStatus::Denied,
+        ToolCallStatus::Failed,
+    ] {
+        let ev = ServerEvent::ToolCallCompleted {
+            call_id: "c1".to_string(),
+            is_error: matches!(status, ToolCallStatus::Failed | ToolCallStatus::Denied),
+            summary: "summary".to_string(),
+            status: Some(status),
+            duration_ms: Some(150),
+            output_preview: Some("preview".to_string()),
+            total_output_bytes: Some(500),
+            truncated: true,
+            has_more_output: true,
+        };
+        write_frame(&mut server, &ev).await.unwrap();
+        let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(ev));
+    }
+
+    // Legacy SQLite JSON rows without the new optional fields must still deserialize cleanly.
+    let legacy_started: ServerEvent = serde_json::from_str(
+        r#"{"type":"tool_call_started","call_id":"c0","tool_name":"read_file","input_summary":"src/lib.rs"}"#,
+    )
+    .expect("legacy ToolCallStarted");
+    assert!(matches!(
+        legacy_started,
+        ServerEvent::ToolCallStarted {
+            target: None,
+            detail: None,
+            ..
+        }
+    ));
+
+    let legacy_completed: ServerEvent = serde_json::from_str(
+        r#"{"type":"tool_call_completed","call_id":"c0","is_error":true,"summary":"boom"}"#,
+    )
+    .expect("legacy ToolCallCompleted");
+    assert!(matches!(
+        legacy_completed,
+        ServerEvent::ToolCallCompleted {
+            is_error: true,
+            status: None,
+            duration_ms: None,
+            output_preview: None,
+            total_output_bytes: None,
+            truncated: false,
+            has_more_output: false,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn roundtrip_live_task_plan_and_subagent_v19() {
+    use zeal_protocol::{PlanEntry, PlanEntryStatus};
+
+    assert_eq!(PROTOCOL_VERSION, 20);
+    let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+
+    let cmds = [
+        ClientCommand::ListSubagents { session_id: None },
+        ClientCommand::ListSubagents {
+            session_id: Some("sess-1".to_string()),
+        },
+        ClientCommand::CancelAgent {
+            session_id: "sess-1".to_string(),
+            agent_id: "ag-1".to_string(),
+        },
+    ];
+    for cmd in cmds {
+        assert!(cmd.is_privileged(), "expected privileged: {cmd:?}");
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    let plan_entries = vec![
+        PlanEntry {
+            content: "Inspect protocol".to_string(),
+            status: PlanEntryStatus::Completed,
+            active_form: None,
+        },
+        PlanEntry {
+            content: "Wire daemon replay".to_string(),
+            status: PlanEntryStatus::InProgress,
+            active_form: Some("Wiring daemon replay".to_string()),
+        },
+        PlanEntry {
+            content: "Add tests".to_string(),
+            status: PlanEntryStatus::Pending,
+            active_form: None,
+        },
+    ];
+
+    let subagent = SubagentSummary {
+        agent_id: "ag-2".to_string(),
+        parent_agent_id: Some("ag-1".to_string()),
+        session_id: "sess-1".to_string(),
+        backend: BackendKind::Codex,
+        model: Some("o4-mini".to_string()),
+        acp_agent: None,
+        worktree_id: Some("wt-2".to_string()),
+        branch: Some("zeal/sess-1/wt-2".to_string()),
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        status: SubagentStatus::Completed,
+        prompt: "Implement unit tests".to_string(),
+        summary: Some("Added 3 unit tests".to_string()),
+        error: None,
+        diff_stat: Some(" 2 files changed, 45 insertions(+)".to_string()),
+        plan: plan_entries.clone(),
+        recent_activity: vec![SubagentActivityStep {
+            tool_name: "read_file".to_string(),
+            summary: "crates/zeal-protocol/src/lib.rs".to_string(),
+            completed: true,
+            is_error: false,
+        }],
+        created_at: 1_760_000_000,
+        finished_at: Some(1_760_000_042),
+    };
+
+    let events = [
+        (
+            ServerEvent::PlanUpdated {
+                explanation: Some("Updated checklist".to_string()),
+                entries: plan_entries,
+            },
+            false,
+        ),
+        (ServerEvent::TurnCancelled, false),
+        (
+            ServerEvent::SubagentList {
+                session_id: Some("sess-1".to_string()),
+                agents: vec![subagent],
+            },
+            true,
+        ),
+    ];
+
+    for (ev, expected_priv) in events {
+        assert_eq!(
+            ev.is_privileged(),
+            expected_priv,
+            "privilege mismatch: {ev:?}"
+        );
+        write_frame(&mut server, &ev).await.unwrap();
+        let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(ev));
+    }
+
+    // Legacy v18 SubagentUpdated JSON without new fields must still deserialize cleanly.
+    let legacy_subagent: ServerEvent = serde_json::from_str(
+        r#"{"type":"subagent_updated","agent":{"agent_id":"ag-old","parent_agent_id":null,"session_id":"s0","backend":"claude","worktree_id":null,"branch":null,"autonomy_mode":{"type":"plan"},"status":"completed"}}"#,
+    )
+    .expect("legacy SubagentUpdated");
+    assert!(matches!(
+        legacy_subagent,
+        ServerEvent::SubagentUpdated {
+            agent: SubagentSummary {
+                status: SubagentStatus::Completed,
+                model: None,
+                acp_agent: None,
+                prompt,
+                summary: None,
+                error: None,
+                diff_stat: None,
+                plan,
+                recent_activity,
+                created_at: 0,
+                finished_at: None,
+                ..
+            }
+        } if prompt.is_empty() && plan.is_empty() && recent_activity.is_empty()
+    ));
 }

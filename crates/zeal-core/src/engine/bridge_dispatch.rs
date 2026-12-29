@@ -156,6 +156,10 @@ impl CoreBridgeDispatcher {
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
                     let url = self.bridge_url.get().cloned();
+                    let parent_cancel = self
+                        .orchestrator
+                        .child_cancel_token(&cap.session_id, &cap.agent_id)
+                        .unwrap_or_else(|| self.cancel.clone());
                     let res = self
                         .orchestrator
                         .spawn_child(
@@ -170,7 +174,7 @@ impl CoreBridgeDispatcher {
                             },
                             &cap,
                             url,
-                            &self.cancel,
+                            &parent_cancel,
                         )
                         .await
                         .map_err(|err| err.to_string())?;
@@ -197,9 +201,13 @@ impl CoreBridgeDispatcher {
                         return Err("agent_id and message are required".to_string());
                     }
                     let url = self.bridge_url.get().cloned();
+                    let parent_cancel = self
+                        .orchestrator
+                        .child_cancel_token(&cap.session_id, &cap.agent_id)
+                        .unwrap_or_else(|| self.cancel.clone());
                     let res = self
                         .orchestrator
-                        .message_child(agent_id, message, &cap, url, &self.cancel)
+                        .message_child(agent_id, message, &cap, url, &parent_cancel)
                         .await
                         .map_err(|err| err.to_string())?;
                     Ok(json!({

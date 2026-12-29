@@ -457,12 +457,52 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
                             .unwrap_or("unknown")
                             .to_string();
                         let input_val = block.get("input").unwrap_or(&Value::Null);
-                        let input_summary = summarize_tool_input(input_val);
+                        let (input_summary, target, detail) =
+                            crate::summarize_json_tool_input(&tool_name, input_val);
+                        let plan_event = if tool_name == "TodoWrite" {
+                            let raw_entries = input_val
+                                .get("todos")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|item| {
+                                            let content = item
+                                                .get("content")
+                                                .and_then(Value::as_str)?
+                                                .to_string();
+                                            let status = item
+                                                .get("status")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("pending")
+                                                .to_string();
+                                            let active = item
+                                                .get("activeForm")
+                                                .or_else(|| item.get("active_form"))
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string);
+                                            Some((content, status, active))
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            let entries = crate::normalize_plan_entries(raw_entries);
+                            (!entries.is_empty()).then_some(BackendEvent::PlanUpdated {
+                                explanation: None,
+                                entries,
+                            })
+                        } else {
+                            None
+                        };
                         events.push(BackendEvent::ToolCallStarted {
                             call_id,
                             tool_name,
                             input_summary,
+                            target,
+                            detail,
                         });
+                        if let Some(plan_ev) = plan_event {
+                            events.push(plan_ev);
+                        }
                     }
                 }
             }
@@ -488,11 +528,20 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
                             .get("is_error")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        let summary = extract_tool_result_summary(block.get("content"));
+                        let (summary, full_text) = extract_tool_result_text(block.get("content"));
+                        let status = if is_error {
+                            zeal_protocol::ToolCallStatus::Failed
+                        } else {
+                            zeal_protocol::ToolCallStatus::Completed
+                        };
                         events.push(BackendEvent::ToolCallCompleted {
                             call_id,
                             is_error,
                             summary,
+                            status,
+                            output: (!full_text.is_empty()).then_some(full_text),
+                            total_output_bytes: None,
+                            truncated: false,
                         });
                     }
                 }
@@ -755,47 +804,19 @@ async fn write_ndjson<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn summarize_tool_input(input: &Value) -> String {
-    // The `Skill` tool: its other argument, free text, would hide the name.
-    if let Some(skill) = input.get("skill").and_then(Value::as_str) {
-        return truncate_chars(skill, 120);
-    }
-    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
-        return truncate_chars(cmd, 120);
-    }
-    if let Some(path) = input
-        .get("file_path")
-        .or_else(|| input.get("path"))
-        .and_then(Value::as_str)
-    {
-        return truncate_chars(path, 120);
-    }
-    truncate_chars(&input.to_string(), 120)
-}
-
-fn extract_tool_result_summary(content: Option<&Value>) -> String {
-    match content {
-        Some(Value::String(s)) => truncate_chars(s, 120),
+fn extract_tool_result_text(content: Option<&Value>) -> (String, String) {
+    let full = match content {
+        Some(Value::String(s)) => s.clone(),
         Some(Value::Array(items)) => items
             .iter()
-            .find_map(|item| item.get("text").and_then(Value::as_str))
-            .map(|s| truncate_chars(s, 120))
-            .unwrap_or_default(),
-        Some(other) => truncate_chars(&other.to_string(), 120),
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
         None => String::new(),
-    }
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let redacted = zeal_protocol::redact_secrets(s);
-    let first_line = redacted.lines().next().unwrap_or("");
-    let mut iter = first_line.chars();
-    let collected: String = iter.by_ref().take(max_chars).collect();
-    if iter.next().is_some() {
-        format!("{collected}...")
-    } else {
-        collected
-    }
+    };
+    let summary = crate::truncate_single_line(&full, 120);
+    (summary, full)
 }
 
 #[cfg(test)]
@@ -831,7 +852,9 @@ mod tests {
     #[test]
     fn a_skill_call_is_summarized_by_its_name() {
         let input = serde_json::json!({ "args": "x".repeat(200), "skill": "team:review" });
-        assert_eq!(summarize_tool_input(&input), "team:review");
+        let (summary, target, _) = crate::summarize_json_tool_input("Skill", &input);
+        assert_eq!(summary, "team:review");
+        assert_eq!(target.as_deref(), Some("team:review"));
     }
 
     #[test]

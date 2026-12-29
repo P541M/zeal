@@ -75,13 +75,20 @@ async fn parses_recorded_streaming_turn_and_ignores_unknown_events() {
             call_id,
             tool_name,
             input_summary,
-        } if call_id == "toolu_1" && tool_name == "Bash" && input_summary.contains("cargo test")
+            target,
+            ..
+        } if call_id == "toolu_1"
+            && tool_name == "Bash"
+            && input_summary.contains("cargo test")
+            && target.as_deref().is_some_and(|t| t.contains("cargo test"))
     ));
     assert!(matches!(
         &events[4],
         BackendEvent::ToolCallCompleted {
             call_id,
             is_error: false,
+            status: zeal_protocol::ToolCallStatus::Completed,
+            output: Some(_),
             ..
         } if call_id == "toolu_1"
     ));
@@ -799,6 +806,41 @@ fn claude_reports_only_a_limit_that_stops_the_user() {
 }
 
 #[test]
+fn claude_normalizes_search_edit_and_error_tool_results_with_full_output() {
+    use zeal_agents::claude::{ParsedClaudeLine, parse_stream_line};
+    use zeal_protocol::ToolCallStatus;
+
+    let search_line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_grep","name":"Grep","input":{"pattern":"ToolCallStatus","path":"crates/"}}]}}"#;
+    let ParsedClaudeLine::Events(evs) = parse_stream_line(search_line).unwrap().unwrap() else {
+        panic!("expected events");
+    };
+    assert!(matches!(
+        &evs[0],
+        BackendEvent::ToolCallStarted {
+            call_id,
+            tool_name,
+            target: Some(t),
+            ..
+        } if call_id == "tu_grep" && tool_name == "Grep" && t == "ToolCallStatus in crates/"
+    ));
+
+    let err_result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_grep","is_error":true,"content":[{"type":"text","text":"line 1 error"},{"type":"text","text":"line 2 detail"}]}]}}"#;
+    let ParsedClaudeLine::Events(res_evs) = parse_stream_line(err_result).unwrap().unwrap() else {
+        panic!("expected events");
+    };
+    assert!(matches!(
+        &res_evs[0],
+        BackendEvent::ToolCallCompleted {
+            call_id,
+            is_error: true,
+            status: ToolCallStatus::Failed,
+            output: Some(out),
+            ..
+        } if call_id == "tu_grep" && out == "line 1 error\nline 2 detail"
+    ));
+}
+
+#[test]
 fn claude_places_bridge_mcp_config_before_double_dash_in_trusted_and_restricted_modes() {
     use zeal_agents::BridgeEndpointConfig;
 
@@ -883,4 +925,32 @@ async fn claude_refuses_bridge_token_without_sandbox_policy() {
         matches!(res, Err(AgentError::SpawnFailed(_))),
         "expected SpawnFailed without sandbox_policy, got {res:?}"
     );
+}
+
+#[test]
+fn claude_todowrite_emits_structured_plan_updated() {
+    use zeal_agents::claude::{ParsedClaudeLine, parse_stream_line};
+    use zeal_protocol::PlanEntryStatus;
+
+    let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_todo","name":"TodoWrite","input":{"todos":[{"content":"Audit store","status":"completed"},{"content":"Wire UI","status":"in_progress","activeForm":"Wiring UI"},{"content":"Verify","status":"pending"}]}}]}}"#;
+    let ParsedClaudeLine::Events(evs) = parse_stream_line(line).unwrap().unwrap() else {
+        panic!("expected events");
+    };
+    assert!(matches!(
+        &evs[0],
+        BackendEvent::ToolCallStarted { tool_name, .. } if tool_name == "TodoWrite"
+    ));
+    let BackendEvent::PlanUpdated {
+        explanation,
+        entries,
+    } = &evs[1]
+    else {
+        panic!("expected PlanUpdated, got {:?}", evs[1]);
+    };
+    assert_eq!(explanation, &None);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].status, PlanEntryStatus::Completed);
+    assert_eq!(entries[1].status, PlanEntryStatus::InProgress);
+    assert_eq!(entries[1].active_form.as_deref(), Some("Wiring UI"));
+    assert_eq!(entries[2].status, PlanEntryStatus::Pending);
 }

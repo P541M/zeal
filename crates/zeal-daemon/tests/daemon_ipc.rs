@@ -811,14 +811,24 @@ async fn child_descendant_cannot_prompt_promote_or_restart() {
             session_id: session_id.clone(),
             content: "question".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
         ClientCommand::PromoteSideChatToMain {
             session_id: session_id.clone(),
             question_seq: None,
         },
         ClientCommand::RestartMcpServer {
-            session_id,
+            session_id: session_id.clone(),
             server: "docs".to_string(),
+        },
+        ClientCommand::ListSubagents {
+            session_id: Some(session_id.clone()),
+        },
+        ClientCommand::ListSubagents { session_id: None },
+        ClientCommand::CancelAgent {
+            session_id,
+            agent_id: "ag-1".to_string(),
         },
     ];
     for command in commands {

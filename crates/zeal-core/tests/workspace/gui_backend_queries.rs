@@ -346,7 +346,7 @@ fn migration_from_v5_backfills_session_messages_fts() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 13);
+    assert_eq!(ver, 15);
 
     assert_eq!(
         store.search_sessions("orbital", 10).expect("search user")[0].session_id,
@@ -516,6 +516,8 @@ fn search_sessions_redacts_titles_and_separates_tool_split_tokens() {
                 call_id: "c1".to_string(),
                 tool_name: "read_file".to_string(),
                 input_summary: "a.rs".to_string(),
+                target: Some("a.rs".to_string()),
+                detail: None,
             },
         )
         .expect("tool");

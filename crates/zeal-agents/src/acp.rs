@@ -936,15 +936,27 @@ fn map_session_update(params: &Value) -> Vec<BackendEvent> {
                 .to_string();
             let raw_kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
             let tool_name = normalize_tool_name(raw_kind).to_string();
-            let summary = update
-                .pointer("/rawInput/command")
-                .or_else(|| update.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let raw_input = update.get("rawInput").unwrap_or(&Value::Null);
+            let (mut input_summary, mut target, detail) =
+                crate::summarize_json_tool_input(&tool_name, raw_input);
+            if input_summary.is_empty() {
+                let fallback = update
+                    .get("locations")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|loc| loc.get("path"))
+                    .and_then(Value::as_str)
+                    .or_else(|| update.get("title").and_then(Value::as_str))
+                    .unwrap_or_default();
+                input_summary = crate::truncate_single_line(fallback, 120);
+                target = (!input_summary.is_empty()).then_some(input_summary.clone());
+            }
             vec![BackendEvent::ToolCallStarted {
                 call_id,
                 tool_name,
-                input_summary: truncate_chars(summary, 120),
+                input_summary,
+                target,
+                detail,
             }]
         }
         "tool_call_update" => {
@@ -953,35 +965,95 @@ fn map_session_update(params: &Value) -> Vec<BackendEvent> {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
-            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            let raw_status = update.get("status").and_then(Value::as_str).unwrap_or("");
             let text = update
                 .get("content")
                 .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().find_map(|item| {
-                        item.pointer("/content/text")
-                            .or_else(|| item.get("text"))
-                            .and_then(Value::as_str)
-                    })
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.pointer("/content/text")
+                                .or_else(|| item.get("text"))
+                                .and_then(Value::as_str)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 })
                 .unwrap_or_default();
 
+            let terminal_status = match raw_status {
+                "completed" => Some(zeal_protocol::ToolCallStatus::Completed),
+                "failed" => Some(zeal_protocol::ToolCallStatus::Failed),
+                "cancelled" | "canceled" => Some(zeal_protocol::ToolCallStatus::Cancelled),
+                _ => None,
+            };
+
             let mut events = Vec::new();
-            if !text.is_empty() && !matches!(status, "completed" | "failed") {
+            if !text.is_empty() && terminal_status.is_none() {
                 events.push(BackendEvent::ToolCallOutput {
                     call_id: call_id.clone(),
-                    chunk: truncate_chars(text, 240),
+                    chunk: text.clone(),
                     is_error: false,
                 });
             }
-            if matches!(status, "completed" | "failed") {
+            if let Some(status) = terminal_status {
+                let is_error = status == zeal_protocol::ToolCallStatus::Failed;
+                let summary = if status == zeal_protocol::ToolCallStatus::Cancelled {
+                    "Cancelled".to_string()
+                } else {
+                    crate::truncate_single_line(&text, 120)
+                };
                 events.push(BackendEvent::ToolCallCompleted {
                     call_id,
-                    is_error: status == "failed",
-                    summary: truncate_chars(text, 120),
+                    is_error,
+                    summary,
+                    status,
+                    output: (!text.is_empty()).then_some(text),
+                    total_output_bytes: None,
+                    truncated: false,
                 });
             }
             events
+        }
+        "plan" => {
+            let explanation = crate::normalize_plan_explanation(
+                update.get("explanation").and_then(Value::as_str),
+            );
+            let raw_entries = update
+                .get("entries")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let content = item
+                                .get("content")
+                                .or_else(|| item.get("step"))
+                                .and_then(Value::as_str)?
+                                .to_string();
+                            let status = item
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending")
+                                .to_string();
+                            let active = item
+                                .get("activeForm")
+                                .or_else(|| item.get("active_form"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            Some((content, status, active))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let entries = crate::normalize_plan_entries(raw_entries);
+            if entries.is_empty() {
+                Vec::new()
+            } else {
+                vec![BackendEvent::PlanUpdated {
+                    explanation,
+                    entries,
+                }]
+            }
         }
         other => {
             debug!(update = other, "ignoring unknown ACP session/update");
@@ -1015,18 +1087,6 @@ async fn write_jsonrpc<W: AsyncWrite + Unpin>(
     writer.write_all(encoded.as_bytes()).await?;
     writer.flush().await?;
     Ok(())
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let redacted = zeal_protocol::redact_secrets(s);
-    let first_line = redacted.lines().next().unwrap_or("");
-    let mut iter = first_line.chars();
-    let collected: String = iter.by_ref().take(max_chars).collect();
-    if iter.next().is_some() {
-        format!("{collected}...")
-    } else {
-        collected
-    }
 }
 
 #[cfg(test)]

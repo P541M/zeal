@@ -1,6 +1,7 @@
 //! Native GPUI desktop thin client for Zeal.
 
 pub mod actions;
+pub mod activity_model;
 pub mod anim;
 mod backdrop;
 pub mod bridge;

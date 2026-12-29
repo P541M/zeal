@@ -66,16 +66,93 @@ pub struct SideChatEntry {
     pub promoted: bool,
 }
 
+/// Generates a collision-resistant thread identifier for a Side Chat tab.
+#[must_use]
+pub fn new_side_thread_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u32(pid);
+    format!("side-{pid}-{seq}-{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+/// Maximum allowed character length for a quoted message excerpt in Side Chat.
+pub const MAX_SIDE_QUOTE_CHARS: usize = 8_000;
+
+/// Maximum combined character length for a Side Chat question plus its quote.
+pub const MAX_SIDE_COMBINED_CHARS: usize = 24_000;
+
 /// Pure state for the Side Chat tab (mirrors `zeal-tui`'s `SideChatView`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SideChatPanelState {
+    /// Collision-resistant thread ID (`None` = legacy default thread).
+    pub thread_id: Option<String>,
     pub entries: Vec<SideChatEntry>,
+    /// Unsent composer text owned by this tab instance.
+    pub draft: String,
+    /// Local files/images attached to this tab's unsent draft.
+    pub attachments: Vec<crate::state::AttachedFile>,
+    /// Optional removable quoted excerpt from a main chat message.
+    pub quote: Option<String>,
+    /// Main chat message sequence this side chat was opened from.
+    pub source_seq: Option<u64>,
+    /// True between emitting a send command and receiving its question event.
+    pub pending_send: bool,
+    /// Preserved scroll position for this tab's transcript.
+    pub scroll_offset: u32,
 }
 
 impl SideChatPanelState {
-    /// Clears all side chat entries.
+    /// Creates a fresh Side Chat tab state with a unique thread identifier.
+    #[must_use]
+    pub fn new_thread(thread_id: String) -> Self {
+        Self {
+            thread_id: Some(thread_id),
+            ..Self::default()
+        }
+    }
+
+    /// Clears all side chat entries and pending state.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.pending_send = false;
+    }
+
+    /// Clears transcript, draft, attachments, quote, and pending state for a session switch.
+    pub fn reset_for_session(&mut self) {
+        self.entries.clear();
+        self.draft.clear();
+        self.attachments.clear();
+        self.quote = None;
+        self.source_seq = None;
+        self.pending_send = false;
+        self.scroll_offset = 0;
+        if self.thread_id.is_some() {
+            self.thread_id = Some(new_side_thread_id());
+        }
+    }
+
+    /// Appends a local file attachment to this tab, deduplicating by path.
+    pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        for path in paths {
+            if !self.attachments.iter().any(|f| f.path == path) {
+                self.attachments
+                    .push(crate::state::AttachedFile::from_path(path));
+            }
+        }
+    }
+
+    /// Removes the attachment at `index` if present.
+    pub fn remove_attachment(&mut self, index: usize) {
+        if index < self.attachments.len() {
+            self.attachments.remove(index);
+        }
     }
 
     /// Records a side chat question; clears prior entries when `fresh` is true.
@@ -83,6 +160,7 @@ impl SideChatPanelState {
         if fresh {
             self.entries.clear();
         }
+        self.pending_send = false;
         self.entries.push(SideChatEntry {
             question_seq: seq,
             question: content,
@@ -97,6 +175,7 @@ impl SideChatPanelState {
             Some(err) => Err(err),
             None => Ok(content),
         };
+        self.pending_send = false;
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -114,6 +193,22 @@ impl SideChatPanelState {
         }
     }
 
+    /// Returns `true` if this state owns `question_seq`.
+    #[must_use]
+    pub fn owns_question(&self, question_seq: u64) -> bool {
+        self.entries.iter().any(|e| e.question_seq == question_seq)
+    }
+
+    /// Returns the sequence number of an unanswered question owned by this tab.
+    #[must_use]
+    pub fn running_question_seq(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.answer.is_none())
+            .map(|e| e.question_seq)
+    }
+
     /// Marks the matching side chat exchange as promoted to the next main turn.
     pub fn mark_promoted(&mut self, question_seq: u64) {
         if let Some(entry) = self
@@ -126,13 +221,13 @@ impl SideChatPanelState {
         }
     }
 
-    /// Returns `true` while the latest side chat question is awaiting an answer.
+    /// Returns `true` while a question in this tab is awaiting an answer.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        self.entries.last().is_some_and(|e| e.answer.is_none())
+        self.pending_send || self.entries.last().is_some_and(|e| e.answer.is_none())
     }
 
-    /// Builds a `SendSideChatMessage` command.
+    /// Builds a `SendSideChatMessage` command scoped to this tab's thread.
     #[must_use]
     pub fn build_send_command(
         &self,
@@ -144,14 +239,17 @@ impl SideChatPanelState {
             session_id: session_id.to_string(),
             content,
             fresh,
+            thread_id: self.thread_id.clone(),
+            quote: self.quote.clone(),
         }
     }
 
-    /// Builds a `CancelSideChat` command.
+    /// Builds a `CancelSideChat` command targeting this tab's running question.
     #[must_use]
     pub fn build_cancel_command(&self, session_id: &str) -> ClientCommand {
         ClientCommand::CancelSideChat {
             session_id: session_id.to_string(),
+            question_seq: self.running_question_seq(),
         }
     }
 
@@ -769,6 +867,25 @@ pub struct FileTreeRow {
     pub loading: bool,
 }
 
+/// Minimum logical width of the Files tree column when shown beside code.
+pub const FILES_MIN_TREE_PX: f32 = 160.0;
+
+/// Logical width of the divider between tree and code viewer inside Files.
+pub const FILES_DIVIDER_PX: f32 = 8.0;
+
+/// Minimum logical width of the Files code viewer column when shown beside the tree.
+pub const FILES_MIN_VIEWER_PX: f32 = 320.0;
+
+/// Minimum individual Files cell width required to show tree and code together.
+pub const FILES_SPLIT_MIN_WIDTH_PX: f32 =
+    FILES_MIN_TREE_PX + FILES_DIVIDER_PX + FILES_MIN_VIEWER_PX;
+
+/// Returns `true` when tree and code fit side by side inside `cell_width`.
+#[must_use]
+pub fn files_shows_tree_and_code(cell_width: f32, explorer_open: bool) -> bool {
+    explorer_open && cell_width >= FILES_SPLIT_MIN_WIDTH_PX
+}
+
 /// Pure state for the Files explorer + code viewer tab with line-range `@` mention formatting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileViewerState {
@@ -781,8 +898,14 @@ pub struct FileViewerState {
     pub expanded_dirs: HashSet<String>,
     /// Directories with an in-flight `ListWorkspaceFiles` request.
     pub pending_dirs: HashSet<Option<String>>,
-    /// Whether the left-side file explorer column is visible.
+    /// Whether the left-side file explorer column is visible when wide enough.
     pub explorer_open: bool,
+    /// In compact mode (`< 488 px`), whether code view is shown instead of the tree.
+    pub compact_show_code: bool,
+    /// Optional line wrapping toggle (false = fixed gutter + horizontal scroll).
+    pub wrap_lines: bool,
+    /// Preserved tree scroll offset across compact tree/code toggles.
+    pub tree_scroll_offset: u32,
     pub open_path: Option<String>,
     pub requested_file: Option<String>,
     pub start_line: usize,
@@ -790,6 +913,8 @@ pub struct FileViewerState {
     pub truncated: bool,
     pub content: String,
     pub selected_lines: Option<(usize, usize)>,
+    /// Monotonic generation bumped on `reset()` to discard stale async replies.
+    pub generation: u64,
     rows: CachedRows<FileRow>,
 }
 
@@ -803,6 +928,9 @@ impl Default for FileViewerState {
             expanded_dirs: HashSet::new(),
             pending_dirs: HashSet::new(),
             explorer_open: true,
+            compact_show_code: false,
+            wrap_lines: false,
+            tree_scroll_offset: 0,
             open_path: None,
             requested_file: None,
             start_line: 0,
@@ -810,6 +938,7 @@ impl Default for FileViewerState {
             truncated: false,
             content: String::new(),
             selected_lines: None,
+            generation: 0,
             rows: None,
         }
     }
@@ -818,6 +947,7 @@ impl Default for FileViewerState {
 impl FileViewerState {
     /// Clears all directory, open file, and selection state.
     pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.current_dir = None;
         self.requested_dir = None;
         self.entries.clear();
@@ -848,6 +978,7 @@ impl FileViewerState {
             path,
             start_line: Some(start_line),
             end_line: Some(start_line + FILE_PAGE_LINES - 1),
+            request_id: None,
         }
     }
 
@@ -876,6 +1007,33 @@ impl FileViewerState {
     #[must_use]
     pub fn may_miss_entries(&self) -> bool {
         self.entries.len() >= MAX_LISTED_ENTRIES
+    }
+
+    /// Returns rows for the viewer, preserving exact source line numbers.
+    /// Uses `wrap_columns` when `wrap_lines` is enabled; otherwise emits one
+    /// unwrapped row per source line for horizontal scrolling.
+    pub fn display_rows(&mut self, cols: usize) -> Arc<Vec<FileRow>> {
+        if self.wrap_lines {
+            return self.rows(cols);
+        }
+        let start = self.start_line.max(1);
+        let rows: Vec<FileRow> = self
+            .content
+            .lines()
+            .enumerate()
+            .map(|(idx, line)| FileRow {
+                line: start + idx,
+                continued: false,
+                text: reveal_hidden_characters(line),
+            })
+            .collect();
+        Arc::new(rows)
+    }
+
+    /// Toggles line wrapping and invalidates cached rows.
+    pub fn toggle_wrap(&mut self) {
+        self.wrap_lines = !self.wrap_lines;
+        self.rows = None;
     }
 
     /// The shown lines, in rows of at most `cols` columns.
@@ -1578,7 +1736,7 @@ pub fn format_relative_time(timestamp: i64, now_unix: i64) -> String {
 /// Whether a subagent is still at work.
 #[must_use]
 pub fn is_running(agent: &SubagentSummary) -> bool {
-    agent.status == "running"
+    agent.status.is_running()
 }
 
 fn normalize_workspace_key(path: &str) -> String {
@@ -1590,8 +1748,153 @@ fn normalize_workspace_key(path: &str) -> String {
     }
 }
 
+/// Computes the horizontal scroll offset for the right-pane tab strip so the
+/// active tab range `[active.start, active.end)` remains visible within
+/// `width` logical pixels.
+#[must_use]
+pub fn tab_strip_offset(width: f32, active: std::ops::Range<f32>, offset: f32) -> f32 {
+    let width = width.max(0.0);
+    let mut next = offset.max(0.0);
+    let active_len = (active.end - active.start).max(0.0);
+    if active_len >= width {
+        return active.start.max(0.0);
+    }
+    if active.end > next + width {
+        next = active.end - width;
+    }
+    if active.start < next {
+        next = active.start;
+    }
+    next.max(0.0)
+}
+
+/// Computes the shortest distinguishing suffix for each open file path when
+/// multiple `Files` tabs share the same basename.
+fn shortest_unique_filename(path: &str, all_paths: &[&str]) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let Some(&base) = parts.last() else {
+        return path.to_string();
+    };
+    let same_base: Vec<Vec<&str>> = all_paths
+        .iter()
+        .filter(|other| **other != path)
+        .map(|other| {
+            other
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|other_parts| other_parts.last().copied() == Some(base))
+        .collect();
+    if same_base.is_empty() {
+        return base.to_string();
+    }
+    for take in 2..=parts.len() {
+        let candidate = &parts[parts.len() - take..];
+        let collides = same_base
+            .iter()
+            .any(|other| other.len() >= take && &other[other.len() - take..] == candidate);
+        if !collides {
+            return candidate.join("/");
+        }
+    }
+    parts.join("/")
+}
+
+/// Consistent human-readable base label for a right-pane tool kind.
+#[must_use]
+pub const fn right_pane_tab_base_label(tab: RightPaneTab) -> &'static str {
+    match tab {
+        RightPaneTab::Diffs => "Review",
+        RightPaneTab::Files => "Files",
+        RightPaneTab::Terminal => "Terminal",
+        RightPaneTab::Browser => "Browser",
+        RightPaneTab::SideChat => "Side Chat",
+        RightPaneTab::Checkpoints => "History",
+    }
+}
+
+/// Width of the draggable gutter between two split right-pane tools.
+pub const SPLIT_GUTTER_PX: f32 = 8.0;
+
+/// Extra spare width required to enter split view (prevents resize oscillation).
+pub const SPLIT_ENTER_SPARE_PX: f32 = 24.0;
+
+/// Minimum usable logical width for one right-pane tool cell.
+#[must_use]
+pub const fn tool_min_width(tab: RightPaneTab) -> f32 {
+    match tab {
+        RightPaneTab::Diffs | RightPaneTab::Browser => 360.0,
+        RightPaneTab::Files
+        | RightPaneTab::SideChat
+        | RightPaneTab::Terminal
+        | RightPaneTab::Checkpoints => 320.0,
+    }
+}
+
+/// Returns `true` when two tools fit side by side inside `inner_width` using
+/// hysteresis (`enter = min_l + min_r + gutter + 24`, `exit = min_l + min_r + gutter`).
+#[must_use]
+pub fn can_show_split(
+    left: RightPaneTab,
+    right: RightPaneTab,
+    inner_width: f32,
+    currently_split: bool,
+) -> bool {
+    let base = tool_min_width(left) + tool_min_width(right) + SPLIT_GUTTER_PX;
+    let threshold = if currently_split {
+        base
+    } else {
+        base + SPLIT_ENTER_SPARE_PX
+    };
+    inner_width >= threshold
+}
+
+/// Computes the pixel widths `(left_w, right_w)` for a visible split pair,
+/// clamping both sides to their per-tool minima.
+#[must_use]
+pub fn split_cell_widths(
+    left: RightPaneTab,
+    right: RightPaneTab,
+    inner_width: f32,
+    fraction: f32,
+) -> (f32, f32) {
+    let avail = (inner_width - SPLIT_GUTTER_PX).max(0.0);
+    let min_l = tool_min_width(left);
+    let min_r = tool_min_width(right);
+    if avail <= min_l + min_r {
+        let half = (avail * 0.5).floor();
+        return (half, (avail - half).max(0.0));
+    }
+    let max_l = avail - min_r;
+    let left_w = (avail * fraction.clamp(0.1, 0.9))
+        .clamp(min_l, max_l)
+        .floor();
+    (left_w, (avail - left_w).max(min_r))
+}
+
+/// Reserved width inside the tab bar for the overflow (`▾`), split, and `+` buttons,
+/// gaps, and outer padding.
+pub const TAB_BAR_CONTROLS_RESERVE_PX: f32 = 112.0;
+
+/// Space reserved for optional terminal quick actions when a terminal is active.
+pub const TAB_BAR_TERMINAL_ACTIONS_RESERVE_PX: f32 = 104.0;
+
+/// Returns the scrollable viewport width left for tabs after reserving fixed
+/// overflow and `+` controls so the active tab's close button never collides.
+#[must_use]
+pub fn tab_strip_viewport_width(pane_width: f32, has_terminal_actions: bool) -> f32 {
+    let reserve = TAB_BAR_CONTROLS_RESERVE_PX
+        + if has_terminal_actions {
+            TAB_BAR_TERMINAL_ACTIONS_RESERVE_PX
+        } else {
+            0.0
+        };
+    (pane_width - reserve).max(0.0)
+}
+
 /// Aggregate state for the tabbed Right Pane, including per-session terminals
-/// and multi-instance tabs for Terminal, Side Chat, Files, and Review.
+/// and ID-keyed multi-instance tabs for Terminal, Side Chat, Files, and Review.
 #[derive(Debug)]
 pub struct RightPaneState {
     pub active_tab: RightPaneTab,
@@ -1599,20 +1902,41 @@ pub struct RightPaneState {
     pub open_tabs: Vec<RightPaneTab>,
     /// Ordered open tab instances in the right pane's tab strip.
     pub tab_entries: Vec<RightPaneTabEntry>,
-    /// Currently active tab instance ID (if any).
+    /// Currently active (focused) tab instance ID (if any).
     pub active_tab_id: Option<u64>,
     next_tab_id: u64,
     /// Whether the right pane is showing the centered tool launcher list instead
     /// of an open tab's view (e.g. on initial open or after clicking `+`).
     pub launcher_open: bool,
-    pub side_chat: SideChatPanelState,
-    pub diffs: DiffPanelState,
-    pub files: FileViewerState,
+    /// Whether the keyboard-accessible tab overflow menu is open.
+    pub tab_overflow_open: bool,
+    /// Highlighted row in the open tab overflow menu.
+    pub tab_overflow_selected: usize,
+    /// Current horizontal scroll offset (logical px) for the tab strip.
+    pub tab_strip_offset_px: f32,
+    /// When true, the user explicitly chose single view until re-splitting.
+    pub single_view_preference: bool,
+    /// Active or retained split pair `(left_id, right_id)` with stable order.
+    pub split_pair: Option<(u64, u64)>,
+    /// Whether the last layout pass actually rendered both split tools.
+    pub last_split_visible: bool,
+    /// Most recently focused distinct tab ID, used for automatic pairing.
+    pub last_distinct_tab_id: Option<u64>,
+    /// Per-pair divider fraction (`left_width / (inner_width - gutter)`).
+    pub split_divider_fractions: HashMap<(u64, u64), f32>,
+    /// Whether the `Split with…` popover is open.
+    pub split_menu_open: bool,
+    /// Suppresses immediate re-pairing after closing one member of a split pair.
+    suppress_auto_split_after_close: bool,
     pub checkpoints: CheckpointsPanelState,
-    /// Saved per-tab-instance state for inactive tabs of multi-instance kinds.
-    side_chats_by_tab: HashMap<u64, SideChatPanelState>,
-    files_by_tab: HashMap<u64, FileViewerState>,
-    diffs_by_tab: HashMap<u64, DiffPanelState>,
+    /// ID-keyed per-tab state for repeatable tools (never swapped on focus).
+    side_chats: HashMap<u64, SideChatPanelState>,
+    files_map: HashMap<u64, FileViewerState>,
+    diffs_map: HashMap<u64, DiffPanelState>,
+    /// Legacy/fallback owners used when no tab of that kind is open (e.g. legacy replay).
+    default_side_chat: SideChatPanelState,
+    default_files: FileViewerState,
+    default_diffs: DiffPanelState,
     pub terminals: HashMap<String, TerminalScreen>,
     pub browser: BrowserView,
     /// Which output each terminal screen shows.
@@ -1628,13 +1952,23 @@ impl Default for RightPaneState {
             active_tab_id: None,
             next_tab_id: 1,
             launcher_open: true,
-            side_chat: SideChatPanelState::default(),
-            diffs: DiffPanelState::default(),
-            files: FileViewerState::default(),
+            tab_overflow_open: false,
+            tab_overflow_selected: 0,
+            tab_strip_offset_px: 0.0,
+            single_view_preference: false,
+            split_pair: None,
+            last_split_visible: false,
+            last_distinct_tab_id: None,
+            split_divider_fractions: HashMap::new(),
+            split_menu_open: false,
+            suppress_auto_split_after_close: false,
             checkpoints: CheckpointsPanelState::default(),
-            side_chats_by_tab: HashMap::new(),
-            files_by_tab: HashMap::new(),
-            diffs_by_tab: HashMap::new(),
+            side_chats: HashMap::new(),
+            files_map: HashMap::new(),
+            diffs_map: HashMap::new(),
+            default_side_chat: SideChatPanelState::default(),
+            default_files: FileViewerState::default(),
+            default_diffs: DiffPanelState::default(),
             terminals: HashMap::new(),
             browser: BrowserView::default(),
             terminal_positions: HashMap::new(),
@@ -1658,42 +1992,265 @@ impl RightPaneState {
         }
     }
 
-    fn save_active_tab_state(&mut self) {
-        let Some(active_id) = self.active_tab_id else {
-            return;
-        };
-        let Some(entry) = self.tab_entries.iter().find(|e| e.id == active_id).copied() else {
-            return;
-        };
+    fn init_tab_state(&mut self, entry: RightPaneTabEntry) {
         match entry.kind {
             RightPaneTab::SideChat => {
-                let state = std::mem::take(&mut self.side_chat);
-                self.side_chats_by_tab.insert(active_id, state);
+                self.side_chats
+                    .entry(entry.id)
+                    .or_insert_with(|| SideChatPanelState::new_thread(new_side_thread_id()));
             }
             RightPaneTab::Files => {
-                let state = std::mem::take(&mut self.files);
-                self.files_by_tab.insert(active_id, state);
+                self.files_map.entry(entry.id).or_default();
             }
             RightPaneTab::Diffs => {
-                let state = std::mem::take(&mut self.diffs);
-                self.diffs_by_tab.insert(active_id, state);
+                self.diffs_map.entry(entry.id).or_default();
             }
             RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
         }
     }
 
-    fn load_tab_state(&mut self, entry: RightPaneTabEntry) {
-        match entry.kind {
-            RightPaneTab::SideChat => {
-                self.side_chat = self.side_chats_by_tab.remove(&entry.id).unwrap_or_default();
+    /// Returns the Side Chat state owned by tab `id`.
+    #[must_use]
+    pub fn side(&self, id: u64) -> Option<&SideChatPanelState> {
+        self.side_chats.get(&id)
+    }
+
+    /// Returns mutable Side Chat state owned by tab `id`.
+    pub fn side_mut(&mut self, id: u64) -> Option<&mut SideChatPanelState> {
+        self.side_chats.get_mut(&id)
+    }
+
+    /// Returns the Files state owned by tab `id`.
+    #[must_use]
+    pub fn files(&self, id: u64) -> Option<&FileViewerState> {
+        self.files_map.get(&id)
+    }
+
+    /// Returns mutable Files state owned by tab `id`.
+    pub fn files_mut(&mut self, id: u64) -> Option<&mut FileViewerState> {
+        self.files_map.get_mut(&id)
+    }
+
+    /// Returns the Review/Diff state owned by tab `id`.
+    #[must_use]
+    pub fn diffs(&self, id: u64) -> Option<&DiffPanelState> {
+        self.diffs_map.get(&id)
+    }
+
+    /// Returns mutable Review/Diff state owned by tab `id`.
+    pub fn diffs_mut(&mut self, id: u64) -> Option<&mut DiffPanelState> {
+        self.diffs_map.get_mut(&id)
+    }
+
+    /// Active Side Chat tab ID, if the active tab is a Side Chat.
+    #[must_use]
+    pub fn active_side_tab_id(&self) -> Option<u64> {
+        self.active_entry()
+            .filter(|e| e.kind == RightPaneTab::SideChat)
+            .map(|e| e.id)
+    }
+
+    /// Active Files tab ID, if the active tab is Files.
+    #[must_use]
+    pub fn active_files_tab_id(&self) -> Option<u64> {
+        self.active_entry()
+            .filter(|e| e.kind == RightPaneTab::Files)
+            .map(|e| e.id)
+    }
+
+    /// Active Review tab ID, if the active tab is Review.
+    #[must_use]
+    pub fn active_diffs_tab_id(&self) -> Option<u64> {
+        self.active_entry()
+            .filter(|e| e.kind == RightPaneTab::Diffs)
+            .map(|e| e.id)
+    }
+
+    /// Returns the active Side Chat state, or the legacy default thread.
+    #[must_use]
+    pub fn active_side(&self) -> &SideChatPanelState {
+        self.active_side_tab_id()
+            .and_then(|id| self.side_chats.get(&id))
+            .unwrap_or(&self.default_side_chat)
+    }
+
+    /// Returns mutable active Side Chat state, or the legacy default thread.
+    pub fn active_side_mut(&mut self) -> &mut SideChatPanelState {
+        if let Some(id) = self.active_side_tab_id()
+            && self.side_chats.contains_key(&id)
+        {
+            return self
+                .side_chats
+                .get_mut(&id)
+                .unwrap_or(&mut self.default_side_chat);
+        }
+        &mut self.default_side_chat
+    }
+
+    /// Returns the active Files state, or the fallback state if none is active.
+    #[must_use]
+    pub fn active_files(&self) -> &FileViewerState {
+        self.active_files_tab_id()
+            .and_then(|id| self.files_map.get(&id))
+            .unwrap_or(&self.default_files)
+    }
+
+    /// Returns mutable active Files state, or the fallback state if none is active.
+    pub fn active_files_mut(&mut self) -> &mut FileViewerState {
+        if let Some(id) = self.active_files_tab_id()
+            && self.files_map.contains_key(&id)
+        {
+            return self
+                .files_map
+                .get_mut(&id)
+                .unwrap_or(&mut self.default_files);
+        }
+        &mut self.default_files
+    }
+
+    /// Returns the active Review state, or the fallback state if none is active.
+    #[must_use]
+    pub fn active_diffs(&self) -> &DiffPanelState {
+        self.active_diffs_tab_id()
+            .and_then(|id| self.diffs_map.get(&id))
+            .unwrap_or(&self.default_diffs)
+    }
+
+    /// Returns mutable active Review state, or the fallback state if none is active.
+    pub fn active_diffs_mut(&mut self) -> &mut DiffPanelState {
+        if let Some(id) = self.active_diffs_tab_id()
+            && self.diffs_map.contains_key(&id)
+        {
+            return self
+                .diffs_map
+                .get_mut(&id)
+                .unwrap_or(&mut self.default_diffs);
+        }
+        &mut self.default_diffs
+    }
+
+    /// Iterates mutably over all open Review tabs plus the fallback state.
+    pub fn iter_diffs_mut(&mut self) -> impl Iterator<Item = &mut DiffPanelState> {
+        std::iter::once(&mut self.default_diffs).chain(self.diffs_map.values_mut())
+    }
+
+    /// Returns all open Side Chat tab `(id, instance)` pairs in strip order.
+    #[must_use]
+    pub fn side_chat_tabs(&self) -> Vec<(u64, u32)> {
+        self.tab_entries
+            .iter()
+            .filter(|e| e.kind == RightPaneTab::SideChat)
+            .map(|e| (e.id, e.instance))
+            .collect()
+    }
+
+    /// Returns the running `(owner_tab_id, question_seq)` across this session's side chats.
+    #[must_use]
+    pub fn running_side_chat(&self) -> Option<(Option<u64>, u64)> {
+        for entry in &self.tab_entries {
+            if entry.kind == RightPaneTab::SideChat
+                && let Some(side) = self.side_chats.get(&entry.id)
+                && let Some(seq) = side.running_question_seq()
+            {
+                return Some((Some(entry.id), seq));
             }
-            RightPaneTab::Files => {
-                self.files = self.files_by_tab.remove(&entry.id).unwrap_or_default();
+        }
+        self.default_side_chat
+            .running_question_seq()
+            .map(|seq| (None, seq))
+    }
+
+    /// Returns `true` if any side chat in this session is currently sending or streaming.
+    #[must_use]
+    pub fn is_any_side_chat_busy(&self) -> bool {
+        self.default_side_chat.is_streaming() || self.side_chats.values().any(|s| s.is_streaming())
+    }
+
+    /// Returns the owner tab ID of a running side chat, or `None` if busy in legacy/no tab.
+    #[must_use]
+    pub fn busy_side_chat_tab(&self) -> Option<u64> {
+        self.tab_entries
+            .iter()
+            .filter(|e| e.kind == RightPaneTab::SideChat)
+            .find(|e| self.side_chats.get(&e.id).is_some_and(|s| s.is_streaming()))
+            .map(|e| e.id)
+    }
+
+    /// Routes a `SideChatQuestion` to its exact thread owner.
+    /// Returns `true` if a live owner received it; dropped if the owner tab closed.
+    pub fn route_side_question(
+        &mut self,
+        seq: u64,
+        content: String,
+        fresh: bool,
+        thread_id: Option<String>,
+    ) -> bool {
+        match thread_id {
+            Some(tid) => {
+                if let Some(side) = self
+                    .side_chats
+                    .values_mut()
+                    .find(|s| s.thread_id.as_deref() == Some(tid.as_str()))
+                {
+                    side.push_question(seq, content, fresh);
+                    true
+                } else {
+                    false
+                }
             }
-            RightPaneTab::Diffs => {
-                self.diffs = self.diffs_by_tab.remove(&entry.id).unwrap_or_default();
+            None => {
+                self.default_side_chat.push_question(seq, content, fresh);
+                true
             }
-            RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
+        }
+    }
+
+    /// Routes a `SideChatAnswer` to whichever live owner holds `question_seq`.
+    /// Never donates a late reply to another tab after its owner closed.
+    pub fn route_side_answer(
+        &mut self,
+        question_seq: u64,
+        content: String,
+        error: Option<String>,
+    ) -> bool {
+        if let Some(side) = self
+            .side_chats
+            .values_mut()
+            .find(|s| s.owns_question(question_seq))
+        {
+            side.apply_answer(question_seq, content, error);
+            return true;
+        }
+        if self.default_side_chat.owns_question(question_seq) {
+            self.default_side_chat
+                .apply_answer(question_seq, content, error);
+            return true;
+        }
+        false
+    }
+
+    /// Routes a `SideChatPromoted` event to whichever live owner holds `question_seq`.
+    pub fn route_side_promoted(&mut self, question_seq: u64) -> bool {
+        if let Some(side) = self
+            .side_chats
+            .values_mut()
+            .find(|s| s.owns_question(question_seq))
+        {
+            side.mark_promoted(question_seq);
+            return true;
+        }
+        if self.default_side_chat.owns_question(question_seq) {
+            self.default_side_chat.mark_promoted(question_seq);
+            return true;
+        }
+        false
+    }
+
+    /// Clears transcript entries across all side chats (used on same-session replay).
+    pub fn clear_all_side_entries(&mut self) {
+        self.default_side_chat.clear();
+        for side in self.side_chats.values_mut() {
+            side.clear();
         }
     }
 
@@ -1730,7 +2287,6 @@ impl RightPaneState {
             self.activate_tab_id(existing.id);
             return existing.id;
         }
-        self.save_active_tab_state();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let instance = self.next_instance_number(tab);
@@ -1740,10 +2296,23 @@ impl RightPaneState {
             instance,
         };
         self.tab_entries.push(entry);
+        if let Some(prev) = self.active_tab_id
+            && prev != id
+        {
+            self.last_distinct_tab_id = Some(prev);
+            if let Some((l, r)) = self.split_pair {
+                if prev == l {
+                    self.split_pair = Some((id, r));
+                } else if prev == r {
+                    self.split_pair = Some((l, id));
+                }
+            }
+        }
         self.active_tab_id = Some(id);
         self.active_tab = tab;
         self.launcher_open = false;
-        self.load_tab_state(entry);
+        self.suppress_auto_split_after_close = false;
+        self.init_tab_state(entry);
         self.sync_open_tabs();
         id
     }
@@ -1753,13 +2322,27 @@ impl RightPaneState {
         let Some(entry) = self.tab_entries.iter().find(|e| e.id == id).copied() else {
             return;
         };
-        if self.active_tab_id != Some(id) {
-            self.save_active_tab_state();
-            self.active_tab_id = Some(id);
-            self.active_tab = entry.kind;
-            self.load_tab_state(entry);
+        let prev = self.active_tab_id;
+        if prev != Some(id) {
+            if let Some(p) = prev {
+                self.last_distinct_tab_id = Some(p);
+            }
+            if let Some((l, r)) = self.split_pair
+                && !self.suppress_auto_split_after_close
+            {
+                if id == l || id == r {
+                    // Already visible partner: just move focus, keep order stable.
+                } else if prev == Some(l) {
+                    self.split_pair = Some((id, r));
+                } else {
+                    self.split_pair = Some((l, id));
+                }
+            }
         }
+        self.active_tab_id = Some(id);
+        self.active_tab = entry.kind;
         self.launcher_open = false;
+        self.suppress_auto_split_after_close = false;
     }
 
     /// Shows the tool launcher list while keeping any currently open tabs intact.
@@ -1791,30 +2374,225 @@ impl RightPaneState {
     pub fn close_tab_id(&mut self, id: u64) -> Option<RightPaneTabEntry> {
         let pos = self.tab_entries.iter().position(|e| e.id == id)?;
         let was_active = self.active_tab_id == Some(id);
-        let removed = self.tab_entries.remove(pos);
-        self.side_chats_by_tab.remove(&id);
-        self.files_by_tab.remove(&id);
-        self.diffs_by_tab.remove(&id);
-        if was_active {
-            match removed.kind {
-                RightPaneTab::SideChat => self.side_chat.clear(),
-                RightPaneTab::Files => self.files.reset(),
-                RightPaneTab::Diffs => self.diffs.reset(),
-                RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
+        let pair_survivor = self.split_pair.and_then(|(l, r)| {
+            if l == id {
+                Some(r)
+            } else if r == id {
+                Some(l)
+            } else {
+                None
             }
+        });
+        let removed = self.tab_entries.remove(pos);
+        self.side_chats.remove(&id);
+        self.files_map.remove(&id);
+        self.diffs_map.remove(&id);
+        self.split_divider_fractions
+            .retain(|(l, r), _| *l != id && *r != id);
+        if self.last_distinct_tab_id == Some(id) {
+            self.last_distinct_tab_id = None;
+        }
+        if pair_survivor.is_some() {
+            self.split_pair = None;
+            self.last_split_visible = false;
+            self.suppress_auto_split_after_close = true;
+        }
+        if was_active {
             self.active_tab_id = None;
         }
         self.sync_open_tabs();
         if self.tab_entries.is_empty() {
             self.launcher_open = true;
             self.active_tab_id = None;
+            self.split_pair = None;
+            self.last_split_visible = false;
+            self.suppress_auto_split_after_close = false;
+        } else if let Some(survivor) = pair_survivor
+            && let Some(entry) = self.tab_entries.iter().find(|e| e.id == survivor).copied()
+        {
+            self.active_tab_id = Some(entry.id);
+            self.active_tab = entry.kind;
         } else if was_active {
             let next = self.tab_entries[pos.min(self.tab_entries.len() - 1)];
             self.active_tab_id = Some(next.id);
             self.active_tab = next.kind;
-            self.load_tab_state(next);
         }
         Some(removed)
+    }
+
+    /// Computes which one or two tab IDs are visible inside `inner_width`.
+    pub fn visible_pair(&mut self, inner_width: f32) -> (Option<u64>, Option<u64>) {
+        if self.launcher_open || self.tab_entries.is_empty() {
+            self.last_split_visible = false;
+            return (None, None);
+        }
+        let Some(active_id) = self.active_tab_id else {
+            self.last_split_visible = false;
+            return (None, None);
+        };
+        if !self.tab_entries.iter().any(|e| e.id == active_id) {
+            self.last_split_visible = false;
+            return (None, None);
+        }
+        if self.single_view_preference || self.suppress_auto_split_after_close {
+            self.last_split_visible = false;
+            return (Some(active_id), None);
+        }
+
+        let exists = |id: u64| self.tab_entries.iter().any(|e| e.id == id);
+        let candidate = match self.split_pair {
+            Some((l, r)) if exists(l) && exists(r) && (l == active_id || r == active_id) => {
+                Some((l, r))
+            }
+            _ => {
+                let partner = self
+                    .last_distinct_tab_id
+                    .filter(|&p| p != active_id && exists(p))
+                    .or_else(|| {
+                        self.tab_entries
+                            .iter()
+                            .rev()
+                            .map(|e| e.id)
+                            .find(|&id| id != active_id)
+                    });
+                partner.map(|p| (p, active_id))
+            }
+        };
+
+        let Some((left_id, right_id)) = candidate else {
+            self.split_pair = None;
+            self.last_split_visible = false;
+            return (Some(active_id), None);
+        };
+
+        let left_kind = self
+            .tab_entries
+            .iter()
+            .find(|e| e.id == left_id)
+            .map(|e| e.kind);
+        let right_kind = self
+            .tab_entries
+            .iter()
+            .find(|e| e.id == right_id)
+            .map(|e| e.kind);
+        let (Some(lk), Some(rk)) = (left_kind, right_kind) else {
+            self.last_split_visible = false;
+            return (Some(active_id), None);
+        };
+
+        if can_show_split(lk, rk, inner_width, self.last_split_visible) {
+            self.split_pair = Some((left_id, right_id));
+            self.last_split_visible = true;
+            (Some(left_id), Some(right_id))
+        } else {
+            self.last_split_visible = false;
+            (Some(active_id), None)
+        }
+    }
+
+    /// Explicitly pairs the focused tab with `partner_id`, leaving single view.
+    pub fn split_with(&mut self, partner_id: u64) {
+        let Some(active_id) = self.active_tab_id else {
+            return;
+        };
+        if active_id == partner_id || !self.tab_entries.iter().any(|e| e.id == partner_id) {
+            return;
+        }
+        self.single_view_preference = false;
+        self.suppress_auto_split_after_close = false;
+        self.split_pair = Some((active_id, partner_id));
+        self.last_distinct_tab_id = Some(partner_id);
+        self.split_menu_open = false;
+    }
+
+    /// Persists the explicit Single View / Auto Split preference.
+    pub fn set_single_view(&mut self, single: bool) {
+        self.single_view_preference = single;
+        if single {
+            self.last_split_visible = false;
+        } else {
+            self.suppress_auto_split_after_close = false;
+        }
+        self.split_menu_open = false;
+    }
+
+    /// Toggles the `Split with…` popover.
+    pub fn toggle_split_menu(&mut self) {
+        self.split_menu_open = !self.split_menu_open;
+        if self.split_menu_open {
+            self.tab_overflow_open = false;
+        }
+    }
+
+    /// Closes the `Split with…` popover if open, returning whether state changed.
+    pub fn close_split_menu(&mut self) -> bool {
+        if self.split_menu_open {
+            self.split_menu_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the stored divider fraction for `(left_id, right_id)`, defaulting to `0.5`.
+    #[must_use]
+    pub fn pair_divider_fraction(&self, left_id: u64, right_id: u64) -> f32 {
+        self.split_divider_fractions
+            .get(&(left_id, right_id))
+            .copied()
+            .unwrap_or(0.5)
+    }
+
+    /// Sets and clamps the divider fraction for `(left_id, right_id)` to both sides' minima.
+    pub fn set_pair_divider_fraction(
+        &mut self,
+        left_id: u64,
+        right_id: u64,
+        fraction: f32,
+        inner_width: f32,
+    ) {
+        let Some(left_kind) = self
+            .tab_entries
+            .iter()
+            .find(|e| e.id == left_id)
+            .map(|e| e.kind)
+        else {
+            return;
+        };
+        let Some(right_kind) = self
+            .tab_entries
+            .iter()
+            .find(|e| e.id == right_id)
+            .map(|e| e.kind)
+        else {
+            return;
+        };
+        let avail = (inner_width - SPLIT_GUTTER_PX).max(1.0);
+        let min_f = (tool_min_width(left_kind) / avail).clamp(0.1, 0.9);
+        let max_f = (1.0 - tool_min_width(right_kind) / avail).clamp(min_f, 0.9);
+        self.split_divider_fractions
+            .insert((left_id, right_id), fraction.clamp(min_f, max_f));
+    }
+
+    /// Returns the currently visible tab IDs based on the last computed split state.
+    #[must_use]
+    pub fn current_visible_ids(&self) -> (Option<u64>, Option<u64>) {
+        if self.launcher_open || self.tab_entries.is_empty() {
+            return (None, None);
+        }
+        if self.last_split_visible
+            && let Some((l, r)) = self.split_pair
+        {
+            return (Some(l), Some(r));
+        }
+        (self.active_tab_id, None)
+    }
+
+    /// Returns `true` when `tab_id` is currently visible (in single or split view).
+    #[must_use]
+    pub fn is_tab_id_visible(&self, tab_id: u64) -> bool {
+        let (l, r) = self.current_visible_ids();
+        l == Some(tab_id) || r == Some(tab_id)
     }
 
     /// Returns the currently active tab entry, if any (even if launcher is open).
@@ -1854,26 +2632,151 @@ impl RightPaneState {
         session_id.to_string()
     }
 
+    /// Returns the display label for `entry`, keeping stable ordinal numbers
+    /// (e.g. `"Side Chat 2"`) and disambiguating duplicate open filenames.
+    #[must_use]
+    pub fn tab_display_label(&self, entry: RightPaneTabEntry) -> String {
+        if entry.kind == RightPaneTab::Files
+            && let Some(path) = self.open_file_path_for_tab(entry)
+        {
+            let all_paths: Vec<&str> = self
+                .tab_entries
+                .iter()
+                .filter(|e| e.kind == RightPaneTab::Files)
+                .filter_map(|e| self.open_file_path_for_tab(*e))
+                .collect();
+            return sanitize_single_line(&shortest_unique_filename(path, &all_paths));
+        }
+        let base = right_pane_tab_base_label(entry.kind);
+        if entry.instance > 1 {
+            format!("{base} {}", entry.instance)
+        } else {
+            base.to_string()
+        }
+    }
+
+    /// Returns the full tooltip name for `entry`.
+    #[must_use]
+    pub fn tab_full_tooltip(&self, entry: RightPaneTabEntry) -> String {
+        if entry.kind == RightPaneTab::Files
+            && let Some(path) = self.open_file_path_for_tab(entry)
+        {
+            return sanitize_single_line(path);
+        }
+        self.tab_display_label(entry)
+    }
+
+    /// Toggles the tab overflow popover, focusing the active tab row when opened.
+    pub fn toggle_tab_overflow(&mut self) {
+        self.tab_overflow_open = !self.tab_overflow_open;
+        if self.tab_overflow_open {
+            self.tab_overflow_selected = self
+                .active_tab_id
+                .and_then(|id| self.tab_entries.iter().position(|e| e.id == id))
+                .unwrap_or(0);
+        }
+    }
+
+    /// Closes the tab overflow popover if open, returning whether state changed.
+    pub fn close_tab_overflow(&mut self) -> bool {
+        if self.tab_overflow_open {
+            self.tab_overflow_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves the highlight inside the tab overflow popover.
+    pub fn move_tab_overflow_selection(&mut self, delta: isize) {
+        if self.tab_entries.is_empty() {
+            self.tab_overflow_selected = 0;
+            return;
+        }
+        let len = self.tab_entries.len() as isize;
+        let next = (self.tab_overflow_selected as isize + delta).rem_euclid(len);
+        self.tab_overflow_selected = next as usize;
+    }
+
+    /// Adjusts `tab_strip_offset_px` so the active tab fits inside `viewport_width`.
+    pub fn reveal_active_tab(&mut self, viewport_width: f32, tab_widths: &[f32], gap: f32) {
+        let Some(active_idx) = self
+            .active_tab_id
+            .and_then(|id| self.tab_entries.iter().position(|e| e.id == id))
+        else {
+            self.tab_strip_offset_px = 0.0;
+            return;
+        };
+        let mut x = 0.0f32;
+        let mut active_range = 0.0..0.0;
+        for (i, w) in tab_widths.iter().copied().enumerate() {
+            if i == active_idx {
+                active_range = x..(x + w);
+                break;
+            }
+            x += w + gap;
+        }
+        self.tab_strip_offset_px =
+            tab_strip_offset(viewport_width, active_range, self.tab_strip_offset_px);
+    }
+
     /// Returns the open file path (if any) for a specific `Files` tab entry.
     #[must_use]
     pub fn open_file_path_for_tab(&self, entry: RightPaneTabEntry) -> Option<&str> {
         if entry.kind != RightPaneTab::Files {
             return None;
         }
-        if self.active_tab_id == Some(entry.id) {
-            self.files.open_path.as_deref()
-        } else {
-            self.files_by_tab
-                .get(&entry.id)
-                .and_then(|f| f.open_path.as_deref())
-        }
+        self.files_map
+            .get(&entry.id)
+            .and_then(|f| f.open_path.as_deref())
     }
 
-    /// Returns `true` when `tab` is currently active and visible (not hidden
-    /// behind the launcher list).
+    /// Returns the daemon/screen terminal key for a specific tab ID.
+    #[must_use]
+    pub fn terminal_key_for_tab(&self, session_id: &str, tab_id: u64) -> Option<String> {
+        let entry = self
+            .tab_entries
+            .iter()
+            .copied()
+            .find(|e| e.id == tab_id && e.kind == RightPaneTab::Terminal)?;
+        Some(Self::terminal_key_for_entry(session_id, entry))
+    }
+
+    /// Resizes the terminal screen owned by `tab_id` and returns a `ResizeTerminal`
+    /// command only when its `(rows, cols)` grid actually changes.
+    pub fn resize_terminal_cell(
+        &mut self,
+        session_id: &str,
+        tab_id: u64,
+        rows: u16,
+        cols: u16,
+    ) -> Option<ClientCommand> {
+        let term_key = self.terminal_key_for_tab(session_id, tab_id)?;
+        let screen = self.terminals.get_mut(&term_key)?;
+        if screen.size() == (rows, cols) {
+            return None;
+        }
+        screen.resize(rows, cols);
+        if screen.is_exited() {
+            return None;
+        }
+        Some(ClientCommand::ResizeTerminal {
+            session_id: term_key,
+            cols,
+            rows,
+        })
+    }
+
+    /// Returns `true` when `tab` is currently visible in single or split view.
     #[must_use]
     pub fn is_showing_tab(&self, tab: RightPaneTab) -> bool {
-        !self.launcher_open && self.active_tab == tab && self.open_tabs.contains(&tab)
+        if self.launcher_open || self.tab_entries.is_empty() {
+            return false;
+        }
+        let (l, r) = self.current_visible_ids();
+        self.tab_entries
+            .iter()
+            .any(|e| e.kind == tab && (l == Some(e.id) || r == Some(e.id)))
     }
 
     /// Returns the currently visible tab, or `None` when the launcher is shown.
@@ -1889,13 +2792,19 @@ impl RightPaneState {
     /// Clears session-scoped panel views when switching sessions while keeping
     /// per-session [`TerminalScreen`] buffers intact.
     pub fn reset_session_views(&mut self) {
-        self.side_chat.clear();
-        self.diffs.reset();
-        self.files.reset();
+        self.default_side_chat.reset_for_session();
+        self.default_diffs.reset();
+        self.default_files.reset();
         self.checkpoints.reset();
-        self.side_chats_by_tab.clear();
-        self.files_by_tab.clear();
-        self.diffs_by_tab.clear();
+        for side in self.side_chats.values_mut() {
+            side.reset_for_session();
+        }
+        for files in self.files_map.values_mut() {
+            files.reset();
+        }
+        for diffs in self.diffs_map.values_mut() {
+            diffs.reset();
+        }
         self.reset_browser();
     }
 
@@ -2173,15 +3082,21 @@ mod tests {
 
         // Open two Files tabs -> independent open_path preserved across switches.
         let f1 = right.open_new_tab(RightPaneTab::Files);
-        right.files.open_path = Some("src/main.rs".to_string());
+        right.files_mut(f1).unwrap().open_path = Some("src/main.rs".to_string());
         let f2 = right.open_new_tab(RightPaneTab::Files);
-        assert_eq!(right.files.open_path, None);
-        right.files.open_path = Some("src/theme.rs".to_string());
+        assert_eq!(right.files(f2).unwrap().open_path, None);
+        right.files_mut(f2).unwrap().open_path = Some("src/theme.rs".to_string());
 
         right.activate_tab_id(f1);
-        assert_eq!(right.files.open_path.as_deref(), Some("src/main.rs"));
+        assert_eq!(
+            right.active_files().open_path.as_deref(),
+            Some("src/main.rs")
+        );
         right.activate_tab_id(f2);
-        assert_eq!(right.files.open_path.as_deref(), Some("src/theme.rs"));
+        assert_eq!(
+            right.active_files().open_path.as_deref(),
+            Some("src/theme.rs")
+        );
 
         // History (Checkpoints) remains singleton.
         let h1 = right.open_new_tab(RightPaneTab::Checkpoints);

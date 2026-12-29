@@ -109,6 +109,8 @@ mod tests {
                 call_id: "d".into(),
                 tool_name: "Read".into(),
                 input_summary: String::new(),
+                target: None,
+                detail: None,
             },
             BackendEvent::TokenDelta("done".into()),
         ] {

@@ -15,7 +15,7 @@ use crate::storage::{RootUse, WorktreeUse, WorktreeUses};
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use crate::usage::TurnUsage;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -26,10 +26,41 @@ use zeal_agents::{
     AcpBackend, AgentBackend, BackendEvent, BackendTurnRequest, BridgeEndpointConfig,
 };
 use zeal_protocol::{
-    ActivityKind, AutonomyMode, BackendKind, EventEnvelope, ServerEvent, SubagentSummary,
-    WorktreeStatus,
+    ActivityKind, AutonomyMode, BackendKind, EventEnvelope, PlanEntry, ServerEvent,
+    SubagentActivityStep, SubagentStatus, WorktreeStatus,
 };
 use zeal_workspace::{WorktreeManager, diff_stat, find_git};
+
+const MAX_AGENT_PROMPT_BYTES: usize = 4 * 1024;
+const MAX_AGENT_SUMMARY_BYTES: usize = 4 * 1024;
+const MAX_AGENT_ERROR_BYTES: usize = 1024;
+const MAX_AGENT_ACTIVITY_STEPS: usize = 20;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn sanitize_plan_entries(entries: Vec<PlanEntry>) -> Vec<PlanEntry> {
+    entries
+        .into_iter()
+        .map(|e| PlanEntry {
+            content: zeal_protocol::sanitize_single_line_text(&redact_secrets(&e.content)),
+            status: e.status,
+            active_form: e
+                .active_form
+                .map(|s| zeal_protocol::sanitize_single_line_text(&redact_secrets(&s)))
+                .filter(|s| !s.is_empty()),
+        })
+        .filter(|e| !e.content.is_empty())
+        .collect()
+}
 
 /// Request to spawn a delegated child subagent.
 #[derive(Debug, Clone)]
@@ -53,7 +84,14 @@ pub struct DelegationResult {
     pub diff_stat: Option<String>,
 }
 
-type ActiveChildrenMap = HashMap<String, Vec<(String, CancellationToken)>>;
+#[derive(Clone)]
+struct ActiveChild {
+    agent_id: String,
+    parent_agent_id: Option<String>,
+    cancel: CancellationToken,
+}
+
+type ActiveChildrenMap = HashMap<String, Vec<ActiveChild>>;
 
 /// RAII guard that revokes a child agent's bridge token and removes its
 /// cancellation handle as soon as the child turn exits, errors, or is dropped.
@@ -70,7 +108,7 @@ impl Drop for ChildGuard {
         if let Ok(mut map) = self.active_children.lock()
             && let Some(list) = map.get_mut(&self.parent_session_id)
         {
-            list.retain(|(id, _)| id != &self.child_agent_id);
+            list.retain(|child| child.agent_id != self.child_agent_id);
             if list.is_empty() {
                 map.remove(&self.parent_session_id);
             }
@@ -189,9 +227,103 @@ impl Orchestrator {
             .ok()
             .and_then(|mut map| map.remove(parent_session_id))
             .unwrap_or_default();
-        for (agent_id, token) in children {
-            token.cancel();
-            self.registry.revoke(&agent_id);
+        for child in children {
+            child.cancel.cancel();
+            self.registry.revoke(&child.agent_id);
+        }
+    }
+
+    /// Cancels one active child subagent (and any nested descendants) in
+    /// `session_id`, leaving the parent turn and sibling subagents running.
+    pub fn cancel_agent(&self, session_id: &str, agent_id: &str) -> bool {
+        let cancelled = {
+            let Ok(mut map) = self.active_children.lock() else {
+                return false;
+            };
+            let Some(list) = map.get_mut(session_id) else {
+                return false;
+            };
+            let mut target_ids = HashSet::new();
+            target_ids.insert(agent_id.to_string());
+            loop {
+                let mut added = false;
+                for child in list.iter() {
+                    if !target_ids.contains(&child.agent_id)
+                        && child
+                            .parent_agent_id
+                            .as_ref()
+                            .is_some_and(|pid| target_ids.contains(pid))
+                    {
+                        target_ids.insert(child.agent_id.clone());
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            let mut matched = Vec::new();
+            let mut remaining = Vec::with_capacity(list.len());
+            for child in list.drain(..) {
+                if target_ids.contains(&child.agent_id) {
+                    matched.push(child);
+                } else {
+                    remaining.push(child);
+                }
+            }
+            if remaining.is_empty() {
+                map.remove(session_id);
+            } else {
+                *list = remaining;
+            }
+            matched
+        };
+
+        for child in &cancelled {
+            child.cancel.cancel();
+            self.registry.revoke(&child.agent_id);
+        }
+        !cancelled.is_empty()
+    }
+
+    /// Returns the live cancellation token for an active child subagent, if running.
+    #[must_use]
+    pub fn child_cancel_token(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<CancellationToken> {
+        self.active_children
+            .lock()
+            .ok()?
+            .get(session_id)?
+            .iter()
+            .find(|child| child.agent_id == agent_id)
+            .map(|child| child.cancel.clone())
+    }
+
+    /// Marks any persisted `running` subagents left behind by a prior daemon
+    /// crash/restart as `failed` and records terminal `SubagentUpdated` events.
+    pub async fn recover_interrupted(&self) {
+        let store = Arc::clone(&self.store);
+        let now = now_unix_secs();
+        let recovered = match tokio::task::spawn_blocking(move || {
+            store.recover_interrupted_agents(now)
+        })
+        .await
+        {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(err)) => {
+                warn!(error = %err, "failed to recover interrupted subagents");
+                return;
+            }
+            Err(err) => {
+                warn!(error = %err, "subagent recovery task failed");
+                return;
+            }
+        };
+        for rec in recovered {
+            self.emit_subagent(&rec).await;
         }
     }
 
@@ -204,15 +336,15 @@ impl Orchestrator {
 
     /// Cancels all active child subagents across every session (used during shutdown).
     pub fn cancel_all(&self) {
-        let all: Vec<(String, CancellationToken)> = self
+        let all: Vec<ActiveChild> = self
             .active_children
             .lock()
             .ok()
             .map(|mut map| map.drain().flat_map(|(_, v)| v).collect())
             .unwrap_or_default();
-        for (agent_id, token) in all {
-            token.cancel();
-            self.registry.revoke(&agent_id);
+        for child in all {
+            child.cancel.cancel();
+            self.registry.revoke(&child.agent_id);
         }
     }
 
@@ -315,6 +447,8 @@ impl Orchestrator {
             )
         };
 
+        let stored_prompt =
+            truncate_utf8_bytes(&redact_secrets(req.prompt.trim()), MAX_AGENT_PROMPT_BYTES);
         let agent_record = AgentRecord {
             id: child_agent_id.clone(),
             session_id: req.parent_session_id.clone(),
@@ -329,9 +463,16 @@ impl Orchestrator {
                 .map(|_| work_dir.to_string_lossy().into_owned()),
             branch_name: branch.clone(),
             autonomy_mode: child_cap.autonomy_mode,
-            status: "running".to_string(),
+            status: SubagentStatus::Running,
+            prompt: stored_prompt,
+            summary: None,
+            error: None,
+            diff_stat: None,
+            plan: Vec::new(),
+            recent_activity: Vec::new(),
             rate_limited_until: None,
             created_at: now_unix_secs(),
+            finished_at: None,
         };
         let store_ins = Arc::clone(&self.store);
         let rec_clone = agent_record.clone();
@@ -423,6 +564,23 @@ impl Orchestrator {
         let read_only = agent.autonomy_mode == AutonomyMode::Plan;
         let has_worktree = agent.worktree_id.is_some();
 
+        let mut agent = agent;
+        let sanitized_followup =
+            truncate_utf8_bytes(&redact_secrets(message.trim()), MAX_AGENT_PROMPT_BYTES);
+        if !sanitized_followup.is_empty() {
+            agent.prompt = sanitized_followup;
+        }
+        agent.status = SubagentStatus::Running;
+        agent.error = None;
+        agent.finished_at = None;
+        let store_restart = Arc::clone(&self.store);
+        let aid_restart = agent.id.clone();
+        let prompt_restart = agent.prompt.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            store_restart.restart_agent_for_message(&aid_restart, &prompt_restart)
+        })
+        .await;
+
         self.run_child_turn(
             agent,
             child_cap,
@@ -472,7 +630,7 @@ impl Orchestrator {
     #[allow(clippy::too_many_arguments)]
     async fn run_child_turn(
         &self,
-        agent_record: AgentRecord,
+        mut agent_record: AgentRecord,
         child_cap: AgentCapability,
         backend: Arc<dyn AgentBackend>,
         work_dir: PathBuf,
@@ -499,7 +657,11 @@ impl Orchestrator {
             }
             map.entry(session_id.clone())
                 .or_default()
-                .push((child_agent_id.clone(), child_cancel.clone()));
+                .push(ActiveChild {
+                    agent_id: child_agent_id.clone(),
+                    parent_agent_id: agent_record.parent_agent_id.clone(),
+                    cancel: child_cancel.clone(),
+                });
         }
         let _guard = ChildGuard {
             registry: Arc::clone(&self.registry),
@@ -508,12 +670,14 @@ impl Orchestrator {
             child_agent_id: child_agent_id.clone(),
         };
 
+        agent_record.status = SubagentStatus::Running;
         let store_run = Arc::clone(&self.store);
         let aid_run = child_agent_id.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || store_run.update_agent_status(&aid_run, "running"))
-                .await;
-        self.emit_subagent(&agent_record, "running").await;
+        let _ = tokio::task::spawn_blocking(move || {
+            store_run.update_agent_status(&aid_run, SubagentStatus::Running)
+        })
+        .await;
+        self.emit_subagent(&agent_record).await;
 
         let config = self.config.current();
         let mut sandbox_policy = build_child_sandbox_policy(
@@ -587,8 +751,11 @@ impl Orchestrator {
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<BackendEvent>(128);
         let store_ext = Arc::clone(&self.store);
+        let write_lock_ext = Arc::clone(&self.write_lock);
+        let tx_ext = self.tx.clone();
         let aid_ext = child_agent_id.clone();
         let sid_act = session_id.clone();
+        let mut live_record = agent_record.clone();
         let (completed_tx, completed_rx) = oneshot::channel();
         let ledger = Ledger {
             store: Arc::clone(&self.store),
@@ -600,9 +767,17 @@ impl Orchestrator {
         let collect = tokio::spawn(async move {
             let mut text = String::new();
             let mut usage = TurnUsage::default();
+            let mut activity_by_call: Vec<(String, SubagentActivityStep)> = live_record
+                .recent_activity
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("prior-{i}"), s.clone()))
+                .collect();
+            let mut plan = live_record.plan.clone();
             while let Some(ev) = ev_rx.recv().await {
                 activity::record_event(&store_ext, &sid_act, backend_kind, &ev).await;
                 add_usage(&mut usage, &ev);
+                let mut progress_changed = false;
                 match ev {
                     BackendEvent::TokenDelta(delta) => text.push_str(&delta),
                     BackendEvent::ExternalSessionId(ext_id) if !ext_id.is_empty() => {
@@ -613,11 +788,103 @@ impl Orchestrator {
                         })
                         .await;
                     }
+                    BackendEvent::ToolCallStarted {
+                        call_id,
+                        tool_name,
+                        input_summary,
+                        ..
+                    } => {
+                        let summary = zeal_protocol::sanitize_single_line_text(&redact_secrets(
+                            &input_summary,
+                        ));
+                        let step = SubagentActivityStep {
+                            tool_name,
+                            summary,
+                            completed: false,
+                            is_error: false,
+                        };
+                        if let Some((_, existing)) =
+                            activity_by_call.iter_mut().find(|(id, _)| id == &call_id)
+                        {
+                            *existing = step;
+                        } else {
+                            activity_by_call.push((call_id, step));
+                            if activity_by_call.len() > MAX_AGENT_ACTIVITY_STEPS {
+                                let overflow = activity_by_call.len() - MAX_AGENT_ACTIVITY_STEPS;
+                                activity_by_call.drain(0..overflow);
+                            }
+                        }
+                    }
+                    BackendEvent::ToolCallCompleted {
+                        call_id,
+                        is_error,
+                        summary,
+                        ..
+                    } => {
+                        let clean_summary =
+                            zeal_protocol::sanitize_single_line_text(&redact_secrets(&summary));
+                        if let Some((_, existing)) =
+                            activity_by_call.iter_mut().find(|(id, _)| id == &call_id)
+                        {
+                            existing.completed = true;
+                            existing.is_error = is_error;
+                            if !clean_summary.is_empty() {
+                                existing.summary = clean_summary;
+                            }
+                        } else {
+                            activity_by_call.push((
+                                call_id,
+                                SubagentActivityStep {
+                                    tool_name: "tool".to_string(),
+                                    summary: clean_summary,
+                                    completed: true,
+                                    is_error,
+                                },
+                            ));
+                            if activity_by_call.len() > MAX_AGENT_ACTIVITY_STEPS {
+                                let overflow = activity_by_call.len() - MAX_AGENT_ACTIVITY_STEPS;
+                                activity_by_call.drain(0..overflow);
+                            }
+                        }
+                        progress_changed = true;
+                    }
+                    BackendEvent::PlanUpdated { entries, .. } => {
+                        let clean = sanitize_plan_entries(entries);
+                        if !clean.is_empty() {
+                            plan = clean;
+                            progress_changed = true;
+                        }
+                    }
                     _ => {}
+                }
+                if progress_changed {
+                    let steps: Vec<SubagentActivityStep> =
+                        activity_by_call.iter().map(|(_, s)| s.clone()).collect();
+                    live_record.plan = plan.clone();
+                    live_record.recent_activity = steps.clone();
+                    let s = Arc::clone(&store_ext);
+                    let a = aid_ext.clone();
+                    let p = plan.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        s.update_agent_progress(&a, &p, &steps)
+                    })
+                    .await;
+                    let _ = persist_and_broadcast(
+                        &store_ext,
+                        &write_lock_ext,
+                        &tx_ext,
+                        &live_record.session_id,
+                        ServerEvent::SubagentUpdated {
+                            agent: live_record.to_summary(),
+                        },
+                    )
+                    .await;
                 }
             }
             ledger.record(usage, completed_rx).await;
-            text
+            let steps: Vec<SubagentActivityStep> =
+                activity_by_call.into_iter().map(|(_, s)| s).collect();
+            (text, plan, steps)
         });
 
         let run_res = backend
@@ -638,10 +905,12 @@ impl Orchestrator {
             }
         }
         let _ = completed_tx.send(run_res.is_ok());
-        let summary_raw = collect.await.unwrap_or_default();
+        let (summary_raw, final_plan, final_activity) = collect.await.unwrap_or_default();
         let summary = redact_secrets(summary_raw.trim());
+        let stored_summary =
+            (!summary.is_empty()).then(|| truncate_utf8_bytes(&summary, MAX_AGENT_SUMMARY_BYTES));
 
-        let (final_status, result) = match run_res {
+        let (final_status, stored_error, stored_diff_stat, result) = match run_res {
             Ok(()) => {
                 let stat = if compute_diff_stat && work_dir.is_dir() {
                     let wt = work_dir.clone();
@@ -658,7 +927,9 @@ impl Orchestrator {
                     None
                 };
                 (
-                    "completed",
+                    SubagentStatus::Completed,
+                    None,
+                    stat.clone(),
                     Ok(DelegationResult {
                         agent_id: child_agent_id.clone(),
                         summary,
@@ -673,37 +944,57 @@ impl Orchestrator {
                     || matches!(err, zeal_agents::AgentError::Cancelled) =>
             {
                 (
-                    "cancelled",
+                    SubagentStatus::Cancelled,
+                    None,
+                    None,
                     Err(CoreError::Internal("child agent cancelled".to_string())),
                 )
             }
             Err(err) => {
                 warn!(agent_id = %child_agent_id, error = %err, "delegated child failed");
-                ("failed", Err(CoreError::Internal(err.to_string())))
+                let err_msg =
+                    truncate_utf8_bytes(&redact_secrets(&err.to_string()), MAX_AGENT_ERROR_BYTES);
+                (
+                    SubagentStatus::Failed,
+                    Some(err_msg),
+                    None,
+                    Err(CoreError::Internal(err.to_string())),
+                )
             }
         };
 
+        let finished_at = now_unix_secs();
+        agent_record.status = final_status;
+        agent_record.summary = stored_summary.clone();
+        agent_record.error = stored_error.clone();
+        agent_record.diff_stat = stored_diff_stat.clone();
+        agent_record.plan = final_plan.clone();
+        agent_record.recent_activity = final_activity.clone();
+        agent_record.finished_at = Some(finished_at);
+
         let store_upd = Arc::clone(&self.store);
         let aid = child_agent_id.clone();
-        let st = final_status.to_string();
-        let _ = tokio::task::spawn_blocking(move || store_upd.update_agent_status(&aid, &st)).await;
-        self.emit_subagent(&agent_record, final_status).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            store_upd.finish_agent(
+                &aid,
+                final_status,
+                stored_summary.as_deref(),
+                stored_error.as_deref(),
+                stored_diff_stat.as_deref(),
+                &final_plan,
+                &final_activity,
+                finished_at,
+            )
+        })
+        .await;
+        self.emit_subagent(&agent_record).await;
 
         result
     }
 
-    async fn emit_subagent(&self, rec: &AgentRecord, status: &str) {
+    async fn emit_subagent(&self, rec: &AgentRecord) {
         let event = ServerEvent::SubagentUpdated {
-            agent: SubagentSummary {
-                agent_id: rec.id.clone(),
-                parent_agent_id: rec.parent_agent_id.clone(),
-                session_id: rec.session_id.clone(),
-                backend: rec.backend,
-                worktree_id: rec.worktree_id.clone(),
-                branch: rec.branch_name.clone(),
-                autonomy_mode: rec.autonomy_mode,
-                status: status.to_string(),
-            },
+            agent: rec.to_summary(),
         };
         let sent = persist_and_broadcast(
             &self.store,
@@ -754,15 +1045,22 @@ mod tests {
             worktree_path: None,
             branch_name: None,
             autonomy_mode: AutonomyMode::Plan,
-            status: "running".to_string(),
+            status: SubagentStatus::Running,
+            prompt: "test task".to_string(),
+            summary: None,
+            error: None,
+            diff_stat: None,
+            plan: Vec::new(),
+            recent_activity: Vec::new(),
             rate_limited_until: None,
             created_at: 1,
+            finished_at: None,
         };
 
         let mut writers = tokio::task::JoinSet::new();
         for _ in 0..50 {
             let (orchestrator, agent) = (Arc::clone(&orchestrator), agent.clone());
-            writers.spawn(async move { orchestrator.emit_subagent(&agent, "running").await });
+            writers.spawn(async move { orchestrator.emit_subagent(&agent).await });
             let (store, lock, tx) = (Arc::clone(&store), Arc::clone(&write_lock), tx.clone());
             let sid = session_id.clone();
             writers.spawn(async move {

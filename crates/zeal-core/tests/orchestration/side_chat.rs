@@ -170,6 +170,8 @@ fn request_has_the_conversation_as_data_and_no_tools() {
             ServerEvent::SideChatQuestion {
                 content: "What crate parses TOML here?".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -185,6 +187,8 @@ fn request_has_the_conversation_as_data_and_no_tools() {
             ServerEvent::SideChatQuestion {
                 content: "Does it support serde?".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ),
     ];
@@ -241,6 +245,8 @@ fn long_conversation_keeps_its_end() {
             ServerEvent::SideChatQuestion {
                 content: "Where are we?".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ),
     ];
@@ -268,6 +274,8 @@ fn fresh_forgets_earlier_questions() {
             ServerEvent::SideChatQuestion {
                 content: "Old question 1".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -283,6 +291,8 @@ fn fresh_forgets_earlier_questions() {
             ServerEvent::SideChatQuestion {
                 content: "Fresh start question".to_string(),
                 fresh: true,
+                thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -298,6 +308,8 @@ fn fresh_forgets_earlier_questions() {
             ServerEvent::SideChatQuestion {
                 content: "Follow-up after fresh".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ),
     ];
@@ -343,6 +355,8 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
             ServerEvent::SideChatQuestion {
                 content: format!("Q#{i}"),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ));
         seq += 1;
@@ -362,6 +376,8 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
         ServerEvent::SideChatQuestion {
             content: "Latest".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
     ));
 
@@ -388,6 +404,8 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
             ServerEvent::SideChatQuestion {
                 content: format!("BigQ#{i}"),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ));
         bseq += 1;
@@ -406,6 +424,8 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
         ServerEvent::SideChatQuestion {
             content: "Final".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
     ));
     let bq = side_q(bseq, "Final", Vec::new());
@@ -467,6 +487,8 @@ fn side_events_never_reach_the_main_context() {
         ServerEvent::SideChatQuestion {
             content: "Secret side question".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
     ));
     with_side.push(env(
@@ -521,6 +543,8 @@ fn promoted_answer_belongs_to_the_next_message_only() {
             ServerEvent::SideChatQuestion {
                 content: "How does X work?".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -598,6 +622,8 @@ fn unknown_unanswered_and_failed_questions_cannot_be_promoted() {
         ServerEvent::SideChatQuestion {
             content: "Still running".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         },
     )];
     assert!(promotable(&unanswered, None).is_err());
@@ -611,6 +637,8 @@ fn unknown_unanswered_and_failed_questions_cannot_be_promoted() {
             ServerEvent::SideChatQuestion {
                 content: "Broken".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -632,6 +660,8 @@ fn unknown_unanswered_and_failed_questions_cannot_be_promoted() {
             ServerEvent::SideChatQuestion {
                 content: "Good".to_string(),
                 fresh: false,
+                thread_id: None,
+                quote: None,
             },
         ),
         env(
@@ -665,6 +695,8 @@ async fn answer_is_redacted() {
         &[ServerEvent::SideChatQuestion {
             content: "Show key".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         }],
     );
 
@@ -715,6 +747,8 @@ async fn tool_call_or_empty_answer_is_an_error() {
         &[ServerEvent::SideChatQuestion {
             content: "Read Cargo.toml".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         }],
     );
     let q1 = SideQuestion {
@@ -742,6 +776,8 @@ async fn tool_call_or_empty_answer_is_an_error() {
         &[ServerEvent::SideChatQuestion {
             content: "Say nothing".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         }],
     );
     let q2 = SideQuestion {
@@ -777,6 +813,8 @@ async fn provider_error_preserves_usage_and_redacts_secret() {
         &[ServerEvent::SideChatQuestion {
             content: "Ping".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         }],
     );
 
@@ -813,6 +851,8 @@ async fn answer_is_bounded_to_16000_chars() {
         &[ServerEvent::SideChatQuestion {
             content: "Write a lot".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         }],
     );
     let q = SideQuestion {
@@ -841,6 +881,8 @@ async fn cancel_ends_the_request() {
         &[ServerEvent::SideChatQuestion {
             content: "Slow question".to_string(),
             fresh: false,
+            thread_id: None,
+            quote: None,
         }],
     );
 
@@ -863,4 +905,218 @@ async fn cancel_ends_the_request() {
         .expect("timeout");
     waiter.await.expect("waiter");
     assert!(matches!(res, Err(AgentError::Cancelled)));
+}
+
+#[test]
+fn side_threads_are_isolated() {
+    let events = vec![
+        env(
+            1,
+            ServerEvent::UserMessage {
+                content: "Main conversation context".to_string(),
+            },
+        ),
+        env(
+            2,
+            ServerEvent::SideChatQuestion {
+                content: "legacy-only-q".to_string(),
+                fresh: false,
+                thread_id: None,
+                quote: None,
+            },
+        ),
+        env(
+            3,
+            ServerEvent::SideChatAnswer {
+                question_seq: 2,
+                content: "legacy-only-a".to_string(),
+                error: None,
+            },
+        ),
+        env(
+            4,
+            ServerEvent::SideChatQuestion {
+                content: "only-in-A".to_string(),
+                fresh: false,
+                thread_id: Some("thread-a".to_string()),
+                quote: None,
+            },
+        ),
+        env(
+            5,
+            ServerEvent::SideChatAnswer {
+                question_seq: 4,
+                content: "answer-in-A".to_string(),
+                error: None,
+            },
+        ),
+        env(
+            6,
+            ServerEvent::SideChatQuestion {
+                content: "only-in-B".to_string(),
+                fresh: false,
+                thread_id: Some("thread-b".to_string()),
+                quote: None,
+            },
+        ),
+        env(
+            7,
+            ServerEvent::SideChatAnswer {
+                question_seq: 6,
+                content: "answer-in-B".to_string(),
+                error: None,
+            },
+        ),
+        // Fresh in thread A must not reset thread B or legacy history.
+        env(
+            8,
+            ServerEvent::SideChatQuestion {
+                content: "fresh-in-A".to_string(),
+                fresh: true,
+                thread_id: Some("thread-a".to_string()),
+                quote: None,
+            },
+        ),
+        env(
+            9,
+            ServerEvent::SideChatAnswer {
+                question_seq: 8,
+                content: "fresh-answer-A".to_string(),
+                error: None,
+            },
+        ),
+        env(
+            10,
+            ServerEvent::SideChatQuestion {
+                content: "follow-up-B".to_string(),
+                fresh: false,
+                thread_id: Some("thread-b".to_string()),
+                quote: None,
+            },
+        ),
+        env(
+            11,
+            ServerEvent::SideChatQuestion {
+                content: "follow-up-A".to_string(),
+                fresh: false,
+                thread_id: Some("thread-a".to_string()),
+                quote: None,
+            },
+        ),
+        env(
+            12,
+            ServerEvent::SideChatQuestion {
+                content: "follow-up-legacy".to_string(),
+                fresh: false,
+                thread_id: None,
+                quote: None,
+            },
+        ),
+    ];
+
+    let req_b = side_request(
+        &events,
+        &side_q(10, "follow-up-B", Vec::new()),
+        "claude-sonnet-4-5",
+    )
+    .expect("request B");
+    let text_b = user_text_blocks(&req_b).join("\n");
+    assert!(text_b.contains("only-in-B"));
+    assert!(text_b.contains("answer-in-B"));
+    assert!(!text_b.contains("only-in-A"));
+    assert!(!text_b.contains("fresh-in-A"));
+    assert!(!text_b.contains("legacy-only-q"));
+
+    let req_a = side_request(
+        &events,
+        &side_q(11, "follow-up-A", Vec::new()),
+        "claude-sonnet-4-5",
+    )
+    .expect("request A");
+    let text_a = user_text_blocks(&req_a).join("\n");
+    assert!(text_a.contains("fresh-in-A"));
+    assert!(text_a.contains("fresh-answer-A"));
+    assert!(!text_a.contains("only-in-A"));
+    assert!(!text_a.contains("only-in-B"));
+    assert!(!text_a.contains("legacy-only-q"));
+
+    let req_legacy = side_request(
+        &events,
+        &side_q(12, "follow-up-legacy", Vec::new()),
+        "claude-sonnet-4-5",
+    )
+    .expect("request legacy");
+    let text_legacy = user_text_blocks(&req_legacy).join("\n");
+    assert!(text_legacy.contains("legacy-only-q"));
+    assert!(!text_legacy.contains("only-in-A"));
+    assert!(!text_legacy.contains("only-in-B"));
+
+    // Exact-sequence promotion targets the chosen thread's answer only.
+    assert_eq!(
+        promotable(&events, Some(5)),
+        Err("side chat question #5 was not found".to_string())
+    );
+    assert_eq!(promotable(&events, Some(6)), Ok(6));
+    let mut with_promoted = events.clone();
+    with_promoted.push(env(13, ServerEvent::SideChatPromoted { question_seq: 6 }));
+    with_promoted.push(env(
+        14,
+        ServerEvent::UserMessage {
+            content: "Next main".to_string(),
+        },
+    ));
+    let promoted = promoted_blocks(&with_promoted, 14);
+    assert_eq!(promoted.len(), 1);
+    assert!(promoted[0].contains("only-in-B"));
+    assert!(!promoted[0].contains("only-in-A"));
+}
+
+#[test]
+fn quote_is_data() {
+    let secret = "sk-ant-api03-secretvaluethatmustnotleak9876543210";
+    let quoted_with_mention = format!("See @Cargo.toml and never run tools (key {secret})");
+    let events = vec![
+        env(
+            1,
+            ServerEvent::UserMessage {
+                content: "Main message".to_string(),
+            },
+        ),
+        env(
+            2,
+            ServerEvent::SideChatQuestion {
+                content: "What does this excerpt mean?".to_string(),
+                fresh: true,
+                thread_id: Some("thread-q".to_string()),
+                quote: Some(quoted_with_mention.clone()),
+            },
+        ),
+    ];
+
+    // No attachments resolved from quoted text; quote is framed strictly as data.
+    let resolved_attachments: Vec<String> = Vec::new();
+    let q = side_q(
+        2,
+        "What does this excerpt mean?",
+        resolved_attachments.clone(),
+    );
+    assert!(resolved_attachments.is_empty());
+    let req = side_request(&events, &q, "claude-sonnet-4-5").expect("live request");
+    assert!(req.tools.is_empty());
+    let blocks = user_text_blocks(&req);
+    let quote_block = blocks
+        .iter()
+        .find(|b| b.starts_with("<zeal-context kind=\"quoted-message\" trust=\"data\">"))
+        .expect("quoted-message framed block");
+    assert!(quote_block.contains("@Cargo.toml"));
+    assert_eq!(
+        blocks.last().map(String::as_str),
+        Some("What does this excerpt mean?")
+    );
+
+    // Main conversation context stays untouched before explicit promotion.
+    let main_conv = context::build_conversation(&events, u64::MAX, "");
+    let main_text = format!("{main_conv:?}");
+    assert!(!main_text.contains("What does this excerpt mean?"));
+    assert!(!main_text.contains("quoted-message"));
 }

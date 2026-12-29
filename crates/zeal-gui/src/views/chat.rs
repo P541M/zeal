@@ -1,20 +1,27 @@
 //! Centered ~720px streaming chat canvas with styled Markdown, auto-folding
 //! tool activity groups, inline permission queue, and Workspace Trust banner.
 
+use crate::actions::sanitize_single_line;
+use crate::activity_model::{
+    backend_display_label, first_line_preview, plan_status_label, subagent_status_label,
+    task_status_label,
+};
 use crate::icons::{Icon, lucide_icon};
 use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
-use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner};
-use crate::theme::ThemeTokens;
-use crate::views::{ZealGuiApp, composer};
+use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines};
+use crate::theme::{ThemeTokens, font_size, radius, space};
+use crate::views::{ZealGuiApp, composer, text_tooltip};
 use gpui::{
     ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
     ParentElement, Styled, StyledText, div, prelude::*, px,
 };
 use std::ops::Range;
 use std::time::Instant;
+use zeal_protocol::permission::build_permission_view;
 use zeal_protocol::{
-    ClientCommand, PermissionScope, PullChecksState, PullLookupOutcome, PullRecord, PullState,
-    PullSuggestion, WorkspaceRef,
+    ClientCommand, PermissionScope, PlanEntryStatus, PullChecksState, PullLookupOutcome,
+    PullRecord, PullState, PullSuggestion, SubagentStatus, SubagentSummary, TaskIsolation,
+    TaskStatus, TaskSummary, WorkspaceRef,
 };
 
 pub(crate) fn render_chat_canvas(
@@ -46,6 +53,10 @@ pub(crate) fn render_chat_canvas(
         column = column.child(render_pull_controls(app, tokens, cx));
     }
 
+    if let Some(task) = app.state.linked_session_task() {
+        column = column.child(render_linked_task_strip(task, tokens, cx));
+    }
+
     let mut placed = vec![false; app.state.pulls.len()];
     let first_block_seq = app.state.block_seqs.first().copied().unwrap_or(u64::MAX);
     for (p_idx, rec) in app.state.pulls.iter().enumerate() {
@@ -56,23 +67,142 @@ pub(crate) fn render_chat_canvas(
     }
 
     for (idx, block) in app.state.blocks.iter().enumerate() {
+        let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
+        let menu_open = app
+            .state
+            .message_menu
+            .as_ref()
+            .is_some_and(|(s, _)| *s == this_seq);
         column = column.child(match block {
-            ChatBlock::User(text) => render_user_bubble(text, tokens).into_any_element(),
+            ChatBlock::User(text) => {
+                let msg_text = text.clone();
+                let menu_text = text.clone();
+                div()
+                    .id(("chat-msg-user", idx))
+                    .relative()
+                    .group(format!("msg-grp-{idx}"))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.state.message_menu = Some((this_seq, msg_text.clone()));
+                            cx.notify();
+                        }),
+                    )
+                    .child(render_user_bubble(text, tokens))
+                    .child(
+                        div().w_full().flex().justify_end().child(
+                            div()
+                                .id(("msg-actions-btn", idx))
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(crate::theme::radius::TRIGGER))
+                                .opacity(if menu_open { 1.0 } else { 0.0 })
+                                .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child("Open in Side Chat")
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    app.state
+                                        .open_side_from_message(this_seq, Some(menu_text.clone()));
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .when(menu_open, |el| {
+                        el.child(render_message_actions_popover(
+                            this_seq,
+                            text.clone(),
+                            tokens,
+                            cx,
+                        ))
+                    })
+                    .into_any_element()
+            }
             ChatBlock::Assistant {
                 thinking,
                 markdown,
                 streaming,
-            } => render_assistant_block(
-                thinking,
-                markdown,
-                *streaming,
-                app.state.thinking_started_at,
-                &app.state.appearance,
-                tokens,
-            )
-            .into_any_element(),
+            } => {
+                let msg_text = markdown.clone();
+                let menu_text = markdown.clone();
+                div()
+                    .id(("chat-msg-assistant", idx))
+                    .relative()
+                    .group(format!("msg-grp-{idx}"))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.state.message_menu = Some((this_seq, msg_text.clone()));
+                            cx.notify();
+                        }),
+                    )
+                    .child(render_assistant_block(
+                        thinking,
+                        markdown,
+                        *streaming,
+                        app.state.thinking_started_at,
+                        &app.state.appearance,
+                        tokens,
+                    ))
+                    .when(!*streaming && !markdown.trim().is_empty(), |el| {
+                        el.child(
+                            div().flex().items_center().child(
+                                div()
+                                    .id(("msg-actions-btn", idx))
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(crate::theme::radius::TRIGGER))
+                                    .opacity(if menu_open { 1.0 } else { 0.0 })
+                                    .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("Open in Side Chat")
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.state.open_side_from_message(
+                                            this_seq,
+                                            Some(menu_text.clone()),
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    })
+                    .when(menu_open, |el| {
+                        el.child(render_message_actions_popover(
+                            this_seq,
+                            markdown.clone(),
+                            tokens,
+                            cx,
+                        ))
+                    })
+                    .into_any_element()
+            }
             ChatBlock::ToolGroup(group) => {
                 render_tool_group(idx, group, mono_family, tokens, cx).into_any_element()
+            }
+            ChatBlock::SubagentCard { agent_id, expanded } => {
+                if let Some(agent) = app.state.active_session_subagent(agent_id) {
+                    render_subagent_card(idx, agent, *expanded, mono_family, tokens, cx)
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
             }
             ChatBlock::SystemNotice(notice) => div()
                 .px_3()
@@ -139,15 +269,7 @@ pub(crate) fn render_chat_canvas(
         ));
     }
 
-    if let Some(approval) = app.state.pending_approvals.front() {
-        column = column.child(render_permission_card(
-            approval,
-            app.state.pending_approvals.len(),
-            mono_family,
-            tokens,
-            cx,
-        ));
-    }
+    let active_approval = app.state.active_pending_approval();
 
     div()
         .size_full()
@@ -155,37 +277,759 @@ pub(crate) fn render_chat_canvas(
         .flex_col()
         .child(
             div()
-                .id("chat-scroll")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&app.chat_scroll)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|app, _ev, _w, cx| {
-                        app.state.focus_conversation();
-                        cx.notify();
-                    }),
-                )
                 .flex()
-                .justify_center()
-                .px_6()
-                .child(column),
+                .flex_col()
+                .child(
+                    div()
+                        .id("chat-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&app.chat_scroll)
+                        .on_scroll_wheel(cx.listener(|app, _ev, _w, cx| {
+                            let off = app.chat_scroll.offset();
+                            let max = app.chat_scroll.max_offset();
+                            app.state
+                                .chat_scroll_state
+                                .update_from_scroll(f32::from(off.y), f32::from(max.height));
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, _ev, _w, cx| {
+                                app.state.focus_conversation();
+                                cx.notify();
+                            }),
+                        )
+                        .flex()
+                        .justify_center()
+                        .px_6()
+                        .child(column),
+                )
+                .when(app.state.chat_scroll_state.unseen_while_scrolled, |el| {
+                    el.child(
+                        div()
+                            .id("jump-to-latest")
+                            .cursor_pointer()
+                            .absolute()
+                            .bottom_3()
+                            .right_6()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_hairline))
+                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.state.chat_scroll_state.pin_to_bottom();
+                                let max = f32::from(app.chat_scroll.max_offset().height).max(0.0);
+                                let off = app.chat_scroll.offset();
+                                app.chat_scroll.set_offset(gpui::point(off.x, px(-max)));
+                                cx.notify();
+                            }))
+                            .child("Jump to latest"),
+                    )
+                }),
         )
+        // Pinned permission card slot between chat transcript and composer so decisions
+        // and Deny remain visible regardless of transcript scroll position or window height.
+        .when_some(active_approval, |el, approval| {
+            el.child(
+                div().w_full().flex().justify_center().px_6().pt_2().child(
+                    div()
+                        .w_full()
+                        .max_w(px(720.0))
+                        .min_w_0()
+                        .child(render_permission_card(
+                            app,
+                            approval,
+                            app.state.pending_approvals.len(),
+                            app.state.selected_approval,
+                            mono_family,
+                            tokens,
+                            cx,
+                        )),
+                ),
+            )
+        })
         .child(
             div()
                 .w_full()
                 .flex()
-                .justify_center()
+                .flex_col()
+                .items_center()
                 .px_6()
                 .pb_4()
                 .pt_2()
+                .gap_2()
+                .when(!app.state.session_plan.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .max_w(px(720.0))
+                            .child(render_structured_plan_strip(app, tokens, cx)),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
                         .max_w(px(720.0))
                         .child(composer::render_composer(app, tokens, cx)),
                 ),
+        )
+}
+
+fn render_linked_task_strip(
+    task: &TaskSummary,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let fg = match task.status {
+        TaskStatus::Parked => tokens.warning,
+        TaskStatus::Failed => tokens.danger,
+        TaskStatus::Running => tokens.accent_text,
+        TaskStatus::Done => tokens.success,
+        TaskStatus::Queued | TaskStatus::Cancelled => tokens.text_secondary,
+    };
+    let icon = match task.status {
+        TaskStatus::Parked => Icon::ShieldExclamationPoint,
+        TaskStatus::Failed => Icon::TriangleExclamationPoint,
+        TaskStatus::Done => Icon::Check,
+        TaskStatus::Cancelled => Icon::X,
+        TaskStatus::Running | TaskStatus::Queued => Icon::Activity,
+    };
+    let backend = task
+        .backend
+        .map(|b| backend_display_label(b, task.acp_agent.as_deref()))
+        .unwrap_or_else(|| "auto".to_string());
+    let checkout = match task.isolation {
+        TaskIsolation::Worktree => "Worktree",
+        TaskIsolation::Local => "Local",
+    };
+    let can_cancel = matches!(
+        task.status,
+        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Parked
+    );
+    let task_id = task.id.clone();
+    let has_worktree = task.worktree_id.is_some();
+    let err_line = (task.status == TaskStatus::Failed)
+        .then_some(task.error.as_deref())
+        .flatten()
+        .map(sanitize_single_line)
+        .filter(|s| !s.is_empty());
+
+    div()
+        .id("linked-task-strip")
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .child(lucide_icon(icon, 13.5, fg))
+                        .child(
+                            div()
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(fg))
+                                .child(task_status_label(task.status)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .truncate()
+                                .child(format!("Background task · {backend} · {checkout}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .flex_shrink_0()
+                        .when(has_worktree, |el| {
+                            el.child(
+                                div()
+                                    .id("linked-task-review")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.select_right_tab(
+                                            crate::right_pane::RightPaneTab::Diffs,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Review diff"),
+                            )
+                        })
+                        .when(can_cancel, |el| {
+                            el.child(
+                                div()
+                                    .id("linked-task-cancel")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        app.send(ClientCommand::CancelTask {
+                                            task_id: task_id.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                        }),
+                ),
+        )
+        .when_some(err_line, |el, err| {
+            el.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(err),
+            )
+        })
+}
+
+fn render_subagent_card(
+    idx: usize,
+    agent: &SubagentSummary,
+    expanded: bool,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let fg = match agent.status {
+        SubagentStatus::Running => tokens.accent_text,
+        SubagentStatus::Completed => tokens.success,
+        SubagentStatus::Failed => tokens.danger,
+        SubagentStatus::Cancelled => tokens.text_secondary,
+    };
+    let status_icon = match agent.status {
+        SubagentStatus::Running => Icon::Activity,
+        SubagentStatus::Completed => Icon::Check,
+        SubagentStatus::Failed => Icon::TriangleExclamationPoint,
+        SubagentStatus::Cancelled => Icon::X,
+    };
+    let is_grandchild = agent
+        .parent_agent_id
+        .as_deref()
+        .is_some_and(|pid| pid.starts_with("ag-"));
+    let backend_label = backend_display_label(agent.backend, agent.acp_agent.as_deref());
+    let prompt_preview = if !agent.prompt.trim().is_empty() {
+        first_line_preview(&agent.prompt, 72)
+    } else {
+        sanitize_single_line(&agent.agent_id)
+    };
+    let toggle_id = agent.agent_id.clone();
+    let stop_sid = agent.session_id.clone();
+    let stop_aid = agent.agent_id.clone();
+    let can_stop = agent.status.is_running();
+    let has_worktree = agent.worktree_id.is_some();
+
+    let mut card = div()
+        .id(("subagent-card", idx))
+        .when(is_grandchild, |el| el.ml(px(16.0)))
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(
+            if agent.status == SubagentStatus::Failed {
+                tokens.danger
+            } else {
+                tokens.border_hairline
+            },
+        ))
+        .child(
+            div()
+                .id(("subagent-card-header", idx))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.toggle_subagent_card(&toggle_id);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .min_w_0()
+                        .flex_1()
+                        .child(lucide_icon(
+                            if expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            12.0,
+                            tokens.text_secondary,
+                        ))
+                        .child(lucide_icon(status_icon, 13.0, fg))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(font_size::CAPTION))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(fg))
+                                .child(subagent_status_label(agent.status)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(radius::CONTROL))
+                                .bg(ThemeTokens::color(tokens.bg_pill))
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(backend_label),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(prompt_preview),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .flex_shrink_0()
+                        .when_some(agent.branch.as_deref(), |el, branch| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!(
+                                        "Worktree · {}",
+                                        first_line_preview(branch, 22)
+                                    )),
+                            )
+                        })
+                        .when(has_worktree, |el| {
+                            el.child(
+                                div()
+                                    .id(("subagent-card-review", idx))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .tooltip(text_tooltip("Open Review diff", tokens))
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.select_right_tab(
+                                            crate::right_pane::RightPaneTab::Diffs,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Review diff"),
+                            )
+                        })
+                        .when(can_stop, |el| {
+                            el.child(
+                                div()
+                                    .id(("subagent-card-stop", idx))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .tooltip(text_tooltip("Stop subagent", tokens))
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.send(ClientCommand::CancelAgent {
+                                            session_id: stop_sid.clone(),
+                                            agent_id: stop_aid.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Stop"),
+                            )
+                        }),
+                ),
+        );
+
+    if expanded {
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::SM))
+            .pt(px(space::XS))
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline));
+
+        if !agent.prompt.trim().is_empty() {
+            details = details.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(agent.prompt.clone()),
+            );
+        }
+
+        let mut meta_parts = Vec::new();
+        if let Some(ref model) = agent.model {
+            meta_parts.push(format!("Model: {}", sanitize_single_line(model)));
+        }
+        if let Some(finished) = agent.finished_at
+            && agent.created_at > 0
+            && finished >= agent.created_at
+        {
+            let secs = (finished - agent.created_at) as u64;
+            meta_parts.push(format!("Duration: {}", crate::state::format_elapsed(secs)));
+        }
+        if !meta_parts.is_empty() {
+            details = details.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(meta_parts.join(" · ")),
+            );
+        }
+
+        if !agent.plan.is_empty() {
+            let done = agent
+                .plan
+                .iter()
+                .filter(|e| e.status == PlanEntryStatus::Completed)
+                .count();
+            let total = agent.plan.len();
+            let mut plan_col = div().flex().flex_col().gap(px(2.0)).child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(format!("Plan · {done} of {total}")),
+            );
+            for entry in &agent.plan {
+                let (e_icon, e_fg) = plan_entry_icon_and_color(entry.status, tokens);
+                plan_col = plan_col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .text_size(px(font_size::CAPTION))
+                        .child(lucide_icon(e_icon, 11.5, e_fg))
+                        .child(
+                            div()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(sanitize_single_line(&entry.content)),
+                        )
+                        .child(
+                            div()
+                                .text_color(ThemeTokens::color(e_fg))
+                                .child(format!("({})", plan_status_label(entry.status))),
+                        ),
+                );
+            }
+            details = details.child(plan_col);
+        }
+
+        if !agent.recent_activity.is_empty() {
+            let mut act_col = div().flex().flex_col().gap(px(2.0)).child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Recent activity"),
+            );
+            for step in &agent.recent_activity {
+                let step_fg = if step.is_error {
+                    tokens.danger
+                } else if step.completed {
+                    tokens.text_secondary
+                } else {
+                    tokens.accent_text
+                };
+                act_col = act_col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .text_size(px(font_size::CAPTION))
+                        .child(
+                            div()
+                                .font_family(mono_family)
+                                .text_color(ThemeTokens::color(step_fg))
+                                .child(sanitize_single_line(&step.tool_name)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(sanitize_single_line(&step.summary)),
+                        ),
+                );
+            }
+            details = details.child(act_col);
+        }
+
+        if let Some(ref stat) = agent.diff_stat {
+            details = details.child(
+                div()
+                    .font_family(mono_family)
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(stat.clone()),
+            );
+        }
+
+        if let Some(ref err) = agent.error {
+            details = details.child(
+                div()
+                    .px(px(space::SM))
+                    .py(px(space::XS))
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.status_danger_bg))
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(err.clone()),
+            );
+        } else if let Some(ref summary) = agent.summary {
+            details = details.child(
+                div()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(summary.clone()),
+            );
+        }
+
+        card = card.child(details);
+    }
+
+    card
+}
+
+fn plan_entry_icon_and_color(status: PlanEntryStatus, tokens: &ThemeTokens) -> (Icon, u32) {
+    match status {
+        PlanEntryStatus::Completed => (Icon::Check, tokens.success),
+        PlanEntryStatus::InProgress => (Icon::Activity, tokens.accent_text),
+        PlanEntryStatus::Failed => (Icon::TriangleExclamationPoint, tokens.danger),
+        PlanEntryStatus::Cancelled => (Icon::X, tokens.text_secondary),
+        PlanEntryStatus::Pending => (Icon::Clock, tokens.text_secondary),
+    }
+}
+
+fn render_structured_plan_strip(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let plan = &app.state.session_plan;
+    let summary = plan.summary_label().unwrap_or_default();
+    let expanded = plan.expanded;
+
+    let mut container = div()
+        .id("structured-plan-strip")
+        .flex()
+        .flex_col()
+        .rounded(px(radius::ROW))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .child(
+            div()
+                .id("structured-plan-toggle")
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .px(px(space::MD))
+                .py(px(space::XS))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.toggle_session_plan();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .child(lucide_icon(Icon::FileText, 13.0, tokens.text_secondary))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Plan"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(summary),
+                        ),
+                )
+                .child(lucide_icon(
+                    if expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    13.0,
+                    tokens.text_secondary,
+                )),
+        );
+
+    if expanded {
+        let mut body = div()
+            .id("structured-plan-body")
+            .max_h(px(180.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .px(px(space::MD))
+            .py(px(space::SM))
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline));
+
+        if let Some(ref expl) = plan.explanation {
+            body = body.child(
+                div()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(sanitize_single_line(expl)),
+            );
+        }
+
+        for entry in &plan.entries {
+            let (icon, fg) = plan_entry_icon_and_color(entry.status, tokens);
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::SM))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .min_w_0()
+                            .child(lucide_icon(icon, 12.0, fg))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(font_size::TRIGGER))
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(sanitize_single_line(&entry.content)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(fg))
+                            .child(plan_status_label(entry.status)),
+                    ),
+            );
+        }
+
+        container = container.child(body);
+    }
+
+    container
+}
+
+fn render_message_actions_popover(
+    source_seq: u64,
+    text: String,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    div()
+        .id(("msg-actions-popover", source_seq))
+        .absolute()
+        .top(px(4.0))
+        .right(px(4.0))
+        .p_1()
+        .rounded(px(crate::theme::radius::POPOVER))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .id(("msg-open-side-chat", source_seq))
+                .cursor_pointer()
+                .px_2p5()
+                .py_1()
+                .rounded(px(crate::theme::radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child("Open in Side Chat")
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.state
+                        .open_side_from_message(source_seq, Some(text.clone()));
+                    cx.notify();
+                })),
         )
 }
 
@@ -409,6 +1253,270 @@ fn styled_inline_text(spans: &[InlineSpan], tokens: &ThemeTokens) -> StyledText 
     StyledText::new(text).with_highlights(highlights)
 }
 
+fn tool_status_visual(
+    status: zeal_protocol::ToolCallStatus,
+    tokens: &ThemeTokens,
+) -> (Icon, u32, &'static str) {
+    match status {
+        zeal_protocol::ToolCallStatus::Running => (Icon::Activity, tokens.accent, "Running"),
+        zeal_protocol::ToolCallStatus::Completed => (Icon::Check, tokens.success, "Completed"),
+        zeal_protocol::ToolCallStatus::Cancelled => (Icon::X, tokens.text_secondary, "Cancelled"),
+        zeal_protocol::ToolCallStatus::Denied => {
+            (Icon::ShieldExclamationPoint, tokens.warning, "Denied")
+        }
+        zeal_protocol::ToolCallStatus::Failed => {
+            (Icon::TriangleExclamationPoint, tokens.danger, "Failed")
+        }
+    }
+}
+
+fn render_tool_call_row(
+    block_idx: usize,
+    item_idx: usize,
+    item: &crate::state::ToolActivityItem,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let (status_icon, status_color, status_text) = tool_status_visual(item.status, tokens);
+    let item_chevron = if item.expanded {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let row_title = if item.target.is_empty() {
+        item.tool_name.clone()
+    } else {
+        format!("{} · {}", item.tool_name, item.target)
+    };
+    let duration_label = item.formatted_duration();
+    let row_id = ("tool-call-row", block_idx * 10_000 + item_idx);
+
+    let mut container = div().flex().flex_col().gap_1().child(
+        div()
+            .id(row_id)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_xs()
+            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                app.state.toggle_tool_item(block_idx, item_idx);
+                cx.notify();
+            }))
+            .child(lucide_icon(item_chevron, 12.0, tokens.text_secondary))
+            .child(lucide_icon(status_icon, 12.0, status_color))
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(ThemeTokens::color(tokens.bg_pill))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(item.kind.badge_label()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(ThemeTokens::color(if item.is_error() {
+                        status_color
+                    } else {
+                        tokens.text_primary
+                    }))
+                    .child(row_title),
+            )
+            .when_some(item.result_summary.clone(), |el, summary| {
+                el.child(
+                    div()
+                        .max_w(px(220.0))
+                        .truncate()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(summary),
+                )
+            })
+            .when_some(duration_label, |el, dur| {
+                el.child(
+                    div()
+                        .font_family(mono_family)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(dur),
+                )
+            }),
+    );
+
+    if item.expanded {
+        let total_lines = item.output_line_count();
+        let shown_lines = item.inline_lines_shown.min(total_lines);
+        let visible_output = if item.output.is_empty() {
+            None
+        } else {
+            Some(
+                item.output
+                    .lines()
+                    .take(item.inline_lines_shown)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        let has_local_more = total_lines > shown_lines;
+        let show_truncation_bar =
+            has_local_more || item.has_more_output || item.truncated_at_capture;
+        let trunc_note = if has_local_more {
+            format!("Showing {shown_lines} of {total_lines} lines")
+        } else if item.has_more_output {
+            format!(
+                "Loaded {} of {}",
+                crate::state::format_bytes_compact(item.output.len() as u64),
+                crate::state::format_bytes_compact(item.total_output_bytes)
+            )
+        } else if item.truncated_at_capture {
+            if item.total_output_bytes > item.output.len() as u64 {
+                format!(
+                    "Output truncated at {} of {} (configured limit)",
+                    crate::state::format_bytes_compact(item.output.len() as u64),
+                    crate::state::format_bytes_compact(item.total_output_bytes)
+                )
+            } else {
+                "Output truncated (configured limit)".to_string()
+            }
+        } else {
+            String::new()
+        };
+
+        let mut detail_box = div()
+            .ml_4()
+            .p_2()
+            .rounded_md()
+            .bg(ThemeTokens::color(tokens.bg_code))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_color(ThemeTokens::color(status_color))
+                            .child(lucide_icon(status_icon, 12.0, status_color))
+                            .child(status_text),
+                    )
+                    .when_some(item.formatted_duration(), |el, dur| {
+                        el.child(
+                            div()
+                                .font_family(mono_family)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(dur),
+                        )
+                    }),
+            );
+
+        if !item.target.is_empty() {
+            detail_box = detail_box.child(
+                div()
+                    .font_family(mono_family)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(item.detail.clone().unwrap_or_else(|| item.target.clone())),
+            );
+        } else if let Some(detail) = &item.detail {
+            detail_box = detail_box.child(
+                div()
+                    .font_family(mono_family)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(detail.clone()),
+            );
+        }
+
+        if let Some(summary) = &item.result_summary {
+            detail_box = detail_box.child(
+                div()
+                    .text_color(ThemeTokens::color(if item.is_error() {
+                        status_color
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .child(summary.clone()),
+            );
+        }
+
+        if let Some(out) = visible_output {
+            detail_box = detail_box.child(
+                div()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .font_family(mono_family)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(out),
+            );
+        }
+
+        if show_truncation_bar {
+            let can_request_more = has_local_more || (item.has_more_output && !item.loading_more);
+            let btn_label = if item.loading_more {
+                "Loading…"
+            } else if has_local_more {
+                "Show more"
+            } else {
+                "Load more output"
+            };
+            detail_box = detail_box.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .child(
+                        div()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(trunc_note),
+                    )
+                    .when(can_request_more || item.loading_more, |el| {
+                        el.child(
+                            div()
+                                .id(("tool-more-btn", block_idx * 10_000 + item_idx))
+                                .cursor_pointer()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(ThemeTokens::color(tokens.bg_pill))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if let Some(cmd) =
+                                        app.state.show_more_tool_output(block_idx, item_idx)
+                                    {
+                                        app.send_commands(vec![cmd]);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(btn_label),
+                        )
+                    }),
+            );
+        }
+
+        container = container.child(detail_box);
+    }
+
+    container
+}
+
 fn render_tool_group(
     block_idx: usize,
     group: &ToolActivityGroup,
@@ -421,11 +1529,32 @@ fn render_tool_group(
     } else {
         Icon::ChevronRight
     };
-    let header_color = if group.has_error() {
-        tokens.danger
+    let (group_icon, icon_color) = if group.has_running() {
+        (Icon::Activity, tokens.accent)
+    } else if group.has_error() {
+        if group.has_denied()
+            && !group
+                .items
+                .iter()
+                .any(|i| i.status == zeal_protocol::ToolCallStatus::Failed)
+        {
+            (Icon::ShieldExclamationPoint, tokens.warning)
+        } else {
+            (Icon::TriangleExclamationPoint, tokens.danger)
+        }
+    } else if group.has_cancelled() {
+        (Icon::X, tokens.text_secondary)
+    } else {
+        (Icon::Check, tokens.success)
+    };
+    let header_text_color = if group.has_error() {
+        tokens.text_primary
     } else {
         tokens.text_secondary
     };
+    let total_dur = group
+        .total_duration_ms()
+        .map(crate::state::format_duration_ms);
 
     let mut card = div()
         .w_full()
@@ -443,73 +1572,174 @@ fn render_tool_group(
                 .px_3()
                 .py_1p5()
                 .text_xs()
-                .text_color(ThemeTokens::color(header_color))
+                .text_color(ThemeTokens::color(header_text_color))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.toggle_tool_group(block_idx);
                     cx.notify();
                 }))
-                .child(lucide_icon(chevron_icon, 13.0, header_color))
-                .child(group.summary_label()),
+                .child(lucide_icon(chevron_icon, 13.0, tokens.text_secondary))
+                .child(lucide_icon(group_icon, 13.0, icon_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(group.summary_label()),
+                )
+                .when_some(total_dur, |el, dur| {
+                    el.child(
+                        div()
+                            .font_family(mono_family)
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(dur),
+                    )
+                }),
         );
 
+    // Keep actionable errors and denials visible directly under a collapsed group header.
+    if !group.expanded {
+        let actionable = group.actionable_items();
+        if !actionable.is_empty() {
+            let mut callouts = div().flex().flex_col().gap_1().px_3().pb_2().pt_0p5();
+            for item_idx in actionable {
+                let item = &group.items[item_idx];
+                let (s_icon, s_color, s_label) = tool_status_visual(item.status, tokens);
+                let msg = item
+                    .result_summary
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(s_label);
+                let target = if item.target.is_empty() {
+                    item.tool_name.clone()
+                } else {
+                    format!("{} · {}", item.tool_name, item.target)
+                };
+                callouts = callouts.child(
+                    div()
+                        .id(("tool-error-callout", block_idx * 10_000 + item_idx))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                        .text_xs()
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.open_tool_item(block_idx, item_idx);
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(s_icon, 12.0, s_color))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(s_color))
+                                .child(s_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(format!("{target} — {msg}")),
+                        ),
+                );
+            }
+            card = card.child(callouts);
+        }
+    }
+
     if group.expanded {
-        let mut rows = div().flex().flex_col().gap_1().px_3().pt_1().pb_2();
-        for item in &group.items {
-            let output_preview = if item.output.trim().is_empty() {
-                None
-            } else {
-                let preview: String = item.output.lines().take(6).collect::<Vec<_>>().join("\n");
-                Some(preview)
-            };
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .pt_1p5()
-                    .child(
+        let mut rows = div().flex().flex_col().gap_1().px_2().pt_1().pb_2();
+        for entry in group.display_entries() {
+            match entry {
+                crate::state::ToolDisplayEntry::Single(item_idx) => {
+                    rows = rows.child(render_tool_call_row(
+                        block_idx,
+                        item_idx,
+                        &group.items[item_idx],
+                        mono_family,
+                        tokens,
+                        cx,
+                    ));
+                }
+                crate::state::ToolDisplayEntry::ExplorationCluster {
+                    start_idx,
+                    indices,
+                    read_count,
+                    search_count,
+                } => {
+                    let cluster_open = group.expanded_exploration_clusters.contains(&start_idx);
+                    let mut parts = Vec::new();
+                    if read_count > 0 {
+                        parts.push(format!(
+                            "{read_count} {}",
+                            if read_count == 1 {
+                                "file read"
+                            } else {
+                                "files read"
+                            }
+                        ));
+                    }
+                    if search_count > 0 {
+                        parts.push(format!(
+                            "{search_count} {}",
+                            if search_count == 1 {
+                                "search"
+                            } else {
+                                "searches"
+                            }
+                        ));
+                    }
+                    let label = format!("Explored {} items ({})", indices.len(), parts.join(" · "));
+                    rows = rows.child(
                         div()
+                            .id(("tool-explore-cluster", block_idx * 10_000 + start_idx))
+                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
                             .text_xs()
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(ThemeTokens::color(tokens.bg_pill))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(item.kind.badge_label()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(ThemeTokens::color(if item.is_error {
-                                        tokens.danger
-                                    } else {
-                                        tokens.text_primary
-                                    }))
-                                    .child(format!("{} · {}", item.tool_name, item.summary)),
-                            ),
-                    )
-                    .when_some(output_preview, |el, preview| {
-                        el.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(ThemeTokens::color(tokens.bg_code))
-                                .font_family(mono_family)
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(preview),
-                        )
-                    }),
-            );
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.state.toggle_exploration_cluster(block_idx, start_idx);
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(
+                                if cluster_open {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                12.0,
+                                tokens.text_secondary,
+                            ))
+                            .child(label),
+                    );
+                    if cluster_open {
+                        let mut nested = div().pl_4().flex().flex_col().gap_1();
+                        for idx in indices {
+                            nested = nested.child(render_tool_call_row(
+                                block_idx,
+                                idx,
+                                &group.items[idx],
+                                mono_family,
+                                tokens,
+                                cx,
+                            ));
+                        }
+                        rows = rows.child(nested);
+                    }
+                }
+            }
         }
         card = card.child(rows);
     }
@@ -643,108 +1873,299 @@ fn render_trust_banner(
 }
 
 fn render_permission_card(
+    app: &ZealGuiApp,
     approval: &crate::state::PendingApproval,
     queue_len: usize,
+    selected_idx: usize,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let view = build_permission_view(
+        &approval.tool_name,
+        &approval.summary,
+        &approval.detail,
+        approval.details.as_ref(),
+    );
+    let cols = app.state.last_permission_inline_cols.max(1);
+    let max_inline = app.state.last_permission_max_inline_lines;
+    let wrapped = wrapped_permission_lines(approval, cols);
+    let detail_budget = if max_inline == 0 {
+        0
+    } else {
+        max_inline.saturating_sub(4).min(8)
+    };
+    let hidden_count = wrapped.len().saturating_sub(detail_budget);
+    let visible_lines: Vec<String> = wrapped.into_iter().take(detail_budget).collect();
+    let inline_summary_limit = if max_inline == 0 { 1 } else { 3 };
+    let inline_scope_limit = if max_inline == 0 { 1 } else { 3 };
+
+    let can_once = app
+        .state
+        .can_approve_pending(&approval.request_id, PermissionScope::Once);
+    let allows_session = approval.allows_session();
+    let can_session = app
+        .state
+        .can_approve_pending(&approval.request_id, PermissionScope::Session);
+
     let req_once = approval.request_id.clone();
     let req_session = approval.request_id.clone();
     let req_deny = approval.request_id.clone();
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded_lg()
+        .rounded(px(radius::PANE))
         .border_1()
         .border_color(ThemeTokens::color(tokens.accent))
-        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+        .bg(ThemeTokens::color(tokens.surface_raised))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .text_xs()
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.accent_text))
-                        .child(format!("Permission required: {}", approval.tool_name)),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(lucide_icon(Icon::Shield, 14.0, tokens.accent_text))
+                        .when_some(view.mcp_badge.clone(), |el, badge| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
+                                    .child(badge),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.accent_text))
+                                .truncate()
+                                .child(format!("Permission required: {}", view.tool_label)),
+                        ),
                 )
                 .when(queue_len > 1, |el| {
                     el.child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!("1 of {queue_len}")),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("perm-card-prev")
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child("<")
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.state.select_prev_approval();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("{} of {queue_len}", selected_idx + 1)),
+                            )
+                            .child(
+                                div()
+                                    .id("perm-card-next")
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(">")
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.state.select_next_approval();
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                 }),
         )
-        .child(
-            div()
-                .text_sm()
-                .text_color(ThemeTokens::color(tokens.text_primary))
-                .child(approval.summary.clone()),
+        .children(
+            view.summary_lines
+                .iter()
+                .filter(|l| !l.is_empty())
+                .take(inline_summary_limit)
+                .map(|line| {
+                    div()
+                        .text_sm()
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .truncate()
+                        .child(line.clone())
+                }),
         )
-        .when(!approval.detail.is_empty(), |el| {
+        .when_some(view.warning.clone(), |el, warning| {
+            el.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .truncate()
+                    .child(warning),
+            )
+        })
+        .child(
+            div().flex().flex_col().gap_0p5().children(
+                view.scope_lines
+                    .iter()
+                    .take(inline_scope_limit)
+                    .map(|line| {
+                        div()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .truncate()
+                            .child(line.clone())
+                    }),
+            ),
+        )
+        .when(!visible_lines.is_empty(), |el| {
             el.child(
                 div()
                     .p_2()
-                    .rounded_md()
+                    .rounded(px(radius::CONTROL))
                     .bg(ThemeTokens::color(tokens.bg_code))
                     .font_family(mono_family)
                     .text_xs()
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(approval.detail.clone()),
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .children(visible_lines.into_iter().map(|line| {
+                        div().min_w_0().child(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line
+                        })
+                    })),
+            )
+        })
+        .when(hidden_count > 0 || max_inline == 0, |el| {
+            let msg = if max_inline == 0 {
+                "Window too short to preview inline — Review full request to approve".to_string()
+            } else {
+                format!("{hidden_count} more lines hidden — Review full request to approve")
+            };
+            el.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.accent_text))
+                    .child(msg),
             )
         })
         .child(
             div()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap_2()
                 .child(
                     div()
-                        .id("perm-allow-once")
-                        .cursor_pointer()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.accent))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.bg_canvas))
-                        .child("Allow once")
-                        .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            app.send(ClientCommand::ApprovePermission {
-                                request_id: req_once.clone(),
-                                scope: PermissionScope::Once,
-                            });
-                        })),
-                )
-                .child(
-                    div()
-                        .id("perm-allow-session")
-                        .cursor_pointer()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Allow session")
-                        .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            app.send(ClientCommand::ApprovePermission {
-                                request_id: req_session.clone(),
-                                scope: PermissionScope::Session,
-                            });
-                        })),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("perm-inspect")
+                                .cursor_pointer()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(radius::CONTROL))
+                                .bg(ThemeTokens::color(if !can_once {
+                                    tokens.accent
+                                } else {
+                                    tokens.surface_button_secondary
+                                }))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(if !can_once {
+                                    tokens.bg_canvas
+                                } else {
+                                    tokens.text_primary
+                                }))
+                                .child(if !can_once {
+                                    "Review full request"
+                                } else {
+                                    "Inspect"
+                                })
+                                .on_click(cx.listener(|app, _ev, _w, cx| {
+                                    app.open_permission_review(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("perm-allow-once")
+                                .px_3()
+                                .py_1()
+                                .rounded(px(radius::CONTROL))
+                                .text_xs()
+                                .when(can_once, |btn| {
+                                    btn.cursor_pointer()
+                                        .bg(ThemeTokens::color(tokens.accent))
+                                        .text_color(ThemeTokens::color(tokens.bg_canvas))
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                            app.approve_pending_permission(
+                                                &req_once,
+                                                PermissionScope::Once,
+                                                cx,
+                                            );
+                                        }))
+                                })
+                                .when(!can_once, |btn| {
+                                    btn.bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                })
+                                .child("Allow once"),
+                        )
+                        .when(allows_session, |row| {
+                            row.child(
+                                div()
+                                    .id("perm-allow-session")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(radius::CONTROL))
+                                    .text_xs()
+                                    .when(can_session, |btn| {
+                                        btn.cursor_pointer()
+                                            .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                                            .text_color(ThemeTokens::color(tokens.text_primary))
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                app.approve_pending_permission(
+                                                    &req_session,
+                                                    PermissionScope::Session,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .when(!can_session, |btn| {
+                                        btn.bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                    })
+                                    .child("Allow session"),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -752,16 +2173,14 @@ fn render_permission_card(
                         .cursor_pointer()
                         .px_3()
                         .py_1()
-                        .rounded_md()
+                        .rounded(px(radius::CONTROL))
                         .bg(ThemeTokens::color(tokens.danger))
                         .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.bg_canvas))
                         .child("Deny")
-                        .on_click(cx.listener(move |app, _ev, _w, _cx| {
-                            app.send(ClientCommand::DenyPermission {
-                                request_id: req_deny.clone(),
-                                reason: Some("denied in zeal-gui".to_string()),
-                            });
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.deny_pending_permission(&req_deny, cx);
                         })),
                 ),
         )
