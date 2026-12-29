@@ -1509,6 +1509,9 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 |---|---|---|---|
 | `.claude/rules/zeal.md` | Claude Code orientation rule | — | — |
 | `.cursor/rules/zeal.mdc` | Cursor project orientation | — | — |
+| `.github/ISSUE_TEMPLATE/bug_report.yml` | Structured GitHub issue form for bug reports | — | — |
+| `.github/ISSUE_TEMPLATE/config.yml` | Issue chooser config directing security reports to private advisories | — | — |
+| `.github/ISSUE_TEMPLATE/feature_request.yml` | Structured GitHub issue form for feature requests | — | — |
 | `.github/copilot-instructions.md` | Copilot project orientation | — | — |
 | `.github/scripts/codebase.py` | Build and check this reference in the CI changes job | — | — |
 | `.github/scripts/test-workspace.ps1` | Run grouped Cargo tests for the Windows CI matrix | — | — |
@@ -1517,6 +1520,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `.gitignore` | Local state and build exclusions | — | — |
 | `AGENTS.md` | Engineering contract and required context | — | — |
 | `CODEBASE.md` | Orientation, execution traces and generated atlas | — | — |
+| `CONTRIBUTING.md` | Contributor setup, verification commands and pull request expectations | — | — |
 | `Cargo.lock` | Workspace dependency resolution | — | — |
 | `Cargo.toml` | Workspace members, package defaults, versions and profiles | — | — |
 | `LICENSE-APACHE` | Apache 2.0 terms | — | — |

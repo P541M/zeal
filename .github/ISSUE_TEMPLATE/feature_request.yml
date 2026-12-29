@@ -1,0 +1,58 @@
+name: Feature request
+description: Suggest a new capability or workflow improvement for Zeal
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement. Please check existing issues and [`docs/LAUNCH_ROADMAP.md`](https://github.com/P541M/zeal/blob/main/docs/LAUNCH_ROADMAP.md) first.
+        > **Privacy and security notice:** Do **not** share credentials, tokens, `.env` files, or private project data. Report security vulnerabilities privately via [SECURITY.md](https://github.com/P541M/zeal/blob/main/SECURITY.md) / [GitHub Security Advisories](https://github.com/P541M/zeal/security/advisories/new).
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected surface
+      options:
+        - TUI
+        - Desktop GUI
+        - CLI / Headless
+        - Core / Daemon / Protocol
+        - Backends / MCP / Plugins
+        - Sandbox / Security
+        - Packaging / Docs
+        - Multiple / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow friction
+      description: What are you trying to accomplish, and what gets in the way today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the capability or change you want, including expected behavior and acceptance criteria if applicable.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered and additional context (optional)
+      description: Share workarounds, design trade-offs, or redacted examples.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety_check
+    attributes:
+      label: Safety confirmation
+      options:
+        - label: I confirm this issue contains no credentials, tokens, `.env` contents, or private project data.
+          required: true
