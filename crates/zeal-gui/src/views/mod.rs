@@ -537,6 +537,9 @@ impl ZealGuiApp {
                 | ServerEvent::WorktreeStatusChanged { .. }
                 | ServerEvent::WorktreeList { .. }
                 | ServerEvent::WorktreeMerged { .. }
+        ) || matches!(
+            &envelope.event,
+            ServerEvent::TurnSummary { summary } if summary.is_meaningful_coding_turn()
         );
         let activated_worktree_session = match &envelope.event {
             ServerEvent::WorktreeStatusChanged { worktree }
@@ -2873,6 +2876,59 @@ impl ZealGuiApp {
         self.state.saved_panes_before_focus = None;
         self.state.right_pane.open_tab(tab);
         self.after_right_tab_activated(tab, cx);
+    }
+
+    pub(crate) fn open_changes_review(
+        &mut self,
+        target_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_right_tab(RightPaneTab::Diffs, cx);
+        if let Some(path) = target_path {
+            if let Some(tab_id) = self.state.right_pane.active_diffs_tab_id()
+                && let Some(diffs) = self.state.right_pane.diffs_mut(tab_id)
+            {
+                diffs.focus_change_path(&path);
+            }
+            if self.state.active_session_id.is_some() {
+                let cmd = self.state.request_changes(Some(path));
+                self.send(cmd);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_checkpoint_in_history(
+        &mut self,
+        checkpoint_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.right_pane.checkpoints.highlighted_checkpoint_id = Some(checkpoint_id);
+        self.select_right_tab(RightPaneTab::Checkpoints, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_turn_pr_url(
+        &mut self,
+        pr: &zeal_protocol::TurnPullRequestRef,
+        cx: &mut Context<Self>,
+    ) {
+        if pr.is_valid() {
+            cx.open_url(&pr.url());
+        }
+    }
+
+    pub(crate) fn copy_turn_pr_url(
+        &mut self,
+        pr: &zeal_protocol::TurnPullRequestRef,
+        cx: &mut Context<Self>,
+    ) {
+        if pr.is_valid() {
+            let url = pr.url();
+            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+            self.state.status_message = Some(format!("Copied {url}"));
+            cx.notify();
+        }
     }
 
     pub(crate) fn open_new_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {

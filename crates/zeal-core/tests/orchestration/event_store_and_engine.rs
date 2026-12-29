@@ -190,14 +190,18 @@ async fn echo_turn_persists_and_broadcasts_events() {
         }
     }
     assert_eq!(echo_text, "echo: hello zeal");
-    assert_eq!(broadcast_events[idx].event, ServerEvent::TurnCompleted);
+    assert!(matches!(
+        broadcast_events[idx].event,
+        ServerEvent::TurnSummary { .. }
+    ));
+    assert_eq!(broadcast_events[idx + 1].event, ServerEvent::TurnCompleted);
     assert_eq!(
-        broadcast_events[idx + 1].event,
+        broadcast_events[idx + 2].event,
         ServerEvent::AgentStateChanged {
             state: "idle".to_string()
         }
     );
-    assert_eq!(idx + 2, broadcast_events.len());
+    assert_eq!(idx + 3, broadcast_events.len());
 
     // Verify identical events were persisted in SQLite.
     let persisted = engine

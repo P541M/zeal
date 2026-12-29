@@ -786,6 +786,73 @@ fn target_globs_protect_file_even_when_current_globs_are_empty() {
     );
 }
 
+#[test]
+fn diff_since_snapshot_isolates_turn_edits_and_excludes_secrets() {
+    use zeal_workspace::{ReviewFileKind, ReviewUnavailableReason};
+
+    let fx = Fixture::new();
+    // Pre-existing dirty file present before the turn starts.
+    fx.write("preexisting.txt", "before turn\n");
+    fx.write("src/lib.rs", "line 1\nline 2\n");
+    fx.write("old_name.txt", "rename me\nline 2\nline 3\nline 4\n");
+    let before = fx.snap();
+
+    // Edits made during the turn:
+    fx.write("src/lib.rs", "line 1\nline 2 edited\nline 3 added\n");
+    fs::write(fx.root.join("icon.bin"), [0u8, 159, 146, 150, 0, 1, 2]).expect("write bin");
+    fx.write(".env", "API_KEY=supersecret\n");
+    fx.write(".claude/settings.json", "{\"danger\":true}\n");
+    fs::rename(fx.root.join("old_name.txt"), fx.root.join("new_name.txt")).expect("rename");
+
+    let diff = fx
+        .repo
+        .diff_since_snapshot(&before, &[], 100)
+        .expect("diff_since_snapshot");
+
+    assert!(!diff.partial);
+    assert_eq!(diff.total_files, 3);
+    assert_eq!(diff.total_added, 2);
+    assert_eq!(diff.total_removed, 1);
+
+    // Pre-existing untouched file, `.env`, and `.claude/*` must not appear.
+    assert!(
+        !diff
+            .files
+            .iter()
+            .any(|f| f.path == "preexisting.txt" || f.path == ".env" || f.path.contains(".claude")),
+        "unexpected excluded files: {:?}",
+        diff.files
+    );
+
+    let lib = diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/lib.rs")
+        .expect("src/lib.rs");
+    assert_eq!(lib.kind, ReviewFileKind::Modified);
+    assert_eq!(lib.added_lines, Some(2));
+    assert_eq!(lib.removed_lines, Some(1));
+    assert_eq!(lib.unavailable, None);
+
+    let bin = diff
+        .files
+        .iter()
+        .find(|f| f.path == "icon.bin")
+        .expect("icon.bin");
+    assert_eq!(bin.kind, ReviewFileKind::Added);
+    assert_eq!(bin.added_lines, None);
+    assert_eq!(bin.removed_lines, None);
+    assert_eq!(bin.unavailable, Some(ReviewUnavailableReason::Binary));
+
+    let renamed = diff
+        .files
+        .iter()
+        .find(|f| f.path == "new_name.txt")
+        .expect("new_name.txt");
+    assert_eq!(renamed.kind, ReviewFileKind::Renamed);
+    assert_eq!(renamed.old_path.as_deref(), Some("old_name.txt"));
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;

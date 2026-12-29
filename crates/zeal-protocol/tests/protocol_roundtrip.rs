@@ -73,7 +73,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -546,7 +546,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -726,7 +726,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -843,7 +843,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -1013,7 +1013,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1172,7 +1172,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1367,7 +1367,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1471,7 +1471,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1657,7 +1657,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2120,8 +2120,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_21() {
-    assert_eq!(PROTOCOL_VERSION, 21);
+fn protocol_version_is_22() {
+    assert_eq!(PROTOCOL_VERSION, 22);
 }
 
 #[tokio::test]
@@ -2490,7 +2490,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2577,7 +2577,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -2719,7 +2719,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3271,7 +3271,7 @@ async fn roundtrip_tool_activity_and_output_paging() {
 async fn roundtrip_live_task_plan_and_subagent_v19() {
     use zeal_protocol::{PlanEntry, PlanEntryStatus};
 
-    assert_eq!(PROTOCOL_VERSION, 21);
+    assert_eq!(PROTOCOL_VERSION, 22);
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
     let cmds = [
@@ -3526,4 +3526,141 @@ async fn hub_protocol() {
         skills: Vec::new(),
     };
     assert!(!list_event.is_privileged());
+}
+
+#[tokio::test]
+async fn roundtrip_turn_summary_and_helpers() {
+    use zeal_protocol::{
+        ChangeFileKind, ChangeUnavailableReason, TurnCategoryStatus, TurnChangedFile,
+        TurnChangesScope, TurnChangesSummary, TurnCheckEntry, TurnCheckKind, TurnCheckOutcome,
+        TurnCheckSource, TurnOutcome, TurnPullRequestRef, TurnPullRequestSource, TurnSummary,
+        TurnUsageSummary,
+    };
+
+    assert_eq!(PROTOCOL_VERSION, 22);
+
+    let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+
+    let pr = TurnPullRequestRef {
+        owner: "Acme".to_string(),
+        repo: "Zeal".to_string(),
+        number: 99,
+        title: Some("Add end-of-turn summary".to_string()),
+        state: Some("open".to_string()),
+        source: TurnPullRequestSource::Linked,
+    };
+    assert!(pr.is_valid());
+    assert_eq!(pr.url(), "https://github.com/Acme/Zeal/pull/99");
+    assert_eq!(
+        pr.identity_key(),
+        ("acme".to_string(), "zeal".to_string(), 99)
+    );
+
+    let coding_summary = TurnSummary {
+        turn_seq: 5,
+        outcome: TurnOutcome::Completed,
+        reason: None,
+        elapsed_ms: Some(14_250),
+        usage: TurnUsageSummary {
+            input_tokens: Some(12_000),
+            cached_tokens: Some(4_000),
+            output_tokens: Some(2_400),
+            cost_micros: Some(60_000),
+            incomplete: false,
+        },
+        mutating_tool_calls: 3,
+        changes: TurnChangesSummary {
+            scope: TurnChangesScope::TurnDelta,
+            files: vec![
+                TurnChangedFile {
+                    path: "src/lib.rs".to_string(),
+                    old_path: None,
+                    kind: ChangeFileKind::Modified,
+                    added_lines: Some(42),
+                    removed_lines: Some(7),
+                    unavailable: None,
+                },
+                TurnChangedFile {
+                    path: "assets/icon.png".to_string(),
+                    old_path: None,
+                    kind: ChangeFileKind::Added,
+                    added_lines: None,
+                    removed_lines: None,
+                    unavailable: Some(ChangeUnavailableReason::Binary),
+                },
+            ],
+            total_files: 2,
+            total_added: 42,
+            total_removed: 7,
+            partial: false,
+        },
+        checks: vec![
+            TurnCheckEntry {
+                kind: TurnCheckKind::Build,
+                outcome: TurnCheckOutcome::Passed,
+                source: TurnCheckSource::Shell,
+                label: "cargo check".to_string(),
+                stale: true,
+            },
+            TurnCheckEntry {
+                kind: TurnCheckKind::Test,
+                outcome: TurnCheckOutcome::Failed,
+                source: TurnCheckSource::Shell,
+                label: "cargo test".to_string(),
+                stale: false,
+            },
+        ],
+        checkpoint_id: Some("cp-1".to_string()),
+        pre_shell_checkpoint_ids: vec!["cp-2".to_string()],
+        checkpoint_failed: None,
+        pull_requests: vec![pr],
+    };
+
+    assert!(coding_summary.is_meaningful_coding_turn());
+    assert!(coding_summary.has_failed_checks());
+    assert!(coding_summary.should_auto_expand());
+    assert_eq!(
+        coding_summary.category_status(TurnCheckKind::Build),
+        TurnCategoryStatus::PassedStale
+    );
+    assert_eq!(
+        coding_summary.category_status(TurnCheckKind::Lint),
+        TurnCategoryStatus::Unrun
+    );
+    assert_eq!(
+        coding_summary.category_status(TurnCheckKind::Test),
+        TurnCategoryStatus::Failed
+    );
+    assert!(coding_summary.usage.has_any());
+    assert_eq!(coding_summary.usage.total_tokens(), Some(14_400));
+
+    let casual_summary = TurnSummary {
+        turn_seq: 1,
+        outcome: TurnOutcome::Completed,
+        reason: None,
+        elapsed_ms: Some(1_200),
+        usage: TurnUsageSummary::default(),
+        mutating_tool_calls: 0,
+        changes: TurnChangesSummary::empty_turn_delta(),
+        checks: Vec::new(),
+        checkpoint_id: None,
+        pre_shell_checkpoint_ids: Vec::new(),
+        checkpoint_failed: None,
+        pull_requests: Vec::new(),
+    };
+    assert!(!casual_summary.is_meaningful_coding_turn());
+    assert!(!casual_summary.has_failed_checks());
+    assert!(!casual_summary.should_auto_expand());
+    assert!(!casual_summary.usage.has_any());
+    assert_eq!(casual_summary.usage.total_tokens(), None);
+
+    for summary in [coding_summary, casual_summary] {
+        let ev = ServerEvent::TurnSummary {
+            summary: Box::new(summary),
+        };
+        assert!(!ev.is_privileged());
+        write_frame(&mut server, &ev).await.unwrap();
+        let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(ev));
+    }
 }

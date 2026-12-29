@@ -51,6 +51,7 @@ use crate::store::{
 };
 use crate::terminal::{TERMINAL_BROADCAST_CAPACITY, TerminalFollower, TerminalManager};
 use crate::trust::{ProjectPolicy, WorkspaceTrust};
+use crate::turn_summary::{TurnRecorder, reconcile_interrupted_summary};
 use crate::turn_text::RedactedEvents;
 use crate::updates::{UpdateCheck, Updates, publish};
 use crate::usage::{LedgerEntry, TurnUsage};
@@ -78,8 +79,9 @@ use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
     EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange, MemoryProvenance,
-    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, WorkspaceFileEntry,
-    WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
+    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, TurnChangesSummary,
+    TurnOutcome, TurnPullRequestRef, TurnPullRequestSource, TurnSummary, TurnUsageSummary,
+    WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
@@ -595,16 +597,27 @@ impl EngineShared {
     async fn checkpoint_before_shell(&self, scope: &TurnScope, command: &str) -> Option<String> {
         let service = self.checkpoints()?;
         let request = scope.checkpoint(CheckpointKind::PreShell, one_line(command));
-        let reason = redact_secrets(&self.take_checkpoint(service, request).await.err()?);
-        self.emit(
-            &scope.session_id,
-            ServerEvent::CheckpointFailed {
-                kind: CheckpointKind::PreShell,
-                reason: reason.clone(),
-            },
-        )
-        .await;
-        Some(reason)
+        match self.take_checkpoint(service, request).await {
+            Ok((_, Some(rec))) => {
+                if let Ok(mut recorder) = scope.recorder.lock() {
+                    recorder.record_pre_shell_checkpoint(rec.id);
+                }
+                None
+            }
+            Ok((_, None)) => None,
+            Err(err) => {
+                let reason = redact_secrets(&err);
+                self.emit(
+                    &scope.session_id,
+                    ServerEvent::CheckpointFailed {
+                        kind: CheckpointKind::PreShell,
+                        reason: reason.clone(),
+                    },
+                )
+                .await;
+                Some(reason)
+            }
+        }
     }
 
     /// Runs one hook. Every failure is reported to clients, and so is every completed
@@ -621,6 +634,9 @@ impl EngineShared {
             tool,
         };
         let outcome = run_hook(hook, context, Some(&scope.on_spawn), &scope.cancel).await;
+        if let Ok(mut recorder) = scope.recorder.lock() {
+            recorder.record_hook_completed(hook, outcome.ok, scope.cancel.is_cancelled());
+        }
         if !outcome.ok || hook.stage != HookStage::PreTool {
             self.emit(
                 &scope.session_id,
@@ -1029,6 +1045,8 @@ struct TurnScope {
     /// Tool names recently denied by the permission broker during this turn (used to
     /// upgrade external CLI `is_error` completions to `ToolCallStatus::Denied`).
     denied_tools: std::sync::Mutex<Vec<String>>,
+    /// Execution-evidence-only recorder for the end-of-turn summary.
+    recorder: std::sync::Mutex<TurnRecorder>,
 }
 
 impl TurnScope {
@@ -1125,6 +1143,7 @@ struct WorkGuard {
 struct SessionTurnState {
     queue_tx: mpsc::UnboundedSender<QueuedWork>,
     active_cancel: Option<CancellationToken>,
+    user_cancelled: Option<Arc<AtomicBool>>,
     /// Cloned into every queued or running piece of work, so it is shared while there is any.
     busy: Arc<()>,
 }
@@ -1790,6 +1809,7 @@ impl CoreEngine {
 
     /// Recover interrupted tasks/subagents and dispatch persisted work once the daemon owns IPC.
     pub async fn start_task_queue(&self) {
+        self.reconcile_interrupted_sessions().await;
         self.orchestrator.recover_interrupted().await;
         self.queue.start().await;
     }
@@ -2389,10 +2409,16 @@ impl CoreEngine {
             }
 
             ClientCommand::CancelTurn { session_id } => {
-                let maybe_cancel = {
+                let (maybe_cancel, maybe_user_cancelled) = {
                     let turns = self.session_turns.lock().await;
-                    turns.get(&session_id).and_then(|s| s.active_cancel.clone())
+                    match turns.get(&session_id) {
+                        Some(s) => (s.active_cancel.clone(), s.user_cancelled.clone()),
+                        None => (None, None),
+                    }
                 };
+                if let Some(flag) = maybe_user_cancelled {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 if let Some(cancel) = maybe_cancel {
                     cancel.cancel();
                 }
@@ -4373,10 +4399,15 @@ impl CoreEngine {
 
     /// Cancels the running turn, subagents, and background task of a session.
     async fn stop_session_work(&self, session_id: &str) {
-        let running = {
+        let (running, user_cancelled) = {
             let turns = self.session_turns.lock().await;
-            turns.get(session_id).and_then(|s| s.active_cancel.clone())
+            turns.get(session_id).map_or((None, None), |s| {
+                (s.active_cancel.clone(), s.user_cancelled.clone())
+            })
         };
+        if let Some(flag) = user_cancelled {
+            flag.store(true, Ordering::SeqCst);
+        }
         if let Some(cancel) = running {
             cancel.cancel();
         }
@@ -4393,6 +4424,60 @@ impl CoreEngine {
             .get(session_id)
             .is_some_and(|state| Arc::strong_count(&state.busy) > 1);
         has_turn || self.queue.runs_session(session_id).await
+    }
+
+    /// Closes the turns that an earlier daemon process left running when it died.
+    ///
+    /// Only the daemon may call this, at startup. Another process that shares the
+    /// database cannot tell a dead turn from one the daemon is still running.
+    async fn reconcile_interrupted_sessions(&self) {
+        let store = Arc::clone(&self.store);
+        match blocking(move || store.sessions_with_unfinished_turns()).await {
+            Ok(sessions) => {
+                for session_id in sessions {
+                    self.reconcile_interrupted_turn(&session_id).await;
+                }
+            }
+            Err(err) => warn!(error = %err, "failed to look for interrupted turns"),
+        }
+    }
+
+    /// Closes the unfinished turn of one session, unless this process is running it.
+    async fn reconcile_interrupted_turn(&self, session_id: &str) {
+        if self.session_works(session_id).await {
+            return;
+        }
+        let _guard = self.write_lock.lock().await;
+        if self.session_works(session_id).await {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let sid = session_id.to_string();
+        let Ok(events) = blocking(move || store.events_since(&sid, 0)).await else {
+            return;
+        };
+        let Some(summary) = reconcile_interrupted_summary(&events) else {
+            return;
+        };
+        let summary_ev = ServerEvent::TurnSummary {
+            summary: Box::new(summary),
+        };
+        let idle_ev = ServerEvent::AgentStateChanged {
+            state: "idle".to_string(),
+        };
+        let store_append = Arc::clone(&self.store);
+        let sid_append = session_id.to_string();
+        if let Ok(envelopes) = blocking(move || {
+            let e1 = store_append.append_event(&sid_append, None, &summary_ev)?;
+            let e2 = store_append.append_event(&sid_append, None, &idle_ev)?;
+            Ok(vec![e1, e2])
+        })
+        .await
+        {
+            for env in envelopes {
+                let _ = self.tx.send(env);
+            }
+        }
     }
 
     /// Returns the queue of the session, and the marker that a [`WorkGuard`] holds.
@@ -4412,6 +4497,7 @@ impl CoreEngine {
             SessionTurnState {
                 queue_tx: queue_tx.clone(),
                 active_cancel: None,
+                user_cancelled: None,
                 busy: Arc::clone(&busy),
             },
         );
@@ -4430,16 +4516,18 @@ impl CoreEngine {
                 }
                 let shared = shared.for_next_turn();
                 let cancel = turns_stop.child_token();
+                let user_cancelled = Arc::new(AtomicBool::new(false));
                 if let Some(turns_arc) = session_turns.upgrade() {
                     let mut turns = turns_arc.lock().await;
                     if let Some(state) = turns.get_mut(&sid_worker) {
                         state.active_cancel = Some(cancel.clone());
+                        state.user_cancelled = Some(Arc::clone(&user_cancelled));
                     }
                 }
 
                 match queued {
                     QueuedWork::Turn(turn) => {
-                        run_single_turn(&shared, &sid_worker, turn, cancel).await;
+                        run_single_turn(&shared, &sid_worker, turn, cancel, user_cancelled).await;
                     }
                     QueuedWork::Compact {
                         backend,
@@ -4462,6 +4550,7 @@ impl CoreEngine {
                     let mut turns = turns_arc.lock().await;
                     if let Some(state) = turns.get_mut(&sid_worker) {
                         state.active_cancel = None;
+                        state.user_cancelled = None;
                     }
                 }
             }
@@ -4733,6 +4822,7 @@ async fn run_single_turn(
     sid_task: &str,
     queued: QueuedTurn,
     cancel: CancellationToken,
+    user_cancelled: Arc<AtomicBool>,
 ) {
     let store = Arc::clone(&shared.store);
     let sid = sid_task.to_string();
@@ -4778,11 +4868,36 @@ async fn run_single_turn(
                 true,
             )
             .await;
+            let err_msg = redact_secrets(&err.to_string());
             shared
                 .emit(
                     sid_task,
                     ServerEvent::Error {
-                        message: redact_secrets(&err.to_string()),
+                        message: err_msg.clone(),
+                    },
+                )
+                .await;
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::TurnSummary {
+                        summary: Box::new(TurnSummary {
+                            turn_seq: queued.user_seq,
+                            outcome: TurnOutcome::Failed,
+                            reason: Some(err_msg),
+                            elapsed_ms: Some(0),
+                            usage: TurnUsageSummary {
+                                incomplete: true,
+                                ..TurnUsageSummary::default()
+                            },
+                            mutating_tool_calls: 0,
+                            changes: TurnChangesSummary::empty_turn_delta(),
+                            checks: Vec::new(),
+                            checkpoint_id: None,
+                            pre_shell_checkpoint_ids: Vec::new(),
+                            checkpoint_failed: None,
+                            pull_requests: Vec::new(),
+                        }),
                     },
                 )
                 .await;
@@ -4811,11 +4926,36 @@ async fn run_single_turn(
                 true,
             )
             .await;
+            let err_msg = redact_secrets(&err.to_string());
             shared
                 .emit(
                     sid_task,
                     ServerEvent::Error {
-                        message: redact_secrets(&err.to_string()),
+                        message: err_msg.clone(),
+                    },
+                )
+                .await;
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::TurnSummary {
+                        summary: Box::new(TurnSummary {
+                            turn_seq: queued.user_seq,
+                            outcome: TurnOutcome::Failed,
+                            reason: Some(err_msg),
+                            elapsed_ms: Some(0),
+                            usage: TurnUsageSummary {
+                                incomplete: true,
+                                ..TurnUsageSummary::default()
+                            },
+                            mutating_tool_calls: 0,
+                            changes: TurnChangesSummary::empty_turn_delta(),
+                            checks: Vec::new(),
+                            checkpoint_id: None,
+                            pre_shell_checkpoint_ids: Vec::new(),
+                            checkpoint_failed: None,
+                            pull_requests: Vec::new(),
+                        }),
                     },
                 )
                 .await;
@@ -4916,23 +5056,39 @@ async fn run_single_turn(
         prompted_commands: Mutex::new(HashSet::new()),
         usage: std::sync::Mutex::new(TurnUsage::default()),
         denied_tools: std::sync::Mutex::new(Vec::new()),
+        recorder: std::sync::Mutex::new(TurnRecorder::new(queued.user_seq)),
     });
 
     changes::capture_checkout_baseline_if_absent(shared, &scope, has_work_dir_override).await;
 
+    let mut turn_start_snapshot: Option<Snapshot> = None;
     if let Some(service) = shared.checkpoints() {
         let request = scope.checkpoint(CheckpointKind::Turn, one_line(&queued.content));
-        if let Err(reason) = shared.take_checkpoint(service, request).await {
-            // Losing the ability to rewind must not stop the user from working.
-            shared
-                .emit(
-                    sid_task,
-                    ServerEvent::CheckpointFailed {
-                        kind: CheckpointKind::Turn,
-                        reason: redact_secrets(&reason),
-                    },
-                )
-                .await;
+        match shared.take_checkpoint(service, request).await {
+            Ok((snapshot, record)) => {
+                turn_start_snapshot = Some(snapshot);
+                if let Some(rec) = record
+                    && let Ok(mut recorder) = scope.recorder.lock()
+                {
+                    recorder.record_turn_checkpoint(rec.id);
+                }
+            }
+            Err(reason) => {
+                let redacted = redact_secrets(&reason);
+                if let Ok(mut recorder) = scope.recorder.lock() {
+                    recorder.record_turn_checkpoint_failed(redacted.clone());
+                }
+                // Losing the ability to rewind must not stop the user from working.
+                shared
+                    .emit(
+                        sid_task,
+                        ServerEvent::CheckpointFailed {
+                            kind: CheckpointKind::Turn,
+                            reason: redacted,
+                        },
+                    )
+                    .await;
+            }
         }
     }
 
@@ -5048,6 +5204,9 @@ async fn run_single_turn(
                     }
                     ToolActionKind::Edit => {
                         scope.edited_files.store(true, Ordering::Relaxed);
+                        if let Ok(mut recorder) = scope.recorder.lock() {
+                            recorder.record_edit_succeeded();
+                        }
                         let hook_note =
                             shared.run_post_edit_hooks(&scope, &tool_name, &input).await;
                         let lsp_note = shared.lsp_after_tool(&scope, action, &paths).await;
@@ -5241,11 +5400,98 @@ async fn run_single_turn(
         backend_kind,
         ledger_provider,
         ledger_model,
-        turn_usage,
+        turn_usage.clone(),
         1,
         incomplete,
     )
     .await;
+
+    let (outcome, outcome_reason) = match &end {
+        TurnEnd::Completed => (TurnOutcome::Completed, None),
+        TurnEnd::Failed(message) => (TurnOutcome::Failed, Some(redact_secrets(message))),
+        TurnEnd::Cancelled => {
+            if user_cancelled.load(Ordering::SeqCst) {
+                (TurnOutcome::Cancelled, None)
+            } else {
+                (
+                    TurnOutcome::Interrupted,
+                    Some("Daemon stopped while turn was running".to_string()),
+                )
+            }
+        }
+    };
+
+    let (had_any_tool_call, mutating_tool_calls) = scope
+        .recorder
+        .lock()
+        .map(|r| (r.had_any_tool_call(), r.mutating_tool_calls()))
+        .unwrap_or((false, 0));
+
+    let turn_changes = if !had_any_tool_call {
+        TurnChangesSummary::empty_turn_delta()
+    } else if outcome == TurnOutcome::Interrupted {
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            changes::compute_turn_changes_summary(
+                shared,
+                &scope,
+                turn_start_snapshot,
+                mutating_tool_calls,
+                has_work_dir_override,
+            ),
+        )
+        .await
+        {
+            Ok(summary) => summary,
+            Err(_) => {
+                TurnChangesSummary::unavailable("Timed out computing changes during shutdown")
+            }
+        }
+    } else {
+        changes::compute_turn_changes_summary(
+            shared,
+            &scope,
+            turn_start_snapshot,
+            mutating_tool_calls,
+            has_work_dir_override,
+        )
+        .await
+    };
+
+    // A turn that only read files stays lightweight, even in a session with a linked PR.
+    let linked_prs: Vec<TurnPullRequestRef> = if mutating_tool_calls > 0 {
+        let store = Arc::clone(&shared.store);
+        let sid = sid_task.to_string();
+        blocking(move || store.list_session_pull_links(&sid))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|link| TurnPullRequestRef {
+                owner: link.key.owner,
+                repo: link.key.repo,
+                number: link.key.number,
+                title: None,
+                state: None,
+                source: TurnPullRequestSource::Linked,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let recorder = scope
+        .recorder
+        .lock()
+        .map(|mut r| std::mem::replace(&mut *r, TurnRecorder::new(scope.turn_seq)))
+        .unwrap_or_else(|_| TurnRecorder::new(scope.turn_seq));
+    let summary = recorder.finalize(
+        outcome,
+        outcome_reason.clone(),
+        &turn_usage,
+        incomplete,
+        turn_changes,
+        linked_prs,
+    );
 
     match end {
         TurnEnd::Completed => {
@@ -5256,9 +5502,25 @@ async fn run_single_turn(
                     warn!(session_id = sid_task, error = %err, "failed to clear handoff seed");
                 }
             }
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::TurnSummary {
+                        summary: Box::new(summary),
+                    },
+                )
+                .await;
             shared.emit(sid_task, ServerEvent::TurnCompleted).await;
         }
         TurnEnd::Cancelled => {
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::TurnSummary {
+                        summary: Box::new(summary),
+                    },
+                )
+                .await;
             shared.emit(sid_task, ServerEvent::TurnCancelled).await;
         }
         TurnEnd::Failed(message) => {
@@ -5267,6 +5529,14 @@ async fn run_single_turn(
                     sid_task,
                     ServerEvent::Error {
                         message: redact_secrets(&message),
+                    },
+                )
+                .await;
+            shared
+                .emit(
+                    sid_task,
+                    ServerEvent::TurnSummary {
+                        summary: Box::new(summary),
                     },
                 )
                 .await;
@@ -5322,6 +5592,9 @@ async fn run_until_verified(
             }
             if let Some(feedback) = lsp_feedback {
                 lsp_feedback_sent = true;
+                if let Ok(mut recorder) = scope.recorder.lock() {
+                    recorder.record_lsp_errors();
+                }
                 shared
                     .emit(
                         &scope.session_id,
@@ -5522,6 +5795,15 @@ async fn run_backend(
                     if !matches!(action, ToolActionKind::Read | ToolActionKind::Search) {
                         forward_scope.used_tools.store(true, Ordering::Relaxed);
                     }
+                    if let Ok(mut recorder) = forward_scope.recorder.lock() {
+                        recorder.record_tool_started(
+                            &call_id,
+                            &tool_name,
+                            &input_summary,
+                            detail.as_deref(),
+                            action,
+                        );
+                    }
                     if action == ToolActionKind::Edit && forward_backend != BackendKind::Native {
                         edits.insert(call_id.clone(), (tool_name.clone(), input_summary.clone()));
                     }
@@ -5599,6 +5881,9 @@ async fn run_backend(
                         let clean = state.sanitizer.push(&redacted);
                         if !clean.is_empty() {
                             state.streamed_any = true;
+                            if let Ok(mut recorder) = forward_scope.recorder.lock() {
+                                recorder.record_tool_output(&call_id, &clean);
+                            }
                             append_bounded(
                                 &mut state.retained,
                                 &mut state.total_bytes,
@@ -5776,12 +6061,25 @@ async fn run_backend(
                         (None, preview, total, truncated, false, None)
                     };
 
+                    let final_output_for_summary: Option<String> = persist_detail
+                        .as_ref()
+                        .map(|d| d.output_text.clone())
+                        .or_else(|| output_preview.clone());
                     let completed_is_error = is_error
                         || matches!(
                             status,
                             zeal_protocol::ToolCallStatus::Failed
                                 | zeal_protocol::ToolCallStatus::Denied
                         );
+                    if let Ok(mut recorder) = forward_scope.recorder.lock() {
+                        recorder.record_tool_completed(
+                            &call_id,
+                            status,
+                            completed_is_error,
+                            &clean_summary,
+                            final_output_for_summary.as_deref(),
+                        );
+                    }
                     forward
                         .emit_tool_completed_with_detail(
                             &forward_sid,
@@ -5803,6 +6101,9 @@ async fn run_backend(
                     if let Some((tool_name, input_summary)) = finished_edit
                         && !completed_is_error
                     {
+                        if let Ok(mut recorder) = forward_scope.recorder.lock() {
+                            recorder.record_edit_succeeded();
+                        }
                         // The CLI already has the tool result, so the failure is only
                         // recorded here.
                         let input = serde_json::json!({ "summary": input_summary });
@@ -6152,6 +6453,7 @@ async fn evaluate_and_await_permission(
     }
 
     let tool_name_for_deny = query.tool_name.clone();
+    let command_for_recorder = perm_req.command.clone();
     let reply = resolve_permission(
         &shared.store,
         perm_req,
@@ -6166,8 +6468,14 @@ async fn evaluate_and_await_permission(
         },
     )
     .await;
+    let allowed = matches!(reply, BackendPermissionReply::Allow { .. });
+    if let Some(cmd) = &command_for_recorder
+        && let Ok(mut recorder) = scope.recorder.lock()
+    {
+        recorder.record_permission_outcome(cmd, allowed);
+    }
     if !scope.is_native()
-        && matches!(reply, BackendPermissionReply::Deny { .. })
+        && !allowed
         && let Ok(mut denied) = scope.denied_tools.lock()
     {
         denied.push(tool_name_for_deny);

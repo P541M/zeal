@@ -13,11 +13,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use zeal_protocol::{
     ChangeAttribution, ChangeFileKind, ChangeUnavailableReason, CheckoutMode, ServerEvent,
-    SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity, WorktreeStatus,
+    SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity, TurnChangedFile,
+    TurnChangesScope, TurnChangesSummary, WorktreeStatus,
 };
 use zeal_workspace::{
-    ReviewFile, ReviewFileKind, ReviewUnavailableReason, find_git, review_changes_summary,
-    review_detail, workspace_git_info,
+    ReviewFile, ReviewFileKind, ReviewUnavailableReason, Snapshot, find_git,
+    review_changes_summary, review_detail, workspace_git_info,
 };
 
 use super::CommandOutcome;
@@ -460,4 +461,153 @@ pub(super) async fn capture_checkout_baseline_if_absent(
         Ok(())
     })
     .await;
+}
+
+const MAX_TURN_SUMMARY_FILES: usize = 100;
+
+fn to_turn_changed_file(file: ReviewFile) -> TurnChangedFile {
+    TurnChangedFile {
+        path: file.path,
+        old_path: file.old_path,
+        kind: map_kind(file.kind),
+        added_lines: file.added_lines,
+        removed_lines: file.removed_lines,
+        unavailable: file.unavailable.map(map_unavailable),
+    }
+}
+
+/// Computes the per-turn file change summary.
+///
+/// - When `turn_start_snapshot` is available, computes the exact shadow-repo delta
+///   (`TurnChangesScope::TurnDelta`) without creating any commit or checkpoint ref.
+/// - Otherwise, if mutating tools ran, falls back to `review_changes_summary` filtered
+///   to `ChangedDuringSession` entries against the session checkout baseline
+///   (`TurnChangesScope::SessionCheckout`), or returns `TurnChangesScope::Unavailable`.
+pub(super) async fn compute_turn_changes_summary(
+    shared: &EngineShared,
+    scope: &TurnScope,
+    turn_start_snapshot: Option<Snapshot>,
+    mutating_tool_calls: u32,
+    is_worktree: bool,
+) -> TurnChangesSummary {
+    if let (Some(service), Some(base_snapshot)) = (shared.checkpoints(), turn_start_snapshot) {
+        let files = Arc::clone(service);
+        let root = scope.workspace_root.to_string_lossy().into_owned();
+        let protected = scope.protected_globs.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let repo = files.repo(&root)?;
+            repo.diff_since_snapshot(&base_snapshot, &protected, MAX_TURN_SUMMARY_FILES)
+        })
+        .await;
+        match res {
+            Ok(Ok(diff)) => {
+                return TurnChangesSummary {
+                    scope: TurnChangesScope::TurnDelta,
+                    files: diff.files.into_iter().map(to_turn_changed_file).collect(),
+                    total_files: diff.total_files,
+                    total_added: diff.total_added,
+                    total_removed: diff.total_removed,
+                    partial: diff.partial,
+                };
+            }
+            Ok(Err(err)) => {
+                return TurnChangesSummary::unavailable(crate::permissions::redact_secrets(
+                    &format!("Could not compute turn diff: {err}"),
+                ));
+            }
+            Err(_) => {
+                return TurnChangesSummary::unavailable("Could not compute turn diff");
+            }
+        }
+    }
+
+    if mutating_tool_calls == 0 {
+        return TurnChangesSummary::empty_turn_delta();
+    }
+
+    // Fallback when checkpoints are disabled or failed: inspect checkout baseline.
+    let store = Arc::clone(&shared.store);
+    let git_bin = shared.config.checkpoints.git_binary.clone();
+    let session_id = scope.session_id.clone();
+    let session_root = scope.session_root.clone();
+    let exec_root = scope.workspace_root.clone();
+    let protected = scope.protected_globs.clone();
+
+    let fallback = blocking(move || {
+        let (checkout_key, base_oid) = if is_worktree {
+            let Some(rec) = store
+                .list_worktrees(&session_id)?
+                .into_iter()
+                .find(|w| w.status == WorktreeStatus::Active)
+            else {
+                return Ok(TurnChangesSummary::unavailable(
+                    "Checkpoints disabled and no active worktree baseline available",
+                ));
+            };
+            (format!("worktree:{}", rec.id), Some(rec.base_oid))
+        } else {
+            let key_suffix = workspace_key(&session_root)
+                .unwrap_or_else(|_| session_root.to_string_lossy().into_owned());
+            (format!("local:{key_suffix}"), None)
+        };
+
+        let Some(baseline) = store.get_checkout_baseline(&session_id, &checkout_key)? else {
+            return Ok(TurnChangesSummary::unavailable(
+                "Checkpoints disabled; no session baseline available to isolate changes",
+            ));
+        };
+        if !exec_root.is_dir() {
+            return Ok(TurnChangesSummary::unavailable(
+                "Workspace directory is unavailable",
+            ));
+        }
+        let Ok(git) = find_git(git_bin.as_deref(), &exec_root) else {
+            return Ok(TurnChangesSummary::unavailable(
+                "Checkpoints disabled and Git is unavailable",
+            ));
+        };
+        let (is_git_repo, _) = workspace_git_info(&git, &exec_root);
+        if !is_git_repo {
+            return Ok(TurnChangesSummary::unavailable(
+                "Checkpoints disabled in a non-Git workspace",
+            ));
+        }
+        let Ok(review) = review_changes_summary(&git, &exec_root, base_oid.as_deref(), &protected)
+        else {
+            return Ok(TurnChangesSummary::unavailable(
+                "Could not read Git checkout changes",
+            ));
+        };
+
+        let dirty_set: HashSet<&str> = baseline.dirty_paths.iter().map(String::as_str).collect();
+        let mut session_files: Vec<TurnChangedFile> = review
+            .files
+            .into_iter()
+            .filter(|f| {
+                compute_attribution(true, &dirty_set, f) == ChangeAttribution::ChangedDuringSession
+            })
+            .map(to_turn_changed_file)
+            .collect();
+        let total_files = u32::try_from(session_files.len()).unwrap_or(u32::MAX);
+        let mut total_added: u32 = 0;
+        let mut total_removed: u32 = 0;
+        for f in &session_files {
+            total_added = total_added.saturating_add(f.added_lines.unwrap_or(0));
+            total_removed = total_removed.saturating_add(f.removed_lines.unwrap_or(0));
+        }
+        let partial = review.partial || session_files.len() > MAX_TURN_SUMMARY_FILES;
+        session_files.truncate(MAX_TURN_SUMMARY_FILES);
+
+        Ok(TurnChangesSummary {
+            scope: TurnChangesScope::SessionCheckout,
+            files: session_files,
+            total_files,
+            total_added,
+            total_removed,
+            partial,
+        })
+    })
+    .await;
+
+    fallback.unwrap_or_else(|_| TurnChangesSummary::unavailable("Could not read checkout changes"))
 }

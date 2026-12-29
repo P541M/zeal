@@ -498,6 +498,7 @@ enum TranscriptItem {
     Thinking(String),
     System(String),
     ToolGroup(ToolGroupItem),
+    TurnSummary(Box<zeal_protocol::TurnSummary>),
 }
 
 /// Pure UI state for the interactive Zeal terminal shell.
@@ -2232,8 +2233,23 @@ impl TuiApp {
                 self.streaming_thinking = false;
                 self.rate_limit_notice = None;
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
-                self.items
-                    .push(TranscriptItem::System("turn cancelled".to_string()));
+                // The summary before this event already names the outcome.
+                if !matches!(self.items.last(), Some(TranscriptItem::TurnSummary(_))) {
+                    self.items
+                        .push(TranscriptItem::System("turn cancelled".to_string()));
+                }
+            }
+            ServerEvent::TurnSummary { summary } => {
+                self.streaming_assistant = false;
+                self.streaming_thinking = false;
+                self.rate_limit_notice = None;
+                let orphan_status = if summary.outcome == zeal_protocol::TurnOutcome::Failed {
+                    zeal_protocol::ToolCallStatus::Failed
+                } else {
+                    zeal_protocol::ToolCallStatus::Cancelled
+                };
+                self.finalize_orphan_running_tools(orphan_status);
+                self.items.push(TranscriptItem::TurnSummary(summary));
             }
             ServerEvent::Error { message } => {
                 self.streaming_assistant = false;
@@ -3609,9 +3625,201 @@ impl TuiApp {
                         }
                     }
                 }
+                TranscriptItem::TurnSummary(summary) => {
+                    self.push_turn_summary_lines(summary, &mut lines);
+                }
             }
         }
         lines
+    }
+
+    fn push_turn_summary_lines(
+        &self,
+        summary: &zeal_protocol::TurnSummary,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        use zeal_protocol::{
+            TurnCategoryStatus, TurnChangesScope, TurnCheckKind, TurnCheckOutcome, TurnOutcome,
+            TurnPullRequestSource,
+        };
+
+        let mut meta = Vec::new();
+        if let Some(ms) = summary.elapsed_ms {
+            meta.push(format_tui_duration_ms(ms));
+        }
+        if let Some(total) = summary.usage.total_tokens() {
+            if total >= 1_000_000 {
+                meta.push(format!("{:.1}M tok", total as f64 / 1_000_000.0));
+            } else if total >= 1_000 {
+                meta.push(format!("{:.1}k tok", total as f64 / 1_000.0));
+            } else {
+                meta.push(format!("{total} tok"));
+            }
+        }
+        if let Some(micros) = summary.usage.cost_micros
+            && micros > 0
+        {
+            let dollars = micros as f64 / 1_000_000.0;
+            if dollars < 0.01 {
+                meta.push(format!("Est. ${dollars:.3}"));
+            } else {
+                meta.push(format!("Est. ${dollars:.2}"));
+            }
+        }
+
+        // Ordinary completed chat reply: single quiet muted line.
+        if !summary.is_meaningful_coding_turn() && summary.outcome == TurnOutcome::Completed {
+            if !meta.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("  ─ {}", meta.join(" · ")),
+                    self.theme.muted(),
+                )));
+            }
+            return;
+        }
+
+        let (outcome_word, outcome_style) = match summary.outcome {
+            TurnOutcome::Completed => {
+                if summary.has_failed_checks() {
+                    ("Completed", self.theme.warning_bold())
+                } else {
+                    ("Completed", self.theme.success_bold())
+                }
+            }
+            TurnOutcome::Failed => ("Failed", self.theme.error()),
+            TurnOutcome::Cancelled => ("Cancelled", self.theme.muted()),
+            TurnOutcome::Interrupted => ("Interrupted", self.theme.warning_bold()),
+        };
+
+        let mut header_parts = Vec::new();
+        if !meta.is_empty() {
+            header_parts.push(meta.join(" · "));
+        }
+        match &summary.changes.scope {
+            TurnChangesScope::Unavailable { .. } => {
+                header_parts.push("diff unavailable".to_string());
+            }
+            _ if summary.changes.total_files > 0 => {
+                let noun = if summary.changes.total_files == 1 {
+                    "file"
+                } else {
+                    "files"
+                };
+                header_parts.push(format!(
+                    "{} {noun} (+{} -{})",
+                    summary.changes.total_files,
+                    summary.changes.total_added,
+                    summary.changes.total_removed
+                ));
+            }
+            _ => {}
+        }
+        let header_suffix = if header_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", header_parts.join(" · "))
+        };
+        lines.push(Line::from(vec![
+            Span::styled("─ Turn [".to_string(), self.theme.muted()),
+            Span::styled(outcome_word.to_string(), outcome_style),
+            Span::styled(format!("]{header_suffix}"), self.theme.muted()),
+        ]));
+
+        if let Some(reason) = &summary.reason {
+            let reason_style = if summary.outcome == TurnOutcome::Failed {
+                self.theme.error()
+            } else {
+                self.theme.warning()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  Reason: {reason}"),
+                reason_style,
+            )));
+        }
+
+        // Verification checks line (shown when checks ran or files changed).
+        if !summary.checks.is_empty() || summary.changes.total_files > 0 {
+            let cat_word = |status: TurnCategoryStatus| match status {
+                TurnCategoryStatus::Passed => "PASS",
+                TurnCategoryStatus::PassedStale => "PASS (STALE)",
+                TurnCategoryStatus::Failed => "FAIL",
+                TurnCategoryStatus::Aborted => "ABORTED",
+                TurnCategoryStatus::Inconclusive => "UNKNOWN",
+                TurnCategoryStatus::Unrun => "NOT RUN",
+            };
+            let mut check_text = format!(
+                "  Checks: build {} · lint {} · test {}",
+                cat_word(summary.category_status(TurnCheckKind::Build)),
+                cat_word(summary.category_status(TurnCheckKind::Lint)),
+                cat_word(summary.category_status(TurnCheckKind::Test)),
+            );
+            if let Some(failed) = summary
+                .checks
+                .iter()
+                .find(|c| c.outcome == TurnCheckOutcome::Failed)
+            {
+                check_text.push_str(&format!(" ({})", failed.label));
+            }
+            let check_style = if summary.has_failed_checks() {
+                self.theme.error()
+            } else {
+                self.theme.muted()
+            };
+            lines.push(Line::from(Span::styled(check_text, check_style)));
+        }
+
+        // Files & checkpoint line.
+        let mut detail_parts = Vec::new();
+        if !summary.changes.files.is_empty() {
+            let preview: Vec<&str> = summary
+                .changes
+                .files
+                .iter()
+                .take(3)
+                .map(|f| f.path.as_str())
+                .collect();
+            let extra = summary
+                .changes
+                .total_files
+                .saturating_sub(preview.len() as u32);
+            let mut files_str = format!("Files: {}", preview.join(", "));
+            if extra > 0 {
+                files_str.push_str(&format!(" (+{extra} more)"));
+            }
+            detail_parts.push(files_str);
+        } else if let TurnChangesScope::Unavailable { reason } = &summary.changes.scope {
+            detail_parts.push(format!("Changes: {reason}"));
+        }
+        if let Some(cp_id) = &summary.checkpoint_id {
+            let short_id: String = cp_id.chars().take(12).collect();
+            detail_parts.push(format!("Checkpoint: {short_id} [/rewind]"));
+        } else if let Some(reason) = &summary.checkpoint_failed {
+            detail_parts.push(format!("Checkpoint unavailable: {reason}"));
+        }
+        if !detail_parts.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", detail_parts.join(" · ")),
+                self.theme.muted(),
+            )));
+        }
+
+        // Associated PRs.
+        for pr in &summary.pull_requests {
+            let src = match pr.source {
+                TurnPullRequestSource::Linked => "Linked",
+                TurnPullRequestSource::ObservedInToolOutput => "From tool",
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  PR: {}/{}#{} ({src}) {}",
+                    pr.owner,
+                    pr.repo,
+                    pr.number,
+                    pr.url()
+                ),
+                self.theme.muted(),
+            )));
+        }
     }
 
     fn render_sessions_modal(&self, frame: &mut Frame, bounds: Rect, selected: usize) {
@@ -7906,5 +8114,125 @@ mod tests {
         ));
         assert_eq!(saved_app.active_modal(), &ActiveModal::None);
         assert_eq!(saved_app.active_backend(), BackendKind::Codex);
+    }
+
+    #[test]
+    fn turn_summary_renders_casual_single_line_and_coding_explicit_status() {
+        use zeal_protocol::{
+            ChangeFileKind, TurnChangedFile, TurnChangesScope, TurnChangesSummary, TurnCheckEntry,
+            TurnCheckKind, TurnCheckOutcome, TurnCheckSource, TurnOutcome, TurnPullRequestRef,
+            TurnPullRequestSource, TurnSummary, TurnUsageSummary,
+        };
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::TurnSummary {
+                summary: Box::new(TurnSummary {
+                    turn_seq: 1,
+                    outcome: TurnOutcome::Completed,
+                    reason: None,
+                    elapsed_ms: Some(1_800),
+                    usage: TurnUsageSummary {
+                        input_tokens: Some(1_000),
+                        cached_tokens: None,
+                        output_tokens: Some(400),
+                        cost_micros: None,
+                        incomplete: false,
+                    },
+                    mutating_tool_calls: 0,
+                    changes: TurnChangesSummary::empty_turn_delta(),
+                    checks: Vec::new(),
+                    checkpoint_id: None,
+                    pre_shell_checkpoint_ids: Vec::new(),
+                    checkpoint_failed: None,
+                    pull_requests: Vec::new(),
+                }),
+            },
+        });
+        let casual_lines: Vec<String> = app
+            .build_transcript_lines()
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(casual_lines.len(), 1);
+        assert!(casual_lines[0].contains("1.8s"));
+        assert!(casual_lines[0].contains("1.4k tok"));
+        assert!(!casual_lines[0].contains("NOT RUN"));
+
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 2,
+            event: ServerEvent::TurnSummary {
+                summary: Box::new(TurnSummary {
+                    turn_seq: 2,
+                    outcome: TurnOutcome::Completed,
+                    reason: None,
+                    elapsed_ms: Some(14_200),
+                    usage: TurnUsageSummary {
+                        input_tokens: Some(12_000),
+                        cached_tokens: Some(4_000),
+                        output_tokens: Some(2_400),
+                        cost_micros: Some(60_000),
+                        incomplete: false,
+                    },
+                    mutating_tool_calls: 2,
+                    changes: TurnChangesSummary {
+                        scope: TurnChangesScope::TurnDelta,
+                        files: vec![TurnChangedFile {
+                            path: "src/lib.rs".to_string(),
+                            old_path: None,
+                            kind: ChangeFileKind::Modified,
+                            added_lines: Some(12),
+                            removed_lines: Some(3),
+                            unavailable: None,
+                        }],
+                        total_files: 1,
+                        total_added: 12,
+                        total_removed: 3,
+                        partial: false,
+                    },
+                    checks: vec![
+                        TurnCheckEntry {
+                            kind: TurnCheckKind::Build,
+                            outcome: TurnCheckOutcome::Passed,
+                            source: TurnCheckSource::Shell,
+                            label: "cargo build".to_string(),
+                            stale: false,
+                        },
+                        TurnCheckEntry {
+                            kind: TurnCheckKind::Test,
+                            outcome: TurnCheckOutcome::Failed,
+                            source: TurnCheckSource::Shell,
+                            label: "cargo test".to_string(),
+                            stale: false,
+                        },
+                    ],
+                    checkpoint_id: Some("cp_1234abcd".to_string()),
+                    pre_shell_checkpoint_ids: Vec::new(),
+                    checkpoint_failed: None,
+                    pull_requests: vec![TurnPullRequestRef {
+                        owner: "Acme".to_string(),
+                        repo: "Zeal".to_string(),
+                        number: 99,
+                        title: None,
+                        state: None,
+                        source: TurnPullRequestSource::Linked,
+                    }],
+                }),
+            },
+        });
+        let all_text = app
+            .build_transcript_lines()
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("Turn [Completed]"));
+        assert!(all_text.contains("1 file (+12 -3)"));
+        assert!(all_text.contains("build PASS · lint NOT RUN · test FAIL (cargo test)"));
+        assert!(all_text.contains("Checkpoint: cp_1234abcd [/rewind]"));
+        assert!(all_text.contains("PR: Acme/Zeal#99 (Linked)"));
     }
 }

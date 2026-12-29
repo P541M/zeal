@@ -112,14 +112,15 @@ async fn in_process_client_runs_echo_session() {
         }
     }
     assert_eq!(reconstructed, "echo: ping");
-    assert_eq!(events[idx].event, ServerEvent::TurnCompleted);
+    assert!(matches!(events[idx].event, ServerEvent::TurnSummary { .. }));
+    assert_eq!(events[idx + 1].event, ServerEvent::TurnCompleted);
     assert_eq!(
-        events[idx + 1].event,
+        events[idx + 2].event,
         ServerEvent::AgentStateChanged {
             state: "idle".to_string()
         }
     );
-    assert_eq!(events.len(), idx + 2);
+    assert_eq!(events.len(), idx + 3);
 }
 
 #[tokio::test]

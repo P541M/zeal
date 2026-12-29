@@ -968,3 +968,398 @@ async fn tool_output_streaming_redaction_paging_and_cancel_drain() {
     assert_eq!(denied_status, Some(ToolCallStatus::Denied));
     assert_eq!(failed_status, Some(ToolCallStatus::Failed));
 }
+
+#[tokio::test]
+async fn turn_summary_records_execution_evidence_outcomes_and_crash_recovery() {
+    use zeal_protocol::{
+        ToolCallStatus, TurnCategoryStatus, TurnChangesScope, TurnCheckKind, TurnCheckOutcome,
+        TurnOutcome,
+    };
+
+    struct SummaryBackend;
+
+    impl AgentBackend for SummaryBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Echo
+        }
+
+        fn run_turn<'a>(
+            &'a self,
+            request: BackendTurnRequest,
+            events: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                match request.prompt.as_str() {
+                    "casual" => {
+                        let _ = events
+                            .send(BackendEvent::TokenDelta("Hello there!".to_string()))
+                            .await;
+                        let _ = events
+                            .send(BackendEvent::UsageUpdated {
+                                input_tokens: Some(100),
+                                cached_tokens: None,
+                                output_tokens: Some(25),
+                                cost_micros: Some(500),
+                            })
+                            .await;
+                        Ok(())
+                    }
+                    "coding" => {
+                        // Edit a real file in the workspace so shadow-repo delta sees it.
+                        let path = request.workspace_root.join("src").join("lib.rs");
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::fs::write(&path, "pub fn answer() -> u32 {\n    42\n}\n").unwrap();
+
+                        let _ = events
+                            .send(BackendEvent::ToolCallStarted {
+                                call_id: "edit-1".to_string(),
+                                tool_name: "write_file".to_string(),
+                                input_summary: "src/lib.rs".to_string(),
+                                target: Some("src/lib.rs".to_string()),
+                                detail: None,
+                            })
+                            .await;
+                        let _ = events
+                            .send(BackendEvent::ToolCallCompleted {
+                                call_id: "edit-1".to_string(),
+                                is_error: false,
+                                summary: "Wrote src/lib.rs".to_string(),
+                                status: ToolCallStatus::Completed,
+                                output: None,
+                                total_output_bytes: None,
+                                truncated: false,
+                            })
+                            .await;
+
+                        let _ = events
+                            .send(BackendEvent::ToolCallStarted {
+                                call_id: "test-1".to_string(),
+                                tool_name: "run_shell".to_string(),
+                                input_summary: "cargo test -p demo".to_string(),
+                                target: Some("cargo test -p demo".to_string()),
+                                detail: None,
+                            })
+                            .await;
+                        let _ = events
+                            .send(BackendEvent::ToolCallCompleted {
+                                call_id: "test-1".to_string(),
+                                is_error: false,
+                                summary: "ok".to_string(),
+                                status: ToolCallStatus::Completed,
+                                output: Some("test result: ok".to_string()),
+                                total_output_bytes: Some(15),
+                                truncated: false,
+                            })
+                            .await;
+
+                        let _ = events
+                            .send(BackendEvent::ToolCallStarted {
+                                call_id: "gh-1".to_string(),
+                                tool_name: "run_shell".to_string(),
+                                input_summary: "gh pr create --fill".to_string(),
+                                target: Some("gh pr create --fill".to_string()),
+                                detail: None,
+                            })
+                            .await;
+                        let _ = events
+                            .send(BackendEvent::ToolCallCompleted {
+                                call_id: "gh-1".to_string(),
+                                is_error: false,
+                                summary: "Created".to_string(),
+                                status: ToolCallStatus::Completed,
+                                output: Some("https://github.com/Acme/Zeal/pull/99\n".to_string()),
+                                total_output_bytes: Some(36),
+                                truncated: false,
+                            })
+                            .await;
+
+                        // Assistant falsely claims build and lint passed in prose!
+                        let _ = events
+                            .send(BackendEvent::TokenDelta(
+                                "Done! Build and lint checks passed with zero warnings."
+                                    .to_string(),
+                            ))
+                            .await;
+                        Ok(())
+                    }
+                    "cancel-check" => {
+                        let _ = events
+                            .send(BackendEvent::ToolCallStarted {
+                                call_id: "hang-test".to_string(),
+                                tool_name: "run_shell".to_string(),
+                                input_summary: "cargo test --workspace".to_string(),
+                                target: Some("cargo test --workspace".to_string()),
+                                detail: None,
+                            })
+                            .await;
+                        cancel.cancelled().await;
+                        Err(AgentError::Cancelled)
+                    }
+                    _ => Err(AgentError::Protocol(
+                        "simulated backend failure".to_string(),
+                    )),
+                }
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db = tmp.path().join("state.db");
+    let store = EventStore::open(&db).expect("open store");
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(SummaryBackend));
+    let engine = CoreEngine::with_backends(
+        store,
+        ZealConfig::default(),
+        tmp.path().to_path_buf(),
+        registry,
+        BackendKind::Echo,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    let session_id = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.to_string_lossy().into_owned(),
+                title: Some("summary-test".to_string()),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create session")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // 1. Casual chat turn -> lightweight summary, zero files/checks.
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "casual".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send casual");
+    let mut casual_summary = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("recv").event {
+                ServerEvent::TurnSummary { summary } => casual_summary = Some(summary),
+                ServerEvent::AgentStateChanged { state } if state == "idle" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("casual idle");
+    let casual = casual_summary.expect("casual TurnSummary");
+    assert_eq!(casual.outcome, TurnOutcome::Completed);
+    assert!(!casual.is_meaningful_coding_turn());
+    assert!(casual.changes.files.is_empty());
+    assert!(casual.checks.is_empty());
+    assert_eq!(casual.usage.total_tokens(), Some(125));
+
+    // 2. Coding turn -> exact execution evidence, never trusting prose claims.
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "coding".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send coding");
+    let mut coding_summary = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("recv").event {
+                ServerEvent::TurnSummary { summary } => coding_summary = Some(summary),
+                ServerEvent::AgentStateChanged { state } if state == "idle" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("coding idle");
+    let coding = coding_summary.expect("coding TurnSummary");
+    assert_eq!(coding.outcome, TurnOutcome::Completed);
+    assert!(coding.is_meaningful_coding_turn());
+    assert_eq!(
+        coding.category_status(TurnCheckKind::Test),
+        TurnCategoryStatus::Passed
+    );
+    assert_eq!(
+        coding.category_status(TurnCheckKind::Build),
+        TurnCategoryStatus::Unrun
+    );
+    assert_eq!(
+        coding.category_status(TurnCheckKind::Lint),
+        TurnCategoryStatus::Unrun
+    );
+    assert_eq!(coding.pull_requests.len(), 1);
+    assert_eq!(
+        coding.pull_requests[0].url(),
+        "https://github.com/Acme/Zeal/pull/99"
+    );
+
+    // 3. Cancelled turn -> TurnOutcome::Cancelled + Aborted in-flight check.
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "cancel-check".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send cancel-check");
+    let mut cancelled_summary = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("recv").event {
+                ServerEvent::ToolCallStarted { call_id, .. } if call_id == "hang-test" => {
+                    engine
+                        .handle_command(
+                            ClientCommand::CancelTurn {
+                                session_id: session_id.clone(),
+                            },
+                            true,
+                        )
+                        .await
+                        .expect("cancel");
+                }
+                ServerEvent::TurnSummary { summary } => cancelled_summary = Some(summary),
+                ServerEvent::AgentStateChanged { state } if state == "idle" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("cancel idle");
+    let cancelled = cancelled_summary.expect("cancelled TurnSummary");
+    assert_eq!(cancelled.outcome, TurnOutcome::Cancelled);
+    assert_eq!(cancelled.checks.len(), 1);
+    assert_eq!(cancelled.checks[0].outcome, TurnCheckOutcome::Aborted);
+
+    // 4. Failed turn -> TurnOutcome::Failed with reason.
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "fail".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send fail");
+    let mut failed_summary = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("recv").event {
+                ServerEvent::TurnSummary { summary } => failed_summary = Some(summary),
+                ServerEvent::AgentStateChanged { state } if state == "idle" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("fail idle");
+    let failed = failed_summary.expect("failed TurnSummary");
+    assert_eq!(failed.outcome, TurnOutcome::Failed);
+    assert!(
+        failed
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("simulated backend failure"))
+    );
+
+    // 5. Starting a daemon closes the turn that a crashed one left running.
+    let store = EventStore::open(&db).expect("reopen store");
+    store
+        .append_event(
+            &session_id,
+            None,
+            &ServerEvent::UserMessage {
+                content: "crash mid-turn".to_string(),
+            },
+        )
+        .unwrap();
+    store
+        .append_event(
+            &session_id,
+            None,
+            &ServerEvent::AgentStateChanged {
+                state: "streaming".to_string(),
+            },
+        )
+        .unwrap();
+    store
+        .append_event(
+            &session_id,
+            None,
+            &ServerEvent::ToolCallStarted {
+                call_id: "crashed-test".to_string(),
+                tool_name: "run_shell".to_string(),
+                input_summary: "cargo test".to_string(),
+                target: None,
+                detail: None,
+            },
+        )
+        .unwrap();
+
+    let subscribe = || ClientCommand::SubscribeSession {
+        session_id: session_id.clone(),
+        last_seen_seq: 0,
+    };
+    // Only the daemon knows that no other process runs the turn, so attaching leaves it open.
+    match engine.handle_command(subscribe(), true).await.unwrap() {
+        CommandOutcome::Replay { events, .. } => assert!(matches!(
+            events.last().map(|e| &e.event),
+            Some(ServerEvent::ToolCallStarted { .. })
+        )),
+        other => panic!("unexpected replay: {other:?}"),
+    }
+    engine.start_task_queue().await;
+
+    let replay_events = match engine
+        .handle_command(subscribe(), true)
+        .await
+        .expect("subscribe")
+    {
+        CommandOutcome::Replay { events, .. } => events,
+        other => panic!("unexpected replay: {other:?}"),
+    };
+    let interrupted = replay_events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.event {
+            ServerEvent::TurnSummary { summary } if summary.outcome == TurnOutcome::Interrupted => {
+                Some(summary)
+            }
+            _ => None,
+        })
+        .expect("interrupted TurnSummary after crash recovery");
+    assert_eq!(interrupted.elapsed_ms, None);
+    assert!(matches!(
+        interrupted.changes.scope,
+        TurnChangesScope::Unavailable { .. }
+    ));
+    assert_eq!(interrupted.checks.len(), 1);
+    assert_eq!(interrupted.checks[0].outcome, TurnCheckOutcome::Aborted);
+}

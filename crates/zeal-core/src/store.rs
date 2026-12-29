@@ -1130,6 +1130,23 @@ impl EventStore {
         self.query_events(session_id, last_seen_seq, false)
     }
 
+    /// Returns the sessions whose last agent state is still `streaming`.
+    pub fn sessions_with_unfinished_turns(&self) -> Result<Vec<String>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM sessions
+             WHERE (SELECT json_extract(payload_json, '$.state')
+                    FROM events
+                    WHERE session_id = sessions.id
+                      AND event_type = 'agent_state_changed'
+                      AND superseded_by_checkpoint_id IS NULL
+                    ORDER BY seq DESC
+                    LIMIT 1) = 'streaming'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Returns every event of `session_id`, including events superseded by a rewind.
     pub fn events_including_superseded(
         &self,
@@ -4144,6 +4161,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::UsageUpdated { .. } => "usage_updated",
         ServerEvent::RateLimitHit { .. } => "rate_limit_hit",
         ServerEvent::TurnCompleted => "turn_completed",
+        ServerEvent::TurnSummary { .. } => "turn_summary",
         ServerEvent::Error { .. } => "error",
         ServerEvent::CommandRejected { .. } => "command_rejected",
         ServerEvent::WorkspaceTrustStatus { .. } => "workspace_trust_status",

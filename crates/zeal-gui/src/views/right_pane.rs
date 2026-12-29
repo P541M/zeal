@@ -3329,6 +3329,8 @@ fn render_checkpoints_tab(
                 CheckpointKind::Safety => "safety",
             };
             let cp_id = cp.checkpoint_id.clone();
+            let is_highlighted =
+                cp_state.highlighted_checkpoint_id.as_deref() == Some(cp.checkpoint_id.as_str());
             let summary = sanitize_single_line(&cp.summary);
             let summary_for_confirm = summary.clone();
             list = list.child(
@@ -3341,6 +3343,10 @@ fn render_checkpoints_tab(
                     .p_2()
                     .rounded_md()
                     .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .when(is_highlighted, |el| {
+                        el.border_1()
+                            .border_color(ThemeTokens::color(tokens.accent))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -3350,10 +3356,30 @@ fn render_checkpoints_tab(
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_primary))
-                                    .truncate()
-                                    .child(summary),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(tokens.text_primary))
+                                            .truncate()
+                                            .child(summary),
+                                    )
+                                    .when(is_highlighted, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(ThemeTokens::color(tokens.bg_pill))
+                                                .text_xs()
+                                                .text_color(ThemeTokens::color(tokens.accent))
+                                                .child("Selected"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()

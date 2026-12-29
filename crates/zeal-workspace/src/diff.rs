@@ -122,7 +122,7 @@ const EXCLUDED_CONTROL_FILES: &[&str] = &[
     "bunfig.toml",
 ];
 
-fn is_excluded_diff_path(rel: &str) -> bool {
+pub(crate) fn is_excluded_diff_path(rel: &str) -> bool {
     if is_builtin_secret(rel) {
         return true;
     }
