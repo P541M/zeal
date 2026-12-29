@@ -106,7 +106,9 @@ impl RateLimitTracker {
         let mut earliest_reset: Option<i64> = None;
         for backend in candidates {
             match self.status(backend, now_unix) {
-                ProviderHealthStatus::Ready => return Ok(backend),
+                ProviderHealthStatus::Ready | ProviderHealthStatus::ExecutableFound { .. } => {
+                    return Ok(backend);
+                }
                 ProviderHealthStatus::RateLimited { reset_at_unix } => {
                     if let Some(ts) = reset_at_unix {
                         earliest_reset = Some(match earliest_reset {
@@ -131,6 +133,8 @@ impl RateLimitTracker {
             .map(|backend| ProviderHealthEntry {
                 backend,
                 acp_agent: None,
+                llm_provider: None,
+                detail: None,
                 status: self.status(backend, now_unix),
                 last_checked_at: now_unix,
             })

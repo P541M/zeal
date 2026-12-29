@@ -10,6 +10,7 @@ pub mod context;
 pub mod engine;
 pub mod extensions;
 pub mod handoff;
+pub mod health;
 pub mod hooks;
 pub mod instructions;
 pub mod memory;
@@ -55,6 +56,11 @@ pub use config::{
 };
 pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};
 pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
+pub use health::{
+    DefaultReadiness, GitCheckpointHealth, HealthReport, NATIVE_PROVIDERS, NativeProviderStatus,
+    evaluate_git_checkpoint_health, evaluate_health_report, evaluate_provider_health,
+    overlay_rate_limits,
+};
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{DisabledSkills, InstructionFile, ProjectContext, SkillMeta};
 pub use native_agent::{NativeAgentBackend, native_tool_definitions};

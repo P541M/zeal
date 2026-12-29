@@ -539,11 +539,20 @@ async fn cli_run_native_backend_against_mock_http_sse_server() {
 fn cli_health_json_reports_providers_and_sandbox_capabilities() {
     let state_dir = TempDir::new().expect("state dir");
     let config_dir = TempDir::new().expect("config dir");
+    let fake_openai = "sk-proj-health-check-never-leak-55555";
+    std::fs::write(
+        config_dir.path().join("config.toml"),
+        "[llm]\ndefault_model = \"claude-sonnet-4-6\"\n",
+    )
+    .expect("write config.toml");
 
     let output = Command::new(zeal_bin())
         .args(["health", "--no-daemon", "--json"])
         .env("ZEAL_STATE_DIR", state_dir.path())
         .env("ZEAL_CONFIG_DIR", config_dir.path())
+        .env("OPENAI_API_KEY", fake_openai)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .output()
         .expect("run zeal health --no-daemon --json");
 
@@ -554,8 +563,73 @@ fn cli_health_json_reports_providers_and_sandbox_capabilities() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(fake_openai) && !stderr.contains(fake_openai),
+        "health output leaked API key"
+    );
     let json: serde_json::Value =
         serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid JSON `{stdout}`: {e}"));
+
+    assert_eq!(
+        json.pointer("/defaults/default_model_provider")
+            .and_then(|v| v.as_str()),
+        Some("anthropic")
+    );
+    assert_eq!(
+        json.pointer("/defaults/default_model_ready")
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    let native_providers = json
+        .get("native_providers")
+        .and_then(|v| v.as_array())
+        .expect("missing native_providers array");
+    for expected in ["anthropic", "open_ai", "gemini"] {
+        assert!(
+            native_providers
+                .iter()
+                .any(|p| p.get("provider").and_then(|x| x.as_str()) == Some(expected)),
+            "missing native provider '{expected}' in {native_providers:?}"
+        );
+    }
+    let openai_entry = native_providers
+        .iter()
+        .find(|p| p.get("provider").and_then(|x| x.as_str()) == Some("open_ai"))
+        .expect("openai native provider entry");
+    assert_eq!(
+        openai_entry.get("configured").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(
+        json.pointer("/git/checkpoints_enabled")
+            .and_then(|v| v.as_bool())
+            .is_some()
+    );
+    assert!(
+        json.pointer("/git/git_ready")
+            .and_then(|v| v.as_bool())
+            .is_some()
+    );
+    let warnings = json
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .expect("missing warnings array");
+    assert!(
+        warnings.iter().any(|w| {
+            w.as_str()
+                .is_some_and(|s| s.contains("anthropic") && s.contains("openai"))
+        }),
+        "expected warning for missing anthropic key while openai is configured: {warnings:?}"
+    );
+    let recommendations = json
+        .get("recommendations")
+        .and_then(|v| v.as_array())
+        .expect("missing recommendations array");
+    assert!(
+        !recommendations.is_empty(),
+        "expected setup recommendations"
+    );
 
     let caps = json
         .pointer("/sandbox/capabilities")
@@ -593,6 +667,19 @@ fn cli_health_json_reports_providers_and_sandbox_capabilities() {
             "missing backend '{expected}' in {providers:?}"
         );
     }
+    let aggregate_native = providers
+        .iter()
+        .find(|p| {
+            p.get("backend").and_then(|b| b.as_str()) == Some("native")
+                && p.get("llm_provider").is_none()
+        })
+        .expect("aggregate native entry");
+    assert_eq!(
+        aggregate_native
+            .pointer("/status/type")
+            .and_then(|v| v.as_str()),
+        Some("unavailable")
+    );
     for preset in ["agy", "gemini", "opencode"] {
         assert!(
             providers

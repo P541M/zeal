@@ -707,12 +707,26 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
         ProviderHealthEntry {
             backend: BackendKind::Native,
             acp_agent: None,
+            llm_provider: Some(LlmProviderKind::OpenAi),
+            detail: Some("env:OPENAI_API_KEY".to_string()),
             status: ProviderHealthStatus::Ready,
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
             backend: BackendKind::Claude,
             acp_agent: None,
+            llm_provider: None,
+            detail: None,
+            status: ProviderHealthStatus::ExecutableFound {
+                detail: "CLI executable found; authentication not verified".to_string(),
+            },
+            last_checked_at: 1_760_000_000,
+        },
+        ProviderHealthEntry {
+            backend: BackendKind::Codex,
+            acp_agent: None,
+            llm_provider: None,
+            detail: None,
             status: ProviderHealthStatus::RateLimited {
                 reset_at_unix: Some(1_760_000_500),
             },
@@ -721,12 +735,31 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
         ProviderHealthEntry {
             backend: BackendKind::Acp,
             acp_agent: Some("agy".to_string()),
+            llm_provider: None,
+            detail: None,
             status: ProviderHealthStatus::Unavailable {
                 reason: "not installed".to_string(),
             },
             last_checked_at: 1_760_000_000,
         },
     ];
+
+    // Backward-compatible deserialization of legacy entries without optional fields.
+    let legacy: ProviderHealthEntry = serde_json::from_str(
+        r#"{"backend":"claude","acp_agent":null,"status":{"type":"ready"},"last_checked_at":1760000000}"#,
+    )
+    .expect("legacy ProviderHealthEntry");
+    assert_eq!(legacy.llm_provider, None);
+    assert_eq!(legacy.detail, None);
+    assert_eq!(legacy.status, ProviderHealthStatus::Ready);
+
+    // ExecutableFound serializes with snake_case type tag.
+    let found_json = serde_json::to_value(&entries[1]).expect("serialize ExecutableFound");
+    assert_eq!(found_json["status"]["type"], "executable_found");
+    assert_eq!(
+        found_json["status"]["detail"],
+        "CLI executable found; authentication not verified"
+    );
 
     let commands = [
         ClientCommand::SwitchBackend {

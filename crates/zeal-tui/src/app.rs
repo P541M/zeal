@@ -2539,21 +2539,32 @@ fn format_cooldown_badges(providers: &[ProviderHealthEntry]) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let mut seen: Vec<BackendKind> = Vec::new();
     let mut badges = Vec::new();
     for entry in providers {
-        if let ProviderHealthStatus::RateLimited { reset_at_unix } = entry.status {
-            let label = match reset_at_unix {
-                Some(until) if until > now => {
-                    let rem = until - now;
-                    if rem >= 60 {
-                        format!("{}: {}m{:02}s", entry.backend.as_str(), rem / 60, rem % 60)
-                    } else {
-                        format!("{}: {rem}s", entry.backend.as_str())
-                    }
+        let label = match entry.status {
+            ProviderHealthStatus::RateLimited {
+                reset_at_unix: Some(until),
+            } if until > now => {
+                let rem = until - now;
+                if rem >= 60 {
+                    format!("{}: {}m{:02}s", entry.backend.as_str(), rem / 60, rem % 60)
+                } else {
+                    format!("{}: {rem}s", entry.backend.as_str())
                 }
-                Some(_) => continue,
-                None => format!("{}: limited", entry.backend.as_str()),
-            };
+            }
+            ProviderHealthStatus::RateLimited {
+                reset_at_unix: Some(_),
+            }
+            | ProviderHealthStatus::Ready
+            | ProviderHealthStatus::ExecutableFound { .. }
+            | ProviderHealthStatus::Unavailable { .. } => continue,
+            ProviderHealthStatus::RateLimited {
+                reset_at_unix: None,
+            } => format!("{}: limited", entry.backend.as_str()),
+        };
+        if !seen.contains(&entry.backend) {
+            seen.push(entry.backend);
             badges.push(label);
         }
     }
@@ -3766,6 +3777,8 @@ mod tests {
                 providers: vec![zeal_protocol::ProviderHealthEntry {
                     backend: BackendKind::Claude,
                     acp_agent: None,
+                    llm_provider: None,
+                    detail: None,
                     status: zeal_protocol::ProviderHealthStatus::RateLimited {
                         reset_at_unix: Some(now + 250),
                     },

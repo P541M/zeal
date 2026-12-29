@@ -73,6 +73,10 @@ impl SettingsSource {
         }
     }
 
+    pub(super) fn secrets(&self) -> Arc<dyn SecretStore> {
+        Arc::clone(&self.secrets)
+    }
+
     fn lock(&self) -> MutexGuard<'_, String> {
         self.applied.lock().unwrap_or_else(PoisonError::into_inner)
     }

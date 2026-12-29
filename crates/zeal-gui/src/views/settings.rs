@@ -2342,13 +2342,20 @@ fn render_agents_section(
             if idx > 0 {
                 health_card = health_card.child(row_divider(tokens));
             }
-            let display_name = match (entry.backend, entry.acp_agent.as_deref()) {
-                (BackendKind::Claude, _) => "Claude Code".to_string(),
-                (BackendKind::Codex, _) => "Codex".to_string(),
-                (BackendKind::Native, _) => "Native".to_string(),
-                (BackendKind::Acp, Some(acp)) => format!("ACP · {}", sanitize_single_line(acp)),
-                (BackendKind::Acp, None) => "ACP".to_string(),
-                (BackendKind::Echo, _) => "Echo".to_string(),
+            let display_name = match (
+                entry.backend,
+                entry.acp_agent.as_deref(),
+                entry.llm_provider,
+            ) {
+                (BackendKind::Claude, _, _) => "Claude Code".to_string(),
+                (BackendKind::Codex, _, _) => "Codex".to_string(),
+                (BackendKind::Native, _, Some(provider)) => {
+                    format!("Native · {}", provider_label(provider))
+                }
+                (BackendKind::Native, _, None) => "Native (default model)".to_string(),
+                (BackendKind::Acp, Some(acp), _) => format!("ACP · {}", sanitize_single_line(acp)),
+                (BackendKind::Acp, None, _) => "ACP".to_string(),
+                (BackendKind::Echo, _, _) => "Echo".to_string(),
             };
             let provider_tile = div()
                 .w(px(32.0))
@@ -2377,9 +2384,19 @@ fn render_agents_section(
                 });
             let (status_text, status_bg, status_fg) = match &entry.status {
                 ProviderHealthStatus::Ready => (
-                    "Ready".to_string(),
+                    match entry.detail.as_deref() {
+                        Some(detail) if entry.llm_provider.is_some() => {
+                            format!("Ready ({})", sanitize_single_line(detail))
+                        }
+                        _ => "Ready".to_string(),
+                    },
                     tokens.status_ready_bg,
                     tokens.status_ready_text,
+                ),
+                ProviderHealthStatus::ExecutableFound { .. } => (
+                    "CLI Found (auth unverified)".to_string(),
+                    tokens.status_warning_bg,
+                    tokens.warning,
                 ),
                 ProviderHealthStatus::RateLimited { .. } => (
                     "Rate Limited".to_string(),
