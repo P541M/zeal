@@ -22,7 +22,6 @@ const DEFAULT_LEFT_WIDTH: f32 = 232.0;
 const MAX_LEFT_WIDTH: f32 = 380.0;
 const MIN_RIGHT_WIDTH: f32 = 240.0;
 const DEFAULT_MAX_RIGHT_WIDTH: f32 = 440.0;
-const MAX_RIGHT_WIDTH: f32 = 640.0;
 
 /// Which input target currently owns keyboard events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -514,18 +513,19 @@ pub fn compute_pane_widths_with_overrides(
     } else {
         0.0
     };
+    let handle_overhead = if left_open { PANE_HANDLE_WIDTH } else { 0.0 }
+        + if right_open { PANE_HANDLE_WIDTH } else { 0.0 };
+    let available_for_panes = (window_width - MIN_CENTER_WIDTH - handle_overhead).max(0.0);
     let mut right = if right_open {
         let desired = right_override.unwrap_or_else(|| {
             (window_width * 0.34).clamp(MIN_RIGHT_WIDTH, DEFAULT_MAX_RIGHT_WIDTH)
         });
-        desired.clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
+        let max_for_right = (available_for_panes - if left_open { MIN_LEFT_WIDTH } else { 0.0 })
+            .max(MIN_RIGHT_WIDTH);
+        desired.clamp(MIN_RIGHT_WIDTH, max_for_right)
     } else {
         0.0
     };
-
-    let handle_overhead = if left_open { PANE_HANDLE_WIDTH } else { 0.0 }
-        + if right_open { PANE_HANDLE_WIDTH } else { 0.0 };
-    let available_for_panes = (window_width - MIN_CENTER_WIDTH - handle_overhead).max(0.0);
     let total = left + right;
     if total > available_for_panes && total > 0.0 {
         if left_open && right_open {
@@ -568,13 +568,19 @@ pub fn clamp_dragged_left_width(pointer_x: f32, window_width: f32, right_width: 
 }
 
 /// Clamps a dragged right-pane width given the pointer's X coordinate, window
-/// width, and current left-pane width so the center canvas stays usable.
+/// width, and current left-pane width so the center canvas and chrome stay usable.
+/// Allows dragging past 640 px when the window has room for dual-tool splits.
 #[must_use]
 pub fn clamp_dragged_right_width(pointer_x: f32, window_width: f32, left_width: f32) -> f32 {
     let desired = window_width - pointer_x;
-    let max_for_window = (window_width - MIN_CENTER_WIDTH - left_width).max(MIN_RIGHT_WIDTH);
-    let upper = MAX_RIGHT_WIDTH.min(max_for_window).max(MIN_RIGHT_WIDTH);
-    desired.clamp(MIN_RIGHT_WIDTH, upper).floor()
+    let handle_overhead = if left_width > 0.0 {
+        PANE_HANDLE_WIDTH * 2.0
+    } else {
+        PANE_HANDLE_WIDTH
+    };
+    let max_for_window =
+        (window_width - MIN_CENTER_WIDTH - left_width - handle_overhead).max(MIN_RIGHT_WIDTH);
+    desired.clamp(MIN_RIGHT_WIDTH, max_for_window).floor()
 }
 
 /// Computes terminal `(rows, cols)` from the available pane pixel dimensions
@@ -1037,11 +1043,9 @@ mod tests {
             clamp_dragged_right_width(1350.0, 1400.0, 232.0),
             MIN_RIGHT_WIDTH
         );
-        assert_eq!(
-            clamp_dragged_right_width(500.0, 1400.0, 232.0),
-            MAX_RIGHT_WIDTH
-        );
-        assert_eq!(clamp_dragged_right_width(200.0, 960.0, 232.0), 288.0);
+        // Wide window allows dragging past the old 640 px cap while keeping MIN_CENTER_WIDTH.
+        assert_eq!(clamp_dragged_right_width(500.0, 1400.0, 232.0), 716.0);
+        assert_eq!(clamp_dragged_right_width(200.0, 960.0, 232.0), 276.0);
 
         let (left, right) =
             compute_pane_widths_with_overrides(1400.0, true, true, Some(310.0), Some(520.0));

@@ -162,6 +162,7 @@ pub(crate) struct ProjectDragState {
 pub(crate) enum PaneResizeSide {
     Left,
     Right,
+    RightSplit,
     FileExplorer,
 }
 
@@ -2514,6 +2515,25 @@ impl ZealGuiApp {
         if target == KeyTarget::Terminal {
             return;
         }
+        if self.state.right_pane.split_menu_open && key == "escape" {
+            self.state.right_pane.close_split_menu();
+            cx.notify();
+            return;
+        }
+        if ks.modifiers.alt
+            && matches!(key, "[" | "]")
+            && self.state.right_pane_open
+            && let (Some(l), Some(r)) = self.state.right_pane.current_visible_ids()
+        {
+            let delta = if key == "[" { -0.05 } else { 0.05 };
+            let next = self.state.right_pane.pair_divider_fraction(l, r) + delta;
+            let inner_w = self.right_pane_width_override.unwrap_or(720.0);
+            self.state
+                .right_pane
+                .set_pair_divider_fraction(l, r, next, inner_w);
+            cx.notify();
+            return;
+        }
         if self.state.right_pane.tab_overflow_open {
             match key {
                 "escape" => {
@@ -3095,6 +3115,9 @@ impl Render for ZealGuiApp {
                         app.reasoning_drag_preview_level = None;
                         changed = true;
                     }
+                    if app.state.right_pane.close_split_menu() {
+                        changed = true;
+                    }
                     if app.state.right_pane.close_tab_overflow() {
                         changed = true;
                     }
@@ -3166,6 +3189,16 @@ impl Render for ZealGuiApp {
                     PaneResizeSide::Right => {
                         app.right_pane_width_override =
                             Some(clamp_dragged_right_width(pointer_x, vp_w, cur_left));
+                    }
+                    PaneResizeSide::RightSplit => {
+                        if let (Some(l), Some(r)) = app.state.right_pane.current_visible_ids() {
+                            let right_pane_left = vp_w - cur_right - 8.0;
+                            let avail = (cur_right - crate::right_pane::SPLIT_GUTTER_PX).max(1.0);
+                            let frac = (pointer_x - right_pane_left) / avail;
+                            app.state
+                                .right_pane
+                                .set_pair_divider_fraction(l, r, frac, cur_right);
+                        }
                     }
                     PaneResizeSide::FileExplorer => {
                         let right_pane_left = vp_w - cur_right - 8.0;

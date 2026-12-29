@@ -10,7 +10,8 @@ use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::ReasoningLevel;
 use crate::right_pane::{
     ChangesViewState, DiffRow, FileRow, FileTreeRow, MAX_LISTED_ENTRIES, RightPaneTab,
-    RightPaneTabEntry, tab_strip_viewport_width,
+    RightPaneTabEntry, SPLIT_GUTTER_PX, can_show_split, split_cell_widths,
+    tab_strip_viewport_width, tool_min_width,
 };
 use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::TerminalCell;
@@ -37,7 +38,6 @@ struct RightPaneOptionMeta {
     tab: RightPaneTab,
     icon: Icon,
     launcher_label: &'static str,
-    tab_label: &'static str,
     keycap: &'static str,
 }
 
@@ -46,42 +46,36 @@ const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
         tab: RightPaneTab::Diffs,
         icon: Icon::FileDiff,
         launcher_label: "Review",
-        tab_label: "Review",
         keycap: "1",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Files,
         icon: Icon::File,
         launcher_label: "Files",
-        tab_label: "Files",
         keycap: "2",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Terminal,
         icon: Icon::SquareTerminal,
         launcher_label: "Terminal",
-        tab_label: "Terminal",
         keycap: "3",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Browser,
         icon: Icon::Globe,
         launcher_label: "Browser",
-        tab_label: "Browser",
         keycap: "4",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::SideChat,
         icon: Icon::MessageSquarePlus,
         launcher_label: "Side Chat",
-        tab_label: "Side Chat",
         keycap: "5",
     },
     RightPaneOptionMeta {
         tab: RightPaneTab::Checkpoints,
         icon: Icon::Clock,
         launcher_label: "History",
-        tab_label: "History",
         keycap: "6",
     },
 ];
@@ -107,9 +101,10 @@ pub(crate) fn render_right_pane(
     let active_tab_id = app.state.right_pane.active_tab_id;
     let visible_tab = app.state.right_pane.visible_tab();
     let launcher_open = visible_tab.is_none();
+    let (vis_left, vis_right) = app.state.right_pane.visible_pair(width);
     let has_tabs = !tab_entries.is_empty();
-    let code_cols = |other: f32| ((width - other).max(0.0) / app.code_cell_width) as usize;
-    let diff_cols = code_cols(CODE_ROW_PADDING);
+    let split_menu_open = app.state.right_pane.split_menu_open;
+    let single_pref = app.state.right_pane.single_view_preference;
 
     let tab_bar = if has_tabs {
         let terminal_active = visible_tab == Some(RightPaneTab::Terminal);
@@ -148,7 +143,10 @@ pub(crate) fn render_right_pane(
             let title = dynamic_tab_title(app, entry);
             let full_tip = app.state.right_pane.tab_full_tooltip(entry);
             let is_active = !launcher_open && active_tab_id == Some(entry.id);
-            let icon_color = if is_active {
+            let is_partner = !launcher_open
+                && !is_active
+                && (vis_left == Some(entry.id) || vis_right == Some(entry.id));
+            let icon_color = if is_active || is_partner {
                 tokens.text_primary
             } else {
                 tokens.text_muted
@@ -177,7 +175,12 @@ pub(crate) fn render_right_pane(
                             .border_b_2()
                             .border_color(ThemeTokens::color(tokens.accent))
                     })
-                    .when(!is_active, |el| {
+                    .when(is_partner, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_row_hover))
+                            .border_b_2()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                    })
+                    .when(!is_active && !is_partner, |el| {
                         el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                     })
                     .text_color(ThemeTokens::color(if is_active {
@@ -401,6 +404,140 @@ pub(crate) fn render_right_pane(
             None
         };
 
+        let split_btn = div()
+            .id("right-pane-split-btn")
+            .cursor_pointer()
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex_shrink_0()
+            .rounded(px(radius::ROW))
+            .when(split_menu_open || vis_right.is_some(), |el| {
+                el.bg(ThemeTokens::color(if split_menu_open {
+                    tokens.surface_active_item
+                } else {
+                    tokens.surface_subtle
+                }))
+            })
+            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(lucide_icon(
+                Icon::Columns2,
+                13.0,
+                if split_menu_open || vis_right.is_some() {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                },
+            ))
+            .tooltip(text_tooltip("Split with…", tokens))
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                cx.stop_propagation();
+                app.state.right_pane.toggle_split_menu();
+                cx.notify();
+            }));
+
+        let split_menu = if split_menu_open {
+            let active_entry = active_tab_id
+                .and_then(|id| tab_entries.iter().copied().find(|e| e.id == id));
+            let mut menu = div()
+                .id("right-pane-split-menu")
+                .absolute()
+                .top(px(38.0))
+                .right(px(36.0))
+                .w(px(240.0))
+                .p_1p5()
+                .rounded(px(radius::POPOVER))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
+                .bg(ThemeTokens::color(tokens.surface_raised))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0040).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(0.0),
+                }])
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .id("split-mode-toggle")
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(if single_pref {
+                            "Enable automatic split"
+                        } else {
+                            "Single view"
+                        })
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.right_pane.set_single_view(!single_pref);
+                            cx.notify();
+                        })),
+                );
+            if let Some(active) = active_entry {
+                for entry in tab_entries.iter().copied().filter(|e| e.id != active.id) {
+                    let partner_id = entry.id;
+                    let label = app.state.right_pane.tab_display_label(entry);
+                    let needed =
+                        tool_min_width(active.kind) + tool_min_width(entry.kind) + SPLIT_GUTTER_PX;
+                    let fits = can_show_split(active.kind, entry.kind, width, vis_right.is_some());
+                    let row = div()
+                        .id(("split-partner-row", partner_id))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(radius::ROW))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .when(fits, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    app.state.right_pane.split_with(partner_id);
+                                    cx.notify();
+                                }))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(if fits {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_muted
+                                }))
+                                .child(format!("Split with {label}")),
+                        )
+                        .when(!fits, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!(
+                                        "Needs {:.0} px wide (currently {:.0} px)",
+                                        needed, width
+                                    )),
+                            )
+                        });
+                    menu = menu.child(row);
+                }
+            }
+            Some(menu)
+        } else {
+            None
+        };
+
         let bar = div()
             .relative()
             .h(px(40.0))
@@ -417,6 +554,7 @@ pub(crate) fn render_right_pane(
                     .flex()
                     .items_center()
                     .gap_0p5()
+                    .child(split_btn)
                     .child(overflow_btn)
                     .child(new_tab_btn)
                     .when(terminal_active, |row| {
@@ -478,28 +616,107 @@ pub(crate) fn render_right_pane(
                         })
                     }),
             )
+            .when_some(split_menu, |bar, menu| bar.child(menu))
             .when_some(overflow_menu, |bar, menu| bar.child(menu));
         Some(bar)
     } else {
         None
     };
 
-    let body = match (visible_tab, active_tab_id) {
-        (None, _) | (_, None) => render_right_pane_launcher(app, tokens, cx).into_any_element(),
-        (Some(RightPaneTab::SideChat), Some(tid)) => {
-            render_side_chat_tab(app, tid, tokens, cx).into_any_element()
+    let body = match (vis_left, vis_right) {
+        (None, _) => render_right_pane_launcher(app, tokens, cx).into_any_element(),
+        (Some(only_id), None) => {
+            render_tool_cell(app, only_id, width, tokens, cx).into_any_element()
         }
-        (Some(RightPaneTab::Diffs), Some(tid)) => {
-            render_diffs_tab(app, tid, diff_cols, tokens, cx).into_any_element()
+        (Some(left_id), Some(right_id)) => {
+            let left_kind = tab_entries
+                .iter()
+                .find(|e| e.id == left_id)
+                .map_or(RightPaneTab::Files, |e| e.kind);
+            let right_kind = tab_entries
+                .iter()
+                .find(|e| e.id == right_id)
+                .map_or(RightPaneTab::Diffs, |e| e.kind);
+            let frac = app.state.right_pane.pair_divider_fraction(left_id, right_id);
+            let (left_w, right_w) = split_cell_widths(left_kind, right_kind, width, frac);
+            let resizing_split = app.resizing_pane == Some(PaneResizeSide::RightSplit);
+            let left_el = render_tool_cell(app, left_id, left_w, tokens, cx);
+            let right_el = render_tool_cell(app, right_id, right_w, tokens, cx);
+            let gutter = div()
+                .id("right-split-gutter")
+                .w(px(SPLIT_GUTTER_PX))
+                .h_full()
+                .flex_shrink_0()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(text_tooltip("Drag to resize · Alt+[ / Alt+]", tokens))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _ev, _w, cx| {
+                        app.resizing_pane = Some(PaneResizeSide::RightSplit);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(if resizing_split { 2.0 } else { 1.0 }))
+                        .h_full()
+                        .bg(ThemeTokens::color(if resizing_split {
+                            tokens.accent
+                        } else {
+                            tokens.border_hairline
+                        })),
+                );
+            div()
+                .id("right-split-container")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .id(("right-cell", left_id))
+                        .w(px(left_w))
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _ev, _w, cx| {
+                                if app.state.right_pane.active_tab_id != Some(left_id) {
+                                    app.activate_right_tab_id(left_id, cx);
+                                }
+                            }),
+                        )
+                        .child(left_el),
+                )
+                .child(gutter)
+                .child(
+                    div()
+                        .id(("right-cell", right_id))
+                        .w(px(right_w))
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _ev, _w, cx| {
+                                if app.state.right_pane.active_tab_id != Some(right_id) {
+                                    app.activate_right_tab_id(right_id, cx);
+                                }
+                            }),
+                        )
+                        .child(right_el),
+                )
+                .into_any_element()
         }
-        (Some(RightPaneTab::Files), Some(tid)) => {
-            render_files_tab(app, tid, width, tokens, cx).into_any_element()
-        }
-        (Some(RightPaneTab::Checkpoints), _) => {
-            render_checkpoints_tab(app, tokens, cx).into_any_element()
-        }
-        (Some(RightPaneTab::Terminal), _) => render_terminal_tab(app, tokens, cx).into_any_element(),
-        (Some(RightPaneTab::Browser), _) => render_browser_tab(app, tokens, cx).into_any_element(),
     };
 
     div()
@@ -518,6 +735,38 @@ pub(crate) fn render_right_pane(
                 .flex_col()
                 .child(body),
         )
+}
+
+fn render_tool_cell(
+    app: &mut ZealGuiApp,
+    tab_id: u64,
+    cell_width: f32,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    let Some(entry) = app
+        .state
+        .right_pane
+        .tab_entries
+        .iter()
+        .copied()
+        .find(|e| e.id == tab_id)
+    else {
+        return div().flex_1().into_any_element();
+    };
+    let diff_cols = ((cell_width - CODE_ROW_PADDING).max(0.0) / app.code_cell_width) as usize;
+    match entry.kind {
+        RightPaneTab::SideChat => render_side_chat_tab(app, tab_id, tokens, cx).into_any_element(),
+        RightPaneTab::Diffs => {
+            render_diffs_tab(app, tab_id, diff_cols, tokens, cx).into_any_element()
+        }
+        RightPaneTab::Files => {
+            render_files_tab(app, tab_id, cell_width, tokens, cx).into_any_element()
+        }
+        RightPaneTab::Checkpoints => render_checkpoints_tab(app, tokens, cx).into_any_element(),
+        RightPaneTab::Terminal => render_terminal_tab(app, tokens, cx).into_any_element(),
+        RightPaneTab::Browser => render_browser_tab(app, tokens, cx).into_any_element(),
+    }
 }
 
 fn render_right_pane_launcher(

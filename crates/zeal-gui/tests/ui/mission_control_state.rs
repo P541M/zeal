@@ -2523,3 +2523,45 @@ fn active_tab_stays_visible() {
     assert_eq!(right.tab_display_label(e1), "alpha/Cargo.toml");
     assert_eq!(right.tab_display_label(e2), "beta/Cargo.toml");
 }
+
+#[test]
+fn split_thresholds() {
+    use zeal_gui::right_pane::{RightPaneState, can_show_split};
+
+    let split = |w: f32, currently_split: bool| {
+        can_show_split(RightPaneTab::Files, RightPaneTab::Diffs, w, currently_split)
+    };
+    assert!(!split(711.0, false));
+    assert!(split(712.0, false));
+    assert!(split(688.0, true));
+    assert!(!split(687.0, true));
+
+    let mut right = RightPaneState::default();
+    let files = right.open_new_tab(RightPaneTab::Files);
+    let review = right.open_new_tab(RightPaneTab::Diffs);
+    assert_eq!(right.visible_pair(711.0), (Some(review), None));
+    assert_eq!(right.visible_pair(712.0), (Some(files), Some(review)));
+    // Hysteresis keeps the pair visible down to 688 px and collapses at 687 px.
+    assert_eq!(right.visible_pair(688.0), (Some(files), Some(review)));
+    assert_eq!(right.visible_pair(687.0), (Some(review), None));
+    // Re-widening restores the retained pair.
+    assert_eq!(right.visible_pair(720.0), (Some(files), Some(review)));
+
+    // Focusing the partner keeps left/right order stable.
+    right.activate_tab_id(files);
+    assert_eq!(right.visible_pair(720.0), (Some(files), Some(review)));
+
+    // Selecting a third tab replaces only the focused side (files).
+    let term = right.open_new_tab(RightPaneTab::Terminal);
+    assert_eq!(right.visible_pair(720.0), (Some(term), Some(review)));
+
+    // Explicit Single view persists through resizing.
+    right.set_single_view(true);
+    assert_eq!(right.visible_pair(1200.0), (Some(term), None));
+    right.set_single_view(false);
+    assert_eq!(right.visible_pair(1200.0), (Some(term), Some(review)));
+
+    // Closing one visible tab leaves the survivor single without immediately re-pairing.
+    right.close_tab_id(term);
+    assert_eq!(right.visible_pair(1200.0), (Some(review), None));
+}

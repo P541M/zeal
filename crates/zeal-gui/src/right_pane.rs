@@ -1755,9 +1755,68 @@ pub const fn right_pane_tab_base_label(tab: RightPaneTab) -> &'static str {
     }
 }
 
-/// Reserved width inside the tab bar for the overflow (`▾`) and `+` buttons,
+/// Width of the draggable gutter between two split right-pane tools.
+pub const SPLIT_GUTTER_PX: f32 = 8.0;
+
+/// Extra spare width required to enter split view (prevents resize oscillation).
+pub const SPLIT_ENTER_SPARE_PX: f32 = 24.0;
+
+/// Minimum usable logical width for one right-pane tool cell.
+#[must_use]
+pub const fn tool_min_width(tab: RightPaneTab) -> f32 {
+    match tab {
+        RightPaneTab::Diffs | RightPaneTab::Browser => 360.0,
+        RightPaneTab::Files
+        | RightPaneTab::SideChat
+        | RightPaneTab::Terminal
+        | RightPaneTab::Checkpoints => 320.0,
+    }
+}
+
+/// Returns `true` when two tools fit side by side inside `inner_width` using
+/// hysteresis (`enter = min_l + min_r + gutter + 24`, `exit = min_l + min_r + gutter`).
+#[must_use]
+pub fn can_show_split(
+    left: RightPaneTab,
+    right: RightPaneTab,
+    inner_width: f32,
+    currently_split: bool,
+) -> bool {
+    let base = tool_min_width(left) + tool_min_width(right) + SPLIT_GUTTER_PX;
+    let threshold = if currently_split {
+        base
+    } else {
+        base + SPLIT_ENTER_SPARE_PX
+    };
+    inner_width >= threshold
+}
+
+/// Computes the pixel widths `(left_w, right_w)` for a visible split pair,
+/// clamping both sides to their per-tool minima.
+#[must_use]
+pub fn split_cell_widths(
+    left: RightPaneTab,
+    right: RightPaneTab,
+    inner_width: f32,
+    fraction: f32,
+) -> (f32, f32) {
+    let avail = (inner_width - SPLIT_GUTTER_PX).max(0.0);
+    let min_l = tool_min_width(left);
+    let min_r = tool_min_width(right);
+    if avail <= min_l + min_r {
+        let half = (avail * 0.5).floor();
+        return (half, (avail - half).max(0.0));
+    }
+    let max_l = avail - min_r;
+    let left_w = (avail * fraction.clamp(0.1, 0.9))
+        .clamp(min_l, max_l)
+        .floor();
+    (left_w, (avail - left_w).max(min_r))
+}
+
+/// Reserved width inside the tab bar for the overflow (`▾`), split, and `+` buttons,
 /// gaps, and outer padding.
-pub const TAB_BAR_CONTROLS_RESERVE_PX: f32 = 82.0;
+pub const TAB_BAR_CONTROLS_RESERVE_PX: f32 = 112.0;
 
 /// Space reserved for optional terminal quick actions when a terminal is active.
 pub const TAB_BAR_TERMINAL_ACTIONS_RESERVE_PX: f32 = 104.0;
@@ -1796,6 +1855,20 @@ pub struct RightPaneState {
     pub tab_overflow_selected: usize,
     /// Current horizontal scroll offset (logical px) for the tab strip.
     pub tab_strip_offset_px: f32,
+    /// When true, the user explicitly chose single view until re-splitting.
+    pub single_view_preference: bool,
+    /// Active or retained split pair `(left_id, right_id)` with stable order.
+    pub split_pair: Option<(u64, u64)>,
+    /// Whether the last layout pass actually rendered both split tools.
+    pub last_split_visible: bool,
+    /// Most recently focused distinct tab ID, used for automatic pairing.
+    pub last_distinct_tab_id: Option<u64>,
+    /// Per-pair divider fraction (`left_width / (inner_width - gutter)`).
+    pub split_divider_fractions: HashMap<(u64, u64), f32>,
+    /// Whether the `Split with…` popover is open.
+    pub split_menu_open: bool,
+    /// Suppresses immediate re-pairing after closing one member of a split pair.
+    suppress_auto_split_after_close: bool,
     pub checkpoints: CheckpointsPanelState,
     /// ID-keyed per-tab state for repeatable tools (never swapped on focus).
     side_chats: HashMap<u64, SideChatPanelState>,
@@ -1823,6 +1896,13 @@ impl Default for RightPaneState {
             tab_overflow_open: false,
             tab_overflow_selected: 0,
             tab_strip_offset_px: 0.0,
+            single_view_preference: false,
+            split_pair: None,
+            last_split_visible: false,
+            last_distinct_tab_id: None,
+            split_divider_fractions: HashMap::new(),
+            split_menu_open: false,
+            suppress_auto_split_after_close: false,
             checkpoints: CheckpointsPanelState::default(),
             side_chats: HashMap::new(),
             files_map: HashMap::new(),
@@ -2157,9 +2237,22 @@ impl RightPaneState {
             instance,
         };
         self.tab_entries.push(entry);
+        if let Some(prev) = self.active_tab_id
+            && prev != id
+        {
+            self.last_distinct_tab_id = Some(prev);
+            if let Some((l, r)) = self.split_pair {
+                if prev == l {
+                    self.split_pair = Some((id, r));
+                } else if prev == r {
+                    self.split_pair = Some((l, id));
+                }
+            }
+        }
         self.active_tab_id = Some(id);
         self.active_tab = tab;
         self.launcher_open = false;
+        self.suppress_auto_split_after_close = false;
         self.init_tab_state(entry);
         self.sync_open_tabs();
         id
@@ -2170,9 +2263,29 @@ impl RightPaneState {
         let Some(entry) = self.tab_entries.iter().find(|e| e.id == id).copied() else {
             return;
         };
+        let prev = self.active_tab_id;
+        if prev != Some(id) {
+            if let Some(p) = prev {
+                self.last_distinct_tab_id = Some(p);
+            }
+            if let Some((l, r)) = self.split_pair
+                && !self.suppress_auto_split_after_close
+            {
+                if id == l || id == r {
+                    // Already visible partner: just move focus, keep order stable.
+                } else if prev == Some(l) {
+                    self.split_pair = Some((id, r));
+                } else if prev == Some(r) {
+                    self.split_pair = Some((l, id));
+                } else {
+                    self.split_pair = Some((l, id));
+                }
+            }
+        }
         self.active_tab_id = Some(id);
         self.active_tab = entry.kind;
         self.launcher_open = false;
+        self.suppress_auto_split_after_close = false;
     }
 
     /// Shows the tool launcher list while keeping any currently open tabs intact.
@@ -2204,10 +2317,29 @@ impl RightPaneState {
     pub fn close_tab_id(&mut self, id: u64) -> Option<RightPaneTabEntry> {
         let pos = self.tab_entries.iter().position(|e| e.id == id)?;
         let was_active = self.active_tab_id == Some(id);
+        let pair_survivor = self.split_pair.and_then(|(l, r)| {
+            if l == id {
+                Some(r)
+            } else if r == id {
+                Some(l)
+            } else {
+                None
+            }
+        });
         let removed = self.tab_entries.remove(pos);
         self.side_chats.remove(&id);
         self.files_map.remove(&id);
         self.diffs_map.remove(&id);
+        self.split_divider_fractions
+            .retain(|(l, r), _| *l != id && *r != id);
+        if self.last_distinct_tab_id == Some(id) {
+            self.last_distinct_tab_id = None;
+        }
+        if pair_survivor.is_some() {
+            self.split_pair = None;
+            self.last_split_visible = false;
+            self.suppress_auto_split_after_close = true;
+        }
         if was_active {
             self.active_tab_id = None;
         }
@@ -2215,12 +2347,195 @@ impl RightPaneState {
         if self.tab_entries.is_empty() {
             self.launcher_open = true;
             self.active_tab_id = None;
+            self.split_pair = None;
+            self.last_split_visible = false;
+            self.suppress_auto_split_after_close = false;
+        } else if let Some(survivor) = pair_survivor
+            && let Some(entry) = self.tab_entries.iter().find(|e| e.id == survivor).copied()
+        {
+            self.active_tab_id = Some(entry.id);
+            self.active_tab = entry.kind;
         } else if was_active {
             let next = self.tab_entries[pos.min(self.tab_entries.len() - 1)];
             self.active_tab_id = Some(next.id);
             self.active_tab = next.kind;
         }
         Some(removed)
+    }
+
+    /// Computes which one or two tab IDs are visible inside `inner_width`.
+    pub fn visible_pair(&mut self, inner_width: f32) -> (Option<u64>, Option<u64>) {
+        if self.launcher_open || self.tab_entries.is_empty() {
+            self.last_split_visible = false;
+            return (None, None);
+        }
+        let Some(active_id) = self.active_tab_id else {
+            self.last_split_visible = false;
+            return (None, None);
+        };
+        if !self.tab_entries.iter().any(|e| e.id == active_id) {
+            self.last_split_visible = false;
+            return (None, None);
+        }
+        if self.single_view_preference || self.suppress_auto_split_after_close {
+            self.last_split_visible = false;
+            return (Some(active_id), None);
+        }
+
+        let exists = |id: u64| self.tab_entries.iter().any(|e| e.id == id);
+        let candidate = match self.split_pair {
+            Some((l, r)) if exists(l) && exists(r) && (l == active_id || r == active_id) => {
+                Some((l, r))
+            }
+            _ => {
+                let partner = self
+                    .last_distinct_tab_id
+                    .filter(|&p| p != active_id && exists(p))
+                    .or_else(|| {
+                        self.tab_entries
+                            .iter()
+                            .rev()
+                            .map(|e| e.id)
+                            .find(|&id| id != active_id)
+                    });
+                partner.map(|p| (p, active_id))
+            }
+        };
+
+        let Some((left_id, right_id)) = candidate else {
+            self.split_pair = None;
+            self.last_split_visible = false;
+            return (Some(active_id), None);
+        };
+
+        let left_kind = self
+            .tab_entries
+            .iter()
+            .find(|e| e.id == left_id)
+            .map(|e| e.kind);
+        let right_kind = self
+            .tab_entries
+            .iter()
+            .find(|e| e.id == right_id)
+            .map(|e| e.kind);
+        let (Some(lk), Some(rk)) = (left_kind, right_kind) else {
+            self.last_split_visible = false;
+            return (Some(active_id), None);
+        };
+
+        if can_show_split(lk, rk, inner_width, self.last_split_visible) {
+            self.split_pair = Some((left_id, right_id));
+            self.last_split_visible = true;
+            (Some(left_id), Some(right_id))
+        } else {
+            self.last_split_visible = false;
+            (Some(active_id), None)
+        }
+    }
+
+    /// Explicitly pairs the focused tab with `partner_id`, leaving single view.
+    pub fn split_with(&mut self, partner_id: u64) {
+        let Some(active_id) = self.active_tab_id else {
+            return;
+        };
+        if active_id == partner_id || !self.tab_entries.iter().any(|e| e.id == partner_id) {
+            return;
+        }
+        self.single_view_preference = false;
+        self.suppress_auto_split_after_close = false;
+        self.split_pair = Some((active_id, partner_id));
+        self.last_distinct_tab_id = Some(partner_id);
+        self.split_menu_open = false;
+    }
+
+    /// Persists the explicit Single View / Auto Split preference.
+    pub fn set_single_view(&mut self, single: bool) {
+        self.single_view_preference = single;
+        if single {
+            self.last_split_visible = false;
+        } else {
+            self.suppress_auto_split_after_close = false;
+        }
+        self.split_menu_open = false;
+    }
+
+    /// Toggles the `Split with…` popover.
+    pub fn toggle_split_menu(&mut self) {
+        self.split_menu_open = !self.split_menu_open;
+        if self.split_menu_open {
+            self.tab_overflow_open = false;
+        }
+    }
+
+    /// Closes the `Split with…` popover if open, returning whether state changed.
+    pub fn close_split_menu(&mut self) -> bool {
+        if self.split_menu_open {
+            self.split_menu_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the stored divider fraction for `(left_id, right_id)`, defaulting to `0.5`.
+    #[must_use]
+    pub fn pair_divider_fraction(&self, left_id: u64, right_id: u64) -> f32 {
+        self.split_divider_fractions
+            .get(&(left_id, right_id))
+            .copied()
+            .unwrap_or(0.5)
+    }
+
+    /// Sets and clamps the divider fraction for `(left_id, right_id)` to both sides' minima.
+    pub fn set_pair_divider_fraction(
+        &mut self,
+        left_id: u64,
+        right_id: u64,
+        fraction: f32,
+        inner_width: f32,
+    ) {
+        let Some(left_kind) = self
+            .tab_entries
+            .iter()
+            .find(|e| e.id == left_id)
+            .map(|e| e.kind)
+        else {
+            return;
+        };
+        let Some(right_kind) = self
+            .tab_entries
+            .iter()
+            .find(|e| e.id == right_id)
+            .map(|e| e.kind)
+        else {
+            return;
+        };
+        let avail = (inner_width - SPLIT_GUTTER_PX).max(1.0);
+        let min_f = (tool_min_width(left_kind) / avail).clamp(0.1, 0.9);
+        let max_f = (1.0 - tool_min_width(right_kind) / avail).clamp(min_f, 0.9);
+        self.split_divider_fractions
+            .insert((left_id, right_id), fraction.clamp(min_f, max_f));
+    }
+
+    /// Returns the currently visible tab IDs based on the last computed split state.
+    #[must_use]
+    pub fn current_visible_ids(&self) -> (Option<u64>, Option<u64>) {
+        if self.launcher_open || self.tab_entries.is_empty() {
+            return (None, None);
+        }
+        if self.last_split_visible
+            && let Some((l, r)) = self.split_pair
+        {
+            return (Some(l), Some(r));
+        }
+        (self.active_tab_id, None)
+    }
+
+    /// Returns `true` when `tab_id` is currently visible (in single or split view).
+    #[must_use]
+    pub fn is_tab_id_visible(&self, tab_id: u64) -> bool {
+        let (l, r) = self.current_visible_ids();
+        l == Some(tab_id) || r == Some(tab_id)
     }
 
     /// Returns the currently active tab entry, if any (even if launcher is open).
