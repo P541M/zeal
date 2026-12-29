@@ -112,6 +112,8 @@ Desktop proposals follow the [UI style guide](docs/UI_STYLE.md).
 
 Git and Session Activity covers local review, linked pull requests and the desktop overview. See the [design](docs/superpowers/specs/2026-12-29-git-and-session-activity-design.md) and [implementation plan](docs/superpowers/plans/2026-12-29-git-and-session-activity.md) for issues #96, #95 and #94.
 
+GitHub review and PR management extends #95 with checks, discussion, feedback and confirmed writes. See the [design](docs/superpowers/specs/2026-12-29-github-review-and-pr-management-design.md) and [implementation plan](docs/superpowers/plans/2026-12-29-github-review-and-pr-management.md) for #116 (V2).
+
 See the [V1 launch checklist and V2 backlog](docs/LAUNCH_ROADMAP.md) for the delivery order, acceptance criteria and links to the milestone issues.
 
 The [roadmap in the architecture](docs/ARCHITECTURE_SPEC.md#12-phased-implementation-roadmap) and README mark phases complete. The phase plans are design history, and the production paths above establish which parts have wiring. Phase 0 supplies local IPC, replay and an in-process alternative. Phases 1A and 1B add the TUI, broker, headless execution, Claude and Codex adapters, native providers and tools. Phase 2 adds trust, checkpoints, hooks, code intelligence, context, memory, usage and extension discovery. Phase 3 adds ACP, worktrees, sandboxing, handoff, queue and review. Phase 4 adds GPUI and settings. Phase 5 adds browser control, network policy and release machinery. Each milestone depends on the TUI remaining usable.
@@ -1525,6 +1527,9 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 |---|---|---|---|
 | `.claude/rules/zeal.md` | Claude Code orientation rule | — | — |
 | `.cursor/rules/zeal.mdc` | Cursor project orientation | — | — |
+| `.github/ISSUE_TEMPLATE/bug_report.yml` | Structured GitHub issue form for bug reports | — | — |
+| `.github/ISSUE_TEMPLATE/config.yml` | Issue chooser config directing security reports to private advisories | — | — |
+| `.github/ISSUE_TEMPLATE/feature_request.yml` | Structured GitHub issue form for feature requests | — | — |
 | `.github/copilot-instructions.md` | Copilot project orientation | — | — |
 | `.github/scripts/codebase.py` | Build and check this reference in the CI changes job | — | — |
 | `.github/scripts/test-workspace.ps1` | Run grouped Cargo tests for the Windows CI matrix | — | — |
@@ -1533,6 +1538,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `.gitignore` | Local state and build exclusions | — | — |
 | `AGENTS.md` | Engineering contract and required context | — | — |
 | `CODEBASE.md` | Orientation, execution traces and generated atlas | — | — |
+| `CONTRIBUTING.md` | Contributor setup, verification commands and pull request expectations | — | — |
 | `Cargo.lock` | Workspace dependency resolution | — | — |
 | `Cargo.toml` | Workspace members, package defaults, versions and profiles | — | — |
 | `LICENSE-APACHE` | Apache 2.0 terms | — | — |
@@ -1983,6 +1989,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `docs/superpowers/plans/2026-12-26-phase-5c-release.md` | Phase 5C — Packaging, Signed Updates, Performance, Keybindings and Themes Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-29-desktop-onboarding.md` | Desktop Onboarding Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-29-git-and-session-activity.md` | Git and Session Activity Implementation Plan | — | — |
+| `docs/superpowers/plans/2026-12-29-github-review-and-pr-management.md` | GitHub Review and PR Management Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-29-right-pane-workflows.md` | Right Pane Workflows Implementation Plan | — | — |
 | `docs/superpowers/specs/2026-12-23-phase-1a-design.md` | Phase 1A Design — Daily-Driver TUI, Permission Broker & Claude Code Adapter | — | — |
 | `docs/superpowers/specs/2026-12-23-phase-1b-design.md` | Phase 1B Design — Native Rust Agent & Codex CLI Adapter | — | — |
@@ -2002,6 +2009,7 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `docs/superpowers/specs/2026-12-26-phase-5c-design.md` | Phase 5C Design — Packaging, Signed Updates, Performance, Keybindings and Themes | — | — |
 | `docs/superpowers/specs/2026-12-29-desktop-onboarding-design.md` | Desktop Onboarding Design | — | — |
 | `docs/superpowers/specs/2026-12-29-git-and-session-activity-design.md` | Git and Session Activity | — | — |
+| `docs/superpowers/specs/2026-12-29-github-review-and-pr-management-design.md` | GitHub review and PR management | — | — |
 | `docs/superpowers/specs/2026-12-29-right-pane-workflows-design.md` | Right Pane Workflows Design | — | — |
 
 ### packaging
