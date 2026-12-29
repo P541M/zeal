@@ -354,6 +354,8 @@ fn gui_bridge_resync_restores_history_on_same_connection_and_mid_turn_attach() {
                 call_id: "tc1".to_string(),
                 tool_name: "read_file".to_string(),
                 input_summary: "src/lib.rs".to_string(),
+                target: Some("src/lib.rs".to_string()),
+                detail: None,
             },
         )
         .expect("s1 tool");

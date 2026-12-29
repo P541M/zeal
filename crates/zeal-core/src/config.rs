@@ -819,6 +819,53 @@ pub struct DesktopConfig {
     pub setup_status: Option<SetupStatus>,
 }
 
+/// Limits for inline tool output previews, retained detail storage, and pagination
+/// (`[tool_output]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolOutputConfig {
+    /// Default number of output lines shown inline when a tool call is expanded (`2..=50`).
+    pub inline_preview_lines: usize,
+    /// Maximum bytes emitted inline in session events per tool call (`512..=16_384`).
+    pub inline_event_bytes: usize,
+    /// Maximum bytes retained per tool call in SQLite for on-demand paging (`4_096..=262_144`).
+    pub max_retained_bytes: usize,
+    /// Default bytes returned per `GetToolCallOutput` page (`1_024..=65_536`).
+    pub page_bytes: usize,
+}
+
+impl Default for ToolOutputConfig {
+    fn default() -> Self {
+        Self {
+            inline_preview_lines: 8,
+            inline_event_bytes: 4_096,
+            max_retained_bytes: 65_536,
+            page_bytes: 16_384,
+        }
+    }
+}
+
+impl ToolOutputConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !(2..=50).contains(&self.inline_preview_lines) {
+            return Err("inline_preview_lines must be between 2 and 50".to_string());
+        }
+        if !(512..=16_384).contains(&self.inline_event_bytes) {
+            return Err("inline_event_bytes must be between 512 and 16384".to_string());
+        }
+        if !(4_096..=262_144).contains(&self.max_retained_bytes) {
+            return Err("max_retained_bytes must be between 4096 and 262144".to_string());
+        }
+        if !(1_024..=65_536).contains(&self.page_bytes) {
+            return Err("page_bytes must be between 1024 and 65536".to_string());
+        }
+        if self.inline_event_bytes > self.max_retained_bytes {
+            return Err("inline_event_bytes must not exceed max_retained_bytes".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -848,6 +895,7 @@ pub struct ZealConfig {
     pub tui: TuiConfig,
     pub browser: BrowserSettings,
     pub updates: UpdateSettings,
+    pub tool_output: ToolOutputConfig,
 }
 
 impl ZealConfig {
@@ -898,7 +946,8 @@ impl ZealConfig {
         self.keybindings
             .validate()
             .map_err(section("keybindings"))?;
-        self.tui.validate().map_err(section("tui"))
+        self.tui.validate().map_err(section("tui"))?;
+        self.tool_output.validate().map_err(section("tool_output"))
     }
 }
 

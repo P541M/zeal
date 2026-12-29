@@ -3066,6 +3066,25 @@ impl ZealGuiApp {
         });
         if let Some(movement) = movement {
             scroll_by(&self.chat_scroll, movement);
+            let off = self.chat_scroll.offset();
+            let max = self.chat_scroll.max_offset();
+            if matches!(movement, Movement::Last) {
+                self.state.chat_scroll_state.pin_to_bottom();
+            } else {
+                self.state
+                    .chat_scroll_state
+                    .update_from_scroll(f32::from(off.y), f32::from(max.height));
+            }
+        } else if key == "space" && plain {
+            // Toggle the latest tool activity group when browsing the conversation by keyboard.
+            if let Some(idx) = self
+                .state
+                .blocks
+                .iter()
+                .rposition(|b| matches!(b, crate::state::ChatBlock::ToolGroup(_)))
+            {
+                self.state.toggle_tool_group(idx);
+            }
         } else if matches!(key, "escape" | "enter" | "tab") {
             // Only back to the composer: Enter must not send what waits there.
             self.state.focus_composer();

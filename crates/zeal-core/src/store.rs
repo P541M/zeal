@@ -23,7 +23,8 @@ use zeal_protocol::{
 /// Version 11 keeps deleted sessions as empty rows and the model of subagents.
 /// Version 12 adds checkout baselines.
 /// Version 13 adds session pull request links and discovery consent.
-const SCHEMA_VERSION: i64 = 13;
+/// Version 14 adds tool_call_details for bounded tool output paging.
+const SCHEMA_VERSION: i64 = 14;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +236,32 @@ pub struct CheckoutBaselineRecord {
     pub unborn: bool,
     pub dirty_paths: Vec<String>,
     pub captured_at: i64,
+}
+
+/// Values needed to store bounded detail and output for one tool call.
+#[derive(Debug, Clone)]
+pub struct NewToolCallDetail<'a> {
+    pub session_id: &'a str,
+    pub call_id: &'a str,
+    pub seq: u64,
+    pub target: Option<&'a str>,
+    pub detail: Option<&'a str>,
+    pub output_text: &'a str,
+    pub retained_bytes: u64,
+    pub total_bytes: u64,
+    pub truncated_at_capture: bool,
+}
+
+/// One bounded UTF-8 page returned from `tool_call_details`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallOutputPageData {
+    pub content: String,
+    pub offset_bytes: u64,
+    pub next_offset_bytes: u64,
+    pub retained_bytes: u64,
+    pub total_bytes: u64,
+    pub truncated_at_capture: bool,
+    pub has_more: bool,
 }
 
 /// Values needed to record a checkpoint (§11.2).
@@ -592,6 +619,20 @@ impl EventStore {
                 session_id TEXT PRIMARY KEY REFERENCES sessions(id),
                 enabled INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tool_call_details (
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                call_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                target TEXT,
+                detail TEXT,
+                output_text TEXT NOT NULL,
+                retained_bytes INTEGER NOT NULL,
+                total_bytes INTEGER NOT NULL,
+                truncated_at_capture INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, call_id)
             );",
         )?;
 
@@ -975,6 +1016,10 @@ impl EventStore {
         )?;
         tx.execute(
             "DELETE FROM session_pull_discovery WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM tool_call_details WHERE session_id = ?1",
             params![session_id],
         )?;
         tx.execute(
@@ -2858,6 +2903,134 @@ impl EventStore {
         op(&mut conn)
     }
 
+    /// Stores or replaces bounded detail and retained output for a tool call.
+    pub fn upsert_tool_call_detail(&self, detail: &NewToolCallDetail<'_>) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                params![detail.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(CoreError::SessionNotFound(detail.session_id.to_string()));
+        }
+        conn.execute(
+            "INSERT INTO tool_call_details
+             (session_id, call_id, seq, target, detail, output_text, retained_bytes, total_bytes, truncated_at_capture, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(session_id, call_id) DO UPDATE SET
+               seq = excluded.seq,
+               target = excluded.target,
+               detail = excluded.detail,
+               output_text = excluded.output_text,
+               retained_bytes = excluded.retained_bytes,
+               total_bytes = excluded.total_bytes,
+               truncated_at_capture = excluded.truncated_at_capture,
+               created_at = excluded.created_at",
+            params![
+                detail.session_id,
+                detail.call_id,
+                detail.seq as i64,
+                detail.target,
+                detail.detail,
+                detail.output_text,
+                detail.retained_bytes as i64,
+                detail.total_bytes as i64,
+                i64::from(detail.truncated_at_capture),
+                now_unix_secs(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reads one UTF-8-safe page of retained tool call output. Returns `Ok(None)` if
+    /// the call does not exist or belongs to a checkpoint-superseded event.
+    pub fn read_tool_call_output_page(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        offset_bytes: u64,
+        max_bytes: usize,
+    ) -> Result<Option<ToolCallOutputPageData>, CoreError> {
+        let conn = self.lock_conn()?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(CoreError::SessionNotFound(session_id.to_string()));
+        }
+
+        let row: Option<(i64, String, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT d.seq, d.output_text, d.retained_bytes, d.total_bytes, d.truncated_at_capture
+                 FROM tool_call_details d
+                 WHERE d.session_id = ?1 AND d.call_id = ?2",
+                params![session_id, call_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        let Some((seq, output_text, retained_bytes, total_bytes, truncated_at_capture)) = row
+        else {
+            return Ok(None);
+        };
+
+        if seq > 0 {
+            let live: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM events
+                     WHERE session_id = ?1 AND seq = ?2 AND superseded_by_checkpoint_id IS NULL",
+                    params![session_id, seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if live.is_none() {
+                return Ok(None);
+            }
+        }
+
+        let text_len = output_text.len();
+        let start = usize::try_from(offset_bytes)
+            .unwrap_or(text_len)
+            .min(text_len);
+        let mut start_aligned = start;
+        while start_aligned > 0 && !output_text.is_char_boundary(start_aligned) {
+            start_aligned -= 1;
+        }
+        let budget = max_bytes.max(1);
+        let mut end = start_aligned.saturating_add(budget).min(text_len);
+        while end > start_aligned && !output_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start_aligned && start_aligned < text_len {
+            // Ensure forward progress even for a multi-byte char larger than `budget`.
+            if let Some(ch) = output_text[start_aligned..].chars().next() {
+                end = start_aligned + ch.len_utf8();
+            }
+        }
+
+        let slice = output_text[start_aligned..end].to_string();
+        let retained = u64::try_from(retained_bytes)
+            .unwrap_or(text_len as u64)
+            .max(text_len as u64);
+        let total = u64::try_from(total_bytes).unwrap_or(retained).max(retained);
+        Ok(Some(ToolCallOutputPageData {
+            content: slice,
+            offset_bytes: start_aligned as u64,
+            next_offset_bytes: end as u64,
+            retained_bytes: retained,
+            total_bytes: total,
+            truncated_at_capture: truncated_at_capture != 0,
+            has_more: end < text_len,
+        }))
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, CoreError> {
         self.conn
             .lock()
@@ -2882,6 +3055,7 @@ fn insert_event(
             | ServerEvent::SessionChanges { .. }
             | ServerEvent::SessionPulls { .. }
             | ServerEvent::SessionPullsUpdated { .. }
+            | ServerEvent::ToolCallOutputPage { .. }
             | ServerEvent::DaemonStopping { .. }
     ) {
         return Err(CoreError::InvalidData(format!(
@@ -3752,6 +3926,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::ToolCallStarted { .. } => "tool_call_started",
         ServerEvent::ToolCallOutput { .. } => "tool_call_output",
         ServerEvent::ToolCallCompleted { .. } => "tool_call_completed",
+        ServerEvent::ToolCallOutputPage { .. } => "tool_call_output_page",
         ServerEvent::PermissionRequested { .. } => "permission_requested",
         ServerEvent::PermissionResolved { .. } => "permission_resolved",
         ServerEvent::UsageUpdated { .. } => "usage_updated",

@@ -2,14 +2,16 @@
 
 pub mod frame;
 pub mod redact;
+pub mod sanitize;
 
 pub use frame::{MAX_FRAME_BYTES, ProtocolError, read_frame, write_frame};
 pub use redact::{StreamRedactor, redact_secrets};
+pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_terminal_text};
 
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +130,17 @@ pub enum PermissionDecision {
     AllowOnce,
     AllowSession,
     Deny,
+}
+
+/// Lifecycle status of an individual agent tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallStatus {
+    Running,
+    Completed,
+    Cancelled,
+    Denied,
+    Failed,
 }
 
 /// Summary metadata for a persisted session returned by `ListSessions`.
@@ -1347,6 +1360,15 @@ pub enum ClientCommand {
         session_id: String,
         enabled: bool,
     },
+    /// Reads a bounded page of retained output for a recorded tool call.
+    GetToolCallOutput {
+        session_id: String,
+        call_id: String,
+        #[serde(default)]
+        offset_bytes: u64,
+        #[serde(default)]
+        max_bytes: u32,
+    },
     ApplyWorktreeHunks {
         worktree_id: String,
         selected_hunk_ids: Vec<String>,
@@ -1692,6 +1714,7 @@ impl ClientCommand {
                 | Self::SetSessionPull { .. }
                 | Self::GetSessionPulls { .. }
                 | Self::SetPullDiscovery { .. }
+                | Self::GetToolCallOutput { .. }
                 | Self::GetSettings
                 | Self::UpdateSettings { .. }
                 | Self::ToggleSkill { .. }
@@ -1786,6 +1809,10 @@ pub enum ServerEvent {
         call_id: String,
         tool_name: String,
         input_summary: String,
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        detail: Option<String>,
     },
     ToolCallOutput {
         call_id: String,
@@ -1796,6 +1823,30 @@ pub enum ServerEvent {
         call_id: String,
         is_error: bool,
         summary: String,
+        #[serde(default)]
+        status: Option<ToolCallStatus>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        output_preview: Option<String>,
+        #[serde(default)]
+        total_output_bytes: Option<u64>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        has_more_output: bool,
+    },
+    /// Direct reply to [`ClientCommand::GetToolCallOutput`] (never persisted).
+    ToolCallOutputPage {
+        session_id: String,
+        call_id: String,
+        content: String,
+        offset_bytes: u64,
+        next_offset_bytes: u64,
+        retained_bytes: u64,
+        total_bytes: u64,
+        truncated_at_capture: bool,
+        has_more: bool,
     },
     PermissionRequested {
         request_id: String,
@@ -2174,7 +2225,8 @@ impl ServerEvent {
             | Self::UpdateStatus { .. }
             | Self::SessionChanges { .. }
             | Self::SessionPulls { .. }
-            | Self::SessionPullsUpdated { .. } => true,
+            | Self::SessionPullsUpdated { .. }
+            | Self::ToolCallOutputPage { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }

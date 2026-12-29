@@ -338,6 +338,15 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                 return UiAction::None;
             }
 
+            if matches!(key.code, KeyCode::Char('o')) && key.modifiers.contains(KeyModifiers::ALT) {
+                if matches!(app.active_modal(), ActiveModal::ToolInspector { .. }) {
+                    app.close_modal();
+                } else {
+                    app.open_tool_inspector();
+                }
+                return UiAction::None;
+            }
+
             // Global customizable shortcuts (Ctrl+C and list movement run earlier).
             if let Some(action) = app.shortcuts().action_for(&key) {
                 return match action {
@@ -640,6 +649,28 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     }
                     return UiAction::None;
                 }
+                ActiveModal::ToolInspector { .. } => {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => app.close_modal(),
+                        KeyCode::Up => app.modal_move_up(),
+                        KeyCode::Down => app.modal_move_down(),
+                        KeyCode::PageUp => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_up());
+                        }
+                        KeyCode::PageDown => {
+                            (0..PAGE_SCROLL_LINES).for_each(|_| app.modal_move_down());
+                        }
+                        KeyCode::Char('[') => app.tool_inspector_scroll_detail(-4),
+                        KeyCode::Char(']') => app.tool_inspector_scroll_detail(4),
+                        KeyCode::Char('m') => {
+                            if let Some(cmd) = app.request_more_selected_tool_output() {
+                                return UiAction::SendCommand(cmd);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return UiAction::None;
+                }
                 ActiveModal::None | ActiveModal::Settings => {}
             }
 
@@ -731,6 +762,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 app.open_help_modal();
                                 return UiAction::None;
                             }
+                            slash::SlashInput::OpenToolInspector => {
+                                app.take_input();
+                                app.open_tool_inspector();
+                                return UiAction::None;
+                            }
                             slash::SlashInput::OpenModelMode => {
                                 app.take_input();
                                 app.open_model_mode_modal();
@@ -816,7 +852,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                     UiAction::None
                 }
                 KeyCode::End => {
-                    app.move_cursor_end();
+                    if app.input().is_empty() || key.modifiers.contains(KeyModifiers::CONTROL) {
+                        app.jump_to_bottom();
+                    } else {
+                        app.move_cursor_end();
+                    }
                     UiAction::None
                 }
                 KeyCode::Up => {
@@ -1053,6 +1093,8 @@ mod tests {
                 call_id: "c1".to_string(),
                 tool_name: "Bash".to_string(),
                 input_summary: "cargo test".to_string(),
+                target: Some("cargo test".to_string()),
+                detail: None,
             },
         });
 
@@ -1068,12 +1110,12 @@ mod tests {
         );
         assert_eq!(app.scroll_from_bottom(), 0);
 
-        assert!(app.is_tool_tree_expanded());
+        assert!(!app.is_tool_tree_expanded());
         assert_eq!(
             handle_terminal_event(&mut app, press(KeyCode::Char('o'), KeyModifiers::CONTROL)),
             UiAction::None
         );
-        assert!(!app.is_tool_tree_expanded());
+        assert!(app.is_tool_tree_expanded());
     }
 
     #[test]
@@ -3003,5 +3045,231 @@ mod tests {
                 OpCall::DisableRaw,
             ]
         );
+    }
+
+    #[test]
+    fn tui_scroll_stays_pinned_when_scrolled_up_during_streaming_and_end_re_pins() {
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            crate::Theme::monochrome(),
+        );
+        // Seed enough lines so the transcript overflows a 24-row viewport.
+        for i in 0..30 {
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq: i + 1,
+                event: ServerEvent::UserMessage {
+                    content: format!("prompt line {i}"),
+                },
+            });
+        }
+        let _ = draw_app(&app, 80, 24);
+        assert_eq!(app.scroll_from_bottom(), 0);
+
+        // User scrolls up 10 lines to read earlier context.
+        app.scroll_up_by(10);
+        let before = draw_app(&app, 80, 24);
+        assert!(
+            before.contains("[scrolled · End for latest]"),
+            "expected scrolled indicator:\n{before}"
+        );
+        let saved_top_line = before.lines().nth(2).unwrap_or("").to_string();
+
+        // Stream 15 deltas + tool activity while scrolled up.
+        let mut seq = 100u64;
+        for i in 0..15 {
+            seq += 1;
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq,
+                event: ServerEvent::TokenDelta {
+                    text: format!("streamed line {i}\n"),
+                },
+            });
+            let _ = draw_app(&app, 80, 24);
+        }
+        seq += 1;
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq,
+            event: ServerEvent::ToolCallStarted {
+                call_id: "c1".to_string(),
+                tool_name: "Bash".to_string(),
+                input_summary: "cargo test".to_string(),
+                target: Some("cargo test".to_string()),
+                detail: None,
+            },
+        });
+        let after = draw_app(&app, 80, 24);
+        assert!(
+            app.scroll_from_bottom() > 0,
+            "viewport must not jump back to bottom while streaming"
+        );
+        assert_eq!(
+            after.lines().nth(2).unwrap_or(""),
+            saved_top_line,
+            "reading position must stay anchored while streaming below"
+        );
+
+        // Pressing End with an empty composer jumps back to latest.
+        assert_eq!(
+            handle_terminal_event(&mut app, press(KeyCode::End, KeyModifiers::NONE)),
+            UiAction::None
+        );
+        assert_eq!(app.scroll_from_bottom(), 0);
+        let repinned = draw_app(&app, 80, 24);
+        assert!(!repinned.contains("[scrolled · End for latest]"));
+    }
+
+    #[test]
+    fn tui_tool_inspector_shows_sanitized_output_statuses_and_loads_more_pages() {
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            crate::Theme::monochrome(),
+        );
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::ToolCallStarted {
+                call_id: "c-deny".to_string(),
+                tool_name: "Bash".to_string(),
+                input_summary: "rm -rf /".to_string(),
+                target: Some("rm -rf /".to_string()),
+                detail: None,
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 2,
+            event: ServerEvent::ToolCallCompleted {
+                call_id: "c-deny".to_string(),
+                is_error: true,
+                summary: "Permission denied: blocked".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Denied),
+                duration_ms: Some(4),
+                output_preview: Some("\x1b[31mPermission denied\x1b[0m".to_string()),
+                total_output_bytes: Some(128),
+                truncated: true,
+                has_more_output: true,
+            },
+        });
+
+        // Collapsed transcript keeps the denied call visible with monochrome [DENIED] token.
+        let collapsed = draw_app(&app, 100, 24);
+        assert!(collapsed.contains("[DENIED]"), "{collapsed}");
+        assert!(collapsed.contains("rm -rf /"), "{collapsed}");
+
+        // `/tools` opens the ToolInspector modal and renders ANSI-stripped output.
+        assert_eq!(type_and_enter(&mut app, "/tools"), UiAction::None);
+        assert!(matches!(
+            app.active_modal(),
+            ActiveModal::ToolInspector { .. }
+        ));
+        let modal_view = draw_app(&app, 100, 28);
+        assert!(modal_view.contains("Permission denied"), "{modal_view}");
+        assert!(
+            !modal_view.contains("\x1b["),
+            "ANSI must be stripped: {modal_view}"
+        );
+        assert!(
+            modal_view.contains("press 'm' to load more"),
+            "{modal_view}"
+        );
+
+        // Pressing `m` emits GetToolCallOutput.
+        let action = handle_terminal_event(&mut app, press(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            UiAction::SendCommand(ClientCommand::GetToolCallOutput {
+                ref session_id,
+                ref call_id,
+                ..
+            }) if session_id == "s1" && call_id == "c-deny"
+        ));
+
+        // Finding 4: CommandRejected clears loading_more so `m` can retry.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 0,
+            event: ServerEvent::CommandRejected {
+                reason: "temporary error".to_string(),
+            },
+        });
+        let retry_action =
+            handle_terminal_event(&mut app, press(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(matches!(
+            retry_action,
+            UiAction::SendCommand(ClientCommand::GetToolCallOutput { .. })
+        ));
+
+        // Receiving ToolCallOutputPage appends content cleanly.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 0,
+            event: ServerEvent::ToolCallOutputPage {
+                session_id: "s1".to_string(),
+                call_id: "c-deny".to_string(),
+                content: "\nsecond page detail".to_string(),
+                offset_bytes: 17,
+                next_offset_bytes: 35,
+                retained_bytes: 35,
+                total_bytes: 35,
+                truncated_at_capture: false,
+                has_more: false,
+            },
+        });
+        let updated = draw_app(&app, 100, 28);
+        assert!(updated.contains("second page detail"), "{updated}");
+
+        // Finding 1 & 3: stderr chunk does not flip Running to Failed, and tool-level
+        // truncation (truncated: true, has_more_output: false) renders the truncation note.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 3,
+            event: ServerEvent::ToolCallStarted {
+                call_id: "c-trunc".to_string(),
+                tool_name: "read_file".to_string(),
+                input_summary: "big.txt".to_string(),
+                target: Some("big.txt".to_string()),
+                detail: None,
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 4,
+            event: ServerEvent::ToolCallOutput {
+                call_id: "c-trunc".to_string(),
+                chunk: "stderr warning".to_string(),
+                is_error: true,
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 5,
+            event: ServerEvent::ToolCallCompleted {
+                call_id: "c-trunc".to_string(),
+                is_error: false,
+                summary: "Read lines 1–100 of 500".to_string(),
+                status: Some(zeal_protocol::ToolCallStatus::Completed),
+                duration_ms: Some(9),
+                output_preview: None,
+                total_output_bytes: Some(14),
+                truncated: true,
+                has_more_output: false,
+            },
+        });
+        app.modal_move_down();
+        let trunc_view = draw_app(&app, 100, 28);
+        assert!(trunc_view.contains("✓ [OK]"), "{trunc_view}");
+        assert!(
+            trunc_view.contains("[output truncated (configured limit)]"),
+            "{trunc_view}"
+        );
+
+        // Esc closes the inspector.
+        handle_terminal_event(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_modal(), &ActiveModal::None);
     }
 }

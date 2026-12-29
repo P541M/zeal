@@ -42,6 +42,8 @@ impl AgentBackend for ToolCallingBackend {
                     call_id: format!("c{index}"),
                     tool_name: tool_name.to_string(),
                     input_summary: input_summary.to_string(),
+                    target: None,
+                    detail: None,
                 };
                 event_tx.send(started).await.expect("send event");
             }
