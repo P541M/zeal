@@ -511,14 +511,18 @@ mcp_denylist = ["mcp__tracker__delete_*"]
 
 Store a secret with `zeal auth set-secret docs`. It is kept in the OS keychain, and project servers cannot read it. MCP tools ask for permission by default and are not available in Plan mode. `/mcp` shows the servers, and `/mcp restart <name>` restarts one. A server is a program that runs with your user rights, so add only servers that you trust.
 
-**Plugins.** A plugin adds an MCP server and `@` mentions. GitHub is built in, read-only, and off by default. To use it, run `zeal auth set-secret github` with a personal access token and set:
+**Plugins & Connections.** On desktop, open **Plugins & Connections** from the top-left sidebar (directly below **New project**) or via the Command Palette (`Ctrl+K` / `Cmd+K`). The popup lets you browse built-in presets (such as read-only GitHub), locally installed plugins, and configured MCP servers even before starting your first chat. Browsing never starts a server, probes credentials, or grants workspace trust.
+
+- **GitHub preset:** Read-only and off by default. Run `zeal auth set-secret github` with a personal access token, click **Recheck setup** in the popup, and confirm **Connect** — no TOML edits required. You can still configure it manually:
 
 ```toml
 [plugins.github]
 enabled = true
 ```
 
-Your own plugins go in `plugins/<id>/plugin.toml` in the Zeal config directory. `/plugins` and `/skills` list what was found.
+- **Local manifests:** Place your own plugins in `plugins/<id>/plugin.toml` in the Zeal config directory and click **Refresh** in the popup to pick them up. Invalid manifests appear under **Needs attention** with a sanitized reason and cannot be activated.
+- **Disconnect and Settings:** **Settings → Plugins & Connections** shows linked global items only, with **Disconnect** and **Browse plugins**. Disconnecting a plugin sets `enabled = false`, keeps its configuration, URL override, and keychain secret intact, and prevents use on subsequent turns (an in-flight turn may finish). Removing a standalone global MCP server requires a separate confirmation because it deletes the server definition from `config.toml`. Disconnecting locally never edits project files or revokes vendor credentials.
+- **TUI & diagnostics:** `/plugins`, `/mcp`, `/mcp restart <name>`, and `/skills` continue to work in the TUI, and **Settings → MCP Servers** keeps full server diagnostics and restart controls.
 
 **Mentions.** Type these in a TUI message to attach content for that turn:
 

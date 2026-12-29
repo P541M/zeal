@@ -1,5 +1,6 @@
 id = "github"
 name = "GitHub"
+description = "Read-only access to GitHub repositories, issues, and pull requests."
 
 [server]
 url = "https://api.githubcopilot.com/mcp/"

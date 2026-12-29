@@ -6,7 +6,10 @@ use super::{
 };
 use crate::CoreError;
 use crate::config::{LiveConfig, ZealConfig};
-use crate::extensions::{Extensions, load_plugins, plugin_skill_dirs};
+use crate::extensions::{
+    Extensions, check_server_prerequisites, connections_revision, load_plugins, plugin_skill_dirs,
+    project_connections_with_statuses,
+};
 use crate::health::evaluate_provider_health;
 use crate::instructions::{
     DisabledSkills, SkillSources, find_skill, save_global_skill, toggle_skill,
@@ -19,6 +22,7 @@ use crate::settings;
 use crate::storage::{clean_up_worktrees, disk_usage};
 use crate::store::EventStore;
 use crate::trust::WorkspaceTrust;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -28,9 +32,10 @@ use tracing::{info, warn};
 use zeal_agents::{builtin_acp_presets, process::resolve_cli};
 use zeal_llm::{SecretStore, SecretString};
 use zeal_protocol::{
-    ApiKeySource, BackendAvailability, BackendKind, EventEnvelope, LlmProviderKind,
+    ApiKeySource, BackendAvailability, BackendKind, ConnectionKey, ConnectionMutation,
+    ConnectionRequirementStatus, ConnectionSourceKind, EventEnvelope, LlmProviderKind,
     ProviderHealthEntry, ProviderKeyStatus, SandboxSupport, SecretText, ServerEvent, SetupStatus,
-    SkillState,
+    SkillState, WorkspaceTrustState, redact_secrets,
 };
 use zeal_sandbox::SandboxRunner;
 use zeal_tools::lsp::LspManager;
@@ -307,8 +312,9 @@ impl SettingsChange {
         Ok(())
     }
 
-    /// Everything that starts from now on uses `config`.
-    fn apply(&self, config: ZealConfig) {
+    /// Everything that starts from now on uses `config`. Returns the MCP server names
+    /// that were removed or changed and had their tool grants revoked.
+    fn apply(&self, config: ZealConfig) -> Vec<String> {
         let catalog = load_plugins(&config, &self.source.config_dir);
         self.backends.set_plugin_skills(plugin_skill_dirs(&catalog));
         self.live.replace(config.clone());
@@ -316,8 +322,10 @@ impl SettingsChange {
         if let Some(browser) = &self.browser {
             browser.refresh();
         }
+        let mut changed_servers = Vec::new();
         if let Some(extensions) = &self.extensions {
-            for server in extensions.reload(&config, catalog) {
+            changed_servers = extensions.reload(&config, catalog);
+            for server in &changed_servers {
                 // The user approved tools of a server that is now another one.
                 self.broker.revoke_tool_grants(&format!("mcp__{server}__"));
             }
@@ -326,6 +334,7 @@ impl SettingsChange {
             lsp.set_idle_stop(lsp_idle_stop(&config));
         }
         self.queue.settings_changed();
+        changed_servers
     }
 
     /// Stores `key`, or deletes the stored one.
@@ -420,6 +429,351 @@ impl CoreEngine {
             has_prior_sessions: state.has_prior_sessions,
             provider_health: state.provider_health,
         }))
+    }
+
+    /// Read-only scoped projection of built-in presets, installed plugins, and MCP servers.
+    ///
+    /// Never starts servers, reads secrets, mutates engine state, writes SQLite rows,
+    /// or broadcasts events.
+    pub(super) async fn get_connections(
+        &self,
+        request_id: u64,
+        session_id: Option<String>,
+    ) -> Result<CommandOutcome, CoreError> {
+        let Some(config_dir) = self.config_dir.clone() else {
+            return Ok(unavailable());
+        };
+        let store = Arc::clone(&self.store);
+        let extensions = self.extensions.clone();
+        let live_config = self.config.clone();
+        blocking(move || {
+            let trust = match &session_id {
+                Some(sid) => {
+                    let session = store.get_session(sid)?;
+                    Some(WorkspaceTrust::evaluate(&store, &session.workspace_root))
+                }
+                None => None,
+            };
+            let workspace_trusted = trust
+                .as_ref()
+                .map(|t| t.state == WorkspaceTrustState::Trusted);
+
+            let config_path = config_dir.join("config.toml");
+            let (raw, config_sha256) = settings::read(&config_path)?;
+            let config = if raw.is_empty() {
+                live_config.current()
+            } else {
+                match ZealConfig::parse(&config_path, &raw) {
+                    Ok(parsed) => Arc::new(parsed),
+                    Err(_) => live_config.current(),
+                }
+            };
+
+            let catalog = load_plugins(&config, &config_dir);
+            let revision = connections_revision(&config_sha256, &config_dir, &catalog);
+            let entries = match extensions {
+                Some(ext) => ext.project_connections(&catalog, &config.mcp.servers, trust.as_ref()),
+                None => project_connections_with_statuses(
+                    &catalog,
+                    &config.mcp.servers,
+                    trust.as_ref(),
+                    &HashMap::new(),
+                ),
+            };
+            let plugins_dir_hint =
+                redact_secrets(&config_dir.join("plugins").display().to_string());
+
+            Ok(CommandOutcome::Direct(ServerEvent::ConnectionsSnapshot {
+                request_id,
+                session_id,
+                revision,
+                workspace_trusted,
+                plugins_dir_hint,
+                entries,
+            }))
+        })
+        .await
+    }
+
+    /// Checks declared setup prerequisites for a validated global plugin or standalone
+    /// MCP server without starting any server or sending credentials over the network.
+    pub(super) async fn check_connection_setup(
+        &self,
+        request_id: u64,
+        key: ConnectionKey,
+        expected_revision: String,
+    ) -> Result<CommandOutcome, CoreError> {
+        let Some(source) = self.settings.clone() else {
+            return Ok(CommandOutcome::Direct(
+                ServerEvent::ConnectionActionFailed {
+                    request_id,
+                    reason: "this engine has no configuration directory".to_string(),
+                },
+            ));
+        };
+        blocking(move || {
+            let _guard = source.lock();
+            let config_path = source.config_dir.join("config.toml");
+            let (raw, config_sha256) = match settings::read(&config_path) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Ok(CommandOutcome::Direct(
+                        ServerEvent::ConnectionActionFailed {
+                            request_id,
+                            reason: redact_secrets(&err.to_string()),
+                        },
+                    ));
+                }
+            };
+            let config = if raw.is_empty() {
+                ZealConfig::default()
+            } else {
+                match ZealConfig::parse(&config_path, &raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        return Ok(CommandOutcome::Direct(
+                            ServerEvent::ConnectionActionFailed {
+                                request_id,
+                                reason: redact_secrets(&err.to_string()),
+                            },
+                        ));
+                    }
+                }
+            };
+            let catalog = load_plugins(&config, &source.config_dir);
+            let revision = connections_revision(&config_sha256, &source.config_dir, &catalog);
+            if revision != expected_revision {
+                return Ok(CommandOutcome::Direct(
+                    ServerEvent::ConnectionActionFailed {
+                        request_id,
+                        reason: "Connections changed; refresh and try again.".to_string(),
+                    },
+                ));
+            }
+
+            let server_config = match key.source {
+                ConnectionSourceKind::BuiltinPreset => catalog
+                    .plugins
+                    .iter()
+                    .find(|p| p.builtin && p.id == key.id)
+                    .map(|p| &p.server),
+                ConnectionSourceKind::InstalledPlugin => catalog
+                    .plugins
+                    .iter()
+                    .find(|p| !p.builtin && p.id == key.id)
+                    .map(|p| &p.server),
+                ConnectionSourceKind::GlobalMcp => config.mcp.servers.get(&key.id),
+                ConnectionSourceKind::ProjectMcp | ConnectionSourceKind::InvalidPlugin => {
+                    return Ok(CommandOutcome::Direct(
+                        ServerEvent::ConnectionActionFailed {
+                            request_id,
+                            reason: "Setup checks are only available for valid global connections."
+                                .to_string(),
+                        },
+                    ));
+                }
+            };
+            let Some(server_config) = server_config else {
+                return Ok(CommandOutcome::Direct(
+                    ServerEvent::ConnectionActionFailed {
+                        request_id,
+                        reason: format!("Connection '{}' was not found.", key.id),
+                    },
+                ));
+            };
+
+            let prerequisites = check_server_prerequisites(server_config, source.secrets.as_ref());
+            let has_unavailable = prerequisites
+                .iter()
+                .any(|p| p.status == ConnectionRequirementStatus::Unavailable);
+            let has_missing = prerequisites
+                .iter()
+                .any(|p| p.status == ConnectionRequirementStatus::Missing);
+            let ready_to_connect = !has_unavailable && !has_missing;
+            let detail = if has_unavailable {
+                Some(
+                    "Unable to verify one or more required credentials or environment variables."
+                        .to_string(),
+                )
+            } else if has_missing {
+                Some(
+                    "One or more required credentials or environment variables are missing."
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+
+            Ok(CommandOutcome::Direct(
+                ServerEvent::ConnectionSetupChecked {
+                    request_id,
+                    key,
+                    revision,
+                    prerequisites,
+                    ready_to_connect,
+                    detail,
+                },
+            ))
+        })
+        .await
+    }
+
+    /// Applies one revision-checked global connection change (`enable`, `disable`, or
+    /// standalone global MCP server removal) without disturbing unrelated config.
+    pub(super) async fn update_connection(
+        &self,
+        request_id: u64,
+        action: ConnectionMutation,
+        expected_revision: String,
+    ) -> Result<CommandOutcome, CoreError> {
+        let Some(change) = self.settings_change() else {
+            return Ok(CommandOutcome::Direct(
+                ServerEvent::ConnectionActionFailed {
+                    request_id,
+                    reason: "this engine has no configuration directory".to_string(),
+                },
+            ));
+        };
+        let extensions = self.extensions.clone();
+        let (outcome, to_stop) = blocking(move || {
+            let mut applied = change.source.lock();
+            let config_path = change.path();
+            let (raw, config_sha256) = match settings::read(&config_path) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Ok((
+                        CommandOutcome::Direct(ServerEvent::ConnectionActionFailed {
+                            request_id,
+                            reason: redact_secrets(&err.to_string()),
+                        }),
+                        Vec::new(),
+                    ));
+                }
+            };
+            let current_config = if raw.is_empty() {
+                ZealConfig::default()
+            } else {
+                match ZealConfig::parse(&config_path, &raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        return Ok((
+                            CommandOutcome::Direct(ServerEvent::ConnectionActionFailed {
+                                request_id,
+                                reason: redact_secrets(&err.to_string()),
+                            }),
+                            Vec::new(),
+                        ));
+                    }
+                }
+            };
+            let catalog = load_plugins(&current_config, &change.source.config_dir);
+            let current_revision =
+                connections_revision(&config_sha256, &change.source.config_dir, &catalog);
+            if current_revision != expected_revision {
+                return Ok((
+                    CommandOutcome::Direct(ServerEvent::ConnectionActionFailed {
+                        request_id,
+                        reason: "Connections changed; refresh and try again.".to_string(),
+                    }),
+                    Vec::new(),
+                ));
+            }
+
+            let fail = |reason: String| {
+                Ok((
+                    CommandOutcome::Direct(ServerEvent::ConnectionActionFailed {
+                        request_id,
+                        reason: redact_secrets(&reason),
+                    }),
+                    Vec::new(),
+                ))
+            };
+
+            let (patched, mut explicit_stop, note) = match &action {
+                ConnectionMutation::EnablePlugin { id } => {
+                    if !catalog.plugins.iter().any(|p| p.id == *id) {
+                        return fail(format!("Plugin '{id}' is not available to enable."));
+                    }
+                    match settings::patch_plugin_enabled(&raw, id, true) {
+                        Ok(patched) => (patched, Vec::new(), None),
+                        Err(err) => return fail(err),
+                    }
+                }
+                ConnectionMutation::DisablePlugin { id } => {
+                    if !catalog.plugins.iter().any(|p| p.id == *id) {
+                        return fail(format!("Plugin '{id}' is not available to disable."));
+                    }
+                    match settings::patch_plugin_enabled(&raw, id, false) {
+                        Ok(patched) => (
+                            patched,
+                            vec![id.clone()],
+                            Some(
+                                "In-flight turns may finish; subsequent turns will exclude this plugin."
+                                    .to_string(),
+                            ),
+                        ),
+                        Err(err) => return fail(err),
+                    }
+                }
+                ConnectionMutation::RemoveGlobalMcp { name } => {
+                    if name.starts_with("project-") {
+                        return fail(
+                            "Project MCP servers cannot be removed from global settings."
+                                .to_string(),
+                        );
+                    }
+                    if !current_config.mcp.servers.contains_key(name) {
+                        return fail(format!("Global MCP server '{name}' was not found."));
+                    }
+                    match settings::remove_global_mcp_server(&raw, name) {
+                        Ok(patched) => (
+                            patched,
+                            vec![name.clone()],
+                            Some(
+                                "In-flight turns may finish; subsequent turns will exclude this server."
+                                    .to_string(),
+                            ),
+                        ),
+                        Err(err) => return fail(err),
+                    }
+                }
+            };
+
+            let new_config = match settings::save(&config_path, &patched, Some(&config_sha256)) {
+                Ok(cfg) => cfg,
+                Err(err) => return fail(err),
+            };
+            let new_sha256 = sha256_hex(patched.as_bytes());
+            let changed_servers = change.apply(new_config.clone());
+            for server in changed_servers {
+                if !explicit_stop.contains(&server) {
+                    explicit_stop.push(server);
+                }
+            }
+            *applied = new_sha256.clone();
+            let new_catalog = load_plugins(&new_config, &change.source.config_dir);
+            let new_revision =
+                connections_revision(&new_sha256, &change.source.config_dir, &new_catalog);
+            change.announce(change.state(patched, new_sha256, None));
+
+            Ok((
+                CommandOutcome::Direct(ServerEvent::ConnectionUpdated {
+                    request_id,
+                    action,
+                    revision: new_revision,
+                    note,
+                }),
+                explicit_stop,
+            ))
+        })
+        .await?;
+
+        if let Some(ext) = extensions
+            && !to_stop.is_empty()
+        {
+            ext.stop_servers(&to_stop).await;
+        }
+        Ok(outcome)
     }
 
     pub(super) async fn update_settings(

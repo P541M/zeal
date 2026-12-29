@@ -21,11 +21,14 @@ use zeal_mcp::{
     Limits, ManagerHooks, McpError, McpInUse, McpManager, McpPause, McpServerConfig, Origin,
     Resolver, ServerSpec, ServerStatus, ToolInfo, ValueRef,
 };
-use zeal_plugins::{Override, PluginCatalog};
+use zeal_plugins::{MAX_MANIFEST_BYTES, Override, PluginCatalog};
 use zeal_protocol::{
-    AutonomyMode, ExtensionScope, McpServerInfo, McpServerState, PluginInfo, PullChecksState,
-    PullKey, PullLink, PullLookupOutcome, PullMetadata, PullRecord, PullState, PullSuggestion,
-    WorkspaceTrustState, redact_secrets,
+    AutonomyMode, ConnectionAccessHint, ConnectionAction, ConnectionEntry, ConnectionHealth,
+    ConnectionKey, ConnectionMembership, ConnectionPrerequisiteCheck, ConnectionRequirement,
+    ConnectionRequirementKind, ConnectionRequirementStatus, ConnectionSourceKind, ExtensionScope,
+    McpServerInfo, McpServerState, PluginInfo, PullChecksState, PullKey, PullLink,
+    PullLookupOutcome, PullMetadata, PullRecord, PullState, PullSuggestion, WorkspaceTrustState,
+    redact_secrets,
 };
 
 /// TTL for cached pull request metadata and branch discovery results (seconds).
@@ -34,6 +37,10 @@ const PULL_CACHE_TTL_SECS: i64 = 60;
 const MAX_PULL_SUGGESTIONS: usize = 20;
 /// Maximum length of a sanitized PR title or branch name.
 const MAX_PULL_TEXT_LEN: usize = 240;
+/// Maximum length of short display strings in a projected connection entry.
+const MAX_CONNECTION_SHORT_LEN: usize = 240;
+/// Maximum length of detail or purpose strings in a projected connection entry.
+const MAX_CONNECTION_DETAIL_LEN: usize = 512;
 
 /// Result of a read-only GitHub PR lookup/discovery request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -640,6 +647,13 @@ impl Extensions {
         self.manager
             .stop_where(root, |spec| spec.origin == Origin::Project)
             .await;
+    }
+
+    /// Stops the named servers across all workspaces and waits for exit.
+    pub async fn stop_servers(&self, names: &[String]) {
+        if !names.is_empty() {
+            self.manager.stop_named_all(names).await;
+        }
     }
 
     /// Stops the `stdio` servers of `root` and blocks new ones until the guard drops.
@@ -1320,6 +1334,305 @@ impl Extensions {
             .collect();
         (servers, plugins)
     }
+
+    /// Projects plugins and MCP servers into bounded, redacted connection entries without
+    /// starting servers or probing secrets.
+    ///
+    /// When `trust` is `None`, only global sources (`BuiltinPreset`, `InstalledPlugin`,
+    /// `GlobalMcp`, `InvalidPlugin`) are emitted with idle health and no discovered tools.
+    #[must_use]
+    pub fn project_connections(
+        &self,
+        catalog: &PluginCatalog,
+        servers: &BTreeMap<String, McpServerConfig>,
+        trust: Option<&WorkspaceTrust>,
+    ) -> Vec<ConnectionEntry> {
+        let statuses: HashMap<String, ServerStatus> = trust
+            .map(|t| {
+                self.manager
+                    .status(Path::new(&t.workspace_root))
+                    .into_iter()
+                    .map(|status| (status.name.clone(), status))
+                    .collect()
+            })
+            .unwrap_or_default();
+        project_connections_with_statuses(catalog, servers, trust, &statuses)
+    }
+}
+
+/// Projects plugins and MCP servers into bounded, redacted connection entries using
+/// pre-fetched server statuses (or an empty map when no runtime manager exists).
+pub(crate) fn project_connections_with_statuses(
+    catalog: &PluginCatalog,
+    servers: &BTreeMap<String, McpServerConfig>,
+    trust: Option<&WorkspaceTrust>,
+    statuses: &HashMap<String, ServerStatus>,
+) -> Vec<ConnectionEntry> {
+    let mut entries = Vec::with_capacity(
+        catalog.plugins.len()
+            + catalog.broken.len()
+            + servers.len()
+            + trust.map_or(0, |t| t.declared_mcp.servers.len()),
+    );
+
+    // 1. Valid built-in and installed plugins (backing server merged into the same row).
+    for plugin in &catalog.plugins {
+        let source = if plugin.builtin {
+            ConnectionSourceKind::BuiltinPreset
+        } else {
+            ConnectionSourceKind::InstalledPlugin
+        };
+        let membership = if plugin.enabled {
+            ConnectionMembership::Connected
+        } else {
+            ConnectionMembership::Available
+        };
+        let (health, tools, tools_discovered, detail) = if plugin.enabled {
+            project_runtime_state(&plugin.id, &plugin.id, statuses, trust, false)
+        } else {
+            (ConnectionHealth::Idle, Vec::new(), false, None)
+        };
+        let mut actions = Vec::new();
+        if plugin.enabled {
+            actions.push(ConnectionAction::Disconnect);
+            if trust.is_some()
+                && matches!(health, ConnectionHealth::Failed | ConnectionHealth::Idle)
+            {
+                actions.push(ConnectionAction::Restart);
+            }
+        } else {
+            actions.push(ConnectionAction::Connect);
+        }
+        let mentions = plugin
+            .mentions
+            .iter()
+            .map(|rule| {
+                sanitize_bounded(
+                    &format!("@{}:{}", plugin.id, rule.pattern),
+                    MAX_CONNECTION_SHORT_LEN,
+                )
+            })
+            .collect();
+        let example_mentions = plugin
+            .mentions
+            .iter()
+            .map(|rule| derive_example_mention(&plugin.id, &rule.pattern))
+            .collect();
+
+        entries.push(ConnectionEntry {
+            key: ConnectionKey {
+                source,
+                id: plugin.id.clone(),
+            },
+            name: sanitize_bounded(&plugin.name, MAX_CONNECTION_SHORT_LEN),
+            source,
+            scope: ExtensionScope::Plugin,
+            membership,
+            health,
+            access: plugin_access_hint(&plugin.server),
+            purpose: plugin
+                .description
+                .as_deref()
+                .map(|d| sanitize_bounded(d, MAX_CONNECTION_DETAIL_LEN))
+                .filter(|d| !d.is_empty()),
+            target: optional_target(&plugin.server),
+            mentions,
+            example_mentions,
+            tools,
+            tools_discovered,
+            requirements: derive_requirements(&plugin.server),
+            actions,
+            detail,
+            server_name: plugin.enabled.then(|| plugin.id.clone()),
+        });
+    }
+
+    // 2. Broken or colliding plugin manifests (non-actionable).
+    for (id, reason) in &catalog.broken {
+        let safe_id = sanitize_bounded(id, MAX_CONNECTION_SHORT_LEN);
+        entries.push(ConnectionEntry {
+            key: ConnectionKey {
+                source: ConnectionSourceKind::InvalidPlugin,
+                id: safe_id.clone(),
+            },
+            name: safe_id,
+            source: ConnectionSourceKind::InvalidPlugin,
+            scope: ExtensionScope::Plugin,
+            membership: ConnectionMembership::NeedsAttention,
+            health: ConnectionHealth::Invalid,
+            access: ConnectionAccessHint::LocalProcess,
+            purpose: None,
+            target: None,
+            mentions: Vec::new(),
+            example_mentions: Vec::new(),
+            tools: Vec::new(),
+            tools_discovered: false,
+            requirements: Vec::new(),
+            actions: Vec::new(),
+            detail: Some(sanitize_bounded(reason, MAX_CONNECTION_DETAIL_LEN)),
+            server_name: None,
+        });
+    }
+
+    // 3. Standalone global MCP servers.
+    for (name, config) in servers {
+        let (health, tools, tools_discovered, detail) =
+            project_runtime_state(name, name, statuses, trust, false);
+        let mut actions = vec![ConnectionAction::RemoveGlobalServer];
+        if trust.is_some() && matches!(health, ConnectionHealth::Failed | ConnectionHealth::Idle) {
+            actions.push(ConnectionAction::Restart);
+        }
+        entries.push(ConnectionEntry {
+            key: ConnectionKey {
+                source: ConnectionSourceKind::GlobalMcp,
+                id: name.clone(),
+            },
+            name: sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN),
+            source: ConnectionSourceKind::GlobalMcp,
+            scope: ExtensionScope::Global,
+            membership: ConnectionMembership::Connected,
+            health,
+            access: plugin_access_hint(config),
+            purpose: None,
+            target: optional_target(config),
+            mentions: Vec::new(),
+            example_mentions: Vec::new(),
+            tools,
+            tools_discovered,
+            requirements: derive_requirements(config),
+            actions,
+            detail,
+            server_name: Some(name.clone()),
+        });
+    }
+
+    // 4. Project MCP servers (only when a workspace trust context is supplied).
+    if let Some(t) = trust {
+        for (name, config) in &t.declared_mcp.servers {
+            let prefixed = project_name(name);
+            let (health, tools, tools_discovered, detail) =
+                project_runtime_state(&prefixed, &prefixed, statuses, Some(t), true);
+            let actions = if health == ConnectionHealth::Restricted {
+                vec![ConnectionAction::InspectTrust]
+            } else {
+                Vec::new()
+            };
+            entries.push(ConnectionEntry {
+                key: ConnectionKey {
+                    source: ConnectionSourceKind::ProjectMcp,
+                    id: name.clone(),
+                },
+                name: sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN),
+                source: ConnectionSourceKind::ProjectMcp,
+                scope: ExtensionScope::Project,
+                membership: ConnectionMembership::Workspace,
+                health,
+                access: plugin_access_hint(config),
+                purpose: None,
+                target: optional_target(config),
+                mentions: Vec::new(),
+                example_mentions: Vec::new(),
+                tools,
+                tools_discovered,
+                requirements: derive_requirements(config),
+                actions,
+                detail,
+                server_name: Some(prefixed),
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        (
+            a.name.to_ascii_lowercase(),
+            source_order(a.source),
+            a.key.id.as_str(),
+        )
+            .cmp(&(
+                b.name.to_ascii_lowercase(),
+                source_order(b.source),
+                b.key.id.as_str(),
+            ))
+    });
+    entries
+}
+
+/// Computes a deterministic revision digest over `config.toml`, discovered plugin
+/// entries, broken plugin entries, and raw local manifest bytes without starting
+/// any server or reading any secret.
+pub(crate) fn connections_revision(
+    config_sha256: &str,
+    config_dir: &Path,
+    catalog: &PluginCatalog,
+) -> String {
+    use std::fmt::Write as _;
+    let mut material = String::new();
+    let _ = writeln!(material, "config:{config_sha256}");
+
+    let mut plugins: Vec<_> = catalog.plugins.iter().collect();
+    plugins.sort_by(|a, b| a.id.cmp(&b.id));
+    for plugin in plugins {
+        let _ = writeln!(
+            material,
+            "plugin:{}:{}:{}",
+            plugin.id, plugin.builtin, plugin.enabled
+        );
+    }
+
+    let mut broken: Vec<_> = catalog.broken.iter().collect();
+    broken.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (id, reason) in broken {
+        let _ = writeln!(
+            material,
+            "broken:{id}:{}",
+            zeal_tools::sha256_hex(reason.as_bytes())
+        );
+    }
+
+    let plugins_root = config_dir.join("plugins");
+    if let Ok(entries) = std::fs::read_dir(&plugins_root) {
+        let mut dirs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                path.is_dir()
+                    .then(|| (entry.file_name().to_string_lossy().into_owned(), path))
+            })
+            .collect();
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (dir_name, dir_path) in dirs {
+            let manifest_path = dir_path.join("plugin.toml");
+            match std::fs::symlink_metadata(&manifest_path) {
+                Ok(meta) if meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES as u64 => {
+                    match std::fs::read(&manifest_path) {
+                        Ok(bytes) => {
+                            let _ = writeln!(
+                                material,
+                                "manifest:{dir_name}:{}",
+                                zeal_tools::sha256_hex(&bytes)
+                            );
+                        }
+                        Err(err) => {
+                            let _ =
+                                writeln!(material, "manifest:{dir_name}:read_err:{:?}", err.kind());
+                        }
+                    }
+                }
+                Ok(meta) if meta.is_file() => {
+                    let _ = writeln!(material, "manifest:{dir_name}:oversized:{}", meta.len());
+                }
+                Ok(_) => {
+                    let _ = writeln!(material, "manifest:{dir_name}:not_regular");
+                }
+                Err(err) => {
+                    let _ = writeln!(material, "manifest:{dir_name}:meta_err:{:?}", err.kind());
+                }
+            }
+        }
+    }
+
+    zeal_tools::sha256_hex(material.as_bytes())
 }
 
 /// Loads the built-in and installed plugins with the settings in `[plugins.<id>]`.
@@ -1390,6 +1703,268 @@ fn variables(config: &McpServerConfig) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+fn source_order(source: ConnectionSourceKind) -> u8 {
+    match source {
+        ConnectionSourceKind::BuiltinPreset => 0,
+        ConnectionSourceKind::InstalledPlugin => 1,
+        ConnectionSourceKind::GlobalMcp => 2,
+        ConnectionSourceKind::ProjectMcp => 3,
+        ConnectionSourceKind::InvalidPlugin => 4,
+    }
+}
+
+fn sanitize_bounded(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_secrets(raw);
+    let cleaned: String = redacted
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_chars).collect()
+}
+
+fn optional_target(config: &McpServerConfig) -> Option<String> {
+    let raw = target(config);
+    let safe = sanitize_bounded(&raw, MAX_CONNECTION_SHORT_LEN);
+    (!safe.is_empty()).then_some(safe)
+}
+
+fn plugin_access_hint(config: &McpServerConfig) -> ConnectionAccessHint {
+    let readonly = config.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("X-MCP-Readonly") && v.trim().eq_ignore_ascii_case("true")
+    });
+    if readonly {
+        ConnectionAccessHint::ReadOnly
+    } else if !config.command.is_empty() {
+        ConnectionAccessHint::LocalProcess
+    } else {
+        ConnectionAccessHint::RemoteEndpoint
+    }
+}
+
+fn is_safe_requirement_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn derive_requirements(config: &McpServerConfig) -> Vec<ConnectionRequirement> {
+    let mut seen = BTreeMap::new();
+    for reference in config
+        .env_from
+        .values()
+        .chain(config.headers_from.values())
+        .chain(&config.bearer_from)
+    {
+        match reference {
+            ValueRef::Env(name) => {
+                let safe_name = sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN);
+                seen.entry((ConnectionRequirementKind::Env, safe_name.clone()))
+                    .or_insert(ConnectionRequirement {
+                        kind: ConnectionRequirementKind::Env,
+                        name: safe_name,
+                        setup_command: None,
+                    });
+            }
+            ValueRef::Secret(name) => {
+                let safe_name = sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN);
+                let setup_command =
+                    is_safe_requirement_name(name).then(|| format!("zeal auth set-secret {name}"));
+                seen.entry((ConnectionRequirementKind::Secret, safe_name.clone()))
+                    .or_insert(ConnectionRequirement {
+                        kind: ConnectionRequirementKind::Secret,
+                        name: safe_name,
+                        setup_command,
+                    });
+            }
+        }
+    }
+    seen.into_values().collect()
+}
+
+/// Probes only the credential and environment references declared on a validated global
+/// server definition. Never returns secret values or sends credentials over the network.
+pub(crate) fn check_server_prerequisites(
+    config: &McpServerConfig,
+    secrets: &dyn SecretStore,
+) -> Vec<ConnectionPrerequisiteCheck> {
+    let mut seen: BTreeMap<(ConnectionRequirementKind, String), ConnectionPrerequisiteCheck> =
+        BTreeMap::new();
+    for reference in config
+        .env_from
+        .values()
+        .chain(config.headers_from.values())
+        .chain(&config.bearer_from)
+    {
+        match reference {
+            ValueRef::Env(name) => {
+                let safe_name = sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN);
+                let key = (ConnectionRequirementKind::Env, safe_name.clone());
+                if seen.contains_key(&key) {
+                    continue;
+                }
+                let (status, detail) = match std::env::var(name) {
+                    Ok(val) if !val.is_empty() => (ConnectionRequirementStatus::Present, None),
+                    Ok(_) | Err(std::env::VarError::NotPresent) => (
+                        ConnectionRequirementStatus::Missing,
+                        Some("Environment variable is not set.".to_string()),
+                    ),
+                    Err(std::env::VarError::NotUnicode(_)) => (
+                        ConnectionRequirementStatus::Unavailable,
+                        Some("Environment variable is not valid UTF-8.".to_string()),
+                    ),
+                };
+                seen.insert(
+                    key,
+                    ConnectionPrerequisiteCheck {
+                        requirement: ConnectionRequirement {
+                            kind: ConnectionRequirementKind::Env,
+                            name: safe_name,
+                            setup_command: None,
+                        },
+                        status,
+                        detail,
+                    },
+                );
+            }
+            ValueRef::Secret(name) => {
+                let safe_name = sanitize_bounded(name, MAX_CONNECTION_SHORT_LEN);
+                let key = (ConnectionRequirementKind::Secret, safe_name.clone());
+                if seen.contains_key(&key) {
+                    continue;
+                }
+                let setup_command =
+                    is_safe_requirement_name(name).then(|| format!("zeal auth set-secret {name}"));
+                let (status, detail) = match secrets.get_named(name) {
+                    Ok(Some(secret)) => {
+                        drop(secret);
+                        (ConnectionRequirementStatus::Present, None)
+                    }
+                    Ok(None) => (
+                        ConnectionRequirementStatus::Missing,
+                        Some("Not found in the OS keychain.".to_string()),
+                    ),
+                    Err(err) => (
+                        ConnectionRequirementStatus::Unavailable,
+                        Some(sanitize_bounded(
+                            &err.to_string(),
+                            MAX_CONNECTION_DETAIL_LEN,
+                        )),
+                    ),
+                };
+                seen.insert(
+                    key,
+                    ConnectionPrerequisiteCheck {
+                        requirement: ConnectionRequirement {
+                            kind: ConnectionRequirementKind::Secret,
+                            name: safe_name,
+                            setup_command,
+                        },
+                        status,
+                        detail,
+                    },
+                );
+            }
+        }
+    }
+    seen.into_values().collect()
+}
+
+fn derive_example_mention(plugin_id: &str, pattern: &str) -> String {
+    let default_number = if pattern.contains("issue/") {
+        "42"
+    } else {
+        "123"
+    };
+    let mut rendered = String::with_capacity(pattern.len() + plugin_id.len() + 2);
+    rendered.push('@');
+    rendered.push_str(plugin_id);
+    rendered.push(':');
+
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            let mut placeholder = String::new();
+            let mut closed = false;
+            for inner in chars.by_ref() {
+                if inner == '}' {
+                    closed = true;
+                    break;
+                }
+                placeholder.push(inner);
+            }
+            if !closed {
+                rendered.push('{');
+                rendered.push_str(&placeholder);
+                break;
+            }
+            match placeholder.as_str() {
+                "number" => rendered.push_str(default_number),
+                "owner" => rendered.push_str("owner"),
+                "repo" => rendered.push_str("repo"),
+                _ => rendered.push_str("value"),
+            }
+        } else {
+            rendered.push(ch);
+        }
+    }
+    sanitize_bounded(&rendered, MAX_CONNECTION_SHORT_LEN)
+}
+
+fn project_runtime_state(
+    policy_name: &str,
+    status_name: &str,
+    statuses: &HashMap<String, ServerStatus>,
+    trust: Option<&WorkspaceTrust>,
+    is_project: bool,
+) -> (ConnectionHealth, Vec<String>, bool, Option<String>) {
+    let Some(t) = trust else {
+        return (ConnectionHealth::Idle, Vec::new(), false, None);
+    };
+    if is_project && t.state != WorkspaceTrustState::Trusted {
+        return (
+            ConnectionHealth::Restricted,
+            Vec::new(),
+            false,
+            Some("Workspace trust is required before this project server can run.".to_string()),
+        );
+    }
+    if t.policy.mcp.disabled.iter().any(|name| name == policy_name) {
+        return (
+            ConnectionHealth::Restricted,
+            Vec::new(),
+            false,
+            Some("Disabled in this workspace policy.".to_string()),
+        );
+    }
+    let Some(status) = statuses.get(status_name) else {
+        return (ConnectionHealth::Idle, Vec::new(), false, None);
+    };
+    let health = match status.state {
+        McpServerState::Ready => ConnectionHealth::Ready,
+        McpServerState::Starting => ConnectionHealth::Starting,
+        McpServerState::Stopped => ConnectionHealth::Idle,
+        McpServerState::Failed => ConnectionHealth::Failed,
+        McpServerState::Disabled | McpServerState::Untrusted => ConnectionHealth::Restricted,
+    };
+    let tools_discovered = status.state == McpServerState::Ready;
+    let tools = if tools_discovered {
+        full_names(status_name, &status.tools)
+            .into_iter()
+            .map(|(full_name, _)| sanitize_bounded(&full_name, MAX_CONNECTION_SHORT_LEN))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let detail = status
+        .detail
+        .as_deref()
+        .map(|d| sanitize_bounded(d, MAX_CONNECTION_DETAIL_LEN))
+        .filter(|d| !d.is_empty());
+    (health, tools, tools_discovered, detail)
 }
 
 fn value_resolver(secrets: Arc<dyn SecretStore>) -> Resolver {

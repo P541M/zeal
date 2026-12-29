@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -30,7 +31,9 @@ use zeal_llm::{
 };
 use zeal_mcp::{Limits, McpServerConfig, ValueRef};
 use zeal_protocol::{
-    AttachedItem, AutonomyMode, BackendKind, ClientCommand, EventEnvelope, LlmProviderKind,
+    AttachedItem, AutonomyMode, BackendKind, ClientCommand, ConnectionAccessHint, ConnectionAction,
+    ConnectionHealth, ConnectionKey, ConnectionMembership, ConnectionMutation,
+    ConnectionRequirementStatus, ConnectionSourceKind, EventEnvelope, LlmProviderKind,
     McpServerState, PermissionScope, ServerEvent, WorkspaceRef, WorkspaceTrustState,
 };
 
@@ -1490,4 +1493,740 @@ async fn trust_that_ends_while_a_server_starts_withdraws_it() {
     assert!(mcp_tools(&h.last_request()).is_empty());
     assert_eq!(h.server_exits(&log).len(), starts(&log));
     h.stop().await;
+}
+
+struct SpySecretStore {
+    inner: InMemorySecretStore,
+    named_reads: Arc<AtomicUsize>,
+}
+
+impl SecretStore for SpySecretStore {
+    fn get_api_key(&self, provider: LlmProviderKind) -> Result<Option<SecretString>, LlmError> {
+        self.inner.get_api_key(provider)
+    }
+
+    fn set_api_key(&self, provider: LlmProviderKind, key: &SecretString) -> Result<(), LlmError> {
+        self.inner.set_api_key(provider, key)
+    }
+
+    fn delete_api_key(&self, provider: LlmProviderKind) -> Result<(), LlmError> {
+        self.inner.delete_api_key(provider)
+    }
+
+    fn get_named(&self, name: &str) -> Result<Option<SecretString>, LlmError> {
+        self.named_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_named(name)
+    }
+
+    fn set_named(&self, name: &str, value: &SecretString) -> Result<(), LlmError> {
+        self.inner.set_named(name, value)
+    }
+
+    fn delete_named(&self, name: &str) -> Result<(), LlmError> {
+        self.inner.delete_named(name)
+    }
+}
+
+fn empty_engine(
+    dir: &TempDir,
+    config: ZealConfig,
+    secrets: Arc<dyn SecretStore>,
+) -> (Arc<EventStore>, CoreEngine) {
+    let state = dir.path().join("state");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&state).expect("state");
+    std::fs::create_dir_all(&config_dir).expect("config");
+    let store = Arc::new(EventStore::open(&state.join("zeal.db")).expect("db"));
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(EchoBackend::new()));
+    let engine = CoreEngine::with_shared_store(
+        Arc::clone(&store),
+        config,
+        state,
+        registry,
+        BackendKind::Echo,
+    )
+    .with_extension_limits(
+        config_dir,
+        secrets,
+        Limits {
+            start_timeout: Duration::from_secs(20),
+            ..Limits::default()
+        },
+    );
+    (store, engine)
+}
+
+#[tokio::test]
+async fn hub_before_session() {
+    let dir = TempDir::new().expect("tempdir");
+    let (store, engine) = empty_engine(
+        &dir,
+        ZealConfig::default(),
+        Arc::new(InMemorySecretStore::new()),
+    );
+    assert!(!store.has_any_sessions().expect("has_any_sessions"));
+
+    let outcome = engine
+        .handle_command(
+            ClientCommand::GetConnections {
+                request_id: 1,
+                session_id: None,
+            },
+            true,
+        )
+        .await
+        .expect("get connections");
+    let CommandOutcome::Direct(ServerEvent::ConnectionsSnapshot {
+        request_id,
+        session_id,
+        revision,
+        workspace_trusted,
+        plugins_dir_hint,
+        entries,
+    }) = outcome
+    else {
+        panic!("expected direct ConnectionsSnapshot, got {outcome:?}");
+    };
+    assert_eq!(request_id, 1);
+    assert_eq!(session_id, None);
+    assert_eq!(workspace_trusted, None);
+    assert!(!revision.is_empty());
+    assert!(plugins_dir_hint.contains("plugins"));
+
+    let github: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.key.id == "github")
+        .collect();
+    assert_eq!(
+        github.len(),
+        1,
+        "expected built-in github once: {entries:?}"
+    );
+    assert_eq!(github[0].key.source, ConnectionSourceKind::BuiltinPreset);
+    assert_eq!(github[0].membership, ConnectionMembership::Available);
+    assert_eq!(github[0].access, ConnectionAccessHint::ReadOnly);
+    assert_eq!(github[0].target.as_deref(), Some("api.githubcopilot.com"));
+    assert!(!store.has_any_sessions().expect("has_any_sessions"));
+
+    let unknown = engine
+        .handle_command(
+            ClientCommand::GetConnections {
+                request_id: 2,
+                session_id: Some("missing".to_string()),
+            },
+            true,
+        )
+        .await;
+    assert!(
+        matches!(unknown, Err(_) | Ok(CommandOutcome::Rejected { .. })),
+        "unknown session must be rejected: {unknown:?}"
+    );
+
+    let unprivileged = engine
+        .handle_command(
+            ClientCommand::GetConnections {
+                request_id: 3,
+                session_id: None,
+            },
+            false,
+        )
+        .await
+        .expect("unprivileged command");
+    assert!(
+        matches!(unprivileged, CommandOutcome::Rejected { .. }),
+        "unprivileged caller must be rejected: {unprivileged:?}"
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_discovery_is_inert() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join(".zeal")).expect("ws");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("config");
+
+    let remote = FakeHttpServer::start(HttpBehavior::Custom {
+        tools: json!([]),
+        reply: "unused".to_string(),
+    })
+    .await;
+    let stdio_log = dir.path().join("stdio.jsonl");
+    let mut stdio_cmd = fake_mcp::command("modern", &stdio_log);
+    stdio_cmd.push("--api-key=SENTINEL_ARG_SECRET".to_string());
+
+    let project_log = dir.path().join("project.jsonl");
+    let project_cmd = fake_mcp::command("modern", &project_log);
+    std::fs::write(
+        ws.join(".zeal/config.toml"),
+        format!("[mcp.servers.proj]\ncommand = {}\n", json!(project_cmd)),
+    )
+    .expect("project config");
+
+    let mut config = ZealConfig::default();
+    config.mcp.servers.insert(
+        "remote".to_string(),
+        McpServerConfig {
+            url: Some(format!("{}/mcp?token=SENTINEL_QUERY_SECRET", remote.url)),
+            bearer_from: Some(ValueRef::Secret("github".to_string())),
+            ..McpServerConfig::default()
+        },
+    );
+    config.mcp.servers.insert(
+        "local".to_string(),
+        McpServerConfig {
+            command: stdio_cmd,
+            ..McpServerConfig::default()
+        },
+    );
+    let raw_config = format!(
+        "[mcp.servers.remote]\nurl = {:?}\nbearer_from = \"secret:github\"\n\n[mcp.servers.local]\ncommand = {}\n",
+        format!("{}/mcp?token=SENTINEL_QUERY_SECRET", remote.url),
+        json!(config.mcp.servers["local"].command),
+    );
+    std::fs::write(config_dir.join("config.toml"), raw_config).expect("global config");
+
+    let named_reads = Arc::new(AtomicUsize::new(0));
+    let spy = SpySecretStore {
+        inner: InMemorySecretStore::new(),
+        named_reads: Arc::clone(&named_reads),
+    };
+    spy.set_named(
+        "github",
+        &SecretString::new("SENTINEL_SECRET_TOKEN".to_string()),
+    )
+    .expect("seed secret");
+
+    let (store, engine) = empty_engine(&dir, config, Arc::new(spy));
+    let mut rx = engine.subscribe_broadcast();
+
+    let global_reply = engine
+        .handle_command(
+            ClientCommand::GetConnections {
+                request_id: 10,
+                session_id: None,
+            },
+            true,
+        )
+        .await
+        .expect("global connections");
+    let CommandOutcome::Direct(global_event) = global_reply else {
+        panic!("expected direct event");
+    };
+    let global_json = serde_json::to_string(&global_event).expect("serialize");
+    for sentinel in [
+        "SENTINEL_SECRET_TOKEN",
+        "SENTINEL_QUERY_SECRET",
+        "SENTINEL_ARG_SECRET",
+    ] {
+        assert!(
+            !global_json.contains(sentinel),
+            "leaked {sentinel} in {global_json}"
+        );
+    }
+
+    // Create an untrusted session so we can inspect scoped projection without running anything.
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.to_string_lossy().into_owned(),
+                title: None,
+                backend: Some(BackendKind::Echo),
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+                autonomy_mode: Some(AutonomyMode::Supervised),
+            },
+            true,
+        )
+        .await
+        .expect("create session")
+    else {
+        panic!("expected accepted session");
+    };
+    // Drain the SessionCreated broadcast emitted by CreateSession.
+    let _ = rx.try_recv();
+    let events_before = store
+        .events_since(&session_id, 0)
+        .expect("events before")
+        .len();
+
+    let scoped_reply = engine
+        .handle_command(
+            ClientCommand::GetConnections {
+                request_id: 11,
+                session_id: Some(session_id.clone()),
+            },
+            true,
+        )
+        .await
+        .expect("scoped connections");
+    let CommandOutcome::Direct(scoped_event) = scoped_reply else {
+        panic!("expected direct event");
+    };
+    let scoped_json = serde_json::to_string(&scoped_event).expect("serialize");
+    for sentinel in [
+        "SENTINEL_SECRET_TOKEN",
+        "SENTINEL_QUERY_SECRET",
+        "SENTINEL_ARG_SECRET",
+    ] {
+        assert!(
+            !scoped_json.contains(sentinel),
+            "leaked {sentinel} in {scoped_json}"
+        );
+    }
+
+    let ServerEvent::ConnectionsSnapshot {
+        workspace_trusted,
+        entries,
+        ..
+    } = scoped_event
+    else {
+        panic!("expected ConnectionsSnapshot");
+    };
+    assert_eq!(workspace_trusted, Some(false));
+    let proj = entries
+        .iter()
+        .find(|entry| {
+            entry.key.source == ConnectionSourceKind::ProjectMcp && entry.key.id == "proj"
+        })
+        .expect("project entry");
+    assert_eq!(proj.health, ConnectionHealth::Restricted);
+    assert_eq!(proj.actions, vec![ConnectionAction::InspectTrust]);
+
+    assert_eq!(starts(&stdio_log), 0, "global stdio server must not start");
+    assert_eq!(
+        starts(&project_log),
+        0,
+        "project stdio server must not start"
+    );
+    assert!(
+        remote.requests.lock().expect("requests").is_empty(),
+        "remote HTTP server must receive zero requests"
+    );
+    assert_eq!(
+        named_reads.load(Ordering::SeqCst),
+        0,
+        "discovery must never read secrets"
+    );
+    let events_after = store
+        .events_since(&session_id, 0)
+        .expect("events after")
+        .len();
+    assert_eq!(
+        events_after, events_before,
+        "GetConnections must not persist events to SQLite"
+    );
+    assert!(
+        matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+        "GetConnections must not broadcast events"
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_disconnect_reload() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("ws");
+    run_git(&ws, &["init", "-q"]);
+    run_git(
+        &ws,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+
+    let config_dir = dir.path().join("config");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&config_dir).expect("config");
+    std::fs::create_dir_all(&state_dir).expect("state");
+
+    let github_srv = github_server(json!({ "readOnlyHint": true })).await;
+    let keep_srv = FakeHttpServer::start(HttpBehavior::Custom {
+        tools: json!([{
+            "name": "ping",
+            "description": "unrelated global tool",
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": true },
+        }]),
+        reply: "keep-pong".to_string(),
+    })
+    .await;
+
+    let raw_config = format!(
+        "[mcp.servers.keep]\nurl = {:?}\n\n[plugins.github]\nenabled = false\nurl = {:?}\n",
+        keep_srv.url, github_srv.url
+    );
+    let config_path = config_dir.join("config.toml");
+    std::fs::write(&config_path, &raw_config).expect("write config.toml");
+
+    // Local plugin with a skill so we also verify skill reload on disable.
+    let skill_plugin_dir = config_dir.join("plugins").join("skillplug");
+    std::fs::create_dir_all(skill_plugin_dir.join("skills").join("helper")).expect("skills dir");
+    std::fs::write(
+        skill_plugin_dir.join("plugin.toml"),
+        format!(
+            "id = \"skillplug\"\nname = \"Skill Plugin\"\n\n[server]\nurl = {:?}\n",
+            keep_srv.url
+        ),
+    )
+    .expect("plugin.toml");
+    std::fs::write(
+        skill_plugin_dir
+            .join("skills")
+            .join("helper")
+            .join("SKILL.md"),
+        "---\nname: helper\ndescription: plugin helper\n---\nHelper instructions.\n",
+    )
+    .expect("SKILL.md");
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let token = SecretString::new("fake-gh-secret-value".to_string());
+    secrets
+        .set_named("github", &token)
+        .expect("seed github secret");
+
+    let build_engine = |secrets: Arc<InMemorySecretStore>| {
+        let cfg = ZealConfig::load_or_default(&config_path).expect("load config");
+        let store = Arc::new(EventStore::open(&state_dir.join("zeal.db")).expect("db"));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = Scripted {
+            handler: Mutex::new(Box::new(|_| say("ok"))),
+            requests: Arc::clone(&requests),
+            arrived: Arc::new(Semaphore::new(0)),
+        };
+        let native = NativeAgentBackend::with_provider_override(
+            Arc::clone(&store),
+            LlmConfig::default(),
+            config_dir.clone(),
+            Arc::new(provider),
+        )
+        .with_repo_map(RepoMapConfig {
+            enabled: false,
+            max_chars: 1000,
+        });
+        let mut registry = BackendRegistry::new();
+        registry.register(Arc::new(native));
+        registry.register(Arc::new(EchoBackend::new()));
+        let engine = CoreEngine::with_shared_store(
+            Arc::clone(&store),
+            cfg,
+            state_dir.clone(),
+            registry,
+            BackendKind::Native,
+        )
+        .with_extension_limits(
+            config_dir.clone(),
+            secrets,
+            Limits {
+                start_timeout: Duration::from_secs(20),
+                ..Limits::default()
+            },
+        );
+        (engine, requests)
+    };
+
+    let (engine, requests) = build_engine(Arc::clone(&secrets));
+    let mut rx = engine.subscribe_broadcast();
+
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.to_string_lossy().into_owned(),
+                title: None,
+                backend: Some(BackendKind::Native),
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+                autonomy_mode: Some(AutonomyMode::Supervised),
+            },
+            true,
+        )
+        .await
+        .expect("create session")
+    else {
+        panic!("expected session");
+    };
+
+    async fn run_turn(
+        engine: &CoreEngine,
+        rx: &mut broadcast::Receiver<EventEnvelope>,
+        sid: &str,
+        msg: &str,
+    ) -> Vec<ServerEvent> {
+        let outcome = engine
+            .handle_command(
+                ClientCommand::SendPrompt {
+                    session_id: sid.to_string(),
+                    content: msg.to_string(),
+                },
+                true,
+            )
+            .await
+            .expect("send message");
+        assert!(matches!(outcome, CommandOutcome::Accepted { .. }));
+        let mut events = Vec::new();
+        loop {
+            let env = tokio::time::timeout(WAIT, rx.recv())
+                .await
+                .expect("event timeout")
+                .expect("broadcast");
+            if env.session_id == sid {
+                let done = matches!(
+                    &env.event,
+                    ServerEvent::AgentStateChanged { state } if state == "idle"
+                );
+                events.push(env.event);
+                if done {
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    // 1. GetConnections -> github is Available (not connected).
+    let CommandOutcome::Direct(ServerEvent::ConnectionsSnapshot {
+        revision: rev0,
+        entries,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::GetConnections {
+                request_id: 1,
+                session_id: Some(session_id.clone()),
+            },
+            true,
+        )
+        .await
+        .expect("get connections")
+    else {
+        panic!("expected snapshot");
+    };
+    let gh = entries
+        .iter()
+        .find(|e| e.key.id == "github")
+        .expect("github entry");
+    assert_eq!(gh.membership, ConnectionMembership::Available);
+
+    // 2. CheckConnectionSetup for github -> ready_to_connect == true, Present.
+    let CommandOutcome::Direct(ServerEvent::ConnectionSetupChecked {
+        request_id: 2,
+        prerequisites,
+        ready_to_connect,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::CheckConnectionSetup {
+                request_id: 2,
+                key: ConnectionKey {
+                    source: ConnectionSourceKind::BuiltinPreset,
+                    id: "github".to_string(),
+                },
+                expected_revision: rev0.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("check setup")
+    else {
+        panic!("expected ConnectionSetupChecked");
+    };
+    assert!(ready_to_connect);
+    assert_eq!(
+        prerequisites[0].status,
+        ConnectionRequirementStatus::Present
+    );
+
+    // 3. Enable github and skillplug.
+    let CommandOutcome::Direct(ServerEvent::ConnectionUpdated {
+        request_id: 3,
+        revision: rev1,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::UpdateConnection {
+                request_id: 3,
+                action: ConnectionMutation::EnablePlugin {
+                    id: "github".to_string(),
+                },
+                expected_revision: rev0,
+            },
+            true,
+        )
+        .await
+        .expect("enable github")
+    else {
+        panic!("expected ConnectionUpdated");
+    };
+    let CommandOutcome::Direct(ServerEvent::ConnectionUpdated {
+        request_id: 4,
+        revision: rev2,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::UpdateConnection {
+                request_id: 4,
+                action: ConnectionMutation::EnablePlugin {
+                    id: "skillplug".to_string(),
+                },
+                expected_revision: rev1,
+            },
+            true,
+        )
+        .await
+        .expect("enable skillplug")
+    else {
+        panic!("expected ConnectionUpdated");
+    };
+
+    // 4. Run a turn using @github:pr/123 -> works, includes github + keep tools and plugin skill.
+    let events = run_turn(&engine, &mut rx, &session_id, "explain @github:pr/123").await;
+    assert!(completed(&events));
+    let items = attached(&events);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].error, None, "{items:?}");
+    let last_tools = mcp_tools(requests.lock().expect("reqs").last().expect("req"));
+    assert!(
+        last_tools.contains(&"mcp__github__pull_request_read".to_string()),
+        "{last_tools:?}"
+    );
+    assert!(
+        last_tools.contains(&"mcp__keep__ping".to_string()),
+        "{last_tools:?}"
+    );
+    let CommandOutcome::Direct(ServerEvent::ExtensionList { skills, .. }) = engine
+        .handle_command(
+            ClientCommand::ListExtensions {
+                session_id: session_id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("list ext")
+    else {
+        panic!("expected ExtensionList");
+    };
+    assert!(skills.iter().any(|s| s.name == "helper"), "{skills:?}");
+
+    // 5. Disable github and skillplug.
+    let CommandOutcome::Direct(ServerEvent::ConnectionUpdated {
+        request_id: 5,
+        revision: rev3,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::UpdateConnection {
+                request_id: 5,
+                action: ConnectionMutation::DisablePlugin {
+                    id: "github".to_string(),
+                },
+                expected_revision: rev2,
+            },
+            true,
+        )
+        .await
+        .expect("disable github")
+    else {
+        panic!("expected ConnectionUpdated");
+    };
+    let CommandOutcome::Direct(ServerEvent::ConnectionUpdated { request_id: 6, .. }) = engine
+        .handle_command(
+            ClientCommand::UpdateConnection {
+                request_id: 6,
+                action: ConnectionMutation::DisablePlugin {
+                    id: "skillplug".to_string(),
+                },
+                expected_revision: rev3,
+            },
+            true,
+        )
+        .await
+        .expect("disable skillplug")
+    else {
+        panic!("expected ConnectionUpdated");
+    };
+
+    // 6. Next turn excludes GitHub tools, plugin skills, and mentions (@github:pr/123 fails).
+    let events_after = run_turn(&engine, &mut rx, &session_id, "try @github:pr/123").await;
+    assert!(completed(&events_after));
+    let items_after = attached(&events_after);
+    assert_eq!(items_after.len(), 1);
+    let err = items_after[0].error.as_deref().unwrap_or("");
+    assert!(err.contains("off"), "expected plugin-off error, got: {err}");
+    let last_tools_after = mcp_tools(requests.lock().expect("reqs").last().expect("req"));
+    assert!(
+        !last_tools_after
+            .iter()
+            .any(|t| t.starts_with("mcp__github__")),
+        "{last_tools_after:?}"
+    );
+    // 8. Unrelated global server `keep` still works on the next turn.
+    assert!(
+        last_tools_after.contains(&"mcp__keep__ping".to_string()),
+        "{last_tools_after:?}"
+    );
+    let CommandOutcome::Direct(ServerEvent::ExtensionList {
+        skills: skills_after,
+        ..
+    }) = engine
+        .handle_command(
+            ClientCommand::ListExtensions {
+                session_id: session_id.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("list ext after")
+    else {
+        panic!("expected ExtensionList");
+    };
+    assert!(
+        !skills_after.iter().any(|s| s.name == "helper"),
+        "{skills_after:?}"
+    );
+
+    // 7. Keychain entry still exists.
+    assert!(
+        secrets.get_named("github").expect("get_named").is_some(),
+        "github secret must survive disconnect"
+    );
+
+    engine.shutdown().await;
+
+    // 9. Reopen engine against same config_dir -> github Available, keep Connected.
+    let (reopened, _) = build_engine(Arc::clone(&secrets));
+    let CommandOutcome::Direct(ServerEvent::ConnectionsSnapshot { entries, .. }) = reopened
+        .handle_command(
+            ClientCommand::GetConnections {
+                request_id: 7,
+                session_id: None,
+            },
+            true,
+        )
+        .await
+        .expect("reopened connections")
+    else {
+        panic!("expected snapshot");
+    };
+    let gh_reopened = entries
+        .iter()
+        .find(|e| e.key.id == "github")
+        .expect("github");
+    assert_eq!(gh_reopened.membership, ConnectionMembership::Available);
+    let keep_reopened = entries.iter().find(|e| e.key.id == "keep").expect("keep");
+    assert_eq!(keep_reopened.membership, ConnectionMembership::Connected);
+    reopened.shutdown().await;
 }

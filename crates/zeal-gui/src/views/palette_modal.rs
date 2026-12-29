@@ -33,6 +33,7 @@ fn icon_for_palette_action(action: &PaletteAction) -> Icon {
         | PaletteAction::OpenRawConfig
         | PaletteAction::OpenProfile
         | PaletteAction::OpenSkillsHub => Icon::Settings,
+        PaletteAction::OpenConnections => Icon::Puzzle,
     }
 }
 
