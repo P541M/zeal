@@ -873,6 +873,19 @@ async fn typed_text_and_query_tokens_are_nowhere() {
     bridge.finish.notify_one();
     bridge.turn_done().await;
 
+    // A search of the user.
+    let mut pages = native.engine.subscribe_browser_events();
+    native
+        .command(ClientCommand::SearchBrowser {
+            session_id: native.session_id.clone(),
+            query: SecretText::from("QUERYMARKER"),
+        })
+        .await;
+    page_status(&mut pages, |phase, address, _| {
+        phase == BrowserPhase::Ready && address.contains("google.com")
+    })
+    .await;
+
     for harness in [&native, &bridge] {
         let stored = format!("{:?}", harness.stored());
         let audit = format!("{:?}", harness.audit());
@@ -893,6 +906,181 @@ async fn typed_text_and_query_tokens_are_nowhere() {
     for marker in MARKERS {
         assert!(!logged.contains(marker), "{marker} was logged");
     }
+}
+
+impl Harness {
+    /// Opens `url` as the user and waits until the page has loaded. The commands of the
+    /// user run in order, so all before it are done then.
+    async fn user_opens(&self, url: &str, pages: &mut broadcast::Receiver<EventEnvelope>) {
+        self.command(ClientCommand::BrowserNavigate {
+            session_id: self.session_id.clone(),
+            url: SecretText::from(url),
+        })
+        .await;
+        page_status(pages, |_, address, _| address == url).await;
+    }
+
+    fn navigations(&self) -> Vec<String> {
+        (0..self.launcher.launches())
+            .flat_map(|index| self.launcher.browser(index).calls())
+            .filter(|call| call.method == "Page.navigate")
+            .filter_map(|call| call.params["url"].as_str().map(str::to_string))
+            .collect()
+    }
+}
+
+async fn page_status(
+    pages: &mut broadcast::Receiver<EventEnvelope>,
+    wanted: impl Fn(BrowserPhase, &str, Option<&str>) -> bool,
+) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let envelope = pages.recv().await.expect("status");
+            if let ServerEvent::BrowserStatus {
+                phase,
+                url,
+                message,
+                ..
+            } = envelope.event
+                && wanted(phase, url.expose(), message.as_deref())
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("status in time");
+}
+
+#[tokio::test]
+async fn a_new_tab_opens_the_start_page_only_without_a_page() {
+    for start in ["https://www.google.com/", "http://a.test/start"] {
+        let browser_toml = if start.contains("a.test") {
+            format!("new_tab_url = \"{start}\"")
+        } else {
+            String::new()
+        };
+        let setup = Setup {
+            browser_toml,
+            ..Setup::default()
+        };
+        let harness = Harness::with(BackendKind::Native, AutonomyMode::Yolo, setup).await;
+        let mut pages = harness.engine.subscribe_browser_events();
+        let open = || ClientCommand::OpenBrowserTab {
+            session_id: harness.session_id.clone(),
+        };
+        harness.command(open()).await;
+        harness.command(open()).await;
+        harness.user_opens("http://b.test/", &mut pages).await;
+        harness.command(open()).await;
+        harness.user_opens("http://c.test/", &mut pages).await;
+        assert_eq!(
+            harness.navigations(),
+            [start, "http://b.test/", "http://c.test/"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_search_uses_the_provider_and_the_network_policy() {
+    let setup = |browser_toml: &str, sandbox_toml: &str| Setup {
+        browser_toml: browser_toml.to_string(),
+        sandbox_toml: sandbox_toml.to_string(),
+        ..Setup::default()
+    };
+    let provider = "search_provider = \"duckduckgo\"";
+    let blocked = format!("{provider}\nblocked_origins = [\"duckduckgo.com\"]");
+    for (setup, allowed) in [
+        (setup(provider, ""), true),
+        (setup(&blocked, ""), false),
+        (setup(provider, "network_allowlist = [\"a.test\"]"), false),
+    ] {
+        let harness = Harness::with(BackendKind::Native, AutonomyMode::Yolo, setup).await;
+        let mut pages = harness.engine.subscribe_browser_events();
+        harness
+            .command(ClientCommand::SearchBrowser {
+                session_id: harness.session_id.clone(),
+                query: SecretText::from("a&b=c #d é"),
+            })
+            .await;
+        if allowed {
+            page_status(&mut pages, |phase, _, _| phase == BrowserPhase::Ready).await;
+            assert_eq!(
+                harness.navigations(),
+                ["https://duckduckgo.com/?q=a%26b%3Dc+%23d+%C3%A9"]
+            );
+        } else {
+            page_status(&mut pages, |phase, _, message| {
+                phase == BrowserPhase::Failed
+                    && message.is_some_and(|message| message.contains("is not allowed"))
+            })
+            .await;
+            assert!(harness.navigations().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_browser_that_is_off_says_so_in_its_pane() {
+    let setup = Setup {
+        browser_toml: "enabled = false".to_string(),
+        ..Setup::default()
+    };
+    let harness = Harness::with(BackendKind::Native, AutonomyMode::Yolo, setup).await;
+    let mut pages = harness.engine.subscribe_browser_events();
+    let outcome = harness
+        .command(ClientCommand::OpenBrowserTab {
+            session_id: harness.session_id.clone(),
+        })
+        .await;
+    assert!(
+        matches!(outcome, CommandOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    page_status(&mut pages, |phase, _, message| {
+        phase == BrowserPhase::Closed
+            && message.is_some_and(|message| message.contains("disabled"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_zoom_applies_to_the_open_page_and_after_a_restart() {
+    const METRICS: &str = "Emulation.setDeviceMetricsOverride";
+    let setup = Setup {
+        browser_toml: "zoom_percent = 200".to_string(),
+        ..Setup::default()
+    };
+    // A new engine takes the stored zoom, as after a restart.
+    let harness = Harness::with(BackendKind::Native, AutonomyMode::Yolo, setup).await;
+    let mut pages = harness.engine.subscribe_browser_events();
+    harness.user_opens("http://a.test/", &mut pages).await;
+    let browser = harness.launcher.browser(0);
+    let widths = || {
+        browser
+            .calls()
+            .into_iter()
+            .filter(|call| call.method == METRICS)
+            .map(|call| call.params["width"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(widths(), [json!(640)]);
+
+    let program = harness.dir.path().join("browser.exe");
+    let toml = format!(
+        "[browser]\nexecutable = {}\nzoom_percent = 50\n",
+        toml_path(&program)
+    );
+    harness
+        .command(ClientCommand::UpdateSettings {
+            raw_toml: SecretText::new(toml),
+            expected_sha256: None,
+        })
+        .await;
+    tokio::time::timeout(WAIT, browser.wait_count(METRICS, 2))
+        .await
+        .expect("zoomed");
+    assert_eq!(widths(), [json!(640), json!(2560)]);
 }
 
 #[tokio::test]
