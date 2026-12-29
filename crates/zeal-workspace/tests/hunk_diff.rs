@@ -341,28 +341,12 @@ fn local_review_boundaries() {
     #[cfg(windows)]
     let _ = std::os::windows::fs::symlink_file(&link_target, &link_path);
 
-    let index_before = String::from_utf8(
-        std::process::Command::new("git")
-            .args(["ls-files", "--stage"])
-            .current_dir(dir.path())
-            .output()
-            .expect("ls-files before")
-            .stdout,
-    )
-    .expect("utf8");
+    let index_before = run_git(dir.path(), &["ls-files", "--stage"]);
 
     let git = find_git(None, dir.path()).expect("find git");
     let files = review_changes(&git, dir.path(), None, &[]).expect("review_changes");
 
-    let index_after = String::from_utf8(
-        std::process::Command::new("git")
-            .args(["ls-files", "--stage"])
-            .current_dir(dir.path())
-            .output()
-            .expect("ls-files after")
-            .stdout,
-    )
-    .expect("utf8");
+    let index_after = run_git(dir.path(), &["ls-files", "--stage"]);
 
     assert_eq!(
         index_after, index_before,
@@ -501,17 +485,9 @@ fn local_review_edge_cases() {
     // 3. Merge conflict
     let conflict_dir = TempDir::new().expect("conflict dir");
     init_repo(conflict_dir.path(), &[("c.txt", "base\n")]);
-    let base_branch = String::from_utf8(
-        std::process::Command::new("git")
-            .args(["branch", "--show-current"])
-            .current_dir(conflict_dir.path())
-            .output()
-            .expect("branch")
-            .stdout,
-    )
-    .expect("utf8")
-    .trim()
-    .to_string();
+    let base_branch = run_git(conflict_dir.path(), &["branch", "--show-current"])
+        .trim()
+        .to_string();
     run_git(conflict_dir.path(), &["checkout", "-b", "side"]);
     std::fs::write(conflict_dir.path().join("c.txt"), "side\n").expect("write side");
     run_git(conflict_dir.path(), &["add", "c.txt"]);
@@ -520,10 +496,35 @@ fn local_review_edge_cases() {
     std::fs::write(conflict_dir.path().join("c.txt"), "main\n").expect("write main");
     run_git(conflict_dir.path(), &["add", "c.txt"]);
     run_git(conflict_dir.path(), &["commit", "-m", "main"]);
-    let _ = std::process::Command::new("git")
-        .args(["merge", "side"])
+    let merge_out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "merge",
+            "side",
+        ])
         .current_dir(conflict_dir.path())
-        .output();
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@localhost")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@localhost")
+        .output()
+        .expect("merge side");
+    assert!(!merge_out.status.success(), "expected merge conflict");
+    let merge_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&merge_out.stdout),
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    assert!(
+        merge_text.contains("CONFLICT"),
+        "expected CONFLICT output, got: {merge_text}"
+    );
     let c_git = find_git(None, conflict_dir.path()).expect("find git");
     let c_files = review_changes(&c_git, conflict_dir.path(), None, &[]).expect("conflict review");
     let conflicted = c_files.iter().find(|f| f.path == "c.txt").expect("c.txt");
