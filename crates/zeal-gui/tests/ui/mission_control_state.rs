@@ -2965,6 +2965,7 @@ fn live_task_plan_subagent_cards_and_activity_priority() {
             tool_name: "run_shell".to_string(),
             summary: "cargo test".to_string(),
             detail: "cargo test".to_string(),
+            details: None,
         },
     ));
     assert!(!state.session_plan.expanded);
@@ -3005,4 +3006,78 @@ fn live_task_plan_subagent_cards_and_activity_priority() {
     assert!(state.session_subagents.is_empty());
     state.apply_event(env("s2", 1, ServerEvent::TurnCancelled));
     assert_eq!(state.activity_status().0, ActivityStatusKind::Cancelled);
+
+    // 7. New turn (UserMessage) and PermissionResolved reset turn_outcome accurately.
+    state.apply_event(env(
+        "s2",
+        2,
+        ServerEvent::UserMessage {
+            content: "retry".to_string(),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Working);
+    state.apply_event(env(
+        "s2",
+        3,
+        ServerEvent::PermissionRequested {
+            request_id: "req-2".to_string(),
+            session_id: "s2".to_string(),
+            tool_name: "run_shell".to_string(),
+            summary: "cargo check".to_string(),
+            detail: "cargo check".to_string(),
+            details: None,
+        },
+    ));
+    assert_eq!(
+        state.activity_status().0,
+        ActivityStatusKind::WaitingApproval
+    );
+    state.apply_event(env(
+        "s2",
+        4,
+        ServerEvent::PermissionResolved {
+            request_id: "req-2".to_string(),
+            decision: zeal_protocol::PermissionDecision::AllowOnce,
+            decided_by: "user".to_string(),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Working);
+
+    // 8. Cross-session FocusAgent closes unpinned Activity popover and preserves focused_agent_id
+    // across SessionCreated replay while clearing stale plan/subagents/turn_outcome.
+    state.activity.open = true;
+    state.activity.pinned = false;
+    state.apply_activity_action(ActivityAction::FocusAgent("ag-1".to_string()));
+    assert_eq!(state.active_session_id.as_deref(), Some("s1"));
+    assert!(!state.activity.open);
+    assert_eq!(state.focused_agent_id.as_deref(), Some("ag-1"));
+
+    // Replay of s1 clears stale plan/subagents/turn_outcome while keeping focused_agent_id.
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::PlanUpdated {
+            explanation: None,
+            entries: vec![PlanEntry {
+                content: "stale".to_string(),
+                status: PlanEntryStatus::Pending,
+                active_form: None,
+            }],
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "s1".to_string(),
+        },
+    ));
+    assert!(state.session_plan.is_empty());
+    assert!(state.session_subagents.is_empty());
+    assert_eq!(
+        state.turn_outcome,
+        zeal_gui::activity_model::SessionTurnOutcome::Idle
+    );
+    assert_eq!(state.focused_agent_id.as_deref(), Some("ag-1"));
 }

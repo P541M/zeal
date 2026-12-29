@@ -3365,8 +3365,16 @@ impl GuiState {
                 {
                     self.select_session(target_sid);
                     self.focused_agent_id = Some(agent_id);
+                    if !self.activity.pinned {
+                        self.activity.open = false;
+                        self.activity.collapsed = false;
+                    }
                 } else if self.sessions.iter().any(|s| s.session_id == agent_id) {
                     self.select_session(agent_id);
+                    if !self.activity.pinned {
+                        self.activity.open = false;
+                        self.activity.collapsed = false;
+                    }
                 } else {
                     self.left_pane_open = true;
                     self.saved_panes_before_focus = None;
@@ -4305,6 +4313,12 @@ impl GuiState {
                     self.latest_verification = None;
                     self.selected_approval = 0;
                     self.permission_review_open = false;
+                    self.session_plan.clear();
+                    self.session_subagents.clear();
+                    self.turn_outcome = SessionTurnOutcome::Idle;
+                    if !matches_active {
+                        self.focused_agent_id = None;
+                    }
                     self.context_gauge = ContextGauge::default();
                     if matches_active {
                         // A replay. Only the side chat comes again with it.
@@ -4371,6 +4385,7 @@ impl GuiState {
                 self.finish_streaming_assistant();
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
                 self.streaming = true;
+                self.turn_outcome = SessionTurnOutcome::Working;
                 self.turn_started_at = Some(Instant::now());
                 self.thinking_started_at = None;
                 self.chat_scroll_state.pin_to_bottom();
@@ -4638,6 +4653,15 @@ impl GuiState {
                         self.permission_modal_layout_dirty = false;
                     }
                 }
+                self.turn_outcome = if !self.pending_approvals.is_empty() {
+                    SessionTurnOutcome::WaitingApproval {
+                        count: self.pending_approvals.len(),
+                    }
+                } else if self.streaming {
+                    SessionTurnOutcome::Working
+                } else {
+                    SessionTurnOutcome::Idle
+                };
                 let label = match decision {
                     PermissionDecision::AllowOnce => "Allowed once",
                     PermissionDecision::AllowSession => "Allowed for session",

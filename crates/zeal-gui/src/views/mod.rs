@@ -2264,8 +2264,14 @@ impl ZealGuiApp {
             _ => None,
         };
         let is_refresh = matches!(action, ActivityAction::Refresh);
+        let prev_session = self.state.active_session_id.clone();
         if let Some(cmd) = self.state.apply_activity_action(action) {
             self.send(cmd);
+        }
+        if self.state.active_session_id != prev_session
+            && let Some(new_sid) = self.state.active_session_id.clone()
+        {
+            self.load_session(&new_sid);
         }
         if is_refresh
             && self.state.active_session_id.is_some()
