@@ -4183,7 +4183,17 @@ impl GuiState {
                 self.pull_discovery_enabled = discovery_enabled;
                 self.merge_pull_links(links);
             }
-            ServerEvent::BrowserInfo { .. } | ServerEvent::DaemonStopping { .. } => {}
+            ServerEvent::BrowserInfo { .. }
+            | ServerEvent::GitHubAccounts { .. }
+            | ServerEvent::PullReviewDetails { .. }
+            | ServerEvent::PullJobLogExcerpt { .. }
+            | ServerEvent::ReviewFeedbackPreview { .. }
+            | ServerEvent::ReviewFeedbackSent { .. }
+            | ServerEvent::PullDraftBuilt { .. }
+            | ServerEvent::PullMutationPrepared { .. }
+            | ServerEvent::PullMutationCancelled { .. }
+            | ServerEvent::PullMutationResult { .. }
+            | ServerEvent::DaemonStopping { .. } => {}
         }
         if self.blocks.len() < self.block_seqs.len() {
             self.block_seqs.truncate(self.blocks.len());

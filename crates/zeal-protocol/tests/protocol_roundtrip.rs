@@ -70,7 +70,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -510,7 +510,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -690,7 +690,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -807,7 +807,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -977,7 +977,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1129,7 +1129,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1314,7 +1314,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1418,7 +1418,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1598,7 +1598,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2061,8 +2061,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_16() {
-    assert_eq!(PROTOCOL_VERSION, 16);
+fn protocol_version_is_17() {
+    assert_eq!(PROTOCOL_VERSION, 17);
 }
 
 #[tokio::test]
@@ -2431,7 +2431,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2518,7 +2518,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -2643,6 +2643,476 @@ async fn roundtrip_session_pulls_and_validation() {
     ];
     for event in events {
         assert!(event.is_privileged());
+        write_frame(&mut server, &event).await.unwrap();
+        let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(event));
+    }
+}
+
+#[tokio::test]
+async fn review_commands() {
+    use zeal_protocol::{
+        CheckAnnotation, CheckRunDetail, ChecksPage, DiscussionPage, FeedbackPreview,
+        FeedbackSourceId, GitHubAccountSummary, GitHubCredentialRole, GitHubTokenInput,
+        IssueComment, JobLogExcerpt, LegacyStatusDetail, MAX_REVIEW_PAGE_SIZE, PendingPullPreview,
+        PullDraftEvidence, PullIntent, PullKey, PullMergeMethod, PullMutationOutcome,
+        PullRemoteOption, RequestedReviewer, ReviewComment, ReviewFailureKind, ReviewSection,
+        ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
+    };
+
+    assert_eq!(PROTOCOL_VERSION, 17);
+    assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
+
+    let key = PullKey {
+        owner: "Acme".to_string(),
+        repo: "Zeal".to_string(),
+        number: 7,
+    };
+    let target = ReviewTarget {
+        session_id: "sess-1".to_string(),
+        account_id: "acct-1".to_string(),
+        pull: key.clone(),
+    };
+    assert_eq!(target.validated(), Some(target.clone()));
+
+    for bad_target in [
+        ReviewTarget {
+            session_id: "".to_string(),
+            ..target.clone()
+        },
+        ReviewTarget {
+            session_id: "   ".to_string(),
+            ..target.clone()
+        },
+        ReviewTarget {
+            account_id: "".to_string(),
+            ..target.clone()
+        },
+        ReviewTarget {
+            account_id: "bad/id".to_string(),
+            ..target.clone()
+        },
+        ReviewTarget {
+            pull: PullKey {
+                owner: "..".to_string(),
+                repo: "Zeal".to_string(),
+                number: 7,
+            },
+            ..target.clone()
+        },
+        ReviewTarget {
+            pull: PullKey {
+                owner: "Acme".to_string(),
+                repo: "bad repo".to_string(),
+                number: 7,
+            },
+            ..target.clone()
+        },
+        ReviewTarget {
+            pull: PullKey {
+                owner: "Acme".to_string(),
+                repo: "Zeal".to_string(),
+                number: 0,
+            },
+            ..target.clone()
+        },
+    ] {
+        assert_eq!(bad_target.validated(), None, "should reject {bad_target:?}");
+    }
+
+    let raw_secret = "ghp_super_secret_review_token_123456";
+    let token = GitHubTokenInput::new(raw_secret);
+    assert_eq!(token.expose_secret(), raw_secret);
+    let token_dbg = format!("{token:?}");
+    assert!(token_dbg.contains("<redacted>"));
+    assert!(!token_dbg.contains(raw_secret));
+
+    let configure_cmd = ClientCommand::ConfigureGitHubAccount {
+        account_id: "acct-1".to_string(),
+        label: Some("Work".to_string()),
+        role: GitHubCredentialRole::Read,
+        token,
+    };
+    let cmd_dbg = format!("{configure_cmd:?}");
+    assert!(cmd_dbg.contains("<redacted>"));
+    assert!(!cmd_dbg.contains(raw_secret));
+
+    let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+
+    let cmds = [
+        ClientCommand::GetGitHubAccounts,
+        configure_cmd,
+        ClientCommand::SetGitHubWriteRepos {
+            account_id: "acct-1".to_string(),
+            repos: vec!["Acme/Zeal".to_string()],
+        },
+        ClientCommand::ForgetGitHubAccount {
+            account_id: "acct-1".to_string(),
+            role: Some(GitHubCredentialRole::Write),
+        },
+        ClientCommand::GetPullReviewDetails {
+            request_id: 1,
+            generation: 2,
+            target: target.clone(),
+            section: ReviewSection::Checks,
+            page: 1,
+            per_page: MAX_REVIEW_PAGE_SIZE,
+        },
+        ClientCommand::GetPullJobLogExcerpt {
+            request_id: 2,
+            generation: 2,
+            target: target.clone(),
+            head_sha: "abc123def".to_string(),
+            run_id: 101,
+            run_attempt: 2,
+            job_id: 202,
+        },
+        ClientCommand::PreviewReviewFeedback {
+            request_id: 3,
+            target: target.clone(),
+            head_sha: "abc123def".to_string(),
+            sources: vec![
+                FeedbackSourceId::CheckAnnotation {
+                    check_run_id: 11,
+                    annotation_index: 0,
+                },
+                FeedbackSourceId::JobLogSlice {
+                    run_id: 101,
+                    run_attempt: 2,
+                    job_id: 202,
+                    start_line: 10,
+                    end_line: 25,
+                },
+                FeedbackSourceId::InlineComment { comment_id: 33 },
+                FeedbackSourceId::IssueComment { comment_id: 44 },
+                FeedbackSourceId::ReviewSummary { review_id: 55 },
+            ],
+        },
+        ClientCommand::SendReviewFeedback {
+            preview_id: "fb-1".to_string(),
+        },
+        ClientCommand::BuildPullDraft {
+            request_id: 4,
+            session_id: "sess-1".to_string(),
+            target_repo: Some(Box::new(("Acme".to_string(), "Zeal".to_string()))),
+            base_branch: Some("main".to_string()),
+            head_owner: Some("fork-user".to_string()),
+            head_repo: Some("Zeal".to_string()),
+            head_branch: Some("feat/review".to_string()),
+            existing_pull: Some(Box::new(key.clone())),
+        },
+        ClientCommand::PreparePullMutation {
+            request_id: 5,
+            session_id: "sess-1".to_string(),
+            account_id: "acct-1".to_string(),
+            intent: Box::new(PullIntent::Create {
+                repo_owner: "Acme".to_string(),
+                repo_name: "Zeal".to_string(),
+                base_branch: "main".to_string(),
+                head_owner: "Acme".to_string(),
+                head_repo: "Zeal".to_string(),
+                head_branch: "feat/review".to_string(),
+                head_sha: "abc123def".to_string(),
+                title: "Add review view".to_string(),
+                body: "Details".to_string(),
+            }),
+        },
+        ClientCommand::PreparePullMutation {
+            request_id: 6,
+            session_id: "sess-1".to_string(),
+            account_id: "acct-1".to_string(),
+            intent: Box::new(PullIntent::Update {
+                pull: key.clone(),
+                expected_head_sha: "abc123def".to_string(),
+                original_title: "Old".to_string(),
+                original_body: "Old body".to_string(),
+                new_title: "New".to_string(),
+                new_body: "New body".to_string(),
+            }),
+        },
+        ClientCommand::PreparePullMutation {
+            request_id: 7,
+            session_id: "sess-1".to_string(),
+            account_id: "acct-1".to_string(),
+            intent: Box::new(PullIntent::Merge {
+                pull: key.clone(),
+                base_branch: "main".to_string(),
+                expected_head_sha: "abc123def".to_string(),
+                method: PullMergeMethod::Squash,
+            }),
+        },
+        ClientCommand::CancelPullMutation {
+            preview_id: "mut-1".to_string(),
+        },
+        ClientCommand::ConfirmPullMutation {
+            preview_id: "mut-1".to_string(),
+        },
+        ClientCommand::ReconcilePullMutation {
+            request_id: 8,
+            session_id: "sess-1".to_string(),
+            account_id: "acct-1".to_string(),
+            target_repo: Box::new(("Acme".to_string(), "Zeal".to_string())),
+            pull: Some(Box::new(key.clone())),
+            base_branch: Some("main".to_string()),
+            head_owner: Some("Acme".to_string()),
+            head_repo: Some("Zeal".to_string()),
+            head_branch: Some("feat/review".to_string()),
+        },
+    ];
+
+    for cmd in cmds {
+        assert!(cmd.is_privileged(), "command must be privileged: {cmd:?}");
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    let events = [
+        ServerEvent::GitHubAccounts {
+            accounts: vec![GitHubAccountSummary {
+                account_id: "acct-1".to_string(),
+                label: "Work".to_string(),
+                read_configured: true,
+                read_login: Some("octocat".to_string()),
+                read_verified_at_unix: Some(1_700_000_000),
+                write_configured: false,
+                write_login: None,
+                write_verified_at_unix: None,
+                write_repos: vec!["Acme/Zeal".to_string()],
+                identity_matched: false,
+                disconnected: false,
+                last_error: None,
+            }],
+            error: None,
+        },
+        ServerEvent::PullReviewDetails {
+            request_id: 1,
+            generation: 2,
+            target: target.clone(),
+            resolved_head_sha: Some("abc123def".to_string()),
+            section: ReviewSection::Checks,
+            checks: Some(Box::new(ChecksPage {
+                page: 1,
+                per_page: 50,
+                has_more: true,
+                truncated: false,
+                check_runs: vec![CheckRunDetail {
+                    id: 11,
+                    name: "test".to_string(),
+                    provider: Some("GitHub Actions".to_string()),
+                    status: "completed".to_string(),
+                    conclusion: Some("failure".to_string()),
+                    summary: Some("1 test failed".to_string()),
+                    annotations: vec![CheckAnnotation {
+                        path: Some("src/lib.rs".to_string()),
+                        start_line: Some(10),
+                        end_line: Some(12),
+                        level: "failure".to_string(),
+                        title: Some("assertion failed".to_string()),
+                        message: "expected true".to_string(),
+                    }],
+                    workflow_name: Some("CI".to_string()),
+                    run_id: Some(101),
+                    run_attempt: Some(2),
+                    job_id: Some(202),
+                    failed_step: Some("cargo test".to_string()),
+                    log_available: true,
+                    safe_url: Some("https://github.com/Acme/Zeal/actions/runs/101".to_string()),
+                }],
+                legacy_statuses: vec![LegacyStatusDetail {
+                    id: 12,
+                    context: "ci/legacy".to_string(),
+                    state: "failure".to_string(),
+                    description: Some("broken".to_string()),
+                    safe_url: None,
+                    updated_at: Some("2026-12-29T00:00:00Z".to_string()),
+                }],
+                unmatched_jobs: vec![WorkflowJobDetail {
+                    run_id: 101,
+                    run_attempt: 1,
+                    job_id: 201,
+                    name: "lint".to_string(),
+                    workflow_name: Some("CI".to_string()),
+                    status: "completed".to_string(),
+                    conclusion: Some("success".to_string()),
+                    failed_step: None,
+                    log_available: false,
+                    safe_url: None,
+                }],
+            })),
+            discussion: Some(Box::new(DiscussionPage {
+                page: 1,
+                per_page: 50,
+                has_more: false,
+                truncated: false,
+                requested_reviewers: vec![
+                    RequestedReviewer::User {
+                        login: "alice".to_string(),
+                        safe_url: None,
+                    },
+                    RequestedReviewer::Team {
+                        name: "Platform".to_string(),
+                        slug: "platform".to_string(),
+                        safe_url: None,
+                    },
+                ],
+                reviews: vec![SubmittedReview {
+                    id: 55,
+                    author: "bob".to_string(),
+                    state: "DISMISSED".to_string(),
+                    body: "Please adjust".to_string(),
+                    submitted_at: Some("2026-12-29T01:00:00Z".to_string()),
+                    dismissed: true,
+                    safe_url: None,
+                }],
+                issue_comments: vec![IssueComment {
+                    id: 44,
+                    author: "carol".to_string(),
+                    body: "Looks close".to_string(),
+                    created_at: None,
+                    updated_at: None,
+                    safe_url: None,
+                }],
+                threads: vec![ReviewThread {
+                    root: ReviewComment {
+                        id: 33,
+                        in_reply_to_id: None,
+                        author: "alice".to_string(),
+                        body: "Use checked_add".to_string(),
+                        path: "src/lib.rs".to_string(),
+                        line: None,
+                        original_line: Some(42),
+                        outdated: true,
+                        created_at: None,
+                        safe_url: None,
+                    },
+                    replies: vec![ReviewComment {
+                        id: 34,
+                        in_reply_to_id: Some(33),
+                        author: "octocat".to_string(),
+                        body: "Done".to_string(),
+                        path: "src/lib.rs".to_string(),
+                        line: None,
+                        original_line: Some(42),
+                        outdated: true,
+                        created_at: None,
+                        safe_url: None,
+                    }],
+                }],
+            })),
+            failure: Some(ReviewFailureKind::RateLimited {
+                retry_after_unix: Some(1_700_000_060),
+            }),
+            message: Some("partial".to_string()),
+            safe_url: Some(key.canonical_url()),
+            fetched_at_unix: 1_700_000_000,
+        },
+        ServerEvent::PullJobLogExcerpt {
+            request_id: 2,
+            generation: 2,
+            target: target.clone(),
+            head_sha: "abc123def".to_string(),
+            job_id: 202,
+            excerpt: Some(Box::new(JobLogExcerpt {
+                run_id: 101,
+                run_attempt: 2,
+                job_id: 202,
+                text: "error[E0308]".to_string(),
+                line_count: 1,
+                truncated: true,
+                redacted: true,
+            })),
+            failure: None,
+            message: None,
+            safe_url: None,
+        },
+        ServerEvent::ReviewFeedbackPreview {
+            request_id: 3,
+            preview: Some(Box::new(FeedbackPreview {
+                preview_id: "fb-1".to_string(),
+                target: target.clone(),
+                head_sha: "abc123def".to_string(),
+                destination_session_id: "sess-1".to_string(),
+                destination_backend: BackendKind::Claude,
+                destination_model: Some("sonnet".to_string()),
+                quoted_text: "> comment".to_string(),
+                source_labels: vec!["inline:33".to_string()],
+                disclosure: "Sent to configured provider".to_string(),
+                truncated: false,
+                expires_at_unix: 1_700_000_060,
+            })),
+            error: None,
+        },
+        ServerEvent::ReviewFeedbackSent {
+            preview_id: "fb-1".to_string(),
+            sent: true,
+            error: None,
+        },
+        ServerEvent::PullDraftBuilt {
+            request_id: 4,
+            session_id: "sess-1".to_string(),
+            draft: Some(Box::new(PullDraftEvidence {
+                session_id: "sess-1".to_string(),
+                target_repo: Some(("Acme".to_string(), "Zeal".to_string())),
+                available_remotes: vec![PullRemoteOption {
+                    remote_name: "origin".to_string(),
+                    owner: "Acme".to_string(),
+                    repo: "Zeal".to_string(),
+                }],
+                base_branch: Some("main".to_string()),
+                head_owner: Some("Acme".to_string()),
+                head_repo: Some("Zeal".to_string()),
+                head_branch: Some("feat/review".to_string()),
+                head_sha: Some("abc123def".to_string()),
+                head_published: true,
+                is_fork: false,
+                changed_paths: vec!["src/lib.rs".to_string()],
+                omitted_protected_count: 1,
+                verification_summary: "No verified test runs recorded".to_string(),
+                tests_verified: false,
+                suggested_title: "Add review view".to_string(),
+                suggested_body: "Summary".to_string(),
+                original_title: None,
+                original_body: None,
+                existing_pull: Some(key.clone()),
+            })),
+            error: None,
+        },
+        ServerEvent::PullMutationPrepared {
+            request_id: 5,
+            preview: Some(Box::new(PendingPullPreview {
+                preview_id: "mut-1".to_string(),
+                session_id: "sess-1".to_string(),
+                account_id: "acct-1".to_string(),
+                intent: PullIntent::Merge {
+                    pull: key.clone(),
+                    base_branch: "main".to_string(),
+                    expected_head_sha: "abc123def".to_string(),
+                    method: PullMergeMethod::Merge,
+                },
+                account_login: "octocat".to_string(),
+                summary: "Merge #7".to_string(),
+                expires_at_unix: 1_700_000_060,
+            })),
+            error: None,
+        },
+        ServerEvent::PullMutationCancelled {
+            preview_id: "mut-1".to_string(),
+            cancelled: true,
+        },
+        ServerEvent::PullMutationResult {
+            preview_id: Some("mut-1".to_string()),
+            request_id: Some(8),
+            outcome: PullMutationOutcome::OutcomeUnknown {
+                reason: "timeout".to_string(),
+                target_repo: ("Acme".to_string(), "Zeal".to_string()),
+                pull: Some(key),
+            },
+        },
+    ];
+
+    for event in events {
+        assert!(event.is_privileged(), "event must be privileged: {event:?}");
         write_frame(&mut server, &event).await.unwrap();
         let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
         assert_eq!(decoded, Some(event));

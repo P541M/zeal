@@ -1,6 +1,6 @@
 //! Durable session pull request links, canonical validation, and read-only GitHub lookups.
 
-use super::{CommandOutcome, CoreEngine, blocking};
+use super::{CallerId, CommandOutcome, CoreEngine, blocking};
 use crate::CoreError;
 use crate::trust::WorkspaceTrust;
 use serde_json::Value;
@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use zeal_protocol::{
-    EventEnvelope, PullKey, PullLookupOutcome, PullRecord, PullSource, ServerEvent,
+    EventEnvelope, FeedbackSourceId, GitHubCredentialRole, GitHubTokenInput, PullIntent, PullKey,
+    PullLookupOutcome, PullMutationOutcome, PullRecord, PullSource, ReviewFailureKind,
+    ReviewSection, ReviewTarget, ServerEvent,
 };
 use zeal_workspace::{find_git, github_origin, workspace_git_info};
 
@@ -219,5 +221,218 @@ pub(super) async fn handle_get_session_pulls(
         pulls,
         suggestions,
         discovery_outcome,
+    }))
+}
+
+pub(super) async fn handle_get_github_accounts() -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+        accounts: Vec::new(),
+        error: None,
+    }))
+}
+
+pub(super) async fn handle_configure_github_account(
+    _account_id: String,
+    _label: Option<String>,
+    _role: GitHubCredentialRole,
+    _token: GitHubTokenInput,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+        accounts: Vec::new(),
+        error: Some("GitHub account storage is not configured yet.".to_string()),
+    }))
+}
+
+pub(super) async fn handle_set_github_write_repos(
+    _account_id: String,
+    _repos: Vec<String>,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+        accounts: Vec::new(),
+        error: Some("GitHub account storage is not configured yet.".to_string()),
+    }))
+}
+
+pub(super) async fn handle_forget_github_account(
+    _account_id: String,
+    _role: Option<GitHubCredentialRole>,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::GitHubAccounts {
+        accounts: Vec::new(),
+        error: None,
+    }))
+}
+
+pub(super) async fn handle_get_pull_review_details(
+    request_id: u64,
+    generation: u64,
+    target: ReviewTarget,
+    section: ReviewSection,
+    _page: u32,
+    _per_page: u32,
+) -> Result<CommandOutcome, CoreError> {
+    let valid = target.validated();
+    let (failure, message, safe_url) = match valid {
+        Some(ref t) => (
+            ReviewFailureKind::Unavailable,
+            Some("GitHub review details client is not configured yet.".to_string()),
+            Some(t.pull.canonical_url()),
+        ),
+        None => (
+            ReviewFailureKind::InvalidTarget,
+            Some("Invalid GitHub review target.".to_string()),
+            None,
+        ),
+    };
+    Ok(CommandOutcome::Direct(ServerEvent::PullReviewDetails {
+        request_id,
+        generation,
+        target,
+        resolved_head_sha: None,
+        section,
+        checks: None,
+        discussion: None,
+        failure: Some(failure),
+        message,
+        safe_url,
+        fetched_at_unix: 0,
+    }))
+}
+
+pub(super) async fn handle_get_pull_job_log_excerpt(
+    request_id: u64,
+    generation: u64,
+    target: ReviewTarget,
+    head_sha: String,
+    _run_id: u64,
+    _run_attempt: u32,
+    job_id: u64,
+) -> Result<CommandOutcome, CoreError> {
+    let valid = target.validated();
+    let (failure, message, safe_url) = match valid {
+        Some(ref t) => (
+            ReviewFailureKind::Unavailable,
+            Some("GitHub job log client is not configured yet.".to_string()),
+            Some(t.pull.canonical_url()),
+        ),
+        None => (
+            ReviewFailureKind::InvalidTarget,
+            Some("Invalid GitHub review target.".to_string()),
+            None,
+        ),
+    };
+    Ok(CommandOutcome::Direct(ServerEvent::PullJobLogExcerpt {
+        request_id,
+        generation,
+        target,
+        head_sha,
+        job_id,
+        excerpt: None,
+        failure: Some(failure),
+        message,
+        safe_url,
+    }))
+}
+
+pub(super) async fn handle_preview_review_feedback(
+    _caller_id: CallerId,
+    request_id: u64,
+    _target: ReviewTarget,
+    _head_sha: String,
+    _sources: Vec<FeedbackSourceId>,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::ReviewFeedbackPreview {
+        request_id,
+        preview: None,
+        error: Some("GitHub review feedback is not configured yet.".to_string()),
+    }))
+}
+
+pub(super) async fn handle_send_review_feedback(
+    _caller_id: CallerId,
+    preview_id: String,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::ReviewFeedbackSent {
+        preview_id,
+        sent: false,
+        error: Some("No matching feedback preview found.".to_string()),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_build_pull_draft(
+    request_id: u64,
+    session_id: String,
+    _target_repo: Option<Box<(String, String)>>,
+    _base_branch: Option<String>,
+    _head_owner: Option<String>,
+    _head_repo: Option<String>,
+    _head_branch: Option<String>,
+    _existing_pull: Option<Box<PullKey>>,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::PullDraftBuilt {
+        request_id,
+        session_id,
+        draft: None,
+        error: Some("PR draft generation is not configured yet.".to_string()),
+    }))
+}
+
+pub(super) async fn handle_prepare_pull_mutation(
+    _caller_id: CallerId,
+    request_id: u64,
+    _session_id: String,
+    _account_id: String,
+    _intent: Box<PullIntent>,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::PullMutationPrepared {
+        request_id,
+        preview: None,
+        error: Some("GitHub PR mutations are not configured yet.".to_string()),
+    }))
+}
+
+pub(super) async fn handle_cancel_pull_mutation(
+    _caller_id: CallerId,
+    preview_id: String,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::PullMutationCancelled {
+        preview_id,
+        cancelled: false,
+    }))
+}
+
+pub(super) async fn handle_confirm_pull_mutation(
+    _caller_id: CallerId,
+    preview_id: String,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+        preview_id: Some(preview_id),
+        request_id: None,
+        outcome: PullMutationOutcome::Rejected {
+            reason: "No matching PR mutation preview found.".to_string(),
+        },
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_reconcile_pull_mutation(
+    _caller_id: CallerId,
+    request_id: u64,
+    _session_id: String,
+    _account_id: String,
+    _target_repo: Box<(String, String)>,
+    _pull: Option<Box<PullKey>>,
+    _base_branch: Option<String>,
+    _head_owner: Option<String>,
+    _head_repo: Option<String>,
+    _head_branch: Option<String>,
+) -> Result<CommandOutcome, CoreError> {
+    Ok(CommandOutcome::Direct(ServerEvent::PullMutationResult {
+        preview_id: None,
+        request_id: Some(request_id),
+        outcome: PullMutationOutcome::Rejected {
+            reason: "GitHub reconciliation is not configured yet.".to_string(),
+        },
     }))
 }

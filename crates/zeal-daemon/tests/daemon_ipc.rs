@@ -2054,3 +2054,134 @@ impl zeal_core::UpdateCheck for NoCheck {
         panic!("no check may follow from the settings");
     }
 }
+
+#[tokio::test]
+async fn review_is_requester_only() {
+    use zeal_protocol::{PullKey, ReviewSection, ReviewTarget};
+
+    let dir = TempDir::new().expect("tempdir");
+    let paths = test_paths(&dir);
+    let engine = new_test_engine(&paths);
+    let server = DaemonServer::bind(paths.clone(), Arc::clone(&engine)).expect("bind server");
+    let registry = server.child_registry();
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let target = ReviewTarget {
+        session_id: "sess-review".to_string(),
+        account_id: "acct-1".to_string(),
+        pull: PullKey {
+            owner: "Acme".to_string(),
+            repo: "Zeal".to_string(),
+            number: 7,
+        },
+    };
+
+    // 1. Two privileged clients: private review replies go only to the requester.
+    let mut requester = DaemonClient::connect(&paths, ClientKind::Gui)
+        .await
+        .expect("connect requester");
+    let mut observer = DaemonClient::connect(&paths, ClientKind::Gui)
+        .await
+        .expect("connect observer");
+
+    requester
+        .send_command(ClientCommand::CreateSession {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            title: Some("Review isolation".to_string()),
+            backend: None,
+            model: None,
+            autonomy_mode: None,
+            acp_agent: None,
+            reasoning_effort: None,
+        })
+        .await
+        .expect("create session");
+    let created = recv_with_timeout(&mut requester).await;
+    let session_id = match created.event {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    let req_target = ReviewTarget {
+        session_id: session_id.clone(),
+        ..target.clone()
+    };
+    requester
+        .send_command(ClientCommand::GetPullReviewDetails {
+            request_id: 11,
+            generation: 1,
+            target: req_target,
+            section: ReviewSection::Checks,
+            page: 1,
+            per_page: 50,
+        })
+        .await
+        .expect("send review request");
+
+    let direct = recv_with_timeout(&mut requester).await;
+    assert!(
+        matches!(
+            direct.event,
+            ServerEvent::PullReviewDetails { request_id: 11, .. }
+        ),
+        "expected PullReviewDetails direct reply, got {:?}",
+        direct.event
+    );
+
+    // Emit a global sentinel broadcast observed by both privileged clients.
+    requester
+        .send_command(ClientCommand::SetPullDiscovery {
+            session_id: session_id.clone(),
+            enabled: true,
+        })
+        .await
+        .expect("send sentinel");
+
+    let observer_first = recv_with_timeout(&mut observer).await;
+    assert!(
+        matches!(
+            observer_first.event,
+            ServerEvent::SessionPullsUpdated {
+                session_id: ref sid,
+                discovery_enabled: true,
+                ..
+            } if sid == &session_id
+        ),
+        "observer received unexpected event before sentinel: {:?}",
+        observer_first.event
+    );
+
+    // 2. Unprivileged child-process client is denied privileged review commands.
+    registry.register_child(std::process::id());
+    let mut unprivileged = DaemonClient::connect(&paths, ClientKind::Test)
+        .await
+        .expect("connect unprivileged");
+    for command in [
+        ClientCommand::GetGitHubAccounts,
+        ClientCommand::GetPullReviewDetails {
+            request_id: 12,
+            generation: 1,
+            target,
+            section: ReviewSection::Discussion,
+            page: 1,
+            per_page: 50,
+        },
+    ] {
+        unprivileged
+            .send_command(command.clone())
+            .await
+            .expect("send unprivileged command");
+        let reply = recv_with_timeout(&mut unprivileged).await.event;
+        assert!(
+            matches!(&reply, ServerEvent::CommandRejected { reason } if reason.contains("privileged")),
+            "{command:?}: {reply:?}"
+        );
+    }
+
+    shutdown.cancel();
+    server_task
+        .await
+        .expect("server join")
+        .expect("server exit");
+}

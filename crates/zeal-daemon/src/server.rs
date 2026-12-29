@@ -356,6 +356,8 @@ async fn handle_connection(
     let mut browser_rx = engine.subscribe_browser_events();
     // Dropped with the connection, which ends what it watches.
     let mut watcher = engine.browser_watcher();
+    // Dropped with the connection, revoking caller-bound previews.
+    let caller = engine.register_caller();
 
     // Dedicated cancel-safe reader task so `tokio::select!` never drops
     // `read_frame` mid-frame.
@@ -510,7 +512,13 @@ async fn handle_connection(
                                     reason: STOPPING.to_string(),
                                 })
                             } else {
-                                engine.handle_command(other_cmd, allow_privileged).await
+                                engine
+                                    .handle_command_from_caller(
+                                        other_cmd,
+                                        allow_privileged,
+                                        caller.id(),
+                                    )
+                                    .await
                             }
                         };
                         match outcome {

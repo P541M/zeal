@@ -1217,6 +1217,40 @@ pub struct CoreEngine {
     browser_tx: broadcast::Sender<EventEnvelope>,
     browser_turns: BrowserTurns,
     live_questions: LiveQuestions,
+    next_caller_id: Arc<std::sync::atomic::AtomicU64>,
+    caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>>,
+}
+
+/// Opaque identity assigned to one authenticated transport connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CallerId(pub u64);
+
+type CallerRevokeHook = Arc<dyn Fn(CallerId) + Send + Sync>;
+
+/// RAII guard tying a transport connection's lifetime to caller-bound previews.
+pub struct CallerGuard {
+    caller_id: CallerId,
+    hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>>,
+}
+
+impl CallerGuard {
+    /// Returns the opaque [`CallerId`] owned by this connection.
+    #[must_use]
+    pub fn id(&self) -> CallerId {
+        self.caller_id
+    }
+}
+
+impl Drop for CallerGuard {
+    fn drop(&mut self) {
+        let hooks: Vec<CallerRevokeHook> = match self.hooks.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for hook in hooks {
+            hook(self.caller_id);
+        }
+    }
 }
 
 impl CoreEngine {
@@ -1366,6 +1400,29 @@ impl CoreEngine {
             browser_tx: broadcast::channel(browser::EVENT_CAPACITY).0,
             browser_turns: BrowserTurns::default(),
             live_questions,
+            next_caller_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            caller_revocation_hooks: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Registers one authenticated transport connection and returns a guard that
+    /// revokes caller-bound previews when dropped.
+    #[must_use]
+    pub fn register_caller(&self) -> CallerGuard {
+        let id = self
+            .next_caller_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CallerGuard {
+            caller_id: CallerId(id),
+            hooks: Arc::clone(&self.caller_revocation_hooks),
+        }
+    }
+
+    /// Installs a hook invoked when a [`CallerGuard`] drops (disconnect cleanup).
+    pub fn add_caller_revocation_hook(&self, hook: Arc<dyn Fn(CallerId) + Send + Sync>) {
+        match self.caller_revocation_hooks.lock() {
+            Ok(mut guard) => guard.push(hook),
+            Err(poisoned) => poisoned.into_inner().push(hook),
         }
     }
 
@@ -1950,6 +2007,17 @@ impl CoreEngine {
         cmd: ClientCommand,
         allow_privileged: bool,
     ) -> Result<CommandOutcome, CoreError> {
+        self.handle_command_from_caller(cmd, allow_privileged, CallerId(0))
+            .await
+    }
+
+    /// Handles a [`ClientCommand`] on behalf of an authenticated transport caller.
+    pub async fn handle_command_from_caller(
+        &self,
+        cmd: ClientCommand,
+        allow_privileged: bool,
+        caller_id: CallerId,
+    ) -> Result<CommandOutcome, CoreError> {
         if cmd.is_privileged() && !allow_privileged {
             return Ok(CommandOutcome::Rejected {
                 reason: "privileged command rejected for unprivileged caller".to_string(),
@@ -2439,6 +2507,145 @@ impl CoreEngine {
                 session_id,
                 enabled,
             } => pull_requests::handle_set_pull_discovery(self, session_id, enabled).await,
+
+            ClientCommand::GetGitHubAccounts => pull_requests::handle_get_github_accounts().await,
+
+            ClientCommand::ConfigureGitHubAccount {
+                account_id,
+                label,
+                role,
+                token,
+            } => {
+                pull_requests::handle_configure_github_account(account_id, label, role, token).await
+            }
+
+            ClientCommand::SetGitHubWriteRepos { account_id, repos } => {
+                pull_requests::handle_set_github_write_repos(account_id, repos).await
+            }
+
+            ClientCommand::ForgetGitHubAccount { account_id, role } => {
+                pull_requests::handle_forget_github_account(account_id, role).await
+            }
+
+            ClientCommand::GetPullReviewDetails {
+                request_id,
+                generation,
+                target,
+                section,
+                page,
+                per_page,
+            } => {
+                pull_requests::handle_get_pull_review_details(
+                    request_id, generation, target, section, page, per_page,
+                )
+                .await
+            }
+
+            ClientCommand::GetPullJobLogExcerpt {
+                request_id,
+                generation,
+                target,
+                head_sha,
+                run_id,
+                run_attempt,
+                job_id,
+            } => {
+                pull_requests::handle_get_pull_job_log_excerpt(
+                    request_id,
+                    generation,
+                    target,
+                    head_sha,
+                    run_id,
+                    run_attempt,
+                    job_id,
+                )
+                .await
+            }
+
+            ClientCommand::PreviewReviewFeedback {
+                request_id,
+                target,
+                head_sha,
+                sources,
+            } => {
+                pull_requests::handle_preview_review_feedback(
+                    caller_id, request_id, target, head_sha, sources,
+                )
+                .await
+            }
+
+            ClientCommand::SendReviewFeedback { preview_id } => {
+                pull_requests::handle_send_review_feedback(caller_id, preview_id).await
+            }
+
+            ClientCommand::BuildPullDraft {
+                request_id,
+                session_id,
+                target_repo,
+                base_branch,
+                head_owner,
+                head_repo,
+                head_branch,
+                existing_pull,
+            } => {
+                pull_requests::handle_build_pull_draft(
+                    request_id,
+                    session_id,
+                    target_repo,
+                    base_branch,
+                    head_owner,
+                    head_repo,
+                    head_branch,
+                    existing_pull,
+                )
+                .await
+            }
+
+            ClientCommand::PreparePullMutation {
+                request_id,
+                session_id,
+                account_id,
+                intent,
+            } => {
+                pull_requests::handle_prepare_pull_mutation(
+                    caller_id, request_id, session_id, account_id, intent,
+                )
+                .await
+            }
+
+            ClientCommand::CancelPullMutation { preview_id } => {
+                pull_requests::handle_cancel_pull_mutation(caller_id, preview_id).await
+            }
+
+            ClientCommand::ConfirmPullMutation { preview_id } => {
+                pull_requests::handle_confirm_pull_mutation(caller_id, preview_id).await
+            }
+
+            ClientCommand::ReconcilePullMutation {
+                request_id,
+                session_id,
+                account_id,
+                target_repo,
+                pull,
+                base_branch,
+                head_owner,
+                head_repo,
+                head_branch,
+            } => {
+                pull_requests::handle_reconcile_pull_mutation(
+                    caller_id,
+                    request_id,
+                    session_id,
+                    account_id,
+                    target_repo,
+                    pull,
+                    base_branch,
+                    head_owner,
+                    head_repo,
+                    head_branch,
+                )
+                .await
+            }
 
             ClientCommand::ListWorktrees { session_id } => {
                 let store = Arc::clone(&self.store);
