@@ -456,6 +456,24 @@ async fn rejects_privileged_command_from_registered_child_descendant() {
         }
     ));
 
+    // Provider sign-in commands are privileged (D18) and must be rejected from descendants.
+    for cmd in [
+        ClientCommand::StartProviderLogin {
+            backend: zeal_protocol::BackendKind::Codex,
+            method: zeal_protocol::ProviderLoginMethod::Browser,
+            session_id: Some(session_id.clone()),
+        },
+        ClientCommand::GetProviderLoginPrompt {
+            login_id: "login-1".to_string(),
+        },
+    ] {
+        client.send_command(cmd).await.expect("send login cmd");
+        assert!(matches!(
+            recv_with_timeout(&mut client).await.event,
+            ServerEvent::CommandRejected { .. }
+        ));
+    }
+
     shutdown.cancel();
     server_task
         .await
