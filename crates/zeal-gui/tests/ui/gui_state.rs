@@ -2836,3 +2836,95 @@ fn a_message_during_a_turn_leaves_running_tools_alone_and_stop_is_sent_once() {
     ));
     assert_eq!(state.stop_turn(), None);
 }
+
+#[test]
+fn thinking_blocks_start_collapsed_and_toggle_only_when_visible() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    // First assistant block has empty/whitespace thinking -> toggle must stay a no-op.
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::ThinkingDelta {
+            text: "   \n\t ".to_string(),
+        },
+    ));
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+    state.toggle_thinking(0);
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+    assert!(!state.toggle_latest_thinking());
+
+    // Real reasoning appends to the streaming block and defaults collapsed.
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::ThinkingDelta {
+            text: "Inspecting layout".to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::TokenDelta {
+            text: "Here is the answer.".to_string(),
+        },
+    ));
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+
+    // Direct toggle flips state cleanly.
+    state.toggle_thinking(0);
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: true,
+            ..
+        }
+    ));
+
+    // A later assistant block with no reasoning does not block toggle_latest_thinking
+    // from targeting the latest block that actually has visible reasoning.
+    state.apply_event(env("s1", 4, ServerEvent::TurnCompleted));
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::TokenDelta {
+            text: "Follow-up without reasoning.".to_string(),
+        },
+    ));
+    assert_eq!(state.blocks.len(), 2);
+    state.toggle_thinking(1);
+    assert!(matches!(
+        &state.blocks[1],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+    assert!(state.toggle_latest_thinking());
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+}

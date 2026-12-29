@@ -144,6 +144,7 @@ pub(crate) fn render_chat_canvas(
             }
             ChatBlock::Assistant {
                 thinking,
+                thinking_expanded,
                 markdown,
                 streaming,
             } => {
@@ -166,12 +167,15 @@ pub(crate) fn render_chat_canvas(
                         }),
                     )
                     .child(render_assistant_block(
+                        idx,
                         thinking,
+                        *thinking_expanded,
                         markdown,
                         *streaming,
                         app.state.thinking_started_at,
                         &app.state.appearance,
                         tokens,
+                        cx,
                     ))
                     .when(!*streaming && !markdown.trim().is_empty(), |el| {
                         el.child(
@@ -303,6 +307,8 @@ pub(crate) fn render_chat_canvas(
 
     div()
         .size_full()
+        .min_h_0()
+        .min_w_0()
         .flex()
         .flex_col()
         .child(
@@ -310,6 +316,7 @@ pub(crate) fn render_chat_canvas(
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .child(
@@ -371,12 +378,16 @@ pub(crate) fn render_chat_canvas(
         // and Deny remain visible regardless of transcript scroll position or window height.
         .when_some(active_approval, |el, approval| {
             el.child(
-                div().w_full().flex().justify_center().px_6().pt_2().child(
-                    div()
-                        .w_full()
-                        .max_w(px(720.0))
-                        .min_w_0()
-                        .child(render_permission_card(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .px_6()
+                    .pt_2()
+                    .child(div().w_full().max_w(px(720.0)).min_w_0().child(
+                        render_permission_card(
                             app,
                             approval,
                             app.state.pending_approvals.len(),
@@ -384,13 +395,15 @@ pub(crate) fn render_chat_canvas(
                             mono_family,
                             tokens,
                             cx,
-                        )),
-                ),
+                        ),
+                    )),
             )
         })
         .child(
             div()
                 .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -403,6 +416,7 @@ pub(crate) fn render_chat_canvas(
                         div()
                             .w_full()
                             .max_w(px(720.0))
+                            .min_w_0()
                             .child(render_structured_plan_strip(app, tokens, cx)),
                     )
                 })
@@ -410,6 +424,8 @@ pub(crate) fn render_chat_canvas(
                     div()
                         .w_full()
                         .max_w(px(720.0))
+                        .min_w_0()
+                        .flex_shrink_0()
                         .child(composer::render_composer(app, tokens, cx)),
                 ),
         )
@@ -1079,48 +1095,180 @@ fn render_user_bubble(text: &str, tokens: &ThemeTokens) -> impl IntoElement {
     )
 }
 
-fn render_assistant_block(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThinkingRowPresentation {
+    status_label: &'static str,
+    timer_label: Option<String>,
+    preview: Option<String>,
+    has_detail: bool,
+}
+
+const THINKING_PREVIEW_MAX_CHARS: usize = 96;
+
+fn normalize_single_line_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn build_thinking_row_presentation(
     thinking: &str,
+    streaming: bool,
+    elapsed_secs: Option<u64>,
+    reduced_motion: bool,
+) -> Option<ThinkingRowPresentation> {
+    if thinking.trim().is_empty() {
+        return None;
+    }
+    let mut non_empty_lines = thinking
+        .lines()
+        .map(sanitize_single_line)
+        .map(|line| normalize_single_line_whitespace(&line))
+        .filter(|line| !line.is_empty());
+    let first_line = non_empty_lines.next()?;
+    let has_more_lines = non_empty_lines.next().is_some();
+    let char_count = first_line.chars().count();
+    let preview = if char_count > THINKING_PREVIEW_MAX_CHARS
+        || (has_more_lines && char_count == THINKING_PREVIEW_MAX_CHARS)
+    {
+        let keep = THINKING_PREVIEW_MAX_CHARS.saturating_sub(1);
+        let mut out: String = first_line.chars().take(keep).collect();
+        out.push('…');
+        out
+    } else if has_more_lines {
+        format!("{first_line}…")
+    } else {
+        first_line
+    };
+    let status_label = if streaming { "Thinking" } else { "Thought" };
+    let timer_label = if streaming && !reduced_motion {
+        Some(format!("{}s", elapsed_secs.unwrap_or(0)))
+    } else {
+        None
+    };
+    Some(ThinkingRowPresentation {
+        status_label,
+        timer_label,
+        preview: Some(preview),
+        has_detail: true,
+    })
+}
+
+fn format_thinking_detail(thinking: &str) -> String {
+    sanitize_untrusted_text(thinking)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_assistant_block(
+    block_idx: usize,
+    thinking: &str,
+    thinking_expanded: bool,
     markdown: &str,
     streaming: bool,
     thinking_started_at: Option<Instant>,
     appearance: &crate::theme::GuiAppearance,
     tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let mono_px = appearance.mono_px();
     let mono_family = appearance.mono_font_family();
     let reduced_motion = appearance.reduced_motion;
-    let mut container = div().w_full().flex().flex_col().gap_2();
-    if !thinking.is_empty() {
-        let label = if streaming {
-            if reduced_motion {
-                format!("Thinking… {thinking}")
-            } else {
-                let secs = thinking_started_at
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0);
-                format!("Thinking… ({secs}s) {thinking}")
-            }
+    let elapsed_secs = thinking_started_at.map(|t| t.elapsed().as_secs());
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
+    if let Some(pres) =
+        build_thinking_row_presentation(thinking, streaming, elapsed_secs, reduced_motion)
+    {
+        let show_detail = thinking_expanded && pres.has_detail;
+        let chevron = if show_detail {
+            Icon::ChevronDown
         } else {
-            let first_line = thinking.lines().next().unwrap_or(thinking);
-            let chars = thinking.chars().count();
-            if chars > 120 {
-                format!("Thought ({chars} chars): {first_line}…")
-            } else {
-                format!("Thought: {first_line}")
-            }
+            Icon::ChevronRight
+        };
+        let border_color = if streaming {
+            tokens.accent
+        } else {
+            tokens.border_subtle
+        };
+        let tooltip_label = if show_detail {
+            "Hide reasoning (t)"
+        } else {
+            "Show reasoning (t)"
         };
         container = container.child(
             div()
-                .px_3()
-                .py_1p5()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
                 .rounded_md()
                 .bg(ThemeTokens::color(tokens.bg_surface))
                 .border_l_2()
-                .border_color(ThemeTokens::color(tokens.accent))
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(label),
+                .border_color(ThemeTokens::color(border_color))
+                .child(
+                    div()
+                        .id(("thinking-toggle", block_idx))
+                        .cursor_pointer()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .focus(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .tooltip(text_tooltip(tooltip_label, tokens))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.toggle_thinking(block_idx);
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(chevron, 12.0, tokens.text_secondary))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(pres.status_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .when(!show_detail, |el| {
+                                    el.when_some(pres.preview, |el, preview| el.child(preview))
+                                }),
+                        )
+                        .when_some(pres.timer_label, |el, timer| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono_family)
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(timer),
+                            )
+                        }),
+                )
+                .when(show_detail, |el| {
+                    el.child(
+                        div()
+                            .id(("thinking-detail", block_idx))
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(220.0))
+                            .overflow_y_scroll()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_hairline))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format_thinking_detail(thinking)),
+                    )
+                }),
         );
     }
 
@@ -3676,4 +3824,88 @@ fn render_pull_suggestion(
                     cx.notify();
                 })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_row_bounds_long_single_line_and_hides_char_count() {
+        let long = "x".repeat(2000);
+
+        let streaming = build_thinking_row_presentation(&long, true, Some(7), false)
+            .expect("non-empty thinking produces a row");
+        assert_eq!(streaming.status_label, "Thinking");
+        assert_eq!(streaming.timer_label.as_deref(), Some("7s"));
+        assert!(streaming.has_detail);
+        let streaming_preview = streaming.preview.expect("preview present");
+        assert!(streaming_preview.ends_with('…'));
+        assert!(!streaming_preview.contains('\n'));
+        assert!(streaming_preview.chars().count() <= THINKING_PREVIEW_MAX_CHARS);
+        assert!(!streaming_preview.contains("chars"));
+        assert!(!streaming_preview.contains("2000"));
+
+        let reduced = build_thinking_row_presentation(&long, true, Some(7), true)
+            .expect("non-empty thinking produces a row");
+        assert_eq!(reduced.status_label, "Thinking");
+        assert_eq!(reduced.timer_label, None);
+        assert_eq!(reduced.preview.as_deref(), Some(streaming_preview.as_str()));
+
+        let completed = build_thinking_row_presentation(&long, false, Some(7), false)
+            .expect("completed thinking produces a row");
+        assert_eq!(completed.status_label, "Thought");
+        assert_eq!(completed.timer_label, None);
+        assert_eq!(
+            completed.preview.as_deref(),
+            Some(streaming_preview.as_str())
+        );
+    }
+
+    #[test]
+    fn thinking_row_multiline_uses_first_non_empty_line_and_preserves_detail() {
+        let raw = "\n   \n  First   check  \u{202E}here  \r\nSecond\tline\u{0007}\nThird line";
+
+        let streaming = build_thinking_row_presentation(raw, true, Some(0), false)
+            .expect("multiline thinking produces a row");
+        assert_eq!(streaming.status_label, "Thinking");
+        assert_eq!(streaming.timer_label.as_deref(), Some("0s"));
+        assert_eq!(streaming.preview.as_deref(), Some("First check here…"));
+
+        let completed = build_thinking_row_presentation(raw, false, Some(12), false)
+            .expect("completed multiline thinking produces a row");
+        assert_eq!(completed.status_label, "Thought");
+        assert_eq!(completed.timer_label, None);
+        assert_eq!(completed.preview.as_deref(), Some("First check here…"));
+
+        let detail = format_thinking_detail(raw);
+        assert!(detail.contains("First   check  here  \nSecond\tline\nThird line"));
+        assert!(!detail.contains('\u{202E}'));
+        assert!(!detail.contains('\u{0007}'));
+    }
+
+    #[test]
+    fn thinking_row_omits_empty_whitespace_and_control_only_text() {
+        for empty in ["", "   ", "\n\t\r\n", "\u{202E}\u{0007}"] {
+            assert_eq!(
+                build_thinking_row_presentation(empty, true, Some(3), false),
+                None
+            );
+            assert_eq!(
+                build_thinking_row_presentation(empty, false, None, false),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_row_exact_limit_multiline_stays_within_bound() {
+        let first = "a".repeat(THINKING_PREVIEW_MAX_CHARS);
+        let text = format!("{first}\nsecond line");
+        let pres = build_thinking_row_presentation(&text, false, None, false)
+            .expect("multiline exact-limit thinking produces a row");
+        let preview = pres.preview.expect("preview present");
+        assert!(preview.ends_with('…'));
+        assert_eq!(preview.chars().count(), THINKING_PREVIEW_MAX_CHARS);
+    }
 }

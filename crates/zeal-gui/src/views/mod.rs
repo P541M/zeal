@@ -3908,15 +3908,24 @@ impl ZealGuiApp {
                     .chat_scroll_state
                     .update_from_scroll(f32::from(off.y), f32::from(max.height));
             }
+        } else if key == "t" && plain {
+            self.state.toggle_latest_thinking();
         } else if key == "space" && plain {
-            // Toggle the latest tool activity group when browsing the conversation by keyboard.
-            if let Some(idx) = self
-                .state
-                .blocks
-                .iter()
-                .rposition(|b| matches!(b, crate::state::ChatBlock::ToolGroup(_)))
-            {
-                self.state.toggle_tool_group(idx);
+            // Toggle the latest collapsible tool group or thinking row when browsing by keyboard.
+            if let Some(idx) = self.state.blocks.iter().rposition(|b| match b {
+                crate::state::ChatBlock::ToolGroup(_) => true,
+                crate::state::ChatBlock::Assistant { thinking, .. } => !thinking.trim().is_empty(),
+                _ => false,
+            }) {
+                match self.state.blocks.get(idx) {
+                    Some(crate::state::ChatBlock::ToolGroup(_)) => {
+                        self.state.toggle_tool_group(idx);
+                    }
+                    Some(crate::state::ChatBlock::Assistant { .. }) => {
+                        self.state.toggle_thinking(idx);
+                    }
+                    _ => {}
+                }
             }
         } else if matches!(key, "escape" | "enter" | "tab") {
             // Only back to the composer: Enter must not send what waits there.
