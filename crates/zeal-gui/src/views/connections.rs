@@ -1174,7 +1174,7 @@ fn render_detail_view(
 
     // Setup requirements
     if !entry.requirements.is_empty() {
-        let can_recheck = entry.scope == ExtensionScope::Global
+        let can_recheck = entry.scope != ExtensionScope::Project
             && entry.source != ConnectionSourceKind::InvalidPlugin;
         let recheck_key = entry.key.clone();
         let mut req_card = detail_card("Setup requirements", tokens).child(

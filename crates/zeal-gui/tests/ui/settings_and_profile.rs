@@ -1589,7 +1589,7 @@ fn hub_projection() {
         ConnectionSourceKind::InstalledPlugin,
         "local-tracker",
         "Local Tracker",
-        ExtensionScope::Global,
+        ExtensionScope::Plugin,
         ConnectionMembership::Connected,
         ConnectionHealth::Ready,
     );
@@ -1599,7 +1599,7 @@ fn hub_projection() {
         ConnectionSourceKind::BuiltinPreset,
         "github",
         "GitHub",
-        ExtensionScope::Global,
+        ExtensionScope::Plugin,
         ConnectionMembership::Available,
         ConnectionHealth::Idle,
     );
@@ -1625,7 +1625,7 @@ fn hub_projection() {
         ConnectionSourceKind::InvalidPlugin,
         "broken-manifest",
         "Broken Plugin",
-        ExtensionScope::Global,
+        ExtensionScope::Plugin,
         ConnectionMembership::NeedsAttention,
         ConnectionHealth::Invalid,
     );
@@ -1956,4 +1956,96 @@ fn hub_projection() {
         } if sid == "sess-a"
     ));
     assert!(!matches!(retry_cmd, ClientCommand::UpdateConnection { .. }));
+
+    // (a) invalidate_for_scope_change retains global plugin rows while dropping project MCPs.
+    let refresh_c = state
+        .connections
+        .request_refresh(Some("sess-a".to_string()));
+    let refresh_c_id = match refresh_c {
+        ClientCommand::GetConnections { request_id, .. } => request_id,
+        other => panic!("expected GetConnections, got {other:?}"),
+    };
+    state.apply_event(global_env(ServerEvent::ConnectionsSnapshot {
+        request_id: refresh_c_id,
+        session_id: Some("sess-a".to_string()),
+        revision: "rev-5".to_string(),
+        workspace_trusted: Some(true),
+        plugins_dir_hint: "/tmp/plugins".to_string(),
+        entries: vec![enabled_plugin, global_mcp, project_mcp],
+    }));
+    let _ = state
+        .connections
+        .invalidate_for_scope_change(Some("sess-c".to_string()));
+    assert!(
+        state
+            .connections
+            .entries
+            .iter()
+            .any(|e| e.key.id == "local-tracker" && e.scope == ExtensionScope::Plugin)
+    );
+    assert!(
+        !state
+            .connections
+            .entries
+            .iter()
+            .any(|e| e.scope == ExtensionScope::Project)
+    );
+
+    // (b) SettingsReloaded while mutating == true does not emit a premature refresh.
+    state.connections.open = true;
+    state.connections.revision = Some("rev-5".to_string());
+    let third_mut = state
+        .connections
+        .request_mutation(
+            ConnectionKey {
+                source: ConnectionSourceKind::BuiltinPreset,
+                id: "github".to_string(),
+            },
+            ConnectionMutation::EnablePlugin {
+                id: "github".to_string(),
+            },
+            false,
+        )
+        .expect("mutation emits UpdateConnection");
+    let third_mut_id = match third_mut {
+        ClientCommand::UpdateConnection { request_id, .. } => request_id,
+        other => panic!("expected UpdateConnection, got {other:?}"),
+    };
+    state.settings.open = true;
+    state.settings.section = SettingsSection::Plugins;
+    assert!(state.connections.mutating);
+    state.apply_event(global_env(ServerEvent::SettingsReloaded {
+        raw_toml: SecretText::new(String::new()),
+        sha256: "sha-mut".to_string(),
+        provider_keys: Vec::new(),
+        available_backends: Vec::new(),
+        restart_required: Vec::new(),
+        problem: None,
+        sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: true,
+        provider_health: Vec::new(),
+    }));
+    assert!(state.take_connection_commands().is_empty());
+
+    // (c) apply_send_failure clears in-flight state and marks saved_refresh_needed on post-save send failure.
+    state.apply_event(global_env(ServerEvent::ConnectionUpdated {
+        request_id: third_mut_id,
+        action: ConnectionMutation::EnablePlugin {
+            id: "github".to_string(),
+        },
+        revision: "rev-6".to_string(),
+        note: None,
+    }));
+    let _ = state.take_connection_commands();
+    assert!(state.connections.awaiting_post_save_refresh);
+    state.connections.apply_send_failure();
+    assert!(!state.connections.loading);
+    assert!(!state.connections.mutating);
+    assert!(!state.connections.checking_setup);
+    assert!(state.connections.saved_refresh_needed);
+    assert_eq!(
+        state.connections.error.as_deref(),
+        Some("Saved, refresh needed: daemon is unavailable.")
+    );
 }

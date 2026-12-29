@@ -425,6 +425,25 @@ impl ConnectionsHubState {
         }
     }
 
+    /// Clears pending flags after a transport send failure (daemon unavailable).
+    /// When a mutation already succeeded and only the follow-up refresh failed to send,
+    /// surfaces `"Saved, refresh needed"` so retries remain read-only.
+    pub fn apply_send_failure(&mut self) {
+        self.pending_list = None;
+        self.pending_setup = None;
+        self.pending_mutation = None;
+        self.loading = false;
+        self.mutating = false;
+        self.checking_setup = false;
+        if self.awaiting_post_save_refresh {
+            self.saved_refresh_needed = true;
+            self.awaiting_post_save_refresh = false;
+            self.error = Some("Saved, refresh needed: daemon is unavailable.".to_string());
+        } else {
+            self.error = Some("Daemon is unavailable; reconnect and retry.".to_string());
+        }
+    }
+
     /// Invalidates session-bound snapshot state on session or workspace change.
     /// Returns a refresh command if the hub is currently open.
     #[must_use]
@@ -434,7 +453,7 @@ impl ConnectionsHubState {
     ) -> Option<ClientCommand> {
         if self.snapshot_session_id != new_session_id {
             self.workspace_trusted = None;
-            self.entries.retain(|e| e.scope == ExtensionScope::Global);
+            self.entries.retain(|e| e.scope != ExtensionScope::Project);
             self.snapshot_session_id = None;
             self.has_snapshot = false;
             self.revision = None;
@@ -458,10 +477,10 @@ impl ConnectionsHubState {
     }
 
     /// Marks the cached revision stale after an external settings reload without
-    /// clobbering an active post-save refresh.
+    /// clobbering an active mutation or post-save refresh.
     #[must_use]
     pub fn invalidate_for_settings_reload(&mut self) -> Option<ClientCommand> {
-        if self.awaiting_post_save_refresh {
+        if self.awaiting_post_save_refresh || self.pending_mutation.is_some() {
             return None;
         }
         self.revision = None;
@@ -523,7 +542,8 @@ impl ConnectionsHubState {
         self.entries
             .iter()
             .filter(|e| {
-                e.membership == ConnectionMembership::Connected && e.scope == ExtensionScope::Global
+                e.membership == ConnectionMembership::Connected
+                    && e.scope != ExtensionScope::Project
             })
             .collect()
     }

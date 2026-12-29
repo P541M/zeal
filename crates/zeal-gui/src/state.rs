@@ -5413,6 +5413,7 @@ impl GuiState {
                 } else if self.settings.open
                     && self.settings.section == SettingsSection::Plugins
                     && !self.connections.awaiting_post_save_refresh
+                    && !self.connections.mutating
                 {
                     let cmd = self
                         .connections

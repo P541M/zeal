@@ -561,7 +561,9 @@ impl ZealGuiApp {
         let was_awaiting_initial = self.state.awaiting_initial_workspace;
         self.state.apply_event(envelope);
         for cmd in self.state.take_connection_commands() {
-            self.send(cmd);
+            if !self.send(cmd) {
+                self.state.connections.apply_send_failure();
+            }
         }
         if self.state.setup.deferred_launch_ready {
             self.state.setup.deferred_launch_ready = false;
@@ -2023,7 +2025,9 @@ impl ZealGuiApp {
 
     pub(crate) fn open_connections_hub(&mut self, origin: HubOrigin, cx: &mut Context<Self>) {
         let cmds = self.state.open_connections_hub(origin);
-        self.send_commands(cmds);
+        if !cmds.is_empty() && !self.send_commands(cmds) {
+            self.state.connections.apply_send_failure();
+        }
         cx.notify();
     }
 
@@ -2037,7 +2041,9 @@ impl ZealGuiApp {
         let cmds = self
             .state
             .open_connections_confirmation(origin, key, confirmation);
-        self.send_commands(cmds);
+        if !cmds.is_empty() && !self.send_commands(cmds) {
+            self.state.connections.apply_send_failure();
+        }
         cx.notify();
     }
 
@@ -2051,7 +2057,9 @@ impl ZealGuiApp {
             .state
             .connections
             .request_refresh(self.state.active_session_id.clone());
-        self.send(cmd);
+        if !self.send(cmd) {
+            self.state.connections.apply_send_failure();
+        }
         cx.notify();
     }
 
@@ -2060,13 +2068,17 @@ impl ZealGuiApp {
             .state
             .connections
             .retry_refresh(self.state.active_session_id.clone());
-        self.send(cmd);
+        if !self.send(cmd) {
+            self.state.connections.apply_send_failure();
+        }
         cx.notify();
     }
 
     pub(crate) fn recheck_connection_setup(&mut self, key: ConnectionKey, cx: &mut Context<Self>) {
-        if let Some(cmd) = self.state.connections.request_setup_check(key) {
-            self.send(cmd);
+        if let Some(cmd) = self.state.connections.request_setup_check(key)
+            && !self.send(cmd)
+        {
+            self.state.connections.apply_send_failure();
         }
         cx.notify();
     }
@@ -2078,8 +2090,10 @@ impl ZealGuiApp {
         cx: &mut Context<Self>,
     ) {
         let dirty = self.state.settings.raw_editor_dirty;
-        if let Some(cmd) = self.state.connections.request_mutation(key, action, dirty) {
-            self.send(cmd);
+        if let Some(cmd) = self.state.connections.request_mutation(key, action, dirty)
+            && !self.send(cmd)
+        {
+            self.state.connections.apply_send_failure();
         }
         cx.notify();
     }
@@ -2091,8 +2105,10 @@ impl ZealGuiApp {
         cx: &mut Context<Self>,
     ) {
         self.state.settings.reload_raw_editor();
-        if let Some(cmd) = self.state.connections.request_mutation(key, action, false) {
-            self.send(cmd);
+        if let Some(cmd) = self.state.connections.request_mutation(key, action, false)
+            && !self.send(cmd)
+        {
+            self.state.connections.apply_send_failure();
         }
         cx.notify();
     }
