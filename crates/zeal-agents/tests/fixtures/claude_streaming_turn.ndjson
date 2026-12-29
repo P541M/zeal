@@ -1,7 +1,8 @@
-{"type":"system","subtype":"init","session_id":"claude-sess-123"}
+{"type":"system","subtype":"init","session_id":"claude-sess-123","model":"claude-ignored-init"}
+{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-sonnet-4-6"}}}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Inspecting repo"}}}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}
-{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}
+{"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"test result: ok. 5 passed"}]}}
 {"type":"rate_limit_info","future":true}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"world!"}}}

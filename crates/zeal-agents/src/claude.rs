@@ -367,6 +367,19 @@ impl AgentBackend for ClaudeCodeBackend {
 
 /// Parses one NDJSON line emitted by Claude Code `stream-json`.
 ///
+fn extract_claude_model(value: &Value, pointer: &str) -> Option<String> {
+    if value.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+        || value.get("agent_id").is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let raw = value.pointer(pointer).and_then(Value::as_str)?.trim();
+    if raw.is_empty() || raw == "<synthetic>" {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
 /// Unknown message types return [`ParsedClaudeLine::Ignored`] so future CLI
 /// additions never abort an active turn.
 pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentError> {
@@ -409,6 +422,14 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
         }
 
         "stream_event" => {
+            if value.pointer("/event/type").and_then(Value::as_str) == Some("message_start") {
+                if let Some(model) = extract_claude_model(&value, "/event/message/model") {
+                    return Ok(Some(ParsedClaudeLine::Events(vec![
+                        BackendEvent::ModelReported(model),
+                    ])));
+                }
+                return Ok(Some(ParsedClaudeLine::Ignored));
+            }
             let delta = value.pointer("/event/delta");
             let delta_type = delta
                 .and_then(|d| d.get("type"))
@@ -442,6 +463,9 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
 
         "assistant" => {
             let mut events = Vec::new();
+            if let Some(model) = extract_claude_model(&value, "/message/model") {
+                events.push(BackendEvent::ModelReported(model));
+            }
             if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
                 for block in blocks {
                     let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
