@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
+use zeal_browser::url_policy::parse_page_url;
 use zeal_mcp::{McpServerConfig, Origin, ValueRef};
 pub use zeal_protocol::SetupStatus;
 use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
@@ -743,6 +744,41 @@ pub enum BrowserViewport {
     Mobile,
 }
 
+/// Where a web link that the user clicks opens (`[browser] open_links`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTarget {
+    #[default]
+    System,
+    Embedded,
+}
+
+/// The search engine for text that is not an address (`[browser] search_provider`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchProvider {
+    #[default]
+    Google,
+    #[serde(rename = "duckduckgo")]
+    DuckDuckGo,
+    Bing,
+    Brave,
+}
+
+/// The page of a new browser tab unless `[browser] new_tab_url` names another one.
+pub const DEFAULT_NEW_TAB_URL: &str = "https://www.google.com/";
+
+/// Longest `[browser] new_tab_url`.
+const MAX_NEW_TAB_URL: usize = 2048;
+
+/// The normalized address of a web link that may be opened for the user: http or https
+/// without credentials.
+#[must_use]
+pub fn web_link(text: &str) -> Option<String> {
+    let page = parse_page_url(text).ok()?;
+    (page.url.scheme() != "about").then(|| page.url.to_string())
+}
+
 /// Managed browser configuration (`[browser]`, global config only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -755,6 +791,11 @@ pub struct BrowserSettings {
     pub allowed_origins: Vec<String>,
     pub blocked_origins: Vec<String>,
     pub attach_errors: bool,
+    pub open_links: LinkTarget,
+    pub search_provider: SearchProvider,
+    pub new_tab_url: String,
+    /// Zoom of every page, from 50 to 200.
+    pub zoom_percent: u16,
 }
 
 impl Default for BrowserSettings {
@@ -768,11 +809,27 @@ impl Default for BrowserSettings {
             allowed_origins: Vec::new(),
             blocked_origins: Vec::new(),
             attach_errors: true,
+            open_links: LinkTarget::System,
+            search_provider: SearchProvider::Google,
+            new_tab_url: DEFAULT_NEW_TAB_URL.to_string(),
+            zoom_percent: 100,
         }
     }
 }
 
 impl BrowserSettings {
+    /// What makes the section unusable, without repeating a value.
+    fn validate(&self) -> Result<(), String> {
+        self.patterns()?;
+        if self.new_tab_url.len() > MAX_NEW_TAB_URL || parse_page_url(&self.new_tab_url).is_err() {
+            return Err("new_tab_url is not a web address".to_string());
+        }
+        if !(50..=200).contains(&self.zoom_percent) {
+            return Err("zoom_percent must be between 50 and 200".to_string());
+        }
+        Ok(())
+    }
+
     /// The entries of `allowed_origins` and `blocked_origins`.
     pub(crate) fn patterns(&self) -> Result<(Vec<HostPattern>, Vec<HostPattern>), String> {
         let parse = |name: &str, entries: &[String]| {
@@ -961,7 +1018,7 @@ impl ZealConfig {
         for (name, server) in &self.mcp.servers {
             zeal_mcp::config::validate(name, server, Origin::Global)?;
         }
-        self.browser.patterns().map_err(section("browser"))?;
+        self.browser.validate().map_err(section("browser"))?;
         self.sandbox.validate().map_err(section("sandbox"))?;
         self.appearance.validate().map_err(section("appearance"))?;
         self.keybindings

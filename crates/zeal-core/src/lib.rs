@@ -51,11 +51,11 @@ pub use bridge::{
 pub use checkpoints::{UnsafeDefaultWorkspace, check_default_workspace};
 pub use config::{
     AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
-    CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig, KeybindingsConfig, LiveConfig,
-    LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
+    CheckpointConfig, CodexSettings, ContextConfig, DEFAULT_NEW_TAB_URL, DaemonConfig, KeybindingsConfig, LiveConfig,
+    LlmConfig, LinkTarget, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
     NotificationConfig, PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig,
-    ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel, UpdateSettings,
-    ZealConfig,
+    ReviewConfig, RoutingConfig, SandboxSettings, SearchProvider, SideChatConfig, UpdateChannel, UpdateSettings,
+    ZealConfig, web_link,
 };
 pub use engine::pull_requests::extract_created_pull;
 pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};
