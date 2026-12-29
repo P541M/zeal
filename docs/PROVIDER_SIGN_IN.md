@@ -22,6 +22,9 @@ Credentials remain owned and stored exclusively by each provider's CLI.
 ### Status & Refresh
 - Probed sign-in states (`SignedIn { Subscription | ApiKey | Other }`, `SignedOut`, `Expired`, `Unknown`) are carried alongside rate-limit cooldowns in `ProviderHealthEntry::sign_in`.
 - A real turn `Auth` failure marks the backend `Expired` ("Sign-in needed again"). A `SignedIn` probe does not clear `Expired`; only a successful sign-in, a completed turn on that backend, or `SignedOut` clears it.
+- A failed sign-out shows the CLI's logout command as the terminal fallback.
+- On Desktop, Tab and Shift+Tab move between the sign-in buttons, Enter or Space presses one, and the sign-out confirmation starts on Cancel.
+- A permission request hides the TUI sign-in modal, withdraws an open sign-out question and takes the keys.
 - After a sign-in or sign-out completes, Zeal broadcasts `ProviderHealthUpdated` and `SettingsReloaded` so open clients refresh without a restart.
 - Environment note: the daemon inherits `PATH`, `CODEX_HOME`, and `CLAUDE_CONFIG_DIR` from the environment that started it. If you change those in a new shell, restart the daemon to pick them up.
 
@@ -29,7 +32,7 @@ Credentials remain owned and stored exclusively by each provider's CLI.
 
 - **D18 (Privileged Control Plane):** `StartProviderLogin`, `GetProviderLoginPrompt`, `CancelProviderLogin`, and `SignOutProvider` are privileged commands rejected from any descendant of a daemon-spawned child process.
 - **Owner-only prompt delivery:** `ProviderLoginUpdated` broadcasts carry no URL or device code. `ProviderLoginPrompt` (carrying `SecretText` URL and optional device code) is delivered only as a direct reply to the connection that started the login.
-- **Trusted executable:** Binaries come only from global config (`claude` or `[codex] binary`) and are resolved strictly outside the workspace (`resolve_outside_workspace`), running with `config_dir` as working directory and `ZEAL_*` scrubbed.
+- **Trusted executable:** Binaries come only from global config (`claude` or `[codex] binary`) and are resolved outside every workspace and worktree that Zeal knows (`resolve_outside_workspaces`), running with `config_dir` as working directory and `ZEAL_*` scrubbed.
 - **No persistence or log leaks:** Login events are never written to SQLite, raw CLI output and RPC errors are never captured into protocol errors or logs, and `SecretText` redacts `Debug` output.
 
 ## Manual Browser Smoke Check (Pre-Merge Gate G1)
