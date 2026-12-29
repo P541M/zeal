@@ -731,6 +731,7 @@ mod tests {
                     tool_name: "Bash".to_string(),
                     summary: "run".to_string(),
                     detail: "{}".to_string(),
+                    details: None,
                 },
             );
             for open_list in [false, true] {

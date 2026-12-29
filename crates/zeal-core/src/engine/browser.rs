@@ -815,6 +815,16 @@ pub(super) async fn call_browser_tool(
                     )),
                     _ => None,
                 },
+                details: zeal_protocol::PermissionRequestDetails {
+                    command: None,
+                    paths: Vec::new(),
+                    allow_session: true,
+                    session_scope: Some(format!(
+                        "Browser: {} {origin} in this session",
+                        browser_scope_verb(kind)
+                    )),
+                    rule: Some(rule_matched.clone()),
+                },
                 audit: audit(PermissionDecision::Deny, rule_matched.clone(), ""),
             };
             let answer = ask(shared, &caller, question, cancel).await;
@@ -964,8 +974,19 @@ struct Question<'a> {
     detail: String,
     /// The detail that is stored, if `detail` must not be.
     stored_detail: Option<String>,
+    /// Structured metadata for full client-side reviewability.
+    details: zeal_protocol::PermissionRequestDetails,
     /// The audit row of a question that is never answered.
     audit: PermissionAuditRecord,
+}
+
+fn browser_scope_verb(kind: BrowserActionKind) -> &'static str {
+    match kind {
+        BrowserActionKind::Read => "read",
+        BrowserActionKind::Open => "open",
+        BrowserActionKind::Act => "interact with",
+        BrowserActionKind::Eval => "run JavaScript on",
+    }
 }
 
 struct Answer {
@@ -1005,6 +1026,7 @@ async fn ask(
             summary: question.summary,
             detail: question.detail,
             stored_detail: question.stored_detail,
+            details: Some(question.details),
         })
         .await;
 

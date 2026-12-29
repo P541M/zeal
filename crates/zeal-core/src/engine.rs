@@ -5612,12 +5612,17 @@ fn seed_prompt(events: &[EventEnvelope], before_seq: u64, prompt: &str) -> Strin
 fn require_approval_without_checkpoint(
     verdict: BrokerVerdict,
     command: &str,
+    raw_args_json: &str,
     reason: &str,
 ) -> BrokerVerdict {
     let (summary, detail, rule_matched) = match verdict {
         BrokerVerdict::Allow { rule_matched } => (
             format!("Run: {}", redact_secrets(&one_line(command))),
-            redact_secrets(command),
+            if raw_args_json.trim().is_empty() {
+                redact_secrets(command)
+            } else {
+                redact_secrets(raw_args_json)
+            },
             rule_matched,
         ),
         BrokerVerdict::Ask {
@@ -5631,6 +5636,37 @@ fn require_approval_without_checkpoint(
         summary: format!("[no checkpoint: {reason}] {summary}"),
         detail,
         rule_matched: format!("checkpoint_failed:{rule_matched}"),
+    }
+}
+
+fn build_request_details(
+    req: &ToolPermissionRequest,
+    rule_matched: &str,
+    workspace_root: Option<&Path>,
+) -> zeal_protocol::PermissionRequestDetails {
+    let allow_session =
+        !(req.tool_name == "save_memory" || req.tool_name.eq_ignore_ascii_case("skill"));
+    let session_scope = allow_session.then(|| {
+        let base = format!(
+            "All non-protected {} ({}) calls in this session",
+            req.tool_name,
+            req.action.as_str()
+        );
+        if matches!(
+            rule_matched,
+            "protected_secret_path" | "protected_control_path" | "workspace_escape"
+        ) {
+            format!("{base}; protected or outside-workspace paths still ask")
+        } else {
+            base
+        }
+    });
+    zeal_protocol::PermissionRequestDetails {
+        command: req.command.as_deref().map(redact_secrets),
+        paths: crate::permissions::collect_request_paths(req, workspace_root),
+        allow_session,
+        session_scope,
+        rule: Some(rule_matched.to_string()),
     }
 }
 
@@ -5705,7 +5741,12 @@ async fn evaluate_and_await_permission(
         let mut prompted = scope.prompted_commands.lock().await;
         prompted.insert(command_key(command));
         if let Some(reason) = shared.checkpoint_before_shell(&scope, command).await {
-            verdict = require_approval_without_checkpoint(verdict, command, &reason);
+            verdict = require_approval_without_checkpoint(
+                verdict,
+                command,
+                &perm_req.raw_args_json,
+                &reason,
+            );
         }
     }
 
@@ -5740,7 +5781,10 @@ enum PermissionTarget<'a> {
         shell_command: Option<String>,
         cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     },
-    Task(&'a TaskQueueScheduler),
+    Task {
+        queue: &'a TaskQueueScheduler,
+        workspace_root: &'a Path,
+    },
     Unattended,
 }
 
@@ -5823,7 +5867,7 @@ async fn resolve_permission(
                     &shared.live_questions,
                     cleanup_tasks.clone(),
                 ),
-                PermissionTarget::Task(queue) => (
+                PermissionTarget::Task { queue, .. } => (
                     &queue.deps.pending_permissions,
                     &queue.deps.write_lock,
                     &queue.deps.tx,
@@ -5882,6 +5926,12 @@ async fn resolve_permission(
                 Some(live) => (live, Some(detail)),
                 None => (detail, None),
             };
+            let workspace_root = match &target {
+                PermissionTarget::Turn { scope, .. } => Some(scope.workspace_root.as_path()),
+                PermissionTarget::Task { workspace_root, .. } => Some(*workspace_root),
+                PermissionTarget::Unattended => None,
+            };
+            let details = build_request_details(&req, &rule_matched, workspace_root);
             let open = questions::ask(
                 store,
                 write_lock,
@@ -5894,12 +5944,13 @@ async fn resolve_permission(
                     summary: summary.clone(),
                     detail,
                     stored_detail,
+                    details: Some(details),
                 },
             )
             .await;
 
             match &target {
-                PermissionTarget::Task(queue) => {
+                PermissionTarget::Task { queue, .. } => {
                     queue.on_permission_requested(session_id, &summary).await;
                 }
                 PermissionTarget::Turn { shared, .. } => shared.queue.notify_approval(&summary),
@@ -5946,7 +5997,7 @@ async fn resolve_permission(
             )
             .await;
 
-            if let PermissionTarget::Task(queue) = target
+            if let PermissionTarget::Task { queue, .. } = target
                 && !cancel.is_cancelled()
             {
                 queue.on_permission_resolved(session_id).await;

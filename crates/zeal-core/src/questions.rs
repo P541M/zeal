@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::broadcast;
 use tracing::warn;
-use zeal_protocol::{EventEnvelope, ServerEvent};
+use zeal_protocol::{EventEnvelope, PermissionRequestDetails, ServerEvent};
 
 /// Full detail of open questions that must not be stored, by request id.
 #[derive(Clone, Default)]
@@ -65,6 +65,8 @@ pub(crate) struct Question {
     pub detail: String,
     /// The detail that is stored, if `detail` must not be.
     pub stored_detail: Option<String>,
+    /// Structured metadata for full client-side reviewability.
+    pub details: Option<PermissionRequestDetails>,
 }
 
 /// Stores and sends a `PermissionRequested`. With a `stored_detail`, `detail` reaches the
@@ -89,6 +91,7 @@ pub(crate) async fn ask(
         tool_name: question.tool_name,
         summary: question.summary,
         detail: question.stored_detail.unwrap_or_else(|| shown.clone()),
+        details: question.details,
     };
     let _guard = write_lock.lock().await;
     let (store, session) = (Arc::clone(store), session_id.clone());

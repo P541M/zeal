@@ -1934,6 +1934,7 @@ fn activity_yields_to_decisions() {
             tool_name: "Bash".to_string(),
             summary: "cargo test".to_string(),
             detail: "{}".to_string(),
+            details: None,
         },
     ));
     state
@@ -2050,6 +2051,7 @@ fn activity_priority_hiding_cost_label_and_session_switch_reset() {
             tool_name: "Bash".to_string(),
             summary: "cargo test".to_string(),
             detail: "{}".to_string(),
+            details: None,
         },
     ));
     assert_eq!(
