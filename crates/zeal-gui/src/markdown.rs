@@ -326,6 +326,30 @@ fn find_closing_emphasis(input: &str, from: usize, delim: &str) -> Option<usize>
     None
 }
 
+/// Returns `true` when `url` uses an allowed scheme (`http://`, `https://`,
+/// `mailto:`) or is a relative URL/path with no scheme separator (`:`) before
+/// the first `/`, `?`, or `#`.
+#[must_use]
+pub fn is_safe_markdown_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        return true;
+    }
+    for ch in trimmed.chars() {
+        match ch {
+            ':' => return false,
+            '/' | '?' | '#' => return true,
+            _ => {}
+        }
+    }
+    true
+}
+
 fn parse_inline_link(input: &str, start: usize) -> Option<(String, String, usize)> {
     let rest = &input[start..];
     let after_open = rest.strip_prefix('[')?;
@@ -333,7 +357,22 @@ fn parse_inline_link(input: &str, start: usize) -> Option<(String, String, usize
     let label = &after_open[..close_bracket];
     let after_bracket = &after_open[close_bracket + 1..];
     let after_paren = after_bracket.strip_prefix('(')?;
-    let close_paren = after_paren.find(')')?;
+    let mut depth = 1usize;
+    let mut close_paren = None;
+    for (idx, ch) in after_paren.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_paren = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close_paren = close_paren?;
     let url = after_paren[..close_paren].trim();
     if label.is_empty() || url.is_empty() {
         return None;
@@ -389,7 +428,11 @@ fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
             && let Some((label, url, next_idx)) = parse_inline_link(input, idx)
         {
             flush_text(&mut buf, &mut spans);
-            spans.push(InlineSpan::Text(format!("{label} ({url})")));
+            if is_safe_markdown_url(&url) {
+                spans.push(InlineSpan::Text(format!("{label} ({url})")));
+            } else {
+                spans.push(InlineSpan::Text(label));
+            }
             advance_to(&mut iter, next_idx);
             continue;
         }
@@ -593,5 +636,79 @@ fn main() {
         assert_eq!(extras.len(), 3);
         assert!(matches!(extras[0], MarkdownBlock::Blockquote(_)));
         assert_eq!(extras[1], MarkdownBlock::HorizontalRule);
+    }
+
+    #[test]
+    fn allows_safe_links_and_strips_unsafe_schemes() {
+        assert!(is_safe_markdown_url("https://example.com/docs"));
+        assert!(is_safe_markdown_url("http://example.com"));
+        assert!(is_safe_markdown_url("HTTP://EXAMPLE.COM/path"));
+        assert!(is_safe_markdown_url("mailto:dev@example.com"));
+        assert!(is_safe_markdown_url("docs/UI_STYLE.md"));
+        assert!(is_safe_markdown_url("./README.md#section:1"));
+        assert!(is_safe_markdown_url("/crates/zeal-gui/src/lib.rs"));
+
+        assert!(!is_safe_markdown_url(""));
+        assert!(!is_safe_markdown_url("   "));
+        assert!(!is_safe_markdown_url("javascript:alert(1)"));
+        assert!(!is_safe_markdown_url("JavaScript:alert(1)"));
+        assert!(!is_safe_markdown_url(
+            "data:text/html,<script>alert(1)</script>"
+        ));
+        assert!(!is_safe_markdown_url("vbscript:msgbox(1)"));
+        assert!(!is_safe_markdown_url("file:///C:/Windows/System32"));
+        assert!(!is_safe_markdown_url("https://example.com/\nfoo"));
+
+        let doc = "Safe: [a](https://example.com), [b](http://example.org), [c](mailto:hi@example.com), [d](docs/guide.md). \
+                   Unsafe: [e](javascript:alert(1)), [f](data:text/html,x), [g](vbscript:x), [h](file:///etc/passwd).";
+        let blocks = parse_streaming_markdown(doc);
+        assert_eq!(blocks.len(), 1);
+        let rendered: String = match &blocks[0] {
+            MarkdownBlock::Paragraph(spans) => spans
+                .iter()
+                .map(|s| match s {
+                    InlineSpan::Text(t)
+                    | InlineSpan::Bold(t)
+                    | InlineSpan::Italic(t)
+                    | InlineSpan::Code(t) => t.as_str(),
+                })
+                .collect(),
+            other => panic!("expected Paragraph, got {other:?}"),
+        };
+        assert!(rendered.contains("a (https://example.com)"));
+        assert!(rendered.contains("b (http://example.org)"));
+        assert!(rendered.contains("c (mailto:hi@example.com)"));
+        assert!(rendered.contains("d (docs/guide.md)"));
+        assert!(!rendered.contains("javascript:"));
+        assert!(!rendered.contains("data:text/html"));
+        assert!(!rendered.contains("vbscript:"));
+        assert!(!rendered.contains("file:///etc/passwd"));
+        assert!(rendered.contains("Unsafe: e, f, g, h."));
+    }
+
+    #[test]
+    fn preserves_long_windows_paths_in_prose_and_code_blocks() {
+        let win_path = r"C:\Users\developer\projects\very-long-workspace-name\crates\zeal-gui\src\views\right_pane.rs";
+        let doc = format!(
+            "Check `{win_path}` and run:\n\n```powershell\nGet-Content \"{win_path}\"\n```"
+        );
+        let blocks = parse_streaming_markdown(&doc);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0],
+            MarkdownBlock::Paragraph(vec![
+                InlineSpan::Text("Check ".to_string()),
+                InlineSpan::Code(win_path.to_string()),
+                InlineSpan::Text(" and run:".to_string()),
+            ])
+        );
+        assert_eq!(
+            blocks[1],
+            MarkdownBlock::CodeBlock {
+                lang: Some("powershell".to_string()),
+                code: format!("Get-Content \"{win_path}\""),
+                closed: true,
+            }
+        );
     }
 }

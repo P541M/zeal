@@ -1213,6 +1213,27 @@ impl SetupState {
     }
 }
 
+/// Strips Windows verbatim (`\\?\`) prefixes, converting `\\?\UNC\server\share\...`
+/// back to `\\server\share\...`.
+#[must_use]
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn clamp_char_boundary(s: &str, pos: usize) -> usize {
+    let mut idx = pos.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// State for the centered New Project / Add Project modal popup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewProjectModalState {
@@ -1221,6 +1242,10 @@ pub struct NewProjectModalState {
     pub focus: NewProjectField,
     pub name: String,
     pub folder: String,
+    /// Caret byte offset within `name`; `None` means end of string.
+    pub name_cursor: Option<usize>,
+    /// Caret byte offset within `folder`; `None` means end of string.
+    pub folder_cursor: Option<usize>,
     pub init_git: bool,
     pub error: Option<String>,
 }
@@ -1240,6 +1265,8 @@ impl NewProjectModalState {
             NewProjectMode::CreateNew => NewProjectField::Name,
         };
         self.name.clear();
+        self.name_cursor = None;
+        self.folder_cursor = None;
         self.init_git = true;
         self.error = None;
         if current_workspace.trim().is_empty() {
@@ -1264,11 +1291,13 @@ impl NewProjectModalState {
     /// Updates the folder field after choosing a directory in the native picker.
     pub fn set_picked_folder(&mut self, path: &std::path::Path) {
         self.folder = path.to_string_lossy().into_owned();
+        self.folder_cursor = None;
         if self.mode == NewProjectMode::OpenExisting
             && self.name.trim().is_empty()
             && let Some(basename) = path.file_name().map(|n| n.to_string_lossy().into_owned())
         {
             self.name = basename;
+            self.name_cursor = None;
         }
         self.error = None;
     }
@@ -1290,6 +1319,119 @@ impl NewProjectModalState {
                     Some(std::path::PathBuf::from(folder).join(name))
                 }
             }
+        }
+    }
+
+    /// Returns the clamped UTF-8 byte offset of the caret for `field`.
+    #[must_use]
+    pub fn cursor_byte_offset(&self, field: NewProjectField) -> usize {
+        let (text, cursor) = match field {
+            NewProjectField::Name => (&self.name, self.name_cursor),
+            NewProjectField::Folder => (&self.folder, self.folder_cursor),
+        };
+        match cursor {
+            Some(pos) => clamp_char_boundary(text, pos),
+            None => text.len(),
+        }
+    }
+
+    /// Updates focus and clamps the newly focused field's cursor to a valid UTF-8 boundary.
+    pub fn set_focus(&mut self, field: NewProjectField) {
+        self.focus = field;
+        match field {
+            NewProjectField::Name => {
+                if let Some(pos) = self.name_cursor {
+                    let clamped = clamp_char_boundary(&self.name, pos);
+                    self.name_cursor = (clamped < self.name.len()).then_some(clamped);
+                }
+            }
+            NewProjectField::Folder => {
+                if let Some(pos) = self.folder_cursor {
+                    let clamped = clamp_char_boundary(&self.folder, pos);
+                    self.folder_cursor = (clamped < self.folder.len()).then_some(clamped);
+                }
+            }
+        }
+    }
+
+    /// Inserts `text` at the active field's caret position and advances the caret.
+    pub fn insert_str(&mut self, text: &str) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        field.insert_str(pos, text);
+        let new_pos = pos + text.len();
+        *cursor = (new_pos < field.len()).then_some(new_pos);
+        self.error = None;
+    }
+
+    /// Deletes the character immediately before the active field's caret.
+    pub fn backspace(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        if pos > 0 {
+            let prev = field[..pos]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            field.drain(prev..pos);
+            *cursor = (prev < field.len()).then_some(prev);
+        }
+        self.error = None;
+    }
+
+    /// Deletes the character immediately after the active field's caret.
+    pub fn delete(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        if pos < field.len() {
+            let next = field[pos..]
+                .chars()
+                .next()
+                .map_or(pos, |c| pos + c.len_utf8());
+            field.drain(pos..next);
+            *cursor = (pos < field.len()).then_some(pos);
+        }
+        self.error = None;
+    }
+
+    /// Moves the active field's caret one Unicode scalar value to the left.
+    pub fn move_left(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        let prev = field[..pos]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        *cursor = (prev < field.len()).then_some(prev);
+    }
+
+    /// Moves the active field's caret one Unicode scalar value to the right.
+    pub fn move_right(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        let next = field[pos..]
+            .chars()
+            .next()
+            .map_or(pos, |c| pos + c.len_utf8());
+        *cursor = (next < field.len()).then_some(next);
+    }
+
+    /// Moves the active field's caret to the start of the string.
+    pub fn move_home(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        *cursor = (!field.is_empty()).then_some(0);
+    }
+
+    /// Moves the active field's caret to the end of the string.
+    pub fn move_end(&mut self) {
+        let (_field, cursor) = self.active_field_and_cursor_mut();
+        *cursor = None;
+    }
+
+    fn active_field_and_cursor_mut(&mut self) -> (&mut String, &mut Option<usize>) {
+        match self.focus {
+            NewProjectField::Name => (&mut self.name, &mut self.name_cursor),
+            NewProjectField::Folder => (&mut self.folder, &mut self.folder_cursor),
         }
     }
 
