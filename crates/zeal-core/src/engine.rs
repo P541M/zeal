@@ -2,7 +2,7 @@ pub(crate) mod background;
 mod bridge_dispatch;
 mod browser;
 mod changes;
-mod pull_requests;
+pub mod pull_requests;
 mod review_dispatch;
 mod settings;
 mod side;
@@ -1577,6 +1577,13 @@ impl CoreEngine {
     pub fn with_notifier(self, notifier: Arc<dyn Notifier>) -> Self {
         self.queue.set_notifier(notifier);
         self
+    }
+
+    /// Overrides the clock used for pull request cache TTL and rate-limit throttling.
+    pub fn set_pull_lookup_clock(&self, clock: crate::extensions::PullLookupClock) {
+        if let Some(extensions) = &self.extensions {
+            extensions.set_pull_lookup_clock(clock);
+        }
     }
 
     /// Recover interrupted tasks and dispatch persisted work once the daemon owns IPC.

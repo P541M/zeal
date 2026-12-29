@@ -23,9 +23,38 @@ use zeal_mcp::{
 };
 use zeal_plugins::{Override, PluginCatalog};
 use zeal_protocol::{
-    AutonomyMode, ExtensionScope, McpServerInfo, McpServerState, PluginInfo, WorkspaceTrustState,
-    redact_secrets,
+    AutonomyMode, ExtensionScope, McpServerInfo, McpServerState, PluginInfo, PullChecksState,
+    PullKey, PullLink, PullLookupOutcome, PullMetadata, PullRecord, PullState, PullSuggestion,
+    WorkspaceTrustState, redact_secrets,
 };
+
+/// TTL for cached pull request metadata and branch discovery results (seconds).
+const PULL_CACHE_TTL_SECS: i64 = 60;
+/// Maximum number of branch discovery suggestions returned per query.
+const MAX_PULL_SUGGESTIONS: usize = 20;
+/// Maximum length of a sanitized PR title or branch name.
+const MAX_PULL_TEXT_LEN: usize = 240;
+
+/// Result of a read-only GitHub PR lookup/discovery request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullReadResult {
+    pub pulls: Vec<PullRecord>,
+    pub suggestions: Vec<PullSuggestion>,
+    pub discovery_outcome: Option<PullLookupOutcome>,
+}
+
+/// Optional callback invoked when a structured `github` MCP creation tool succeeds.
+pub type CreatedPullCallback = Arc<dyn Fn(PullKey) + Send + Sync>;
+
+/// Injectable Unix-seconds clock used for PR cache TTL and rate-limit throttling.
+pub type PullLookupClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+#[derive(Default)]
+struct PullCache {
+    meta: HashMap<(String, String, String, u64), PullMetadata>,
+    suggestions: HashMap<(String, String, String, String), (i64, Vec<PullSuggestion>)>,
+    retry_until_unix: Option<i64>,
+}
 
 /// Longest time a turn waits for its servers. Slower ones join a later turn.
 const TURN_WAIT: Duration = Duration::from_secs(10);
@@ -74,6 +103,8 @@ pub struct Extensions {
     turn_wait: Duration,
     /// Problems already reported, by workspace, as server and kind of problem.
     reported: Mutex<HashMap<String, HashSet<(String, Problem)>>>,
+    pull_cache: Mutex<PullCache>,
+    pull_clock: RwLock<PullLookupClock>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,6 +153,28 @@ impl Extensions {
             network: SandboxNetwork::new(state_dir.to_path_buf()),
             turn_wait,
             reported: Mutex::new(HashMap::new()),
+            pull_cache: Mutex::new(PullCache::default()),
+            pull_clock: RwLock::new(Arc::new(crate::store::now_unix_secs)),
+        }
+    }
+
+    /// Overrides the clock used for PR metadata cache expiration and rate-limit throttling.
+    pub fn set_pull_lookup_clock(&self, clock: PullLookupClock) {
+        if let Ok(mut guard) = self.pull_clock.write() {
+            *guard = clock;
+        }
+    }
+
+    fn pull_now(&self) -> i64 {
+        self.pull_clock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)()
+    }
+
+    /// Clears all cached pull request metadata, suggestions, and retry timers.
+    pub fn clear_pull_cache(&self) {
+        if let Ok(mut cache) = self.pull_cache.lock() {
+            *cache = PullCache::default();
         }
     }
 
@@ -144,6 +197,7 @@ impl Extensions {
     /// Uses changed settings from the next turn on. Returns the servers that are no longer
     /// what the user approved, because they are gone or start differently.
     pub fn reload(&self, config: &ZealConfig, catalog: PluginCatalog) -> Vec<String> {
+        self.clear_pull_cache();
         let next = Arc::new(Configured {
             sandbox: config.sandbox.clone(),
             catalog: Arc::new(catalog),
@@ -223,6 +277,17 @@ impl Extensions {
         trust: &WorkspaceTrust,
         cancel: &CancellationToken,
     ) -> (Option<ExternalToolSet>, Vec<(String, String)>) {
+        self.turn_tools_with_hook(trust, cancel, None).await
+    }
+
+    /// Like [`Self::turn_tools`], invoking `on_created_pull` when a structured
+    /// `github` MCP PR creation tool succeeds for the session's repository.
+    pub async fn turn_tools_with_hook(
+        &self,
+        trust: &WorkspaceTrust,
+        cancel: &CancellationToken,
+        on_created_pull: Option<(String, String, CreatedPullCallback)>,
+    ) -> (Option<ExternalToolSet>, Vec<(String, String)>) {
         let root = Path::new(&trust.workspace_root);
         let statuses = tokio::select! {
             biased;
@@ -279,6 +344,7 @@ impl Extensions {
                 root: root.to_path_buf(),
                 definitions,
                 routes,
+                on_created_pull,
             }))
         });
         (set, self.new_notices(&trust.workspace_root, problems))
@@ -568,6 +634,7 @@ impl Extensions {
 
     /// Stops the servers of the repository at `root` because its trust ended.
     pub async fn withdraw_project(&self, root: &Path) {
+        self.clear_pull_cache();
         self.manager
             .stop_where(root, |spec| spec.origin == Origin::Project)
             .await;
@@ -580,7 +647,548 @@ impl Extensions {
 
     /// Stops all servers.
     pub async fn shutdown(&self) {
+        self.clear_pull_cache();
         self.manager.shutdown().await;
+    }
+
+    /// Reads pull request metadata and (only when `discover` is true) branch suggestions
+    /// strictly through the enabled built-in read-only `github` plugin preset.
+    ///
+    /// Never calls project-configured or global MCP servers, and never invokes write tools.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_session_pulls(
+        &self,
+        trust: &WorkspaceTrust,
+        origin: Option<&(String, String)>,
+        branch: Option<&str>,
+        links: &[PullLink],
+        discover: bool,
+        refresh: bool,
+        cancel: &CancellationToken,
+    ) -> PullReadResult {
+        let stale_records = |outcome: Option<PullLookupOutcome>, cache: &PullCache, scope: &str| {
+            links
+                .iter()
+                .map(|link| {
+                    let (ol, rl, num) = link.key.identity_key();
+                    let metadata = cache
+                        .meta
+                        .get(&(scope.to_string(), ol, rl, num))
+                        .cloned()
+                        .map(|mut m| {
+                            m.stale = true;
+                            m
+                        });
+                    PullRecord {
+                        link: link.clone(),
+                        metadata,
+                        outcome: outcome.clone(),
+                        url: link.key.canonical_url(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        if links.is_empty() && !discover {
+            return PullReadResult::default();
+        }
+
+        let configured = self.configured();
+        let Some(plugin) = configured
+            .catalog
+            .enabled()
+            .find(|p| p.id == "github")
+            .cloned()
+        else {
+            let cache = self
+                .pull_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            return PullReadResult {
+                pulls: stale_records(Some(PullLookupOutcome::Disabled), &cache, ""),
+                suggestions: Vec::new(),
+                discovery_outcome: discover.then_some(PullLookupOutcome::Disabled),
+            };
+        };
+        let Some(spec) = self
+            .specs(trust)
+            .into_iter()
+            .find(|s| s.name == "github" && s.origin == Origin::Plugin)
+        else {
+            let cache = self
+                .pull_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            return PullReadResult {
+                pulls: stale_records(Some(PullLookupOutcome::Disabled), &cache, ""),
+                suggestions: Vec::new(),
+                discovery_outcome: discover.then_some(PullLookupOutcome::Disabled),
+            };
+        };
+
+        // Authorization-and-endpoint scope string without embedding any secret value.
+        let auth_scope = format!(
+            "{}|{}|{}",
+            plugin.server.url.as_deref().unwrap_or(""),
+            plugin
+                .server
+                .bearer_from
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            trust.workspace_root
+        );
+        let now = self.pull_now();
+
+        // Check active rate-limit throttling window before touching the network.
+        {
+            let cache = self
+                .pull_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(until) = cache.retry_until_unix {
+                if now < until {
+                    let wait = u64::try_from(until - now).ok();
+                    let outcome = PullLookupOutcome::RateLimited {
+                        retry_after_secs: wait,
+                    };
+                    let suggestions = if discover {
+                        if let (Some((o, r)), Some(br)) = (origin, branch) {
+                            let sk = (
+                                auth_scope.clone(),
+                                o.to_ascii_lowercase(),
+                                r.to_ascii_lowercase(),
+                                br.to_string(),
+                            );
+                            cache
+                                .suggestions
+                                .get(&sk)
+                                .map(|(_, list)| list.clone())
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    return PullReadResult {
+                        pulls: stale_records(Some(outcome.clone()), &cache, &auth_scope),
+                        suggestions,
+                        discovery_outcome: discover.then_some(outcome),
+                    };
+                }
+            }
+        }
+
+        // Check if every requested item is already fresh in cache.
+        let mut need_link_fetch = Vec::with_capacity(links.len());
+        let mut cached_pulls: HashMap<(String, String, u64), PullMetadata> = HashMap::new();
+        let mut cached_suggestions: Option<Vec<PullSuggestion>> = None;
+        let need_discovery = if discover {
+            if let (Some((o, r)), Some(br)) = (origin, branch) {
+                let sk = (
+                    auth_scope.clone(),
+                    o.to_ascii_lowercase(),
+                    r.to_ascii_lowercase(),
+                    br.to_string(),
+                );
+                let cache = self
+                    .pull_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !refresh
+                    && let Some((ts, list)) = cache.suggestions.get(&sk)
+                    && now.saturating_sub(*ts) < PULL_CACHE_TTL_SECS
+                {
+                    cached_suggestions = Some(list.clone());
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        {
+            let cache = self
+                .pull_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for link in links {
+                let id_key = link.key.identity_key();
+                let ck = (auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2);
+                if let Some(meta) = cache.meta.get(&ck) {
+                    if !refresh && now.saturating_sub(meta.checked_at_unix) < PULL_CACHE_TTL_SECS {
+                        cached_pulls.insert(id_key, meta.clone());
+                        continue;
+                    }
+                }
+                need_link_fetch.push(link.clone());
+            }
+        }
+
+        let discover_non_github = discover && (origin.is_none() || branch.is_none());
+        if need_link_fetch.is_empty() && !need_discovery {
+            let linked_keys: HashSet<(String, String, u64)> =
+                links.iter().map(|l| l.key.identity_key()).collect();
+            let pulls = links
+                .iter()
+                .map(|link| {
+                    let meta = cached_pulls.get(&link.key.identity_key()).cloned();
+                    PullRecord {
+                        link: link.clone(),
+                        outcome: meta.as_ref().map(|_| PullLookupOutcome::Ok),
+                        metadata: meta,
+                        url: link.key.canonical_url(),
+                    }
+                })
+                .collect();
+            let suggestions = cached_suggestions
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| !linked_keys.contains(&s.key.identity_key()))
+                .collect();
+            let discovery_outcome = if discover_non_github {
+                Some(PullLookupOutcome::NonGitHub)
+            } else if discover {
+                Some(PullLookupOutcome::Ok)
+            } else {
+                None
+            };
+            return PullReadResult {
+                pulls,
+                suggestions,
+                discovery_outcome,
+            };
+        }
+
+        let root = Path::new(&trust.workspace_root);
+        let status = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let cache = self
+                    .pull_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                return PullReadResult {
+                    pulls: stale_records(Some(PullLookupOutcome::Offline), &cache, &auth_scope),
+                    suggestions: Vec::new(),
+                    discovery_outcome: discover.then_some(PullLookupOutcome::Offline),
+                };
+            }
+            status = self.manager.ensure_one(root, spec, self.turn_wait) => status,
+        };
+
+        let status = match ready(status) {
+            Ok(s) => s,
+            Err(err_msg) => {
+                let outcome = classify_lookup_error(&err_msg);
+                self.record_lookup_failure(&outcome, now);
+                let cache = self
+                    .pull_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                return PullReadResult {
+                    pulls: stale_records(Some(outcome.clone()), &cache, &auth_scope),
+                    suggestions: Vec::new(),
+                    discovery_outcome: discover.then_some(outcome),
+                };
+            }
+        };
+
+        let read_tool = status
+            .tools
+            .iter()
+            .find(|t| !t.declared_write && (t.name == "pull_request_read" || t.name == "get_pull_request"));
+        let list_tool = status
+            .tools
+            .iter()
+            .find(|t| !t.declared_write && t.name == "list_pull_requests");
+        let status_tool = status
+            .tools
+            .iter()
+            .find(|t| !t.declared_write && t.name == "get_pull_request_status");
+
+        let mut results_by_key: HashMap<(String, String, u64), (Option<PullMetadata>, PullLookupOutcome)> =
+            HashMap::new();
+        for (k, m) in cached_pulls {
+            results_by_key.insert(k, (Some(m), PullLookupOutcome::Ok));
+        }
+
+        for link in &need_link_fetch {
+            let id_key = link.key.identity_key();
+            let Some(tool) = read_tool else {
+                let stale = self
+                    .pull_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .meta
+                    .get(&(auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2))
+                    .cloned()
+                    .map(|mut m| {
+                        m.stale = true;
+                        m
+                    });
+                results_by_key.insert(id_key, (stale, PullLookupOutcome::UnsupportedTool));
+                continue;
+            };
+            let args = if tool.name == "pull_request_read" {
+                json!({
+                    "method": "get",
+                    "owner": link.key.owner,
+                    "repo": link.key.repo,
+                    "pullNumber": link.key.number,
+                })
+            } else {
+                json!({
+                    "owner": link.key.owner,
+                    "repo": link.key.repo,
+                    "pull_number": link.key.number,
+                })
+            };
+            match self
+                .manager
+                .call(root, "github", &tool.name, args, cancel)
+                .await
+            {
+                Ok(res) if !res.is_error => {
+                    let Ok(val) = serde_json::from_str::<Value>(&res.text) else {
+                        results_by_key.insert(id_key, (None, PullLookupOutcome::Inaccessible));
+                        continue;
+                    };
+                    if val.get("error").is_some() {
+                        results_by_key.insert(id_key, (None, PullLookupOutcome::Inaccessible));
+                        continue;
+                    }
+                    let checks = self
+                        .fetch_pull_checks(root, read_tool, status_tool, &link.key, cancel)
+                        .await;
+                    if let Some(meta) = parse_pull_metadata(&val, checks, now) {
+                        if let Ok(mut cache) = self.pull_cache.lock() {
+                            cache.meta.insert(
+                                (auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2),
+                                meta.clone(),
+                            );
+                        }
+                        results_by_key.insert(id_key, (Some(meta), PullLookupOutcome::Ok));
+                    } else {
+                        results_by_key.insert(id_key, (None, PullLookupOutcome::UnsupportedTool));
+                    }
+                }
+                Ok(res) => {
+                    let outcome = classify_lookup_error(&res.text);
+                    self.record_lookup_failure(&outcome, now);
+                    let stale = self
+                        .pull_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .meta
+                        .get(&(auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2))
+                        .cloned()
+                        .map(|mut m| {
+                            m.stale = true;
+                            m
+                        });
+                    results_by_key.insert(id_key, (stale, outcome));
+                }
+                Err(err) => {
+                    let outcome = classify_lookup_error(&err.to_string());
+                    self.record_lookup_failure(&outcome, now);
+                    let stale = self
+                        .pull_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .meta
+                        .get(&(auth_scope.clone(), id_key.0.clone(), id_key.1.clone(), id_key.2))
+                        .cloned()
+                        .map(|mut m| {
+                            m.stale = true;
+                            m
+                        });
+                    results_by_key.insert(id_key, (stale, outcome));
+                }
+            }
+        }
+
+        let linked_keys: HashSet<(String, String, u64)> =
+            links.iter().map(|l| l.key.identity_key()).collect();
+        let (suggestions, discovery_outcome) = if discover_non_github {
+            (Vec::new(), Some(PullLookupOutcome::NonGitHub))
+        } else if need_discovery {
+            let (Some((orig_owner, orig_repo)), Some(active_branch)) = (origin, branch) else {
+                return PullReadResult {
+                    pulls: links
+                        .iter()
+                        .map(|link| {
+                            let (metadata, outcome) = results_by_key
+                                .remove(&link.key.identity_key())
+                                .unwrap_or((None, PullLookupOutcome::NonGitHub));
+                            PullRecord {
+                                link: link.clone(),
+                                metadata,
+                                outcome: Some(outcome),
+                                url: link.key.canonical_url(),
+                            }
+                        })
+                        .collect(),
+                    suggestions: Vec::new(),
+                    discovery_outcome: Some(PullLookupOutcome::NonGitHub),
+                };
+            };
+            let Some(tool) = list_tool else {
+                return PullReadResult {
+                    pulls: links
+                        .iter()
+                        .map(|link| {
+                            let (metadata, outcome) = results_by_key
+                                .remove(&link.key.identity_key())
+                                .unwrap_or((None, PullLookupOutcome::UnsupportedTool));
+                            PullRecord {
+                                link: link.clone(),
+                                metadata,
+                                outcome: Some(outcome),
+                                url: link.key.canonical_url(),
+                            }
+                        })
+                        .collect(),
+                    suggestions: Vec::new(),
+                    discovery_outcome: Some(PullLookupOutcome::UnsupportedTool),
+                };
+            };
+            let args = json!({
+                "owner": orig_owner,
+                "repo": orig_repo,
+                "state": "all",
+                "head": format!("{orig_owner}:{active_branch}"),
+            });
+            match self
+                .manager
+                .call(root, "github", &tool.name, args, cancel)
+                .await
+            {
+                Ok(res) if !res.is_error => {
+                    let parsed = serde_json::from_str::<Value>(&res.text)
+                        .ok()
+                        .map(|val| parse_pull_suggestions(&val, (orig_owner, orig_repo), active_branch))
+                        .unwrap_or_default();
+                    if let Ok(mut cache) = self.pull_cache.lock() {
+                        cache.suggestions.insert(
+                            (
+                                auth_scope,
+                                orig_owner.to_ascii_lowercase(),
+                                orig_repo.to_ascii_lowercase(),
+                                active_branch.to_string(),
+                            ),
+                            (now, parsed.clone()),
+                        );
+                    }
+                    let filtered = parsed
+                        .into_iter()
+                        .filter(|s| !linked_keys.contains(&s.key.identity_key()))
+                        .collect();
+                    (filtered, Some(PullLookupOutcome::Ok))
+                }
+                Ok(res) => {
+                    let outcome = classify_lookup_error(&res.text);
+                    self.record_lookup_failure(&outcome, now);
+                    (Vec::new(), Some(outcome))
+                }
+                Err(err) => {
+                    let outcome = classify_lookup_error(&err.to_string());
+                    self.record_lookup_failure(&outcome, now);
+                    (Vec::new(), Some(outcome))
+                }
+            }
+        } else if discover {
+            let filtered = cached_suggestions
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| !linked_keys.contains(&s.key.identity_key()))
+                .collect();
+            (filtered, Some(PullLookupOutcome::Ok))
+        } else {
+            (Vec::new(), None)
+        };
+
+        let pulls = links
+            .iter()
+            .map(|link| {
+                let (metadata, outcome) = results_by_key
+                    .remove(&link.key.identity_key())
+                    .unwrap_or((None, PullLookupOutcome::Offline));
+                PullRecord {
+                    link: link.clone(),
+                    metadata,
+                    outcome: Some(outcome),
+                    url: link.key.canonical_url(),
+                }
+            })
+            .collect();
+
+        PullReadResult {
+            pulls,
+            suggestions,
+            discovery_outcome,
+        }
+    }
+
+    async fn fetch_pull_checks(
+        &self,
+        root: &Path,
+        read_tool: Option<&ToolInfo>,
+        status_tool: Option<&ToolInfo>,
+        key: &PullKey,
+        cancel: &CancellationToken,
+    ) -> PullChecksState {
+        let (name, args) = if let Some(t) = status_tool {
+            (
+                t.name.as_str(),
+                json!({
+                    "owner": key.owner,
+                    "repo": key.repo,
+                    "pull_number": key.number,
+                }),
+            )
+        } else if let Some(t) = read_tool.filter(|t| t.name == "pull_request_read") {
+            (
+                t.name.as_str(),
+                json!({
+                    "method": "get_status",
+                    "owner": key.owner,
+                    "repo": key.repo,
+                    "pullNumber": key.number,
+                }),
+            )
+        } else {
+            return PullChecksState::Unavailable;
+        };
+
+        match self.manager.call(root, "github", name, args, cancel).await {
+            Ok(res) if !res.is_error => serde_json::from_str::<Value>(&res.text)
+                .ok()
+                .map(|val| parse_checks_state(&val))
+                .unwrap_or(PullChecksState::Unavailable),
+            _ => PullChecksState::Unavailable,
+        }
+    }
+
+    fn record_lookup_failure(&self, outcome: &PullLookupOutcome, now: i64) {
+        if let Ok(mut cache) = self.pull_cache.lock() {
+            match outcome {
+                PullLookupOutcome::RateLimited { retry_after_secs } => {
+                    let delay = retry_after_secs.unwrap_or(60).min(3600) as i64;
+                    cache.retry_until_unix = Some(now.saturating_add(delay));
+                }
+                PullLookupOutcome::Unauthenticated => {
+                    cache.meta.clear();
+                    cache.suggestions.clear();
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Skill directories of the enabled plugins, with the plugin ID.
@@ -862,6 +1470,7 @@ struct TurnTools {
     root: PathBuf,
     definitions: Vec<ExternalToolDef>,
     routes: Routes,
+    on_created_pull: Option<(String, String, CreatedPullCallback)>,
 }
 
 impl ExternalTools for TurnTools {
@@ -884,15 +1493,248 @@ impl ExternalTools for TurnTools {
                 .call(&self.root, server, tool, input, &cancel)
                 .await;
             match result {
-                Ok(result) => ExternalToolOutput {
-                    content: result.text,
-                    is_error: result.is_error,
-                    image: None,
-                },
+                Ok(result) => {
+                    if !result.is_error
+                        && server == "github"
+                        && let Some((owner, repo, cb)) = &self.on_created_pull
+                        && let Ok(val) = serde_json::from_str::<Value>(&result.text)
+                        && let Some(key) = crate::engine::pull_requests::extract_created_pull(
+                            name,
+                            &val,
+                            (owner, repo),
+                        )
+                    {
+                        cb(key);
+                    }
+                    ExternalToolOutput {
+                        content: result.text,
+                        is_error: result.is_error,
+                        image: None,
+                    }
+                }
                 Err(err) => ExternalToolOutput::error(redact_secrets(&err.to_string())),
             }
         })
     }
+}
+
+fn sanitize_pull_text(raw: &str) -> String {
+    let redacted = redact_secrets(raw);
+    let cleaned: String = redacted
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || ch == '\r' || ch == '\n' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let mut collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > MAX_PULL_TEXT_LEN {
+        collapsed = collapsed.chars().take(MAX_PULL_TEXT_LEN).collect();
+    }
+    collapsed
+}
+
+fn repo_full_name<'a>(obj: &'a Value, side: &str) -> Option<(String, String)> {
+    let repo = obj.pointer(&format!("/{side}/repo"))?;
+    if let Some(full) = repo.get("full_name").and_then(Value::as_str)
+        && let Some((owner, name)) = full.split_once('/')
+    {
+        return Some((owner.to_string(), name.to_string()));
+    }
+    let owner = repo.pointer("/owner/login").and_then(Value::as_str)?;
+    let name = repo.get("name").and_then(Value::as_str)?;
+    Some((owner.to_string(), name.to_string()))
+}
+
+fn parse_pull_state(val: &Value) -> PullState {
+    if val.get("merged").and_then(Value::as_bool) == Some(true)
+        || val.get("merged_at").is_some_and(|v| !v.is_null())
+    {
+        return PullState::Merged;
+    }
+    if val.get("draft").and_then(Value::as_bool) == Some(true) {
+        return PullState::Draft;
+    }
+    match val
+        .get("state")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("merged") => PullState::Merged,
+        Some("closed") => PullState::Closed,
+        _ => PullState::Open,
+    }
+}
+
+fn parse_checks_state(val: &Value) -> PullChecksState {
+    if let Some(state) = val.get("state").and_then(Value::as_str) {
+        return match state.to_ascii_lowercase().as_str() {
+            "success" | "passed" => PullChecksState::Passed,
+            "failure" | "error" | "failed" => PullChecksState::Failed,
+            "pending" | "in_progress" | "queued" => PullChecksState::Pending,
+            _ => PullChecksState::Unavailable,
+        };
+    }
+    if let Some(runs) = val.get("check_runs").and_then(Value::as_array) {
+        if runs.is_empty() {
+            return PullChecksState::Unavailable;
+        }
+        let mut any_pending = false;
+        let mut any_failed = false;
+        let mut any_passed = false;
+        for run in runs {
+            let status = run
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if status != "completed" {
+                any_pending = true;
+                continue;
+            }
+            match run
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "success" | "neutral" | "skipped" => any_passed = true,
+                "failure" | "cancelled" | "timed_out" | "action_required" => any_failed = true,
+                _ => any_pending = true,
+            }
+        }
+        return if any_failed {
+            PullChecksState::Failed
+        } else if any_pending {
+            PullChecksState::Pending
+        } else if any_passed {
+            PullChecksState::Passed
+        } else {
+            PullChecksState::Unavailable
+        };
+    }
+    PullChecksState::Unavailable
+}
+
+fn parse_pull_metadata(val: &Value, checks: PullChecksState, checked_at_unix: i64) -> Option<PullMetadata> {
+    let title = sanitize_pull_text(val.get("title").and_then(Value::as_str)?);
+    let head_branch = val
+        .pointer("/head/ref")
+        .and_then(Value::as_str)
+        .map(sanitize_pull_text)
+        .unwrap_or_default();
+    let base_branch = val
+        .pointer("/base/ref")
+        .and_then(Value::as_str)
+        .map(sanitize_pull_text)
+        .unwrap_or_default();
+    Some(PullMetadata {
+        title,
+        head_branch,
+        base_branch,
+        state: parse_pull_state(val),
+        checks,
+        checked_at_unix,
+        stale: false,
+    })
+}
+
+fn parse_pull_suggestions(
+    val: &Value,
+    origin: (&str, &str),
+    active_branch: &str,
+) -> Vec<PullSuggestion> {
+    let Some(items) = val.as_array() else {
+        return Vec::new();
+    };
+    let (orig_owner, orig_repo) = origin;
+    let mut out = Vec::new();
+    for item in items {
+        let Some(number) = item.get("number").and_then(Value::as_u64).filter(|n| *n >= 1) else {
+            continue;
+        };
+        let Some(head_ref) = item.pointer("/head/ref").and_then(Value::as_str) else {
+            continue;
+        };
+        if head_ref != active_branch {
+            continue;
+        }
+        let Some((head_owner, head_repo)) = repo_full_name(item, "head") else {
+            continue;
+        };
+        let Some((base_owner, base_repo)) = repo_full_name(item, "base") else {
+            continue;
+        };
+        if !head_owner.eq_ignore_ascii_case(orig_owner)
+            || !head_repo.eq_ignore_ascii_case(orig_repo)
+            || !base_owner.eq_ignore_ascii_case(orig_owner)
+            || !base_repo.eq_ignore_ascii_case(orig_repo)
+        {
+            continue;
+        }
+        let Some(key) = (PullKey {
+            owner: orig_owner.to_string(),
+            repo: orig_repo.to_string(),
+            number,
+        })
+        .validated() else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(sanitize_pull_text)
+            .unwrap_or_default();
+        let base_branch = item
+            .pointer("/base/ref")
+            .and_then(Value::as_str)
+            .map(sanitize_pull_text)
+            .unwrap_or_default();
+        out.push(PullSuggestion {
+            key,
+            title,
+            head_branch: sanitize_pull_text(head_ref),
+            base_branch,
+            state: parse_pull_state(item),
+        });
+        if out.len() >= MAX_PULL_SUGGESTIONS {
+            break;
+        }
+    }
+    out
+}
+
+fn classify_lookup_error(raw: &str) -> PullLookupOutcome {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") {
+        let retry_after_secs = lower
+            .split("retry-after:")
+            .nth(1)
+            .and_then(|rest| {
+                rest.trim()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|d| d.parse::<u64>().ok())
+            });
+        return PullLookupOutcome::RateLimited { retry_after_secs };
+    }
+    if lower.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("not stored")
+        || lower.contains("bad credentials")
+        || lower.contains("is not set")
+    {
+        return PullLookupOutcome::Unauthenticated;
+    }
+    if lower.contains("403") || lower.contains("404") || lower.contains("not found") || lower.contains("forbidden") {
+        return PullLookupOutcome::Inaccessible;
+    }
+    PullLookupOutcome::Offline
 }
 
 #[cfg(test)]

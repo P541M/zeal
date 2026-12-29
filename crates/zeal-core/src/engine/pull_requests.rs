@@ -2,8 +2,11 @@
 
 use super::{CommandOutcome, CoreEngine, blocking};
 use crate::CoreError;
+use crate::trust::WorkspaceTrust;
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use zeal_protocol::{
     EventEnvelope, PullKey, PullLookupOutcome, PullRecord, PullSource, ServerEvent,
 };
@@ -26,6 +29,48 @@ pub(super) fn broadcast_pulls_updated(
             discovery_enabled,
         },
     });
+}
+
+/// Extracts a validated [`PullKey`] from a structured GitHub MCP PR creation tool
+/// result when the created PR's base repository matches `expected_origin`.
+///
+/// Opaque shell commands and non-matching repositories always return `None`.
+#[must_use]
+pub fn extract_created_pull(
+    tool_name: &str,
+    result_json: &Value,
+    expected_origin: (&str, &str),
+) -> Option<PullKey> {
+    if !matches!(
+        tool_name,
+        "mcp__github__create_pull_request" | "create_pull_request"
+    ) {
+        return None;
+    }
+    let number = result_json
+        .get("number")
+        .and_then(Value::as_u64)
+        .filter(|n| *n >= 1)?;
+    let base_repo = result_json.pointer("/base/repo")?;
+    let (owner, repo) = if let Some(full) = base_repo.get("full_name").and_then(Value::as_str) {
+        full.split_once('/')?
+    } else {
+        (
+            base_repo.pointer("/owner/login").and_then(Value::as_str)?,
+            base_repo.get("name").and_then(Value::as_str)?,
+        )
+    };
+    if !owner.eq_ignore_ascii_case(expected_origin.0)
+        || !repo.eq_ignore_ascii_case(expected_origin.1)
+    {
+        return None;
+    }
+    (PullKey {
+        owner: expected_origin.0.to_string(),
+        repo: expected_origin.1.to_string(),
+        number,
+    })
+    .validated()
 }
 
 pub(super) async fn handle_set_session_pull(
@@ -71,15 +116,16 @@ pub(super) async fn handle_get_session_pulls(
     engine: &CoreEngine,
     session_id: String,
     generation: u64,
-    _refresh: bool,
+    refresh: bool,
 ) -> Result<CommandOutcome, CoreError> {
     let store = Arc::clone(&engine.store);
     let sid = session_id.clone();
-    let (session, links, discovery_enabled) = blocking(move || {
+    let (session, links, discovery_enabled, trust) = blocking(move || {
         let session = store.get_session(&sid)?;
         let links = store.list_session_pull_links(&sid)?;
         let discovery_enabled = store.get_session_pull_discovery(&sid)?;
-        Ok((session, links, discovery_enabled))
+        let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+        Ok((session, links, discovery_enabled, trust))
     })
     .await?;
 
@@ -101,22 +147,43 @@ pub(super) async fn handle_get_session_pulls(
     })
     .await?;
 
-    let pulls: Vec<PullRecord> = links
-        .into_iter()
-        .map(|link| {
-            let url = link.key.canonical_url();
-            PullRecord {
-                link,
-                metadata: None,
-                outcome: if origin.is_none() {
-                    Some(PullLookupOutcome::NonGitHub)
-                } else {
-                    None
-                },
-                url,
-            }
-        })
-        .collect();
+    let (pulls, suggestions, discovery_outcome) = if let Some(extensions) = &engine.extensions {
+        let cancel = CancellationToken::new();
+        let res = extensions
+            .read_session_pulls(
+                &trust,
+                origin.as_ref(),
+                branch.as_deref(),
+                &links,
+                discovery_enabled,
+                refresh,
+                &cancel,
+            )
+            .await;
+        (res.pulls, res.suggestions, res.discovery_outcome)
+    } else {
+        let pulls: Vec<PullRecord> = links
+            .into_iter()
+            .map(|link| {
+                let url = link.key.canonical_url();
+                PullRecord {
+                    link,
+                    metadata: None,
+                    outcome: Some(if origin.is_none() {
+                        PullLookupOutcome::NonGitHub
+                    } else {
+                        PullLookupOutcome::Disabled
+                    }),
+                    url,
+                }
+            })
+            .collect();
+        (
+            pulls,
+            Vec::new(),
+            discovery_enabled.then_some(PullLookupOutcome::Disabled),
+        )
+    };
 
     Ok(CommandOutcome::Direct(ServerEvent::SessionPulls {
         session_id,
@@ -125,7 +192,7 @@ pub(super) async fn handle_get_session_pulls(
         origin,
         branch,
         pulls,
-        suggestions: Vec::new(),
-        discovery_outcome: None,
+        suggestions,
+        discovery_outcome,
     }))
 }
