@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use zeal_process::{ManagedChild, apply_scrubbed_env};
+use zeal_process::{ManagedChild, apply_scrubbed_tool_env};
 
 /// Hidden CLI subcommand name for the browser launch helper.
 pub const HOST_SUBCOMMAND: &str = "browser-host";
@@ -73,7 +73,7 @@ pub fn spawn_browser(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_scrubbed_env(&mut cmd);
+    apply_scrubbed_tool_env(&mut cmd);
 
     let mut managed =
         ManagedChild::spawn(&mut cmd).map_err(|err| BrowserError::Launch(err.to_string()))?;

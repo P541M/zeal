@@ -1,12 +1,13 @@
 //! Codex CLI adapter driving `codex app-server` over newline-delimited JSON-RPC 2.0 stdio.
 
-use crate::process::{apply_scrubbed_env, resolve_cli};
-use crate::spawn_agent;
+use crate::process::{resolve_cli, scrubbed_child_env_allowing};
+use crate::spawn_agent_with_env;
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, ChildPidCallback, PermissionCallback,
 };
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -23,6 +24,13 @@ use zeal_protocol::BackendKind;
 
 /// Wait for an answer or cancellation unless the caller sets a finite timeout.
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
+
+/// Provider credentials intentionally inherited by the Codex CLI.
+pub(crate) const ALLOWED_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "AZURE_OPENAI_API_KEY"];
+
+fn codex_child_env(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    scrubbed_child_env_allowing(vars, ALLOWED_ENV_VARS)
+}
 
 /// Configuration for [`CodexBackend`].
 #[derive(Debug, Clone)]
@@ -130,10 +138,10 @@ impl AgentBackend for CodexBackend {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            apply_scrubbed_env(&mut cmd);
+            let env = codex_child_env(std::env::vars_os().collect());
 
-            let mut managed =
-                spawn_agent(&mut cmd, req.sandbox_policy.as_ref()).map_err(|err| {
+            let mut managed = spawn_agent_with_env(&mut cmd, env, req.sandbox_policy.as_ref())
+                .map_err(|err| {
                     AgentError::SpawnFailed(format!(
                         "failed to spawn '{}': {err}",
                         self.config.binary.display()
@@ -934,5 +942,25 @@ mod tests {
         let off_req = mk_req(Some("gpt-5.4"), Some("off"), Some("thr_1"));
         let off_turn = build_turn_start_request("thr_1", &off_req);
         assert!(off_turn["params"].get("effort").is_none());
+    }
+
+    #[test]
+    fn codex_child_env_preserves_only_openai_credentials() {
+        let vars = vec![
+            ("OPENAI_API_KEY".into(), "synth-oai".into()),
+            ("azure_openai_api_key".into(), "synth-az".into()),
+            ("ANTHROPIC_API_KEY".into(), "synth-ant".into()),
+            ("GEMINI_API_KEY".into(), "synth-gem".into()),
+            ("ZEAL_CONTROL_TOKEN".into(), "synth-zeal".into()),
+            ("PATH".into(), "/bin".into()),
+        ];
+        let env = codex_child_env(vars);
+        let has = |name: &str| env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+        assert!(has("OPENAI_API_KEY"));
+        assert!(has("AZURE_OPENAI_API_KEY"));
+        assert!(has("PATH"));
+        assert!(!has("ANTHROPIC_API_KEY"));
+        assert!(!has("GEMINI_API_KEY"));
+        assert!(!has("ZEAL_CONTROL_TOKEN"));
     }
 }

@@ -12,7 +12,7 @@ use crate::rpc::{
 use crate::{Limits, ManagerHooks, McpError, ServerSpec, ToolInfo, ToolResult};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -26,36 +26,29 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
-use zeal_process::{resolve_outside_workspace, scrubbed_child_env};
+use zeal_process::{is_provider_credential_env_name, resolve_outside_workspace, scrubbed_tool_env};
 use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 const STDERR_TAIL_BYTES: usize = 2048;
 /// Longest wait for the rest of stderr after a server ended.
 const STDERR_WAIT: Duration = Duration::from_millis(500);
 
-const PROVIDER_KEY_VARS: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-];
-
 const SENSITIVE_SUBSTRINGS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "_KEY"];
 
 /// Builds the scrubbed child environment for an MCP stdio server from UTF-8 pairs.
 ///
-/// Removes `ZEAL_*`, provider API keys, and any variable whose name contains
-/// `TOKEN`, `SECRET`, `PASSWORD`, or `_KEY`, then applies explicitly configured
-/// `plain_env` (`env`) and `resolved_env` (`env_from`).
+/// Removes `ZEAL_*`, known provider API credentials, and any variable whose name
+/// contains `TOKEN`, `SECRET`, `PASSWORD`, or `_KEY`, then applies explicitly
+/// configured `plain_env` (`env`) and `resolved_env` (`env_from`).
 #[must_use]
 pub fn build_child_env(
     base_env: Vec<(String, String)>,
     plain_env: &BTreeMap<String, String>,
     resolved_env: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = scrubbed_child_env(base_env)
+    let mut env: Vec<(String, String)> = scrubbed_tool_env(base_env)
         .into_iter()
-        .filter(|(k, _)| !is_sensitive_env_name(k))
+        .filter(|(k, _)| !is_sensitive_env_name(OsStr::new(k)))
         .collect();
 
     for (k, v) in plain_env {
@@ -78,12 +71,10 @@ pub(crate) fn build_child_env_os<I>(
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
-    let mut env: Vec<(OsString, OsString)> = base_env
+    let base: Vec<(OsString, OsString)> = base_env.into_iter().collect();
+    let mut env: Vec<(OsString, OsString)> = scrubbed_tool_env(base)
         .into_iter()
-        .filter(|(k, _)| {
-            let lossy = k.to_string_lossy();
-            !lossy.to_ascii_uppercase().starts_with("ZEAL_") && !is_sensitive_env_name(&lossy)
-        })
+        .filter(|(k, _)| !is_sensitive_env_name(k))
         .collect();
 
     for (k, v) in plain_env {
@@ -95,11 +86,11 @@ where
     env
 }
 
-fn is_sensitive_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    if PROVIDER_KEY_VARS.contains(&upper.as_str()) {
+fn is_sensitive_env_name(name: &OsStr) -> bool {
+    if is_provider_credential_env_name(name) {
         return true;
     }
+    let upper = name.to_string_lossy().to_ascii_uppercase();
     SENSITIVE_SUBSTRINGS
         .iter()
         .any(|needle| upper.contains(needle))
@@ -927,9 +918,17 @@ mod tests {
             (OsString::from("KEEP_VAR"), bad_val.clone()),
             (OsString::from("ZEAL_TOKEN"), OsString::from("secret")),
             (OsString::from("MY_SECRET"), OsString::from("secret")),
+            (
+                OsString::from("OPENROUTER_API_KEY"),
+                OsString::from("synth-or"),
+            ),
         ];
-        let out = build_child_env_os(base, &BTreeMap::new(), &BTreeMap::new());
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0], (OsString::from("KEEP_VAR"), bad_val));
+        let plain = BTreeMap::from([("MCP_PLAIN".to_string(), "ok".to_string())]);
+        let resolved = BTreeMap::from([("MCP_RESOLVED".to_string(), "synth-res".to_string())]);
+        let out = build_child_env_os(base, &plain, &resolved);
+        assert_eq!(out.len(), 3);
+        assert!(out.contains(&(OsString::from("KEEP_VAR"), bad_val)));
+        assert!(out.contains(&(OsString::from("MCP_PLAIN"), OsString::from("ok"))));
+        assert!(out.contains(&(OsString::from("MCP_RESOLVED"), OsString::from("synth-res"))));
     }
 }

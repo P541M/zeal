@@ -214,7 +214,8 @@ pub struct HookOutcome {
 /// Runs `hook` in the workspace and waits until its whole process tree is gone.
 ///
 /// The event is written to stdin as one JSON object. The program is started
-/// directly, never through a shell, without `ZEAL_*` variables.
+/// directly, never through a shell, without `ZEAL_*` variables or known provider
+/// API credentials.
 ///
 /// Hooks are the user's own programs and run without a sandbox; see [`run_hook_in`].
 pub async fn run_hook(
@@ -234,6 +235,25 @@ pub(crate) async fn run_hook_in(
     on_spawn: Option<&ChildPidCallback>,
     cancel: &CancellationToken,
 ) -> HookOutcome {
+    run_hook_in_with_env(
+        hook,
+        context,
+        sandbox,
+        std::env::vars_os().collect(),
+        on_spawn,
+        cancel,
+    )
+    .await
+}
+
+async fn run_hook_in_with_env(
+    hook: &Hook,
+    context: HookContext<'_>,
+    sandbox: &SandboxPolicy,
+    base_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    on_spawn: Option<&ChildPidCallback>,
+    cancel: &CancellationToken,
+) -> HookOutcome {
     let failed = |reason: String| HookOutcome {
         ok: false,
         detail: reason,
@@ -247,11 +267,11 @@ pub(crate) async fn run_hook_in(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child =
-        match SandboxRunner::spawn_with_env_os(&mut cmd, std::env::vars_os().collect(), sandbox) {
-            Ok(child) => child,
-            Err(err) => return failed(format!("could not start '{program}': {err}")),
-        };
+    let env = zeal_agents::process::scrubbed_tool_env(base_env);
+    let mut child = match SandboxRunner::spawn_with_env_os(&mut cmd, env, sandbox) {
+        Ok(child) => child,
+        Err(err) => return failed(format!("could not start '{program}': {err}")),
+    };
     // Registered before the hook receives any input (D18).
     if let (Some(on_spawn), Some(pid)) = (on_spawn, child.id()) {
         on_spawn(pid);
@@ -475,6 +495,82 @@ mod tests {
         let outcome = run_hook_in(&hook, context, &missing, None, &cancel).await;
         assert!(!outcome.ok);
         assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn hooks_and_verification_gates_withhold_provider_credentials() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let command = if cfg!(windows) {
+            vec![
+                "cmd",
+                "/C",
+                "echo ant=%ANTHROPIC_API_KEY% oai=%OPENAI_API_KEY% tok=%ZEAL_CONTROL_TOKEN% ok=%HOOK_KEEP%",
+            ]
+        } else {
+            vec![
+                "sh",
+                "-c",
+                "echo ant=$ANTHROPIC_API_KEY oai=$OPENAI_API_KEY tok=$ZEAL_CONTROL_TOKEN ok=$HOOK_KEEP",
+            ]
+        };
+        let hook = Hook {
+            stage: HookStage::OnStop,
+            source: HookSource::Project,
+            name: "verification_gate".to_string(),
+            command: command.into_iter().map(str::to_string).collect(),
+            tools: Vec::new(),
+            timeout: Duration::from_secs(30),
+            max_attempts: 1,
+        };
+        let context = HookContext {
+            session_id: "s1",
+            workspace_root: dir.path(),
+            tool: None,
+        };
+        let mut base_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+            std::env::vars_os().collect();
+        base_env.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+                && !k.eq_ignore_ascii_case("OPENAI_API_KEY")
+                && !k.eq_ignore_ascii_case("ZEAL_CONTROL_TOKEN")
+                && !k.eq_ignore_ascii_case("HOOK_KEEP")
+        });
+        base_env.push(("ANTHROPIC_API_KEY".into(), "synth-ant".into()));
+        base_env.push(("OPENAI_API_KEY".into(), "synth-oai".into()));
+        base_env.push(("ZEAL_CONTROL_TOKEN".into(), "synth-tok".into()));
+        base_env.push(("HOOK_KEEP".into(), "present".into()));
+
+        let cancel = CancellationToken::new();
+        let outcome = run_hook_in_with_env(
+            &hook,
+            context,
+            &SandboxPolicy::off(),
+            base_env,
+            None,
+            &cancel,
+        )
+        .await;
+        assert!(outcome.ok, "{}", outcome.detail);
+        assert!(
+            !outcome.detail.contains("synth-ant"),
+            "ANTHROPIC_API_KEY leaked: {}",
+            outcome.detail
+        );
+        assert!(
+            !outcome.detail.contains("synth-oai"),
+            "OPENAI_API_KEY leaked: {}",
+            outcome.detail
+        );
+        assert!(
+            !outcome.detail.contains("synth-tok"),
+            "ZEAL_CONTROL_TOKEN leaked: {}",
+            outcome.detail
+        );
+        assert!(
+            outcome.detail.contains("ok=present"),
+            "benign env missing: {}",
+            outcome.detail
+        );
     }
 
     #[test]

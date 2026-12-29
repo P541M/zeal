@@ -4,7 +4,7 @@
 use crate::SandboxError;
 use crate::exec::{ExecSpec, exec_argv, proxy_env};
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use zeal_protocol::SandboxMode;
 
@@ -326,17 +326,54 @@ pub fn clean_temp_path(path: &Path) -> String {
     raw.into_owned()
 }
 
-/// Scrubs all `ZEAL_*` control environment variables (case-insensitively) and
-/// redirects `TEMP`/`TMP`/`TMPDIR` to `policy.temp_dir` when non-empty.
+/// Known provider API credential environment variable names excluded from
+/// ordinary agent shell, terminal, and tool subprocesses by default.
+///
+/// Kept in sync with `zeal_process::PROVIDER_CREDENTIAL_ENV_VARS` because
+/// `zeal-sandbox` depends only on `zeal-protocol`.
+pub const PROVIDER_CREDENTIAL_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GROQ_API_KEY",
+];
+
+/// Returns `true` if `name` matches a known provider credential environment
+/// variable in [`PROVIDER_CREDENTIAL_ENV_VARS`] (ASCII case-insensitively).
+/// Handles non-Unicode names safely without panicking.
+#[must_use]
+pub fn is_provider_credential_env_name(name: &OsStr) -> bool {
+    let upper = name.to_string_lossy().to_ascii_uppercase();
+    PROVIDER_CREDENTIAL_ENV_VARS.contains(&upper.as_str())
+}
+
+/// Scrubs all `ZEAL_*` control variables and known provider API credentials in
+/// [`PROVIDER_CREDENTIAL_ENV_VARS`] (ASCII case-insensitively), and redirects
+/// `TEMP`/`TMP`/`TMPDIR` to `policy.temp_dir` when non-empty.
 #[must_use]
 pub fn build_env(
     policy: &SandboxPolicy,
     base_env: Vec<(OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
-    scrub_env(policy, base_env, !policy.temp_dir.as_os_str().is_empty())
+    scrub_env(
+        policy,
+        base_env,
+        !policy.temp_dir.as_os_str().is_empty(),
+        true,
+    )
 }
 
-/// Like [`build_env`], but leaves `TEMP`/`TMP`/`TMPDIR` alone when sandboxing is off.
+/// Like [`build_env`], but leaves `TEMP`/`TMP`/`TMPDIR` alone when sandboxing is off
+/// and preserves caller-selected provider credentials so explicit allowlists
+/// (external CLI adapters and MCP `env`/`env_from`) survive unchanged.
 #[must_use]
 pub fn build_env_os(
     policy: &SandboxPolicy,
@@ -346,6 +383,7 @@ pub fn build_env_os(
         policy,
         base_env,
         policy.mode != SandboxMode::Off && !policy.temp_dir.as_os_str().is_empty(),
+        false,
     )
 }
 
@@ -353,12 +391,17 @@ fn scrub_env(
     policy: &SandboxPolicy,
     base_env: Vec<(OsString, OsString)>,
     isolate_tmp: bool,
+    strip_provider_credentials: bool,
 ) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = base_env
         .into_iter()
         .filter(|(k, _)| {
             let upper = k.to_string_lossy().to_ascii_uppercase();
             if upper.starts_with("ZEAL_") {
+                return false;
+            }
+            if strip_provider_credentials && PROVIDER_CREDENTIAL_ENV_VARS.contains(&upper.as_str())
+            {
                 return false;
             }
             !(isolate_tmp && matches!(upper.as_str(), "TEMP" | "TMP" | "TMPDIR"))
@@ -806,10 +849,19 @@ mod tests {
         let base = vec![
             (OsString::from("RAW_NON_UTF8"), raw_val.clone()),
             (OsString::from("ZEAL_TOKEN"), OsString::from("secret")),
+            (
+                OsString::from("ANTHROPIC_API_KEY"),
+                OsString::from("synth-ant"),
+            ),
+            (
+                OsString::from("openai_api_key"),
+                OsString::from("synth-oai"),
+            ),
             (OsString::from("TEMP"), OsString::from("/orig/tmp")),
         ];
 
         // Mode Off does not redirect TEMP even if temp_dir is set, but still scrubs ZEAL_*.
+        // build_env_os preserves caller-selected provider credentials.
         let off = SandboxPolicy::for_workspace(
             SandboxMode::Off,
             PathBuf::from("ws"),
@@ -826,7 +878,24 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "RAW_NON_UTF8" && *v == raw_val)
         );
+        assert!(
+            off_env
+                .iter()
+                .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v == "synth-ant")
+        );
         assert!(off_env.iter().any(|(k, v)| k == "TEMP" && v == "/orig/tmp"));
+
+        // build_env strips known provider credentials (case-insensitively) and ZEAL_*.
+        let shell_env = build_env(&off, base.clone());
+        assert!(shell_env.iter().all(|(k, _)| {
+            let upper = k.to_string_lossy().to_ascii_uppercase();
+            !upper.starts_with("ZEAL_") && !PROVIDER_CREDENTIAL_ENV_VARS.contains(&upper.as_str())
+        }));
+        assert!(
+            shell_env
+                .iter()
+                .any(|(k, v)| k == "RAW_NON_UTF8" && *v == raw_val)
+        );
 
         // Mode WorkspaceWrite preserves non-UTF-8 and redirects TEMP/TMP/TMPDIR.
         let active = SandboxPolicy::for_workspace(

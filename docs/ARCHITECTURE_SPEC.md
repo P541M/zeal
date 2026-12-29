@@ -408,6 +408,12 @@ Cross-platform `SandboxRunner` abstraction wrapping **both** native PTY shell co
 - **Windows:** Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + process/memory quotas). On request, an AppContainer without network capability, with file access by one capability per granted folder and a named pipe to the proxy.
 - **macOS:** Seatbelt (`sandbox-exec` profile restricting write paths to workspace/worktree + temp dirs, blocking protected home-dir credential paths, and allowing only the ports of the proxy when a list is set).
 - **Linux:** `bubblewrap` mount and network namespaces, a `seccomp` deny list, a rule against Unix sockets while the network is limited, and `zeal sandbox-exec` inside the namespace to relay to the proxy socket.
+- **Child-Process Credential Isolation:** All spawned subprocesses remove `ZEAL_*` control variables (case-insensitively) and preserve non-Unicode `OsString` keys/values. Ordinary tool subprocesses—agent shell commands, integrated terminals, lifecycle hooks, `verification_gate` commands, language servers, and the browser host—also strip known provider API credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_API_KEY`, `OPENROUTER_API_KEY`, `AZURE_OPENAI_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`) by default. Intentional credential inheritance is scoped to callers that require it:
+  - **Native agent:** reads its configured provider key directly inside the Zeal process via OS Keychain or the daemon/CLI environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`); child tools never receive it.
+  - **Claude Code CLI:** inherits only `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` (other known provider keys and `ZEAL_*` are stripped).
+  - **Codex CLI:** inherits only `OPENAI_API_KEY` and `AZURE_OPENAI_API_KEY`.
+  - **ACP agents:** the `gemini` preset inherits only `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `GOOGLE_GENAI_API_KEY`; multi-provider and custom ACP agents (`opencode`, `agy`, custom) inherit known provider keys and apply explicit `config.env` overrides (still stripping `ZEAL_*` and `NoDefaultCurrentDirectoryInExePath`).
+  - **MCP `stdio` servers:** strip `ZEAL_*`, known provider keys, and variables matching `TOKEN`, `SECRET`, `PASSWORD`, or `_KEY` from the ambient environment; only explicitly configured `env` and `env_from` values are passed through. Project MCP servers may not reference `ZEAL_*` or known provider credential names in `env_from`.
 
 ---
 

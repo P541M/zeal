@@ -324,6 +324,15 @@ fn build_shell_command(
     cwd: &Path,
     policy: &SandboxPolicy,
 ) -> Result<(CommandBuilder, TempScriptGuard), ToolError> {
+    build_shell_command_with_env(command, cwd, policy, std::env::vars_os().collect())
+}
+
+fn build_shell_command_with_env(
+    command: &str,
+    cwd: &Path,
+    policy: &SandboxPolicy,
+    base_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<(CommandBuilder, TempScriptGuard), ToolError> {
     #[cfg(windows)]
     let (mut cmd, guard) = {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -398,7 +407,7 @@ fn build_shell_command(
 
     cmd.cwd(cwd);
     cmd.env_clear();
-    for (k, v) in SandboxRunner::build_env(policy, std::env::vars_os().collect()) {
+    for (k, v) in SandboxRunner::build_env(policy, base_env) {
         cmd.env(k, v);
     }
     #[cfg(windows)]
@@ -463,4 +472,32 @@ fn long_output_keeps_both_ends_and_counts_missing_bytes() {
     assert!(output.len() <= MAX_SHELL_OUTPUT_BYTES);
     let omitted = 450_000 - output.matches('界').count() * 3;
     assert!(output.contains(&format!("[{omitted} bytes omitted]")));
+}
+
+#[test]
+fn shell_env_strips_provider_credentials_and_matches_process_list() {
+    assert_eq!(
+        zeal_process::PROVIDER_CREDENTIAL_ENV_VARS,
+        zeal_sandbox::PROVIDER_CREDENTIAL_ENV_VARS
+    );
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut base_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        zeal_process::PROVIDER_CREDENTIAL_ENV_VARS
+            .iter()
+            .map(|name| ((*name).into(), "synth-secret".into()))
+            .collect();
+    base_env.push(("ZEAL_CONTROL_TOKEN".into(), "synth-tok".into()));
+    base_env.push(("SAFE_SHELL_VAR".into(), "keep".into()));
+
+    let (cmd, _guard) =
+        build_shell_command_with_env("echo ok", tmp.path(), &SandboxPolicy::off(), base_env)
+            .expect("build shell command");
+    for name in zeal_process::PROVIDER_CREDENTIAL_ENV_VARS {
+        assert!(cmd.get_env(name).is_none(), "shell leaked {name}");
+    }
+    assert!(cmd.get_env("ZEAL_CONTROL_TOKEN").is_none());
+    assert_eq!(
+        cmd.get_env("SAFE_SHELL_VAR").and_then(|v| v.to_str()),
+        Some("keep")
+    );
 }

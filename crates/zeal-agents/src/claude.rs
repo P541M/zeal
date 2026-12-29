@@ -1,13 +1,14 @@
 //! Claude Code CLI adapter driving bidirectional `stream-json` stdio with
 //! `--permission-prompt-tool stdio` and `--permission-mode manual`.
 
-use crate::process::{apply_scrubbed_env, resolve_cli};
-use crate::spawn_agent;
+use crate::process::{resolve_cli, scrubbed_child_env_allowing};
+use crate::spawn_agent_with_env;
 use crate::{
     AgentBackend, AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply,
     BackendTurnRequest, BridgeEndpointConfig, ChildPidCallback, PermissionCallback,
 };
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -24,6 +25,13 @@ use zeal_protocol::BackendKind;
 
 /// Wait for an answer or cancellation unless the caller sets a finite timeout.
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
+
+/// Provider credentials intentionally inherited by the Claude Code CLI.
+pub(crate) const ALLOWED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+fn claude_child_env(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    scrubbed_child_env_allowing(vars, ALLOWED_ENV_VARS)
+}
 
 /// Configuration for [`ClaudeCodeBackend`].
 #[derive(Debug, Clone)]
@@ -284,10 +292,10 @@ impl AgentBackend for ClaudeCodeBackend {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            apply_scrubbed_env(&mut cmd);
+            let env = claude_child_env(std::env::vars_os().collect());
 
-            let mut managed =
-                spawn_agent(&mut cmd, req.sandbox_policy.as_ref()).map_err(|err| {
+            let mut managed = spawn_agent_with_env(&mut cmd, env, req.sandbox_policy.as_ref())
+                .map_err(|err| {
                     AgentError::SpawnFailed(format!(
                         "failed to spawn '{}': {err}",
                         self.config.binary.display()
@@ -863,5 +871,27 @@ mod tests {
             .position(|a| a == "--effort")
             .expect("missing --effort");
         assert_eq!(high_args[pos + 1], "high");
+    }
+
+    #[test]
+    fn claude_child_env_preserves_only_anthropic_credentials() {
+        let vars = vec![
+            ("ANTHROPIC_API_KEY".into(), "synth-ant".into()),
+            ("anthropic_auth_token".into(), "synth-tok".into()),
+            ("OPENAI_API_KEY".into(), "synth-oai".into()),
+            ("GEMINI_API_KEY".into(), "synth-gem".into()),
+            ("OPENROUTER_API_KEY".into(), "synth-or".into()),
+            ("ZEAL_CONTROL_TOKEN".into(), "synth-zeal".into()),
+            ("PATH".into(), "/bin".into()),
+        ];
+        let env = claude_child_env(vars);
+        let has = |name: &str| env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+        assert!(has("ANTHROPIC_API_KEY"));
+        assert!(has("ANTHROPIC_AUTH_TOKEN"));
+        assert!(has("PATH"));
+        assert!(!has("OPENAI_API_KEY"));
+        assert!(!has("GEMINI_API_KEY"));
+        assert!(!has("OPENROUTER_API_KEY"));
+        assert!(!has("ZEAL_CONTROL_TOKEN"));
     }
 }

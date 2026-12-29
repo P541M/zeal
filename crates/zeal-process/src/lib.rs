@@ -5,6 +5,32 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tokio::process::{Child, Command};
 
+/// Known provider API credential environment variable names excluded from
+/// ordinary tool, shell, terminal, hook, LSP, and browser subprocesses by default.
+pub const PROVIDER_CREDENTIAL_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GROQ_API_KEY",
+];
+
+/// Returns `true` if `name` matches a known provider credential environment
+/// variable in [`PROVIDER_CREDENTIAL_ENV_VARS`] (ASCII case-insensitively).
+/// Handles non-Unicode names safely without panicking.
+#[must_use]
+pub fn is_provider_credential_env_name(name: &OsStr) -> bool {
+    let upper = name.to_string_lossy().to_ascii_uppercase();
+    PROVIDER_CREDENTIAL_ENV_VARS.contains(&upper.as_str())
+}
+
 /// Removes every `ZEAL_*` control environment variable (case-insensitively) so
 /// external CLI subprocesses cannot discover daemon tokens or override state paths.
 #[must_use]
@@ -17,6 +43,38 @@ pub fn scrubbed_child_env<K: AsRef<OsStr>, V>(vars: Vec<(K, V)>) -> Vec<(K, V)> 
         .collect()
 }
 
+/// Removes every `ZEAL_*` control variable and every known provider credential
+/// variable in [`PROVIDER_CREDENTIAL_ENV_VARS`] (ASCII case-insensitively),
+/// except credential names listed in `allowed_credentials` (also matched
+/// ASCII case-insensitively). Preserves non-Unicode keys and values intact.
+#[must_use]
+pub fn scrubbed_child_env_allowing<K: AsRef<OsStr>, V>(
+    vars: Vec<(K, V)>,
+    allowed_credentials: &[&str],
+) -> Vec<(K, V)> {
+    vars.into_iter()
+        .filter(|(k, _)| {
+            let upper = k.as_ref().to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("ZEAL_") {
+                return false;
+            }
+            if PROVIDER_CREDENTIAL_ENV_VARS.contains(&upper.as_str()) {
+                return allowed_credentials
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&upper));
+            }
+            true
+        })
+        .collect()
+}
+
+/// Removes every `ZEAL_*` control variable and every known provider credential
+/// variable in [`PROVIDER_CREDENTIAL_ENV_VARS`] (ASCII case-insensitively).
+#[must_use]
+pub fn scrubbed_tool_env<K: AsRef<OsStr>, V>(vars: Vec<(K, V)>) -> Vec<(K, V)> {
+    scrubbed_child_env_allowing(vars, &[])
+}
+
 /// Applies [`scrubbed_child_env`] to a `tokio::process::Command` using the current
 /// process environment.
 ///
@@ -27,9 +85,28 @@ pub fn apply_scrubbed_env(cmd: &mut Command) {
     apply_env(cmd, std::env::vars_os().collect());
 }
 
+/// Applies [`scrubbed_tool_env`] to a `tokio::process::Command` using the current
+/// process environment, stripping both `ZEAL_*` control variables and known
+/// provider API credentials.
+///
+/// `.cmd` and `.bat` programs also get `NoDefaultCurrentDirectoryInExePath`.
+pub fn apply_scrubbed_tool_env(cmd: &mut Command) {
+    apply_tool_env(cmd, std::env::vars_os().collect());
+}
+
 fn apply_env(cmd: &mut Command, vars: Vec<(OsString, OsString)>) {
     cmd.env_clear();
     cmd.envs(scrubbed_child_env(vars));
+    set_windows_batch_cwd_guard(cmd);
+}
+
+fn apply_tool_env(cmd: &mut Command, vars: Vec<(OsString, OsString)>) {
+    cmd.env_clear();
+    cmd.envs(scrubbed_tool_env(vars));
+    set_windows_batch_cwd_guard(cmd);
+}
+
+fn set_windows_batch_cwd_guard(cmd: &mut Command) {
     let is_batch_file = std::path::Path::new(cmd.as_std().get_program())
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
@@ -694,5 +771,90 @@ mod resolve_tests {
         assert_eq!(dirs.resolve(path, &["npm"]), Some(PathBuf::from(path)));
         assert_eq!(dirs.resolve("fakecli.cmd", &["npm"]), Some(shim));
         assert_eq!(dirs.resolve("fakecli.exe", &["npm"]), None);
+    }
+
+    #[test]
+    fn tool_and_allowlist_scrubbing_isolate_provider_credentials_and_preserve_non_unicode() {
+        use super::{
+            PROVIDER_CREDENTIAL_ENV_VARS, is_provider_credential_env_name,
+            scrubbed_child_env_allowing, scrubbed_tool_env,
+        };
+        use std::ffi::OsString;
+
+        #[cfg(windows)]
+        let (bad_key, bad_val) = {
+            use std::os::windows::ffi::OsStringExt;
+            (
+                OsString::from_wide(&[b'K' as u16, 0xD800]),
+                OsString::from_wide(&[0xD800, b'v' as u16]),
+            )
+        };
+        #[cfg(unix)]
+        let (bad_key, bad_val) = {
+            use std::os::unix::ffi::OsStringExt;
+            (
+                OsString::from_vec(vec![b'K', 0xff]),
+                OsString::from_vec(vec![0xff, b'v']),
+            )
+        };
+
+        let mut vars: Vec<(OsString, OsString)> = PROVIDER_CREDENTIAL_ENV_VARS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let key = if i % 2 == 0 {
+                    name.to_ascii_lowercase()
+                } else {
+                    (*name).to_string()
+                };
+                (OsString::from(key), OsString::from(format!("synth-{i}")))
+            })
+            .collect();
+        vars.push((OsString::from("ZEAL_CONTROL_TOKEN"), OsString::from("tok")));
+        vars.push((OsString::from("zeal_state_dir"), OsString::from("dir")));
+        vars.push((OsString::from("KEEP_ME"), OsString::from("ok")));
+        vars.push((bad_key.clone(), bad_val.clone()));
+
+        assert!(is_provider_credential_env_name(
+            OsString::from("anthropic_api_key").as_os_str()
+        ));
+        assert!(!is_provider_credential_env_name(
+            OsString::from("KEEP_ME").as_os_str()
+        ));
+        assert!(!is_provider_credential_env_name(&bad_key));
+
+        let tool_env = scrubbed_tool_env(vars.clone());
+        assert_eq!(tool_env.len(), 2, "unexpected vars kept: {tool_env:?}");
+        assert!(tool_env.contains(&(OsString::from("KEEP_ME"), OsString::from("ok"))));
+        assert!(tool_env.contains(&(bad_key.clone(), bad_val.clone())));
+
+        let allowed_env =
+            scrubbed_child_env_allowing(vars, &["anthropic_api_key", "OPENAI_API_KEY"]);
+        assert!(
+            allowed_env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("ANTHROPIC_API_KEY"))
+        );
+        assert!(
+            allowed_env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("OPENAI_API_KEY"))
+        );
+        assert!(
+            !allowed_env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("GEMINI_API_KEY"))
+        );
+        assert!(
+            !allowed_env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("OPENROUTER_API_KEY"))
+        );
+        assert!(allowed_env.iter().all(|(k, _)| {
+            !k.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("ZEAL_")
+        }));
+        assert!(allowed_env.contains(&(bad_key, bad_val)));
     }
 }

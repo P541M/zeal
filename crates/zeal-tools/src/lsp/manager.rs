@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, warn};
-use zeal_process::{ManagedChild, apply_scrubbed_env, resolve_outside_workspace};
+use zeal_process::{ManagedChild, apply_scrubbed_tool_env, resolve_outside_workspace};
 use zeal_protocol::redact::redact_secrets;
 
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
@@ -613,7 +613,7 @@ impl LspManager {
         let mut cmd = Command::new(&resolved);
         cmd.args(&spec.command[1..]);
         cmd.current_dir(&cwd);
-        apply_scrubbed_env(&mut cmd);
+        apply_scrubbed_tool_env(&mut cmd);
         cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
