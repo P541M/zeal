@@ -1,0 +1,2 @@
+{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"fake-codex","version":"0.0.1"}}}
+{"jsonrpc":"2.0","id":2,"result":{"account":{"type":"chatgpt","email":"person@example.test","planType":"plus"},"requiresOpenaiAuth":true}}

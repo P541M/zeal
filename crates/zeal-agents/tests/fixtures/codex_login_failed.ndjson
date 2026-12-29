@@ -1,0 +1,3 @@
+{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"fake-codex","version":"0.0.1"}}}
+{"jsonrpc":"2.0","id":2,"result":{"loginId":"cli-login-fail-1","authUrl":"https://auth.example.test/login?state=invented-fail-state"}}
+{"jsonrpc":"2.0","method":"account/login/completed","params":{"loginId":"cli-login-fail-1","success":false,"error":"oauth callback rejected"}}

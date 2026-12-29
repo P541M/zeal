@@ -28,7 +28,7 @@ pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
 /// Provider credentials intentionally inherited by the Codex CLI.
 pub(crate) const ALLOWED_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "AZURE_OPENAI_API_KEY"];
 
-fn codex_child_env(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+pub(crate) fn codex_child_env(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
     scrubbed_child_env_allowing(vars, ALLOWED_ENV_VARS)
 }
 
