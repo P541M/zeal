@@ -2917,10 +2917,14 @@ mod tests {
             panic_on_recv: false,
             events: ev_rx,
         };
-        let result = run_tui_with(ops, backend, &mut transport, default_launch_opts(), || {
-            let (_tx, rx) = mpsc::unbounded_channel();
-            (None, rx)
-        })
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let result = run_tui_with(
+            ops,
+            backend,
+            &mut transport,
+            default_launch_opts(),
+            move || (None, input_rx),
+        )
         .await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(
@@ -2945,10 +2949,14 @@ mod tests {
                 panic_on_recv: true,
                 events: ev_rx,
             };
-            let _ = run_tui_with(ops, backend, &mut transport, default_launch_opts(), || {
-                let (_tx, rx) = mpsc::unbounded_channel();
-                (None, rx)
-            })
+            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            let _ = run_tui_with(
+                ops,
+                backend,
+                &mut transport,
+                default_launch_opts(),
+                move || (None, input_rx),
+            )
             .await;
         });
         let join_err = handle.await.expect_err("task should panic");
