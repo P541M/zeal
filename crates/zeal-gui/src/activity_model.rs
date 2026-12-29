@@ -16,6 +16,7 @@ pub enum SessionTurnOutcome {
     Failed {
         message: String,
     },
+    Interrupted,
     Cancelled,
 }
 

@@ -1417,8 +1417,9 @@ impl ActivityState {
 pub enum ActivityStatusKind {
     WaitingApproval,
     Failed,
-    Cancelled,
     Working,
+    Interrupted,
+    Cancelled,
     Idle,
 }
 
@@ -1429,8 +1430,9 @@ impl ActivityStatusKind {
         match self {
             Self::WaitingApproval => "Waiting for approval",
             Self::Failed => "Failed",
-            Self::Cancelled => "Cancelled",
             Self::Working => "Working",
+            Self::Interrupted => "Interrupted",
+            Self::Cancelled => "Cancelled",
             Self::Idle => "Idle",
         }
     }
@@ -1894,6 +1896,9 @@ pub struct GuiState {
     pub input_focus: InputFocus,
     /// Open keyboard-accessible message actions menu target `(seq, display_text)`.
     pub message_menu: Option<(u64, String)>,
+    pub focused_message_action: Option<MessageActionFocus>,
+    pub copied_message: Option<CopiedMessageFeedback>,
+    copied_message_generation: u64,
     next_file_request_id: u64,
     pending_file_requests: HashMap<u64, PendingFileRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
@@ -1959,6 +1964,28 @@ pub struct GuiState {
     pull_review: Option<PullReviewState>,
     review_request_id: u64,
     review_generation: u64,
+}
+
+/// Action buttons exposed on copyable transcript messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageActionKind {
+    Copy,
+    OpenInSideChat,
+}
+
+/// Which transcript message action currently holds keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageActionFocus {
+    pub block_idx: usize,
+    pub action: MessageActionKind,
+}
+
+/// Transient confirmation state shown after copying a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopiedMessageFeedback {
+    pub block_idx: usize,
+    pub seq: u64,
+    pub generation: u64,
 }
 
 impl GuiState {
@@ -2040,6 +2067,9 @@ impl GuiState {
             saved_panes_before_focus: None,
             input_focus: InputFocus::Composer,
             message_menu: None,
+            focused_message_action: None,
+            copied_message: None,
+            copied_message_generation: 0,
             next_file_request_id: 1,
             pending_file_requests: HashMap::new(),
             pending_confirmation: None,
@@ -2379,6 +2409,8 @@ impl GuiState {
         self.replaying = false;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.focused_message_action = None;
+        self.copied_message = None;
         self.invalidate_pulls();
         self.clear_active_review_for_session_switch();
     }
@@ -2434,6 +2466,7 @@ impl GuiState {
         self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
+        self.focused_message_action = None;
     }
 
     /// Returns the provider-grouped models visible in the composer model selector popup.
@@ -2542,6 +2575,14 @@ impl GuiState {
             InputFocus::ActivityPanel if self.activity.is_expanded() => KeyTarget::ActivityPanel,
             InputFocus::ActivityTrigger => KeyTarget::ActivityTrigger,
             InputFocus::PullReview if self.pull_review.is_some() => KeyTarget::PullReview,
+            InputFocus::MessageAction
+                if !self.is_launchpad()
+                    && self
+                        .focused_message_action
+                        .is_some_and(|f| self.copyable_message_text(f.block_idx).is_some()) =>
+            {
+                KeyTarget::MessageAction
+            }
             _ => KeyTarget::Composer,
         }
     }
@@ -3122,6 +3163,8 @@ impl GuiState {
         self.reconnecting = false;
         self.can_reconnect = true;
         self.daemon_stopping = None;
+        // Queries sent on the old connection will never be answered.
+        self.pending_mention_queries.clear();
         self.replaying = self.active_session_id.is_some();
         self.status_message = Some("Reconnected to the Zeal daemon".to_string());
     }
@@ -4941,6 +4984,8 @@ impl GuiState {
         self.replaying = true;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.focused_message_action = None;
+        self.copied_message = None;
         self.chat_scroll_state.pin_to_bottom();
         self.invalidate_changes();
         self.invalidate_pulls();
@@ -5003,7 +5048,7 @@ impl GuiState {
     }
 
     /// Computes the highest-priority session status for the Activity trigger
-    /// and header: approvals and failures always outrank cancelled, running, and idle states.
+    /// and header: approvals and failures always outrank running, interrupted, cancelled, and idle states.
     #[must_use]
     pub fn activity_status(&self) -> (ActivityStatusKind, String) {
         if !self.pending_approvals.is_empty() {
@@ -5069,6 +5114,9 @@ impl GuiState {
             .is_some_and(|t| t.status == TaskStatus::Running);
         if self.streaming || any_running_agent || running_task {
             return (ActivityStatusKind::Working, "Working".to_string());
+        }
+        if matches!(self.turn_outcome, SessionTurnOutcome::Interrupted) {
+            return (ActivityStatusKind::Interrupted, "Interrupted".to_string());
         }
         if matches!(self.turn_outcome, SessionTurnOutcome::Cancelled)
             || self
@@ -6291,6 +6339,167 @@ impl GuiState {
         self.message_menu.take().is_some()
     }
 
+    /// Returns the exact copyable text for `block_idx`, if that block supports Copy.
+    #[must_use]
+    pub fn copyable_message_text(&self, block_idx: usize) -> Option<&str> {
+        match self.blocks.get(block_idx)? {
+            ChatBlock::User(text) if !text.is_empty() => Some(text.as_str()),
+            ChatBlock::Assistant {
+                markdown,
+                streaming: false,
+                ..
+            } if !markdown.trim().is_empty() => Some(markdown.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Indices of all transcript blocks that currently expose Copy / Open in Side Chat actions.
+    #[must_use]
+    pub fn actionable_message_indices(&self) -> Vec<usize> {
+        (0..self.blocks.len())
+            .filter(|&idx| self.copyable_message_text(idx).is_some())
+            .collect()
+    }
+
+    /// Steps keyboard focus across `(block_idx, Copy)` and `(block_idx, OpenInSideChat)`.
+    /// Returns `false` when focus leaves message actions back to the composer.
+    pub fn step_message_action_focus(&mut self, backwards: bool) -> bool {
+        let indices = self.actionable_message_indices();
+        if indices.is_empty() {
+            self.clear_message_action_focus();
+            return false;
+        }
+        let next = match self.focused_message_action {
+            None => {
+                let (block_idx, action) = if backwards {
+                    (
+                        indices[indices.len() - 1],
+                        MessageActionKind::OpenInSideChat,
+                    )
+                } else {
+                    (indices[0], MessageActionKind::Copy)
+                };
+                Some(MessageActionFocus { block_idx, action })
+            }
+            Some(cur) => {
+                let pos = indices.iter().position(|&idx| idx == cur.block_idx);
+                match pos {
+                    None => {
+                        let (block_idx, action) = if backwards {
+                            (
+                                indices[indices.len() - 1],
+                                MessageActionKind::OpenInSideChat,
+                            )
+                        } else {
+                            (indices[0], MessageActionKind::Copy)
+                        };
+                        Some(MessageActionFocus { block_idx, action })
+                    }
+                    Some(i) if backwards => match cur.action {
+                        MessageActionKind::OpenInSideChat => Some(MessageActionFocus {
+                            block_idx: cur.block_idx,
+                            action: MessageActionKind::Copy,
+                        }),
+                        MessageActionKind::Copy if i > 0 => Some(MessageActionFocus {
+                            block_idx: indices[i - 1],
+                            action: MessageActionKind::OpenInSideChat,
+                        }),
+                        MessageActionKind::Copy => None,
+                    },
+                    Some(i) => match cur.action {
+                        MessageActionKind::Copy => Some(MessageActionFocus {
+                            block_idx: cur.block_idx,
+                            action: MessageActionKind::OpenInSideChat,
+                        }),
+                        MessageActionKind::OpenInSideChat if i + 1 < indices.len() => {
+                            Some(MessageActionFocus {
+                                block_idx: indices[i + 1],
+                                action: MessageActionKind::Copy,
+                            })
+                        }
+                        MessageActionKind::OpenInSideChat => None,
+                    },
+                }
+            }
+        };
+        if let Some(target) = next {
+            self.focused_message_action = Some(target);
+            self.input_focus = InputFocus::MessageAction;
+            true
+        } else {
+            self.clear_message_action_focus();
+            false
+        }
+    }
+
+    /// Moves focus between actionable messages while preserving the focused action kind.
+    pub fn step_focused_message(&mut self, delta: isize) -> bool {
+        let Some(cur) = self.focused_message_action else {
+            return false;
+        };
+        let indices = self.actionable_message_indices();
+        if indices.is_empty() {
+            self.clear_message_action_focus();
+            return false;
+        }
+        let Some(pos) = indices.iter().position(|&idx| idx == cur.block_idx) else {
+            self.clear_message_action_focus();
+            return false;
+        };
+        let next_pos = pos.saturating_add_signed(delta).min(indices.len() - 1);
+        if next_pos == pos {
+            return false;
+        }
+        self.focused_message_action = Some(MessageActionFocus {
+            block_idx: indices[next_pos],
+            action: cur.action,
+        });
+        self.input_focus = InputFocus::MessageAction;
+        true
+    }
+
+    /// Clears focused message action and restores composer focus if it owned focus.
+    pub fn clear_message_action_focus(&mut self) {
+        self.focused_message_action = None;
+        if self.input_focus == InputFocus::MessageAction {
+            self.input_focus = InputFocus::Composer;
+        }
+    }
+
+    /// Records temporary "Copied" feedback for `block_idx` and returns its generation token.
+    pub fn mark_message_copied(&mut self, block_idx: usize) -> u64 {
+        self.copied_message_generation = self.copied_message_generation.wrapping_add(1);
+        let generation = self.copied_message_generation;
+        let seq = self.block_seqs.get(block_idx).copied().unwrap_or(0);
+        self.copied_message = Some(CopiedMessageFeedback {
+            block_idx,
+            seq,
+            generation,
+        });
+        self.message_menu = None;
+        generation
+    }
+
+    /// Clears "Copied" feedback only if it still matches `generation`.
+    pub fn clear_copied_message_if(&mut self, generation: u64) -> bool {
+        if self
+            .copied_message
+            .is_some_and(|c| c.generation == generation)
+        {
+            self.copied_message = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns whether `(block_idx, seq)` currently displays "Copied" feedback.
+    #[must_use]
+    pub fn is_message_copied(&self, block_idx: usize, seq: u64) -> bool {
+        self.copied_message
+            .is_some_and(|c| c.block_idx == block_idx && c.seq == seq)
+    }
+
     /// Opens a fresh focused Side Chat tab quoting `excerpt` (or the message
     /// text at `source_seq`). Never modifies main draft, scroll, or active turn,
     /// and never auto-sends.
@@ -6307,6 +6516,7 @@ impl GuiState {
             .map(|q| q.trim().to_string())
             .filter(|q| !q.is_empty());
         self.message_menu = None;
+        self.focused_message_action = None;
         self.right_pane_open = true;
         self.saved_panes_before_focus = None;
         let tab_id = self.right_pane.open_new_tab(RightPaneTab::SideChat);
@@ -6852,6 +7062,8 @@ impl GuiState {
                     self.awaiting_session_create = false;
                     self.session_switch_failed = false;
                     self.blocks.clear();
+                    self.focused_message_action = None;
+                    self.copied_message = None;
                     self.streaming = false;
                     self.reset_turn_progress();
                     self.turn_started_at = None;
@@ -7324,8 +7536,8 @@ impl GuiState {
                     zeal_protocol::TurnOutcome::Failed => SessionTurnOutcome::Failed {
                         message: summary.reason.clone().unwrap_or_default(),
                     },
-                    zeal_protocol::TurnOutcome::Cancelled
-                    | zeal_protocol::TurnOutcome::Interrupted => SessionTurnOutcome::Cancelled,
+                    zeal_protocol::TurnOutcome::Interrupted => SessionTurnOutcome::Interrupted,
+                    zeal_protocol::TurnOutcome::Cancelled => SessionTurnOutcome::Cancelled,
                 };
                 let expanded = summary.should_auto_expand();
                 self.blocks
@@ -7346,8 +7558,22 @@ impl GuiState {
                 ambiguous_tools,
                 affected_tools,
             } => {
+                self.streaming = false;
+                self.turn_started_at = None;
+                self.thinking_started_at = None;
                 self.cancelling = false;
                 self.recovery_sent = false;
+                self.turn_outcome = match kind {
+                    zeal_protocol::TurnFailureKind::Interrupted
+                    | zeal_protocol::TurnFailureKind::DaemonRestarted => {
+                        SessionTurnOutcome::Interrupted
+                    }
+                    zeal_protocol::TurnFailureKind::Auth
+                    | zeal_protocol::TurnFailureKind::RateLimit
+                    | zeal_protocol::TurnFailureKind::Other => SessionTurnOutcome::Failed {
+                        message: reason.clone(),
+                    },
+                };
                 // The card says the same as the error before it.
                 if let Some(idx) = self.last_turn_error.take()
                     && matches!(self.blocks.get(idx), Some(ChatBlock::SystemNotice(_)))

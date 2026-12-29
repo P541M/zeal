@@ -23,6 +23,7 @@ pub mod terminal_model;
 pub mod text_cursor;
 pub mod theme;
 pub mod views;
+pub mod zeal_mark;
 
 pub use bridge::GuiBridge;
 pub use fonts::{MonoFontPreset, UiFontPreset};

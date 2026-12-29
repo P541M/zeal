@@ -573,7 +573,27 @@ fn contrast_ratio_matches_known_values() {
 fn main_text_is_readable_in_the_default_theme() {
     for theme in THEMES.map(|(mode, _)| (mode, SurfaceStyle::Solid)) {
         let t = ThemeTokens::for_mode(theme.0, theme.1);
-        assert_readable("text_primary", t.text_primary, &t, theme);
+        let all_surfaces = [
+            ("surface_chrome", t.surface_chrome),
+            ("surface_canvas", t.surface_canvas),
+            ("surface_raised", t.surface_raised),
+            ("surface_composer", t.surface_composer),
+            ("surface_subtle", t.surface_subtle),
+            ("surface_active_item", t.surface_active_item),
+        ];
+        for (fg_name, fg) in [
+            ("text_primary", t.text_primary),
+            ("text_secondary", t.text_secondary),
+            ("text_muted", t.text_muted),
+        ] {
+            for (bg_name, bg) in all_surfaces {
+                let ratio = contrast_ratio(fg, bg, BACKDROP);
+                assert!(
+                    ratio >= 4.5,
+                    "{fg_name} {fg:08X} on {bg_name} {bg:08X} in {theme:?}: {ratio:.2}"
+                );
+            }
+        }
         assert_readable("accent_text", t.accent_text, &t, theme);
     }
 }
@@ -3201,4 +3221,147 @@ fn drafts_are_dropped_only_when_their_session_is_removed() {
     let _ = state.confirm_pending_action();
     state.select_session("A".to_string());
     assert!(state.composer_text.is_empty());
+}
+
+#[test]
+fn copyable_message_text_preserves_raw_markdown_and_excludes_non_messages() {
+    use zeal_gui::state::ToolActivityGroup;
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    let user_raw = "  Line 1\n- [link](https://example.com)\n```rs\nfn main() {}\n```  ";
+    let assistant_raw = "## Heading\n\n- item 1\n- item 2\n\n```rust\nlet x = 1;\n```\n";
+    state.blocks = vec![
+        ChatBlock::User(user_raw.to_string()),
+        ChatBlock::Assistant {
+            thinking: "internal reasoning".to_string(),
+            markdown: assistant_raw.to_string(),
+            streaming: false,
+        },
+        ChatBlock::Assistant {
+            thinking: "thinking".to_string(),
+            markdown: "partial reply".to_string(),
+            streaming: true,
+        },
+        ChatBlock::ToolGroup(ToolActivityGroup {
+            items: Vec::new(),
+            expanded: false,
+            user_expanded: None,
+            expanded_exploration_clusters: std::collections::HashSet::new(),
+        }),
+        ChatBlock::SystemNotice("notice".to_string()),
+        ChatBlock::User(String::new()),
+    ];
+    state.block_seqs = vec![1, 2, 3, 4, 5, 6];
+
+    assert_eq!(state.copyable_message_text(0), Some(user_raw));
+    assert_eq!(state.copyable_message_text(1), Some(assistant_raw));
+    assert_eq!(state.copyable_message_text(2), None);
+    assert_eq!(state.copyable_message_text(3), None);
+    assert_eq!(state.copyable_message_text(4), None);
+    assert_eq!(state.copyable_message_text(5), None);
+    assert_eq!(state.actionable_message_indices(), vec![0, 1]);
+}
+
+#[test]
+fn copied_feedback_is_turn_scoped_and_generation_guarded() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    let reply = "Same reply".to_string();
+    state.blocks = vec![
+        ChatBlock::Assistant {
+            thinking: String::new(),
+            markdown: reply.clone(),
+            streaming: false,
+        },
+        ChatBlock::Assistant {
+            thinking: String::new(),
+            markdown: reply,
+            streaming: false,
+        },
+    ];
+    state.block_seqs = vec![10, 20];
+
+    let g1 = state.mark_message_copied(0);
+    assert!(state.is_message_copied(0, 10));
+    assert!(!state.is_message_copied(1, 20));
+
+    let g2 = state.mark_message_copied(1);
+    assert_ne!(g1, g2);
+    assert!(!state.is_message_copied(0, 10));
+    assert!(state.is_message_copied(1, 20));
+
+    assert!(!state.clear_copied_message_if(g1));
+    assert!(state.is_message_copied(1, 20));
+    assert!(state.clear_copied_message_if(g2));
+    assert!(!state.is_message_copied(1, 20));
+}
+
+#[test]
+fn message_action_keyboard_navigation_works_in_standard_preset() {
+    use zeal_gui::actions::{InputFocus, KeyTarget};
+    use zeal_gui::state::{MessageActionFocus, MessageActionKind};
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    state.blocks = vec![
+        ChatBlock::User("first".to_string()),
+        ChatBlock::Assistant {
+            thinking: String::new(),
+            markdown: "reply".to_string(),
+            streaming: false,
+        },
+    ];
+    state.block_seqs = vec![1, 2];
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // Shift+Tab from Composer lands on the last message's OpenInSideChat.
+    assert!(state.step_message_action_focus(true));
+    assert_eq!(state.input_focus, InputFocus::MessageAction);
+    assert_eq!(state.key_target(), KeyTarget::MessageAction);
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 1,
+            action: MessageActionKind::OpenInSideChat,
+        })
+    );
+
+    // Up/Down move between actionable messages while preserving action kind.
+    assert!(state.step_focused_message(-1));
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 0,
+            action: MessageActionKind::OpenInSideChat,
+        })
+    );
+    assert!(state.step_focused_message(1));
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 1,
+            action: MessageActionKind::OpenInSideChat,
+        })
+    );
+
+    // Stepping forward past the end restores Composer focus.
+    assert!(!state.step_message_action_focus(false));
+    assert_eq!(state.focused_message_action, None);
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // Tab from Composer lands on the first message's Copy action.
+    assert!(state.step_message_action_focus(false));
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 0,
+            action: MessageActionKind::Copy,
+        })
+    );
+
+    // Clear returns to Composer.
+    state.clear_message_action_focus();
+    assert_eq!(state.focused_message_action, None);
+    assert_eq!(state.key_target(), KeyTarget::Composer);
 }
