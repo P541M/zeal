@@ -336,11 +336,11 @@ impl AgentBackend for ClaudeCodeBackend {
             )
             .await;
 
-            if proto_res.is_err() {
+            if let Err(err) = proto_res {
                 managed.kill_tree();
                 let _ = managed.wait().await;
-                let _ = stderr_task.await;
-                return proto_res;
+                let stderr_text = stderr_task.await.unwrap_or_default();
+                return Err(crate::with_redacted_stderr(err, &stderr_text));
             }
 
             let status = tokio::select! {

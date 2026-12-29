@@ -393,6 +393,18 @@ async fn wait_for_permission<F: std::future::Future>(
     }
 }
 
+pub(crate) fn with_redacted_stderr(err: AgentError, stderr: &str) -> AgentError {
+    let trimmed = stderr.trim();
+    if matches!(err, AgentError::Protocol(_)) && !trimmed.is_empty() {
+        AgentError::Protocol(format!(
+            "{err} (stderr: {})",
+            zeal_protocol::redact_secrets(trimmed)
+        ))
+    } else {
+        err
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +431,20 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains("super-secret-token-value"));
         assert!(dbg.contains("http://127.0.0.1:41234/mcp"));
+    }
+
+    #[test]
+    fn with_redacted_stderr_attaches_sanitized_context_for_protocol_errors() {
+        let err = with_redacted_stderr(
+            AgentError::Protocol("stream ended".to_string()),
+            "auth failed with sk-ant-api03-secretvalue123456\n",
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("stream ended"), "{msg}");
+        assert!(msg.contains("auth failed"), "{msg}");
+        assert!(!msg.contains("secretvalue123456"), "{msg}");
+
+        let cancelled = with_redacted_stderr(AgentError::Cancelled, "ignored stderr");
+        assert!(matches!(cancelled, AgentError::Cancelled));
     }
 }

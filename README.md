@@ -103,9 +103,9 @@ Choose one primary setup below:
 
   Install and sign in to `codex` so it is on `PATH`, then launch Zeal with `--backend codex`.
 
-- **Option D — ACP Agents (Gemini CLI, OpenCode, Antigravity):**
+- **Option D — ACP Agents (Antigravity, experimental Gemini CLI / OpenCode):**
 
-  Install and sign in to `gemini`, `opencode`, or `agy`, then launch with `--backend acp --acp-agent gemini` (or `opencode`, `agy`).
+  Install and sign in to `agy` (or experimental `gemini` / `opencode`), then launch with `--backend acp --acp-agent agy` (or `gemini`, `opencode`). **Gemini CLI** and **OpenCode** over ACP are currently marked **experimental** until live-verified end to end.
 
 Verify that Zeal sees your provider and check what sandbox features your OS supports:
 
@@ -113,7 +113,7 @@ Verify that Zeal sees your provider and check what sandbox features your OS supp
 zeal health
 ```
 
-Look for `ready` next to your chosen backend (e.g., `native`, `claude`, `codex`, or `acp:gemini`).
+Look for `ready` next to your chosen backend (e.g., `native`, `claude`, `codex`, or `acp:agy`).
 
 ### 4. Run Your First Prompt (GUI, TUI & Headless)
 
@@ -146,7 +146,7 @@ Change into any project directory (`cd path/to/your-repo`) and try a harmless re
 
   **Expected result:** Zeal streams the plain-text repository summary to `stdout` and exits with code `0`. Add `--json` after `run` for newline-delimited JSON `EventEnvelope` output, or pipe stdin into `zeal run`. Because `zeal run` is non-interactive, it automatically denies any permission request (fail-closed)—use `--mode plan` for read-only runs.
 
-*(Replace `--backend native` with `--backend claude`, `--backend codex`, or `--backend acp --acp-agent gemini` to use an external CLI instead.)*
+*(Replace `--backend native` with `--backend claude`, `--backend codex`, or `--backend acp --acp-agent agy` to use an external CLI instead.)*
 
 ## Trust, Sandbox, Config & Storage Paths
 
@@ -251,7 +251,7 @@ Uninstalling keeps your settings, session database, and stored keys. To remove e
 | **Phase 2B-1** | `tree-sitter` symbol index, ranked repo map, and LSP diagnostics on edit for the native agent | Complete |
 | **Phase 2B-2** | Context compaction, pinned context, FTS5 memory, usage ledger | Complete |
 | **Phase 2B-3** | MCP servers, plugins, `@` mentions, skill discovery, Side Chat | Complete |
-| **Phase 3A** | Generic ACP adapter (`agy acp`, Gemini CLI, OpenCode), `zeal acp-serve`, smart Git worktrees & hunk diff review | Complete |
+| **Phase 3A** | Generic ACP adapter (`agy acp`, experimental Gemini CLI / OpenCode presets), `zeal acp-serve`, smart Git worktrees & hunk diff review | Complete |
 | **Phase 3B** | Baseline OS `SandboxRunner` (D20), mid-session backend handoff, rate-limit tracking | Complete |
 | **Phase 3C** | Internal MCP Bridge (D18), hierarchical delegation, background task queue, cross-agent review | Complete |
 | **Phase 4A** | GPUI desktop shell (`zeal-gui`), daemon bridge, launchpad & streaming Markdown chat, FTS5 search, `@` autocomplete, Solid/Frosted themes | Complete |

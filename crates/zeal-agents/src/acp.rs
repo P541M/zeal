@@ -532,13 +532,7 @@ impl AgentBackend for AcpBackend {
             let stderr_text = stderr_task.await.unwrap_or_default();
 
             if let Err(err) = proto_res {
-                if matches!(err, AgentError::Protocol(_)) && !stderr_text.trim().is_empty() {
-                    return Err(AgentError::Protocol(format!(
-                        "{err} (stderr: {})",
-                        zeal_protocol::redact_secrets(stderr_text.trim())
-                    )));
-                }
-                return Err(err);
+                return Err(crate::with_redacted_stderr(err, &stderr_text));
             }
             Ok(())
         })
