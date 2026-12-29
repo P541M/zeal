@@ -80,7 +80,7 @@ use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
 use zeal_workspace::{
     RestoreTarget, Snapshot, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
     WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
-    diff_stat, find_git, workspace_git_info,
+    diff_stat, find_git, resolve_worktree_execution_dir, workspace_git_info,
 };
 
 /// How long deleting a session waits for its work to stop, and how often it looks.
@@ -1727,6 +1727,54 @@ impl CoreEngine {
         blocking(move || Ok(uses.acquire_root(&root))).await
     }
 
+    /// Resolves the active isolated worktree execution directory for `session`, if any.
+    ///
+    /// Fails closed when an active worktree record exists whose directory is missing
+    /// or currently being removed, rather than silently falling back to the primary checkout.
+    pub(super) async fn resolve_session_worktree(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<Option<(PathBuf, WorktreeUse)>, String> {
+        let store = Arc::clone(&self.store);
+        let uses = Arc::clone(&self.worktree_uses);
+        let git_bin = self.config().checkpoints.git_binary.clone();
+        let session_id = session.id.clone();
+        let session_root = PathBuf::from(&session.workspace_root);
+        blocking(move || {
+            let worktrees = store.list_worktrees(&session_id)?;
+            let Some(rec) = worktrees
+                .into_iter()
+                .find(|w| w.status == WorktreeStatus::Active)
+            else {
+                return Ok(Ok(None));
+            };
+            // Acquire the usage guard before checking the directory so concurrent
+            // cleanup cannot remove the worktree between check and execution.
+            let Some(wt_use) = uses.acquire(&rec.id) else {
+                return Ok(Err(
+                    "active worktree is being removed; refusing to fall back to the original checkout"
+                        .to_string(),
+                ));
+            };
+            let wt_path = PathBuf::from(&rec.path);
+            if !wt_path.is_dir() {
+                return Ok(Err(
+                    "active worktree directory no longer exists; refusing to fall back to the original checkout"
+                        .to_string(),
+                ));
+            }
+            let effective_dir = find_git(git_bin.as_deref(), &session_root)
+                .and_then(|git| WorktreeManager::new(git, session_root.clone()))
+                .map_or_else(
+                    |_| wt_path.clone(),
+                    |mgr| resolve_worktree_execution_dir(&session_root, mgr.repo_root(), &wt_path),
+                );
+            Ok(Ok(Some((effective_dir, wt_use))))
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+
     pub(super) async fn enqueue_user_turn(
         &self,
         session_id: String,
@@ -2020,12 +2068,19 @@ impl CoreEngine {
                 session_id,
                 content,
             } => {
+                let store = Arc::clone(&self.store);
+                let sid_lookup = session_id.clone();
+                let session = blocking(move || store.get_session(&sid_lookup)).await?;
+                let worktree = match self.resolve_session_worktree(&session).await {
+                    Ok(wt) => wt,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
                 self.enqueue_user_turn(
                     session_id,
                     content,
                     resolve_mentions,
                     allow_privileged,
-                    None,
+                    worktree,
                 )
                 .await
             }
@@ -3215,16 +3270,24 @@ impl CoreEngine {
                     .unwrap_or(&session_id)
                     .to_string();
                 let session = blocking(move || store.get_session(&base_sid)).await?;
+                let worktree = match self.resolve_session_worktree(&session).await {
+                    Ok(wt) => wt,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
                 let root_use = match self.use_root(&session.workspace_root).await? {
                     Ok(root_use) => root_use,
                     Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
                 };
-                let cwd = PathBuf::from(&session.workspace_root);
+                let (cwd, worktree_use) = match worktree {
+                    Some((wt_dir, wt_use)) => (wt_dir, Some(wt_use)),
+                    None => (PathBuf::from(&session.workspace_root), None),
+                };
                 let policy = self.terminal_sandbox_policy(&cwd, &session_id);
                 let (on_spawn, forget_pid) = self.process_callbacks();
                 // The terminal keeps this callback until its shell has ended.
                 let on_pid_exit: PidCallback = Arc::new(move |pid| {
                     let _ = &root_use;
+                    let _ = &worktree_use;
                     forget_pid(pid);
                 });
                 let terminals = Arc::clone(&self.terminals);

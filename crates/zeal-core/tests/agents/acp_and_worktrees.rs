@@ -726,3 +726,270 @@ fn sqlite_migrates_v1_database_to_v3_adding_worktrees_and_acp_agent() {
         .expect("collect");
     assert!(cols.iter().any(|c| c == "acp_agent"));
 }
+
+struct RecordingBackend {
+    kind: BackendKind,
+    seen_roots: Arc<std::sync::Mutex<Vec<(String, std::path::PathBuf)>>>,
+}
+
+impl AgentBackend for RecordingBackend {
+    fn kind(&self) -> BackendKind {
+        self.kind
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        _on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let seen_roots = Arc::clone(&self.seen_roots);
+        Box::pin(async move {
+            std::fs::write(
+                req.workspace_root.join("turn-marker.txt"),
+                format!("{}:{}", req.session_id, req.prompt),
+            )
+            .expect("write marker");
+            seen_roots
+                .lock()
+                .expect("lock")
+                .push((req.session_id.clone(), req.workspace_root.clone()));
+            let _ = event_tx
+                .send(BackendEvent::TokenDelta("ok".to_string()))
+                .await;
+            let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+            Ok(())
+        })
+    }
+}
+
+fn make_recording_engine(
+    state: &TempDir,
+    seen_roots: Arc<std::sync::Mutex<Vec<(String, std::path::PathBuf)>>>,
+) -> CoreEngine {
+    let store = EventStore::open(&state.path().join("zeal.db")).expect("open db");
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(RecordingBackend {
+        kind: BackendKind::Native,
+        seen_roots,
+    }));
+    CoreEngine::with_backends(
+        store,
+        ZealConfig::default(),
+        state.path().to_path_buf(),
+        registry,
+        BackendKind::Native,
+    )
+}
+
+async fn send_prompt_and_wait_idle(engine: &CoreEngine, session_id: &str, content: &str) {
+    let mut rx = engine.subscribe_broadcast();
+    let outcome = engine
+        .handle_command(
+            ClientCommand::SendPrompt {
+                session_id: session_id.to_string(),
+                content: content.to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send prompt");
+    assert!(
+        matches!(outcome, CommandOutcome::Accepted { .. }),
+        "expected Accepted, got {outcome:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let env = rx.recv().await.expect("event");
+            if env.session_id == session_id
+                && matches!(
+                    env.event,
+                    ServerEvent::AgentStateChanged { ref state } if state == "idle"
+                )
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn should reach idle");
+}
+
+#[tokio::test]
+async fn worktree_turns_isolate_execution_concurrent_sessions_terminal_and_reopen() {
+    let state = TempDir::new().expect("state");
+    let temp_repo = TempDir::new().expect("repo container");
+    let repo = temp_repo.path().join("repo spaces café");
+    let sub = repo.join("sub dir café");
+    std::fs::create_dir_all(&sub).expect("create unicode subdir");
+    init_repo(&repo);
+    std::fs::write(sub.join("keep.txt"), "committed\n").expect("write keep");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "add unicode subdir"]);
+    // Leave an uncommitted edit in the original checkout; worktree turns must not touch it.
+    std::fs::write(sub.join("keep.txt"), "dirty local\n").expect("dirty local");
+
+    let seen_roots = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = make_recording_engine(&state, Arc::clone(&seen_roots));
+    let ws = sub.to_string_lossy().into_owned();
+    let create = |title: &str| ClientCommand::CreateSession {
+        workspace_root: ws.clone(),
+        title: Some(title.to_string()),
+        backend: Some(BackendKind::Native),
+        model: None,
+        autonomy_mode: Some(AutonomyMode::Supervised),
+        acp_agent: None,
+        reasoning_effort: None,
+    };
+    let s1 = match engine.handle_command(create("s1"), true).await.expect("s1") {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("expected s1, got {other:?}"),
+    };
+    let s2 = match engine.handle_command(create("s2"), true).await.expect("s2") {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("expected s2, got {other:?}"),
+    };
+
+    let wt1 = new_worktree(&engine, &s1).await;
+    let wt2 = new_worktree(&engine, &s2).await;
+    let wt1_sub = std::path::PathBuf::from(&wt1.path).join("sub dir café");
+    let wt2_sub = std::path::PathBuf::from(&wt2.path).join("sub dir café");
+    assert_ne!(wt1_sub, wt2_sub);
+
+    send_prompt_and_wait_idle(&engine, &s1, "one").await;
+    send_prompt_and_wait_idle(&engine, &s2, "two").await;
+
+    let recorded = seen_roots.lock().expect("lock").clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], (s1.clone(), wt1_sub.clone()));
+    assert_eq!(recorded[1], (s2.clone(), wt2_sub.clone()));
+    assert_eq!(
+        std::fs::read_to_string(sub.join("keep.txt")).expect("read dirty"),
+        "dirty local\n"
+    );
+    assert!(!sub.join("turn-marker.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(wt1_sub.join("turn-marker.txt")).expect("marker 1"),
+        format!("{s1}:one")
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt2_sub.join("turn-marker.txt")).expect("marker 2"),
+        format!("{s2}:two")
+    );
+
+    // StartTerminal must launch inside the session's active worktree directory.
+    let mut term_rx = engine.subscribe_terminal_events();
+    let started = engine
+        .handle_command(
+            ClientCommand::StartTerminal {
+                session_id: s1.clone(),
+                cols: 120,
+                rows: 30,
+            },
+            true,
+        )
+        .await
+        .expect("start terminal");
+    assert!(
+        matches!(
+            started,
+            CommandOutcome::Direct(ServerEvent::TerminalStarted { .. })
+        ),
+        "expected TerminalStarted, got {started:?}"
+    );
+    let pwd_cmd = if cfg!(windows) {
+        "echo CD=%CD%\r\n"
+    } else {
+        "pwd\n"
+    };
+    engine
+        .handle_command(
+            ClientCommand::RunTerminalInput {
+                session_id: s1.clone(),
+                data: zeal_protocol::SecretText::from(pwd_cmd.to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("run pwd");
+    let mut output = String::new();
+    let saw_wt1 = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let env = term_rx.recv().await.expect("term event");
+            if env.session_id == s1
+                && let ServerEvent::TerminalOutput { data, .. } = env.event
+            {
+                output.push_str(&data);
+                if output.contains(&wt1.id) {
+                    return true;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    let _ = engine
+        .handle_command(
+            ClientCommand::CloseTerminal {
+                session_id: s1.clone(),
+            },
+            true,
+        )
+        .await;
+    assert!(
+        saw_wt1,
+        "terminal cwd did not contain {}: {output:?}",
+        wt1.id
+    );
+
+    // Reopening the engine preserves worktree association and subsequent turns stay isolated.
+    drop(engine);
+    let reopened_roots = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reopened = make_recording_engine(&state, Arc::clone(&reopened_roots));
+    let listed = reopened
+        .handle_command(
+            ClientCommand::ListWorktrees {
+                session_id: s1.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("list worktrees");
+    match listed {
+        CommandOutcome::Direct(ServerEvent::WorktreeList { worktrees }) => {
+            assert_eq!(worktrees.len(), 1);
+            assert_eq!(worktrees[0].id, wt1.id);
+            assert_eq!(worktrees[0].status, WorktreeStatus::Active);
+        }
+        other => panic!("expected WorktreeList, got {other:?}"),
+    }
+    send_prompt_and_wait_idle(&reopened, &s1, "after-reopen").await;
+    assert_eq!(
+        reopened_roots.lock().expect("lock").as_slice(),
+        &[(s1.clone(), wt1_sub.clone())]
+    );
+
+    // Deleting a worktree directory must fail closed on SendPrompt, never falling back.
+    std::fs::remove_dir_all(&wt2.path).expect("delete wt2 dir");
+    let rejected = reopened
+        .handle_command(
+            ClientCommand::SendPrompt {
+                session_id: s2.clone(),
+                content: "should-reject".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send to missing worktree");
+    assert!(
+        matches!(rejected, CommandOutcome::Rejected { ref reason } if reason.contains("no longer exists")),
+        "expected missing-worktree rejection, got {rejected:?}"
+    );
+    assert!(!sub.join("turn-marker.txt").exists());
+}

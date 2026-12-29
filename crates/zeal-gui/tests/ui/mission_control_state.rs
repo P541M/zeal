@@ -7,9 +7,9 @@ use zeal_gui::palette::PaletteAction;
 use zeal_gui::right_pane::{
     DiffPanelState, DiffRow, FILE_PAGE_LINES, RightPaneTab, build_terminal_input_command,
 };
-use zeal_gui::state::GuiState;
+use zeal_gui::state::{AttachedFile, ChatBlock, GuiState, PendingWorktreePrompt};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary, ClientCommand,
+    AutonomyMode, BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand,
     CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus,
     MentionSuggestion, MentionSuggestionKind, ProviderHealthEntry, ProviderHealthStatus,
     ReviewFinding, ReviewSeverity, ServerEvent, SessionSummary, SubagentSummary, TaskIsolation,
@@ -1035,6 +1035,77 @@ fn worktrees_of_other_sessions_are_not_shown() {
     state.apply_event(list(vec![worktree("wt-1", "s1", WorktreeStatus::Merged)]));
     assert_eq!(state.active_worktree_id, None);
     assert!(state.right_pane.diffs.files.is_empty());
+}
+
+#[test]
+fn worktree_prompt_gating_failure_restore_and_reopen_display() {
+    let mut state = session_state();
+    state.set_checkout_mode(CheckoutMode::Worktree);
+    let attachment = AttachedFile::from_path(std::path::PathBuf::from("E:\\repo\\note.txt"));
+    state.queue_worktree_prompt(PendingWorktreePrompt {
+        session_id: "s1".to_string(),
+        content: "fix bug\n\nattached".to_string(),
+        raw_input: "fix bug".to_string(),
+        attached_files: vec![attachment.clone()],
+    });
+    assert!(state.worktree_pending);
+    assert!(state.is_worktree_locked());
+    assert_eq!(state.checkout_label(), "Creating worktree…");
+    // Cannot unlock back to Local while creation is pending.
+    state.set_checkout_mode(CheckoutMode::Local);
+    assert_eq!(state.checkout_mode, CheckoutMode::Worktree);
+
+    // Creation failure restores composer text & attachments and records a clear notice.
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "git worktree add failed".to_string(),
+    }));
+    assert!(!state.worktree_pending);
+    assert!(state.pending_worktree_prompt.is_none());
+    assert_eq!(state.composer_text, "fix bug");
+    assert_eq!(state.attached_files, vec![attachment]);
+    assert!(state.blocks.iter().any(|b| matches!(
+        b,
+        ChatBlock::SystemNotice(msg)
+            if msg.contains("Worktree creation failed") && msg.contains("local checkout")
+    )));
+
+    // Activating a worktree binds path, branch, and locks the toggle.
+    let wt = worktree("wt-1", "s1", WorktreeStatus::Active);
+    state.apply_event(global_env(ServerEvent::WorktreeStatusChanged {
+        worktree: wt.clone(),
+    }));
+    assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
+    assert_eq!(
+        state.active_worktree_path.as_deref(),
+        Some(wt.path.as_str())
+    );
+    assert_eq!(
+        state.active_worktree_branch.as_deref(),
+        Some(wt.branch.as_str())
+    );
+    assert_eq!(state.checkout_mode, CheckoutMode::Worktree);
+    assert!(state.is_worktree_locked());
+    assert_eq!(state.displayed_branch_label(), wt.branch);
+    assert_eq!(state.execution_directory(), wt.path);
+    state.set_checkout_mode(CheckoutMode::Local);
+    assert_eq!(state.checkout_mode, CheckoutMode::Worktree);
+
+    // Switching sessions clears active worktree metadata and mode.
+    state.select_session("s2".to_string());
+    assert_eq!(state.active_worktree_id, None);
+    assert_eq!(state.active_worktree_path, None);
+    assert_eq!(state.active_worktree_branch, None);
+    assert_eq!(state.checkout_mode, CheckoutMode::Local);
+
+    // Reopening s1 + WorktreeList restores Worktree mode, branch, and execution directory.
+    state.select_session("s1".to_string());
+    state.apply_event(global_env(ServerEvent::WorktreeList {
+        worktrees: vec![wt.clone()],
+    }));
+    assert_eq!(state.checkout_mode, CheckoutMode::Worktree);
+    assert_eq!(state.active_worktree_id.as_deref(), Some("wt-1"));
+    assert_eq!(state.displayed_branch_label(), wt.branch);
+    assert_eq!(state.execution_directory(), wt.path);
 }
 
 #[test]

@@ -39,7 +39,7 @@ use zeal_protocol::{
     ActivityKind, AutonomyMode, BackendKind, EventEnvelope, HookStage, ServerEvent, TaskIsolation,
     TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
 };
-use zeal_workspace::{WorktreeManager, find_git};
+use zeal_workspace::{WorktreeManager, find_git, resolve_worktree_execution_dir};
 
 /// Abstract desktop notification sink (suppressible in tests and headless CI).
 pub trait Notifier: Send + Sync {
@@ -655,13 +655,17 @@ impl TaskQueueScheduler {
                 let wt_id = format!("q-{}", &Uuid::new_v4().simple().to_string()[..8]);
                 // Held until the task ends.
                 _worktree_use = self.deps.worktree_uses.acquire(&wt_id);
-                let info = tokio::task::spawn_blocking(move || {
+                let (info, work_dir) = tokio::task::spawn_blocking(move || {
                     let git = find_git(git_bin.as_deref(), &root)
                         .map_err(|e| CoreError::Internal(e.to_string()))?;
-                    let mgr = WorktreeManager::new(git, root)
+                    let mgr = WorktreeManager::new(git, root.clone())
                         .map_err(|e| CoreError::Internal(e.to_string()))?;
-                    mgr.create(&s_short, &wt_id)
-                        .map_err(|e| CoreError::Internal(e.to_string()))
+                    let info = mgr
+                        .create(&s_short, &wt_id)
+                        .map_err(|e| CoreError::Internal(e.to_string()))?;
+                    let work_dir =
+                        resolve_worktree_execution_dir(&root, mgr.repo_root(), &info.path);
+                    Ok::<_, CoreError>((info, work_dir))
                 })
                 .await
                 .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
@@ -682,7 +686,7 @@ impl TaskQueueScheduler {
                     .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?
                     .map_err(|e| TaskOutcomeError::Failed(e.to_string()))?;
 
-                (info.path, Some(info.id))
+                (work_dir, Some(info.id))
             }
         };
 

@@ -3,7 +3,7 @@
 use crate::WorkspaceError;
 use crate::diff::is_link;
 use crate::git::GitBinary;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const MAX_IDENT_LEN: usize = 48;
@@ -441,11 +441,89 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     PathBuf::from(stripped)
 }
 
+/// Resolves the directory inside `worktree_path` where a session rooted at
+/// `session_workspace_root` (in `repo_root`) should execute.
+///
+/// When `session_workspace_root` is a subdirectory of `repo_root`, the same
+/// relative suffix is joined onto `worktree_path` when it exists as a real
+/// directory strictly inside `worktree_path`. Comparisons are normalized and
+/// case-insensitive on Windows. Traversal (`..`), root/prefix segments, and
+/// links that escape `worktree_path` fall back to `worktree_path`.
+#[must_use]
+pub fn resolve_worktree_execution_dir(
+    session_workspace_root: &Path,
+    repo_root: &Path,
+    worktree_path: &Path,
+) -> PathBuf {
+    let norm_session = normalize_path(session_workspace_root);
+    let norm_repo = normalize_path(repo_root);
+    let norm_wt = normalize_path(worktree_path);
+
+    let Some(rel) = relative_subdirectory(&norm_session, &norm_repo) else {
+        return norm_wt;
+    };
+    if rel.as_os_str().is_empty() {
+        return norm_wt;
+    }
+
+    let candidate = norm_wt.join(rel);
+    if !candidate.is_dir() {
+        return norm_wt;
+    }
+    let norm_candidate = normalize_path(&candidate);
+    if relative_subdirectory(&norm_candidate, &norm_wt).is_some() {
+        norm_candidate
+    } else {
+        norm_wt
+    }
+}
+
+fn relative_subdirectory(path: &Path, base: &Path) -> Option<PathBuf> {
+    let base_parts: Vec<String> = base
+        .components()
+        .map(component_compare_key)
+        .collect::<Option<Vec<_>>>()?;
+    let path_comps: Vec<Component<'_>> = path.components().collect();
+    if path_comps.len() < base_parts.len() {
+        return None;
+    }
+    for (base_key, path_comp) in base_parts.iter().zip(path_comps.iter()) {
+        let path_key = component_compare_key(*path_comp)?;
+        if *base_key != path_key {
+            return None;
+        }
+    }
+    let mut rel = PathBuf::new();
+    for comp in &path_comps[base_parts.len()..] {
+        match comp {
+            Component::Normal(seg) => rel.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(rel)
+}
+
+fn component_compare_key(comp: Component<'_>) -> Option<String> {
+    let raw = match comp {
+        Component::Prefix(prefix) => prefix.as_os_str().to_string_lossy().into_owned(),
+        Component::RootDir => "/".to_string(),
+        Component::CurDir => return Some(".".to_string()),
+        Component::ParentDir => return None,
+        Component::Normal(seg) => seg.to_string_lossy().into_owned(),
+    };
+    Some(if cfg!(windows) {
+        raw.to_lowercase()
+    } else {
+        raw
+    })
+}
+
 fn normalize_compare_key(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     let trimmed = s.trim_end_matches('/');
     if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
+        trimmed.to_lowercase()
     } else {
         trimmed.to_string()
     }

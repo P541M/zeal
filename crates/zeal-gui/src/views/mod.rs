@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use zeal_core::ZealPaths;
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckoutMode, ClientCommand, EventEnvelope, MemoryChange,
-    ServerEvent, WorkspaceRef,
+    ServerEvent, WorkspaceRef, WorktreeStatus,
 };
 
 const MENTION_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -490,6 +490,14 @@ impl ZealGuiApp {
         let seq = envelope.seq;
         let previous = self.state.active_session_id.clone();
         let merged = matches!(envelope.event, ServerEvent::WorktreeMerged { .. });
+        let activated_worktree_session = match &envelope.event {
+            ServerEvent::WorktreeStatusChanged { worktree }
+                if worktree.status == WorktreeStatus::Active =>
+            {
+                Some(worktree.session_id.clone())
+            }
+            _ => None,
+        };
         let created = matches!(envelope.event, ServerEvent::SessionCreated { .. });
         let extensions_changed = matches!(envelope.event, ServerEvent::SkillSaved { .. })
             || (matches!(envelope.event, ServerEvent::SettingsReloaded { .. })
@@ -547,6 +555,24 @@ impl ZealGuiApp {
         }
         if merged && let Some(session_id) = active {
             self.send(ClientCommand::ListWorktrees { session_id });
+        }
+        if let Some(wt_session_id) = activated_worktree_session
+            && self.state.active_session_id.as_deref() == Some(wt_session_id.as_str())
+            && self
+                .state
+                .pending_worktree_prompt
+                .as_ref()
+                .is_some_and(|p| p.session_id == wt_session_id)
+            && let Some(pending) = self.state.pending_worktree_prompt.take()
+            && !self.send(ClientCommand::SendPrompt {
+                session_id: pending.session_id.clone(),
+                content: pending.content.clone(),
+            })
+        {
+            self.state.restore_pending_worktree_prompt(
+                pending,
+                "Could not send prompt to the new worktree; your draft was restored.".to_string(),
+            );
         }
         // The worktree was found while its tab is open.
         if self.state.right_pane_open
@@ -1493,13 +1519,37 @@ impl ZealGuiApp {
         );
         if self.state.checkout_mode == CheckoutMode::Worktree
             && self.state.active_worktree_id.is_none()
-            && !self.state.worktree_pending
         {
-            self.state.worktree_pending = true;
-            self.send(ClientCommand::CreateWorktree {
+            if self.state.worktree_pending {
+                self.state.status_message =
+                    Some("Worktree creation already in progress; prompt not sent yet.".to_string());
+                cx.notify();
+                return;
+            }
+            let pending = crate::state::PendingWorktreePrompt {
                 session_id: session_id.clone(),
+                content,
+                raw_input: raw_content,
+                attached_files: self.state.attached_files.clone(),
+            };
+            self.state.queue_worktree_prompt(pending);
+            if !self.send(ClientCommand::CreateWorktree {
+                session_id,
                 label: None,
-            });
+            }) {
+                self.state.worktree_pending = false;
+                self.state.pending_worktree_prompt = None;
+                cx.notify();
+                return;
+            }
+            self.state.composer_text.clear();
+            self.state.attached_files.clear();
+            self.composer_selection = None;
+            self.state.mention_suggestions.clear();
+            self.state.mention_selected = 0;
+            self.state.slash_open = false;
+            cx.notify();
+            return;
         }
         if !self.send(ClientCommand::SendPrompt {
             session_id,
