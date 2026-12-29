@@ -276,6 +276,36 @@ impl DiffPanelState {
         self.checkout.as_ref().map(|c| c.mode)
     }
 
+    /// Returns `(file_count, added_lines, removed_lines)` for non-index-only entries
+    /// in the active `Summary` state, keeping index-only changes separate from net totals.
+    #[must_use]
+    pub fn net_change_totals(&self) -> Option<(usize, u32, u32)> {
+        let Some(ChangesViewState::Summary { files, .. }) = self.changes_state.as_ref() else {
+            return None;
+        };
+        let mut count = 0usize;
+        let mut added = 0u32;
+        let mut removed = 0u32;
+        for f in files {
+            if f.index_only {
+                continue;
+            }
+            count += 1;
+            added = added.saturating_add(f.added_lines.unwrap_or(0));
+            removed = removed.saturating_add(f.removed_lines.unwrap_or(0));
+        }
+        Some((count, added, removed))
+    }
+
+    /// Returns the count of `index_only` entries in the active `Summary` state.
+    #[must_use]
+    pub fn index_only_count(&self) -> usize {
+        let Some(ChangesViewState::Summary { files, .. }) = self.changes_state.as_ref() else {
+            return 0;
+        };
+        files.iter().filter(|f| f.index_only).count()
+    }
+
     /// Toggles expansion for `path` in the checkout summary list.
     /// Returns `true` when the row is now expanded and detail should be fetched.
     pub fn toggle_change_expand(&mut self, path: &str) -> bool {

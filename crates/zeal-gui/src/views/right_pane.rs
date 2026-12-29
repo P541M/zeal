@@ -1006,6 +1006,8 @@ fn render_diffs_tab(
     let busy = app.state.action_in_flight();
     let checkout = diffs.checkout.clone();
     let changes_state = diffs.changes_state.clone();
+    let net_totals = diffs.net_change_totals();
+    let index_only_count = diffs.index_only_count();
     let expanded_path = diffs.expanded_change_path.clone();
     let expanded_detail = diffs.expanded_detail.clone();
     let detail_error = diffs.detail_error.clone();
@@ -1273,6 +1275,63 @@ fn render_diffs_tab(
                         .flex()
                         .flex_col()
                         .gap_1();
+
+                    if let Some((file_count, added, removed)) = net_totals {
+                        let file_label = if file_count == 1 {
+                            "1 file".to_string()
+                        } else {
+                            format!("{file_count} files")
+                        };
+                        list = list.child(
+                            div()
+                                .id("review-summary-totals")
+                                .px_2()
+                                .py_1()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .font_family(mono_family)
+                                        .text_size(px(font_size::CAPTION))
+                                        .child(
+                                            div()
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child(file_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(ThemeTokens::color(tokens.success))
+                                                .child(format!("+{added}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(ThemeTokens::color(tokens.danger))
+                                                .child(format!("-{removed}")),
+                                        ),
+                                )
+                                .when(index_only_count > 0, |bar| {
+                                    bar.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(radius::TRIGGER))
+                                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                                            .text_size(px(font_size::CAPTION))
+                                            .text_color(ThemeTokens::color(tokens.accent_text))
+                                            .child(format!("{index_only_count} index only")),
+                                    )
+                                }),
+                        );
+                    }
 
                     if partial {
                         list = list.child(

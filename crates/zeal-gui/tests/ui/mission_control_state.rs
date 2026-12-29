@@ -293,6 +293,56 @@ fn late_checkout_reply() {
         apply_command.is_none(),
         "Local mode must never build apply command"
     );
+
+    // Verify net_change_totals excludes index_only entries and index_only_count counts them.
+    let index_only_entry = SessionChangeEntry {
+        path: "src/staged.rs".to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: true,
+        added_lines: Some(10),
+        removed_lines: Some(5),
+        unavailable: None,
+        attribution: ChangeAttribution::OriginUnknown,
+    };
+    let net_entry = SessionChangeEntry {
+        path: "src/main.rs".to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: false,
+        added_lines: Some(3),
+        removed_lines: Some(1),
+        unavailable: None,
+        attribution: ChangeAttribution::ChangedDuringSession,
+    };
+    let totals_cmd = state.request_changes(None);
+    let ClientCommand::GetSessionChanges {
+        generation: gen3, ..
+    } = totals_cmd
+    else {
+        panic!("expected GetSessionChanges");
+    };
+    state.apply_event(global_env(ServerEvent::SessionChanges {
+        session_id: "A".to_string(),
+        generation: gen3,
+        checkout: SessionCheckoutIdentity {
+            mode: CheckoutMode::Local,
+            worktree_id: None,
+            path: Some("E:\\repo".to_string()),
+            branch: Some("fresh".to_string()),
+            base_oid: Some("1111111".to_string()),
+            unborn: false,
+            baseline_known: true,
+        },
+        status: SessionChangesStatus::Summary {
+            files: vec![net_entry, index_only_entry],
+            partial: false,
+        },
+    }));
+    assert_eq!(state.right_pane.diffs.net_change_totals(), Some((1, 3, 1)));
+    assert_eq!(state.right_pane.diffs.index_only_count(), 1);
 }
 
 #[test]
