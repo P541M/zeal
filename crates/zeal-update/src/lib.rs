@@ -16,7 +16,7 @@ pub use manifest::{Artifact, Decision, Manifest, ReleaseKey, decide, verify_mani
 pub use semver::Version;
 pub use source::{BoxFuture, ByteStream, GithubReleases, ReleaseSource, check, http_source};
 
-/// Target triple of the current build on Windows `x86_64`.
+/// Target triple of the current build (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`).
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub const TARGET: &str = "x86_64-pc-windows-msvc";
 
@@ -24,10 +24,15 @@ pub const TARGET: &str = "x86_64-pc-windows-msvc";
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
 
+/// Target triple of the current build on macOS Apple Silicon.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const TARGET: &str = "aarch64-apple-darwin";
+
 /// Target triple of the current build on unsupported platforms.
 #[cfg(not(any(
     all(target_os = "windows", target_arch = "x86_64"),
-    all(target_os = "linux", target_arch = "x86_64")
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64"),
 )))]
 pub const TARGET: &str = "unsupported";
 
