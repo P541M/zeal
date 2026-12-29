@@ -179,7 +179,7 @@ This diagram follows traffic. For compile-time dependencies use DEPS. In particu
 <a id="ui"></a>
 ## [UI] Desktop ownership and action routes
 
-For visual hierarchy, component choices, motion and terminal equivalents, follow the [UI style guide](docs/UI_STYLE.md). Check desktop values against `gui/theme` and `gui/anim`.
+For visual hierarchy, component choices, motion and terminal equivalents, follow the [UI style guide](docs/UI_STYLE.md). Use the [desktop patterns](docs/UI_STYLE.md#desktop-patterns) to plan the layout and the [review checklist](docs/UI_STYLE.md#review-checklist) to verify the rendered result. Check desktop values against `gui/theme` and `gui/anim`.
 
 `GuiBridge::connect_daemon`, `connect_daemon_existing` and `connect_in_process` select transport. `spawn_with` creates a dedicated thread and Tokio runtime. Its select loop sends commands, forwards envelopes and signals disconnects. `wake_handle` coordinates UI wakeups. Follow `gui/views/mod::drain_bridge_events` → `apply_envelope` → `gui/state::apply_event` → GPUI render. A disconnected bridge, stale session selection and an event dropped by a reducer are separate failure modes. Reproduce reducer behavior without a GPU first, then check `gui/tests/ui/daemon_bridge` for transport.
 
