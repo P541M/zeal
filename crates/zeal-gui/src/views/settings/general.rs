@@ -7,6 +7,7 @@ use crate::settings_model::{SettingsSection, step_value};
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*};
+use zeal_core::{SendShortcut, SidebarGrouping};
 
 pub(super) fn render_general_section(
     app: &ZealGuiApp,
@@ -43,12 +44,128 @@ pub(super) fn render_general_section(
 
     let cp_enabled = cfg.checkpoints.enabled;
     let cp_mb = cfg.checkpoints.max_file_mb;
+    let desktop = &cfg.desktop;
+    let send_shortcut = desktop.send_shortcut;
+    let compact_tools = desktop.compact_tool_summaries;
+    let close_pane_on_last = desktop.close_right_pane_on_last_tab;
+    let sidebar_grouping = desktop.sidebar_grouping;
+    let hide_completed = desktop.hide_completed_chats;
+
+    let alt_send_label = if cfg!(target_os = "macos") {
+        "Cmd+Enter"
+    } else {
+        "Ctrl+Enter"
+    };
+    let mut send_row = segmented_group(tokens);
+    for (idx, (label, choice)) in [
+        ("Enter", SendShortcut::Enter),
+        (alt_send_label, SendShortcut::CtrlEnter),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let active = send_shortcut == choice;
+        let lit = format!("\"{}\"", choice.as_str());
+        send_row = send_row.child(
+            segment_pill(("send-shortcut", idx), label, active, tokens).on_click(cx.listener(
+                move |app, _ev, _w, cx| {
+                    app.set_config_value("desktop", "send_shortcut", &lit, cx);
+                },
+            )),
+        );
+    }
+
+    let mut grouping_row = segmented_group(tokens);
+    for (idx, (label, choice)) in [
+        ("Projects", SidebarGrouping::ByProject),
+        ("Recent", SidebarGrouping::RecentActivity),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let active = sidebar_grouping == choice;
+        let lit = format!("\"{}\"", choice.as_str());
+        grouping_row = grouping_row.child(
+            segment_pill(("sidebar-grouping", idx), label, active, tokens).on_click(cx.listener(
+                move |app, _ev, _w, cx| {
+                    app.set_config_value("desktop", "sidebar_grouping", &lit, cx);
+                },
+            )),
+        );
+    }
 
     div()
         .flex()
         .flex_col()
         .gap_2()
         .child(section_heading("General", "", tokens))
+        .child(group_label("Chat & workspace", tokens))
+        .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    app,
+                    "Send messages with",
+                    Some("Applies to main and side chat. Shift+Enter always starts a new line."),
+                    send_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    app,
+                    "Compact tool summaries",
+                    Some("Show collapsed tool activity as a single compact line. Errors stay visible."),
+                    toggle_switch(("compact-tools", 0), compact_tools, tokens).on_click(
+                        cx.listener(move |app, _ev, _w, cx| {
+                            let next = if compact_tools { "false" } else { "true" };
+                            app.set_config_value("desktop", "compact_tool_summaries", next, cx);
+                        }),
+                    ),
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    app,
+                    "Close right pane with its last tab",
+                    Some("Otherwise the pane stays open on its launcher."),
+                    toggle_switch(("close-pane-last-tab", 0), close_pane_on_last, tokens).on_click(
+                        cx.listener(move |app, _ev, _w, cx| {
+                            let next = if close_pane_on_last { "false" } else { "true" };
+                            app.set_config_value(
+                                "desktop",
+                                "close_right_pane_on_last_tab",
+                                next,
+                                cx,
+                            );
+                        }),
+                    ),
+                    tokens,
+                )),
+        )
+        .child(group_label("Sidebar & activity", tokens))
+        .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    app,
+                    "Sidebar grouping",
+                    Some("Group chats by project folder or show one chronological list."),
+                    grouping_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    app,
+                    "Hide completed chats",
+                    Some("Keep pinned, active, running, failed, and approval-waiting chats visible."),
+                    toggle_switch(("hide-completed-chats", 0), hide_completed, tokens).on_click(
+                        cx.listener(move |app, _ev, _w, cx| {
+                            let next = if hide_completed { "false" } else { "true" };
+                            app.set_config_value("desktop", "hide_completed_chats", next, cx);
+                        }),
+                    ),
+                    tokens,
+                )),
+        )
+        .child(group_label("Checkpoints", tokens))
         .child(
             grouped_card(tokens)
                 .child(setting_row(

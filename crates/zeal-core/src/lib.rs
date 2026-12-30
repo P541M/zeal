@@ -55,11 +55,12 @@ pub use checkpoints::{UnsafeDefaultWorkspace, check_default_workspace};
 pub use config::{
     AccountsConfig, AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
     CheckpointConfig, CodexSettings, ContextConfig, DEFAULT_NEW_TAB_URL, DaemonConfig,
-    KeybindingsConfig, LinkTarget, LiveConfig, LlmConfig, LoggingConfig, LspConfig,
+    DesktopConfig, KeybindingsConfig, LinkTarget, LiveConfig, LlmConfig, LoggingConfig, LspConfig,
     LspServerConfig, McpConfig, MemoryConfig, NotificationConfig, PermissionsConfig,
     PluginSettings, PrivacyConfig, ProvidersConfig, QueueConfig, RepoMapConfig, ReviewConfig,
-    RoutingConfig, SandboxSettings, SearchProvider, SideChatConfig, UpdateChannel, UpdateSettings,
-    WorktreeConfig, ZealConfig, set_account_toml, set_provider_enabled_toml, web_link,
+    RoutingConfig, SandboxSettings, SearchProvider, SendShortcut, SideChatConfig, SidebarGrouping,
+    TerminalConfig, TerminalCursorStyle, UpdateChannel, UpdateSettings, WorktreeConfig, ZealConfig,
+    set_account_toml, set_provider_enabled_toml, web_link,
 };
 pub use engine::pull_requests::extract_created_pull;
 pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};

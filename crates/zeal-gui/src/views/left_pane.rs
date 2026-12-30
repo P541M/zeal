@@ -33,11 +33,45 @@ pub(crate) fn render_left_pane(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
+    let desktop = &state.settings.parsed_config.desktop;
+    let recent_grouping = desktop.sidebar_grouping == zeal_core::SidebarGrouping::RecentActivity;
+    let hide_completed = desktop.hide_completed_chats;
+    let include_session = |s: &SessionSummary| state.session_visible_when_hiding_completed(s);
+
     let pinned = state.left_pane.pinned_sessions(&state.sessions);
-    let unassigned = state.left_pane.unassigned_sessions(&state.sessions);
-    let grouped = state
-        .left_pane
-        .unpinned_sessions_by_workspace(&state.sessions);
+    let unassigned: Vec<&SessionSummary> = if recent_grouping {
+        Vec::new()
+    } else {
+        state
+            .left_pane
+            .unassigned_sessions(&state.sessions)
+            .into_iter()
+            .filter(|s| include_session(s))
+            .collect()
+    };
+    let grouped = if recent_grouping {
+        Vec::new()
+    } else {
+        state
+            .left_pane
+            .unpinned_sessions_by_workspace_filtered(&state.sessions, include_session)
+    };
+    let recent_flat = if recent_grouping {
+        state
+            .left_pane
+            .unpinned_sessions_by_recent_activity(&state.sessions, include_session)
+    } else {
+        Vec::new()
+    };
+    let hidden_completed_count = if hide_completed {
+        state
+            .sessions
+            .iter()
+            .filter(|s| !s.archived && !include_session(s))
+            .count()
+    } else {
+        0
+    };
     let archived = state.left_pane.archived_sessions(&state.sessions);
 
     let open_menu_sid = state.left_pane.thread_menu_session_id.clone();
@@ -62,8 +96,12 @@ pub(crate) fn render_left_pane(
     let project_order_snapshot: Vec<String> = grouped.iter().map(|(ws, _)| ws.clone()).collect();
     app.project_header_bounds.borrow_mut().clear();
 
-    let has_any_rows =
-        !pinned.is_empty() || !unassigned.is_empty() || !grouped.is_empty() || !archived.is_empty();
+    let has_any_rows = !pinned.is_empty()
+        || !unassigned.is_empty()
+        || !grouped.is_empty()
+        || !recent_flat.is_empty()
+        || !archived.is_empty()
+        || hidden_completed_count > 0;
     let mut row_uid = 0usize;
 
     let render_session_row = |s: &SessionSummary,
@@ -289,6 +327,67 @@ pub(crate) fn render_left_pane(
                 row_uid += 1;
                 scroll = scroll.child(render_session_row(s, uid, false, cx));
             }
+        }
+
+        if !recent_flat.is_empty() {
+            scroll = scroll.child(
+                div()
+                    .id("recent-activity-hdr")
+                    .w_full()
+                    .h(px(row_h))
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(font_size::SECTION_HEADER))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child("Recent activity"),
+            );
+            for s in recent_flat {
+                let uid = row_uid;
+                row_uid += 1;
+                scroll = scroll.child(render_session_row(s, uid, false, cx));
+            }
+        }
+
+        if hidden_completed_count > 0 {
+            let hidden_label = if hidden_completed_count == 1 {
+                "1 completed chat hidden".to_string()
+            } else {
+                format!("{hidden_completed_count} completed chats hidden")
+            };
+            scroll = scroll.child(
+                div()
+                    .id("left-hidden-completed-row")
+                    .w_full()
+                    .px_2p5()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(div().min_w_0().truncate().child(hidden_label))
+                    .child(
+                        div()
+                            .id("left-show-completed-btn")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .text_color(ThemeTokens::color(tokens.accent))
+                            .hover(|s| s.underline())
+                            .child("Show")
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.set_config_value(
+                                    "desktop",
+                                    "hide_completed_chats",
+                                    "false",
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
         }
 
         for (proj_idx, (ws_root, sessions)) in grouped.into_iter().enumerate() {

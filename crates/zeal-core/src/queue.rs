@@ -155,6 +155,7 @@ pub(crate) struct QueueDeps {
 pub struct TaskQueueScheduler {
     pub(crate) deps: QueueDeps,
     notifier: std::sync::RwLock<Arc<dyn Notifier>>,
+    focused_callers: std::sync::RwLock<HashSet<u64>>,
     state: Arc<Mutex<SchedulerState>>,
     wake: Arc<Notify>,
     shutdown: CancellationToken,
@@ -167,6 +168,7 @@ impl TaskQueueScheduler {
         Self {
             deps,
             notifier: std::sync::RwLock::new(notifier),
+            focused_callers: std::sync::RwLock::new(HashSet::new()),
             state: Arc::new(Mutex::new(SchedulerState::default())),
             wake: Arc::new(Notify::new()),
             shutdown: CancellationToken::new(),
@@ -185,9 +187,47 @@ impl TaskQueueScheduler {
         self.wake.notify_one();
     }
 
+    /// Records whether an authenticated UI caller currently has window focus.
+    pub(crate) fn set_caller_focus(&self, caller_id: u64, focused: bool) {
+        if let Ok(mut set) = self.focused_callers.write() {
+            if focused {
+                set.insert(caller_id);
+            } else {
+                set.remove(&caller_id);
+            }
+        }
+    }
+
+    /// Removes a disconnected caller from the focused set so a closed window never
+    /// suppresses future notifications.
+    pub(crate) fn clear_caller_focus(&self, caller_id: u64) {
+        if let Ok(mut set) = self.focused_callers.write() {
+            set.remove(&caller_id);
+        }
+    }
+
+    /// Returns `true` if any authenticated UI caller currently reports window focus.
+    #[must_use]
+    pub(crate) fn has_focused_caller(&self) -> bool {
+        self.focused_callers
+            .read()
+            .map(|set| !set.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if `session_id` is currently owned by a queued background task
+    /// (whose lifecycle emits its own single completion/failure notification).
+    pub(crate) async fn is_task_session(&self, session_id: &str) -> bool {
+        let st = self.state.lock().await;
+        st.session_to_task.contains_key(session_id)
+    }
+
     fn notify(&self, wanted: fn(&NotificationConfig) -> bool, title: &str, body: &str) {
         let config = self.deps.config.current();
         if !config.queue.notifications_enabled || !wanted(&config.notifications) {
+            return;
+        }
+        if config.notifications.only_when_unfocused && self.has_focused_caller() {
             return;
         }
         if let Ok(sink) = self.notifier.read() {
@@ -198,6 +238,16 @@ impl TaskQueueScheduler {
     /// Tells the user that an agent in a chat waits for an answer.
     pub(crate) fn notify_approval(&self, summary: &str) {
         self.notify(|on| on.approval_required, "Zeal Approval Required", summary);
+    }
+
+    /// Tells the user that an interactive chat turn finished.
+    pub(crate) fn notify_turn_completed(&self, summary: &str) {
+        self.notify(|on| on.task_completed, "Zeal Turn Completed", summary);
+    }
+
+    /// Tells the user that an interactive chat turn failed.
+    pub(crate) fn notify_turn_failed(&self, error: &str) {
+        self.notify(|on| on.task_failed, "Zeal Turn Failed", error);
     }
 
     /// Ensures the background dispatch loop is running.

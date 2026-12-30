@@ -184,6 +184,7 @@ pub(crate) enum PaneResizeSide {
 /// Root GPUI view binding [`GuiState`] to [`GuiBridge`].
 pub struct ZealGuiApp {
     pub(crate) bridge: GuiBridge,
+    window_focused: bool,
     pub(crate) state: GuiState,
     pub(crate) focus_handle: FocusHandle,
     /// The chat link under the pointer and where the pointer is.
@@ -398,6 +399,16 @@ impl ZealGuiApp {
         let right_init = if state.right_pane_open { 1.0 } else { 0.0 };
         let gauge_init = state.context_gauge.fill_fraction();
         let poller = Self::spawn_event_loop(bridge.wake_handle(), cx);
+        let _ = bridge.send(ClientCommand::SetWindowFocus {
+            focused: window.is_window_active(),
+        });
+        cx.observe_window_activation(window, |app, window, _cx| {
+            app.window_focused = window.is_window_active();
+            app.send(ClientCommand::SetWindowFocus {
+                focused: window.is_window_active(),
+            });
+        })
+        .detach();
         let app = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             // A window that is already gone has nothing left to stop.
@@ -407,6 +418,7 @@ impl ZealGuiApp {
 
         Self {
             bridge,
+            window_focused: window.is_window_active(),
             state,
             focus_handle,
             sign_out_cancel_focus,
@@ -1143,6 +1155,9 @@ impl ZealGuiApp {
             Ok(new_bridge) => {
                 let wake = new_bridge.wake_handle();
                 self.bridge = new_bridge;
+                self.send(ClientCommand::SetWindowFocus {
+                    focused: self.window_focused,
+                });
                 self._poller = Self::spawn_event_loop(wake, cx);
                 self.setup_failed = false;
                 self.state.connection_restored();
@@ -3000,11 +3015,14 @@ impl ZealGuiApp {
 
     /// Rows and columns that fit into a terminal cell of `area`.
     fn terminal_grid_for_area(&self, area: Size<Pixels>) -> (u16, u16) {
+        let term_px = self.state.terminal_mono_px();
+        let base_px = self.state.appearance.mono_px().max(1.0);
+        let cell_width = (self.code_cell_width * (term_px / base_px)).max(4.0);
         compute_terminal_grid(
             f32::from(area.width) - 2.0 * TERM_PADDING_PX,
             f32::from(area.height) - 2.0 * TERM_PADDING_PX,
-            self.code_cell_width,
-            self.state.appearance.mono_row_height_px(),
+            cell_width,
+            self.state.terminal_row_height_px(),
         )
     }
 
@@ -3798,7 +3816,14 @@ impl ZealGuiApp {
                 self.send_commands(cmds);
             }
             None => {
-                if self.state.active_review().is_none() {
+                if self.state.active_review().is_none()
+                    && self
+                        .state
+                        .settings
+                        .parsed_config
+                        .desktop
+                        .close_right_pane_on_last_tab
+                {
                     self.state.right_pane_open = false;
                     let _ = self.state.right_pane.close_tool_chooser();
                     self.state.tool_chooser_return_focus = None;
@@ -5102,7 +5127,20 @@ impl ZealGuiApp {
             }
             return;
         }
-        if self.handle_target_key(target, key, shift, cx) {
+        let is_ime = ks
+            .key_char
+            .as_deref()
+            .is_some_and(|c| !c.is_empty() && !matches!(c, "\r" | "\n"));
+        if self.handle_target_key(
+            target,
+            key,
+            shift,
+            primary_mod,
+            ks.modifiers.alt,
+            is_ime,
+            event.is_held,
+            cx,
+        ) {
             return;
         }
         if key == "escape" && self.state.handle_context_ring_escape() {
@@ -5349,13 +5387,19 @@ impl ZealGuiApp {
     }
 
     /// Keys with a meaning of their own in `target`.
+    #[allow(clippy::too_many_arguments)]
     fn handle_target_key(
         &mut self,
         target: KeyTarget,
         key: &str,
         shift: bool,
+        primary_mod: bool,
+        alt: bool,
+        is_ime: bool,
+        is_held: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let send_shortcut = self.state.settings.parsed_config.desktop.send_shortcut;
         match (target, key) {
             (KeyTarget::Palette, "escape") => self.close_palette(cx),
             (KeyTarget::Palette, "down") => self.state.palette.move_down(),
@@ -5411,9 +5455,21 @@ impl ZealGuiApp {
                     self.send(cmd);
                 }
             }
-            (KeyTarget::SideChat, "enter") if !shift => self.submit_side_chat(cx),
-            (KeyTarget::SideChat, "enter") if shift => {
-                self.edit_text(target, cx, |input| input.push('\n'));
+            (KeyTarget::SideChat, "enter") => {
+                match crate::actions::classify_composer_enter(
+                    send_shortcut,
+                    shift,
+                    primary_mod,
+                    alt,
+                    is_ime,
+                    is_held,
+                ) {
+                    crate::actions::ComposerEnterAction::Submit => self.submit_side_chat(cx),
+                    crate::actions::ComposerEnterAction::Newline => {
+                        self.edit_text(target, cx, |input| input.push('\n'));
+                    }
+                    crate::actions::ComposerEnterAction::Ignore => {}
+                }
             }
             (KeyTarget::Composer, "enter") if shift => {
                 self.insert_composer_text("\n");
@@ -5452,7 +5508,22 @@ impl ZealGuiApp {
                     }
                 }
             }
-            (KeyTarget::Composer, "enter") => self.submit_composer(cx),
+            (KeyTarget::Composer, "enter") => {
+                match crate::actions::classify_composer_enter(
+                    send_shortcut,
+                    shift,
+                    primary_mod,
+                    alt,
+                    is_ime,
+                    is_held,
+                ) {
+                    crate::actions::ComposerEnterAction::Submit => self.submit_composer(cx),
+                    crate::actions::ComposerEnterAction::Newline => {
+                        self.insert_composer_text("\n");
+                    }
+                    crate::actions::ComposerEnterAction::Ignore => {}
+                }
+            }
             _ => return false,
         }
         cx.notify();

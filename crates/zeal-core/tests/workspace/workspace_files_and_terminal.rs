@@ -868,3 +868,134 @@ async fn workspace_files_handle_spaces_unicode_and_long_paths_on_windows() {
         other => panic!("expected WorkspaceFileContent, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn terminal_shell_detection_resolution_and_running_job_preservation() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let engine = Arc::new(
+        Arc::into_inner(new_engine(&dir))
+            .expect("sole owner")
+            .with_extensions(
+                dir.path().to_path_buf(),
+                Arc::new(zeal_llm::InMemorySecretStore::new()),
+            ),
+    );
+    let info = engine
+        .handle_command(ClientCommand::GetTerminalInfo, true)
+        .await
+        .expect("get terminal info");
+    let (shells, default_label) = match info {
+        CommandOutcome::Direct(ServerEvent::TerminalInfo {
+            detected_shells,
+            default_shell_label,
+        }) => (detected_shells, default_shell_label),
+        other => panic!("expected TerminalInfo, got {other:?}"),
+    };
+    assert!(!default_label.is_empty());
+    assert!(!shells.is_empty(), "expected at least one detected shell");
+    for s in &shells {
+        assert!(
+            std::path::Path::new(&s.path).is_absolute(),
+            "detected shell path must be absolute: {}",
+            s.path
+        );
+    }
+
+    // Platform default resolves cleanly; unavailable or untrusted shells are rejected.
+    assert!(zeal_core::terminal::resolve_shell_program(None).is_ok());
+    let unavailable = zeal_core::terminal::resolve_shell_program(Some("unavailable-shell-9999"));
+    assert!(unavailable.is_err());
+    let untrusted = zeal_core::terminal::resolve_shell_program(Some(r"C:\untrusted\evil.exe"));
+    assert!(untrusted.is_err());
+
+    #[cfg(windows)]
+    {
+        assert!(
+            shells
+                .iter()
+                .any(|s| s.id == "powershell" || s.id == "pwsh"),
+            "expected PowerShell in detected shells on Windows: {shells:?}"
+        );
+        assert!(zeal_core::terminal::resolve_shell_program(Some("powershell")).is_ok());
+    }
+
+    // Start a live terminal on session A, then change [terminal] shell to an unavailable value.
+    // Session A's running shell must remain intact; a new terminal on session B must be rejected.
+    let sid_a = create_session(&engine, &ws).await;
+    let sid_b = create_session(&engine, &ws).await;
+
+    let started_a = engine
+        .handle_command(
+            ClientCommand::StartTerminal {
+                session_id: sid_a.clone(),
+                cols: 80,
+                rows: 24,
+            },
+            true,
+        )
+        .await
+        .expect("start terminal A");
+    assert!(matches!(
+        started_a,
+        CommandOutcome::Direct(ServerEvent::TerminalStarted { .. })
+    ));
+
+    let updated = engine
+        .handle_command(
+            ClientCommand::UpdateSettings {
+                raw_toml: "[terminal]\nshell = \"unavailable-shell-9999\"\n"
+                    .to_string()
+                    .into(),
+                expected_sha256: None,
+            },
+            true,
+        )
+        .await
+        .expect("update settings");
+    assert!(
+        matches!(updated, CommandOutcome::Accepted { .. }),
+        "{updated:?}"
+    );
+
+    // Existing running terminal on session A still accepts input without interruption.
+    let input_a = engine
+        .handle_command(
+            ClientCommand::RunTerminalInput {
+                session_id: sid_a.clone(),
+                data: "echo alive\r\n".to_string().into(),
+            },
+            true,
+        )
+        .await
+        .expect("input to running terminal A");
+    assert!(matches!(input_a, CommandOutcome::Accepted { .. }));
+
+    // New terminal on session B fails closed because the configured shell is unavailable.
+    let started_b = engine
+        .handle_command(
+            ClientCommand::StartTerminal {
+                session_id: sid_b,
+                cols: 80,
+                rows: 24,
+            },
+            true,
+        )
+        .await
+        .expect("start terminal B");
+    match started_b {
+        CommandOutcome::Rejected { reason } => {
+            assert!(
+                reason.contains("unavailable-shell-9999"),
+                "unexpected rejection reason: {reason}"
+            );
+        }
+        other => panic!("expected Rejected for unavailable shell, got {other:?}"),
+    }
+
+    let _ = engine
+        .handle_command(ClientCommand::CloseTerminal { session_id: sid_a }, true)
+        .await;
+}

@@ -10,10 +10,10 @@ use zeal_core::config::{ReviewComparison, ReviewDefaults};
 use zeal_core::{DEFAULT_NEW_TAB_URL, ProviderId, ZealConfig, set_provider_enabled_toml};
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, BrowserHistoryEntry, ClientCommand, DailyActivityBucket,
-    DetectedBrowser, DiskUsageReport, ExtensionScope, GitHubAccountSummary, KeptWorktree,
-    LlmProviderKind, McpServerInfo, MemoryEntry, PluginInfo, ProfileStats, ProviderKeyStatus,
-    PullDiscoveryPolicy, RepoPullDiscovery, SandboxSupport, SecretText, SkillInfo, SkillState,
-    UsageRow, WorktreeLocation, redact_secrets,
+    DetectedBrowser, DetectedShell, DiskUsageReport, ExtensionScope, GitHubAccountSummary,
+    KeptWorktree, LlmProviderKind, McpServerInfo, MemoryEntry, PluginInfo, ProfileStats,
+    ProviderKeyStatus, PullDiscoveryPolicy, RepoPullDiscovery, SandboxSupport, SecretText,
+    SkillInfo, SkillState, UsageRow, WorktreeLocation, redact_secrets,
 };
 
 /// Longest time that the daemon reports usage for.
@@ -219,12 +219,14 @@ impl SettingsSection {
             Self::About => "about build version updates update channel release notes check",
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
             Self::General => {
-                "general default backend autonomy workspace logging daemon checkpoints setup"
+                "general default backend autonomy workspace logging daemon checkpoints setup send enter ctrl compact tool summaries right pane last tab sidebar grouping recent activity completed chats"
             }
             Self::Appearance => {
                 "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"
             }
-            Self::Notifications => "notifications alerts sound desktop toast",
+            Self::Notifications => {
+                "notifications alerts sound desktop toast background unfocused focused completion error approval"
+            }
             Self::Models => {
                 "models & keys api keys keychain anthropic openai gemini claude codex provider available enable disable"
             }
@@ -264,6 +266,11 @@ impl SettingsSection {
         for page in Self::ALL {
             let rows: &[&str] = match page {
                 Self::General => &[
+                    "Send messages with",
+                    "Compact tool summaries",
+                    "Close right pane with its last tab",
+                    "Sidebar grouping",
+                    "Hide completed chats",
                     "Log level",
                     "Daemon idle shutdown",
                     "Shadow Git checkpoints",
@@ -285,8 +292,9 @@ impl SettingsSection {
                 ],
                 Self::Notifications => &[
                     "Desktop notifications",
-                    "Background task completed",
-                    "Background task failed",
+                    "Only when Zeal is in the background",
+                    "Task and turn completed",
+                    "Errors and failures",
                     "Permission approval required",
                 ],
                 Self::Models => &[
@@ -385,7 +393,7 @@ impl SettingsSection {
                 let alias = match row {
                     "Location" => "worktree root",
                     "Accent color" => "custom hex colour",
-                    "Background task failed" => "errors failure",
+                    "Errors and failures" => "background task failed",
                     "Daemon idle shutdown" => "timeout",
                     "Browser window" => "headless visible",
                     "Check for new versions" => "updates channel",
@@ -1692,6 +1700,10 @@ pub struct SettingsViewState {
     pub memories: Vec<MemoryEntry>,
     pub memory_filter: String,
 
+    // Terminal
+    /// Trusted interactive shells detected on this machine and the platform default label.
+    pub terminal_info: Option<(Vec<DetectedShell>, String)>,
+
     // Browser
     /// Detected browsers and the profile size of the workspace; `None` until the reply.
     pub browser_info: Option<(Vec<DetectedBrowser>, Option<u64>)>,
@@ -1809,6 +1821,7 @@ impl Default for SettingsViewState {
             expanded_details: std::collections::HashSet::new(),
             memories: Vec::new(),
             memory_filter: String::new(),
+            terminal_info: None,
             browser_info: None,
             allowed_origin_input: String::new(),
             blocked_origin_input: String::new(),
@@ -2031,8 +2044,11 @@ impl SettingsViewState {
                 }
             }
             SettingsSection::GitHub => cmds.push(ClientCommand::GetGitHubAccounts),
+            SettingsSection::Terminal => {
+                cmds.push(ClientCommand::GetSettings);
+                cmds.push(ClientCommand::GetTerminalInfo);
+            }
             SettingsSection::FilesDiffs
-            | SettingsSection::Terminal
             | SettingsSection::Privacy
             | SettingsSection::About
             | SettingsSection::General
@@ -2482,6 +2498,34 @@ impl SettingsViewState {
     /// Stores a `browser_info` reply. It changes nothing that the user types.
     pub fn apply_browser_info(&mut self, detected: &[DetectedBrowser], profile_bytes: Option<u64>) {
         self.browser_info = Some((detected.to_vec(), profile_bytes));
+    }
+
+    /// Stores a `terminal_info` reply (trusted detected shells and platform default label).
+    pub fn apply_terminal_info(&mut self, detected: &[DetectedShell], default_label: String) {
+        self.terminal_info = Some((detected.to_vec(), default_label));
+    }
+
+    /// Returns whether the currently configured `[terminal] shell` is absent from the
+    /// detected trusted shells list (only once `terminal_info` has loaded).
+    #[must_use]
+    pub fn unavailable_configured_shell(&self) -> Option<&str> {
+        let configured = self
+            .parsed_config
+            .terminal
+            .shell
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let (detected, _) = self.terminal_info.as_ref()?;
+        let found = detected.iter().any(|shell| {
+            shell.id.eq_ignore_ascii_case(configured)
+                || if cfg!(windows) {
+                    shell.path.eq_ignore_ascii_case(configured)
+                } else {
+                    shell.path == configured
+                }
+        });
+        (!found).then_some(configured)
     }
 
     /// "Automatic", the detected browsers, and the configured program if it is none of

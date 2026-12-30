@@ -76,7 +76,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -573,7 +573,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -770,7 +770,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -948,7 +948,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -1118,7 +1118,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1304,7 +1304,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1499,7 +1499,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1603,7 +1603,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1789,7 +1789,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2252,8 +2252,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_42() {
-    assert_eq!(PROTOCOL_VERSION, 42);
+fn protocol_version_is_43() {
+    assert_eq!(PROTOCOL_VERSION, 43);
 }
 
 #[tokio::test]
@@ -2701,7 +2701,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2853,7 +2853,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -3019,7 +3019,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3571,7 +3571,7 @@ async fn roundtrip_tool_activity_and_output_paging() {
 async fn roundtrip_live_task_plan_and_subagent_v19() {
     use zeal_protocol::{PlanEntry, PlanEntryStatus};
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
     let cmds = [
@@ -3837,7 +3837,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         TurnUsageSummary,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 42);
+    assert_eq!(PROTOCOL_VERSION, 43);
 
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
@@ -4201,4 +4201,37 @@ fn usage_without_a_context_limit_still_decodes() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn roundtrip_terminal_info_and_window_focus() {
+    use zeal_protocol::DetectedShell;
+
+    assert_eq!(PROTOCOL_VERSION, 43);
+    let (mut client, mut server) = tokio::io::duplex(8 * 1024);
+
+    let cmds = [
+        ClientCommand::GetTerminalInfo,
+        ClientCommand::SetWindowFocus { focused: true },
+        ClientCommand::SetWindowFocus { focused: false },
+    ];
+    for cmd in cmds {
+        assert!(cmd.is_privileged(), "{cmd:?} must be privileged");
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    let ev = ServerEvent::TerminalInfo {
+        detected_shells: vec![DetectedShell {
+            id: "powershell".to_string(),
+            label: "Windows PowerShell".to_string(),
+            path: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+        }],
+        default_shell_label: "Command Prompt (cmd.exe)".to_string(),
+    };
+    assert!(ev.is_privileged());
+    write_frame(&mut server, &ev).await.unwrap();
+    let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+    assert_eq!(decoded, Some(ev));
 }

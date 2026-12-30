@@ -684,6 +684,8 @@ pub struct NotificationConfig {
     pub task_completed: bool,
     pub task_failed: bool,
     pub approval_required: bool,
+    /// When `true`, suppress desktop alerts while an authenticated Zeal window is focused.
+    pub only_when_unfocused: bool,
 }
 
 impl Default for NotificationConfig {
@@ -692,6 +694,123 @@ impl Default for NotificationConfig {
             task_completed: true,
             task_failed: true,
             approval_required: true,
+            only_when_unfocused: false,
+        }
+    }
+}
+
+/// Cursor shape inside the embedded desktop terminal (`[terminal] cursor_style`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalCursorStyle {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+impl TerminalCursorStyle {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Bar => "bar",
+            Self::Underline => "underline",
+        }
+    }
+}
+
+/// Embedded terminal preferences (`[terminal]`, global config only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalConfig {
+    /// Preferred trusted shell ID or resolved path for new terminal sessions.
+    /// `None` preserves the platform default (`COMSPEC`/`cmd.exe` on Windows, `$SHELL`/`/bin/sh` on Unix).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// Terminal font size override in logical px (`8..=32`). `None` follows `[appearance] mono_font_size`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<u16>,
+    /// Cursor shape inside the embedded terminal (`block`, `bar`, `underline`).
+    pub cursor_style: TerminalCursorStyle,
+    /// Maximum scrollback lines retained per terminal session (`100..=50_000`).
+    pub scrollback_lines: usize,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            shell: None,
+            font_size: None,
+            cursor_style: TerminalCursorStyle::Block,
+            scrollback_lines: 1000,
+        }
+    }
+}
+
+impl TerminalConfig {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(shell) = self.shell.as_deref() {
+            let trimmed = shell.trim();
+            if trimmed.is_empty() {
+                return Err("shell must not be empty; omit it for the system default".to_string());
+            }
+            if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                return Err(
+                    "shell must be a valid shell id or path without control characters".to_string(),
+                );
+            }
+        }
+        if let Some(size) = self.font_size
+            && !(8..=32).contains(&size)
+        {
+            return Err("font_size must be between 8 and 32".to_string());
+        }
+        if !(100..=50_000).contains(&self.scrollback_lines) {
+            return Err("scrollback_lines must be between 100 and 50000".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Which key submits a prompt in the desktop composer and side chat (`[desktop] send_shortcut`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendShortcut {
+    /// `Enter` sends; `Shift+Enter` inserts a newline.
+    #[default]
+    Enter,
+    /// `Ctrl+Enter` (`Cmd+Enter` on macOS) sends; `Enter` and `Shift+Enter` insert a newline.
+    CtrlEnter,
+}
+
+impl SendShortcut {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enter => "enter",
+            Self::CtrlEnter => "ctrl_enter",
+        }
+    }
+}
+
+/// How chats are grouped in the desktop left sidebar (`[desktop] sidebar_grouping`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarGrouping {
+    /// Group chats under their workspace/project folder.
+    #[default]
+    ByProject,
+    /// Show one chronological list ordered by recent activity.
+    RecentActivity,
+}
+
+impl SidebarGrouping {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ByProject => "by_project",
+            Self::RecentActivity => "recent_activity",
         }
     }
 }
@@ -965,12 +1084,36 @@ pub struct UpdateSettings {
 }
 
 /// Desktop-only client preferences (`[desktop]`, global config only).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
     /// First-run onboarding completion state. `None` means undecided.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_status: Option<SetupStatus>,
+    /// Key shortcut that sends a message in main and side composers.
+    pub send_shortcut: SendShortcut,
+    /// Render collapsed tool activity groups as a single compact line.
+    pub compact_tool_summaries: bool,
+    /// Close the right pane when its last tab is closed; otherwise stay open on its launcher.
+    pub close_right_pane_on_last_tab: bool,
+    /// How chats are organized in the left sidebar.
+    pub sidebar_grouping: SidebarGrouping,
+    /// Hide completed/idle chats in the sidebar while keeping pinned, active, running,
+    /// failed, and approval-waiting chats reachable.
+    pub hide_completed_chats: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            setup_status: None,
+            send_shortcut: SendShortcut::Enter,
+            compact_tool_summaries: false,
+            close_right_pane_on_last_tab: true,
+            sidebar_grouping: SidebarGrouping::ByProject,
+            hide_completed_chats: false,
+        }
+    }
 }
 
 /// Non-secret metadata and repository write grants for a configured GitHub
@@ -1082,6 +1225,7 @@ pub struct ZealConfig {
     pub notifications: NotificationConfig,
     pub privacy: PrivacyConfig,
     pub files: FilesConfig,
+    pub terminal: TerminalConfig,
     pub keybindings: KeybindingsConfig,
     pub tui: TuiConfig,
     pub browser: BrowserSettings,
@@ -1284,6 +1428,7 @@ impl ZealConfig {
             .map_err(section("keybindings"))?;
         self.tui.validate().map_err(section("tui"))?;
         self.files.validate().map_err(section("files"))?;
+        self.terminal.validate().map_err(section("terminal"))?;
         self.worktrees.validate().map_err(section("worktrees"))?;
         self.accounts.validate().map_err(section("accounts"))?;
         self.review.validate().map_err(section("review"))?;

@@ -289,9 +289,19 @@ pub(crate) fn render_chat_canvas(
                     })
                     .into_any_element()
             }
-            ChatBlock::ToolGroup(group) => {
-                render_tool_group(idx, group, mono_family, tokens, cx).into_any_element()
-            }
+            ChatBlock::ToolGroup(group) => render_tool_group(
+                idx,
+                group,
+                app.state
+                    .settings
+                    .parsed_config
+                    .desktop
+                    .compact_tool_summaries,
+                mono_family,
+                tokens,
+                cx,
+            )
+            .into_any_element(),
             ChatBlock::SubagentCard { agent_id, expanded } => {
                 if let Some(agent) = app.state.active_session_subagent(agent_id) {
                     render_subagent_card(idx, agent, *expanded, mono_family, tokens, cx)
@@ -3528,6 +3538,7 @@ fn render_turn_summary(
 fn render_tool_group(
     block_idx: usize,
     group: &ToolActivityGroup,
+    compact: bool,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -3564,12 +3575,15 @@ fn render_tool_group(
         .total_duration_ms()
         .map(crate::state::format_duration_ms);
 
+    let quiet_compact = compact && !group.expanded && !group.has_error();
     let mut card = div()
         .w_full()
         .rounded_lg()
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
-        .bg(ThemeTokens::color(tokens.bg_surface))
+        .when(!quiet_compact, |el| {
+            el.border_1()
+                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .bg(ThemeTokens::color(tokens.bg_surface))
+        })
         .child(
             div()
                 .id(("tool-group-header", block_idx))
@@ -3577,11 +3591,17 @@ fn render_tool_group(
                 .flex()
                 .items_center()
                 .gap_2()
-                .px_3()
-                .py_1p5()
+                .when(quiet_compact, |el| el.px_1().py_0p5().rounded_md())
+                .when(!quiet_compact, |el| el.px_3().py_1p5())
                 .text_xs()
                 .text_color(ThemeTokens::color(header_text_color))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                .hover(|s| {
+                    s.bg(ThemeTokens::color(if quiet_compact {
+                        tokens.surface_subtle
+                    } else {
+                        tokens.bg_surface_elevated
+                    }))
+                })
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.toggle_tool_group(block_idx);
                     cx.notify();

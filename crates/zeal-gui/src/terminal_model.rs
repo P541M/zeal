@@ -167,6 +167,7 @@ pub struct TerminalScreen {
     display_rows: u16,
     display_cols: u16,
     scrollback: VecDeque<Vec<TerminalCell>>,
+    scrollback_limit: usize,
     scroll_offset: usize,
     exit_state: Option<Option<i32>>,
     /// Output that is not on the screen yet.
@@ -181,6 +182,7 @@ impl fmt::Debug for TerminalScreen {
             .field("cursor_hidden", &self.cursor_hidden())
             .field("scroll_offset", &self.scroll_offset())
             .field("scrollback_len", &self.scrollback.len())
+            .field("scrollback_limit", &self.scrollback_limit)
             .field("exit_state", &self.exit_state)
             .finish()
     }
@@ -191,6 +193,12 @@ impl TerminalScreen {
     /// scrollback. Zero dimensions are clamped to `1` to prevent panics.
     #[must_use]
     pub fn new(rows: u16, cols: u16) -> Self {
+        Self::with_scrollback(rows, cols, DEFAULT_SCROLLBACK_LEN)
+    }
+
+    /// Creates a new terminal screen with an explicit scrollback limit.
+    #[must_use]
+    pub fn with_scrollback(rows: u16, cols: u16, scrollback_limit: usize) -> Self {
         let display_rows = rows.max(1);
         let display_cols = cols.max(1);
         let vt_rows = vt_dim(display_rows);
@@ -205,10 +213,33 @@ impl TerminalScreen {
             display_rows,
             display_cols,
             scrollback: VecDeque::new(),
+            scrollback_limit: scrollback_limit.max(1),
             scroll_offset: 0,
             exit_state: None,
             queued: VecDeque::new(),
         }
+    }
+
+    /// Returns the maximum number of scrollback lines retained by this screen.
+    #[must_use]
+    pub fn scrollback_limit(&self) -> usize {
+        self.scrollback_limit
+    }
+
+    /// Returns the number of scrollback lines currently buffered.
+    #[must_use]
+    pub fn scrollback_len(&self) -> usize {
+        self.scrollback.len()
+    }
+
+    /// Updates the maximum scrollback depth live, trimming older lines immediately
+    /// and clamping `scroll_offset` without disturbing the active PTY grid.
+    pub fn set_scrollback_limit(&mut self, limit: usize) {
+        self.scrollback_limit = limit.max(1);
+        while self.scrollback.len() > self.scrollback_limit {
+            self.scrollback.pop_front();
+        }
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
     }
 
     /// Adds output for [`Self::process_queued`], which can stop after a part of it.
@@ -273,7 +304,7 @@ impl TerminalScreen {
                 self.scrollback
                     .push_back(extract_row_cells(screen, row, self.display_cols));
             }
-            while self.scrollback.len() > DEFAULT_SCROLLBACK_LEN {
+            while self.scrollback.len() > self.scrollback_limit {
                 self.scrollback.pop_front();
             }
             if self.scroll_offset > 0 {
