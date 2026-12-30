@@ -14,6 +14,14 @@ pub enum InlineSpan {
     },
 }
 
+/// Where a table column puts its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellAlign {
+    Left,
+    Center,
+    Right,
+}
+
 /// Top-level block produced by [`parse_streaming_markdown`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownBlock {
@@ -34,6 +42,12 @@ pub enum MarkdownBlock {
     },
     Blockquote(Vec<InlineSpan>),
     HorizontalRule,
+    /// A pipe table. Every row has one cell per header cell.
+    Table {
+        alignments: Vec<CellAlign>,
+        header: Vec<Vec<InlineSpan>>,
+        rows: Vec<Vec<Vec<InlineSpan>>>,
+    },
 }
 
 /// An open code fence: its character, length, indent, language and code lines so far.
@@ -48,6 +62,8 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut paragraph_lines: Vec<&str> = Vec::new();
     let mut fence: Option<OpenFence> = None;
+    // Whether the last block is a table that the next line may extend.
+    let mut in_table = false;
 
     for raw_line in input.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -80,8 +96,35 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
         }
 
         let trimmed = line.trim();
+        if std::mem::take(&mut in_table)
+            && let Some(MarkdownBlock::Table { header, rows, .. }) = blocks.last_mut()
+            && let Some(mut cells) = split_table_row(line)
+            && cells.len() <= header.len()
+        {
+            cells.resize(header.len(), String::new());
+            rows.push(cells.iter().map(|cell| parse_inline_spans(cell)).collect());
+            in_table = true;
+            continue;
+        }
+
         if trimmed.is_empty() {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
+            continue;
+        }
+
+        // A delimiter row turns the line above it into a table header.
+        if let Some(alignments) = parse_table_delimiter(line)
+            && let Some(header) = paragraph_lines.last().and_then(|l| split_table_row(l))
+            && header.len() == alignments.len()
+        {
+            paragraph_lines.pop();
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(MarkdownBlock::Table {
+                alignments,
+                header: header.iter().map(|cell| parse_inline_spans(cell)).collect(),
+                rows: Vec::new(),
+            });
+            in_table = true;
             continue;
         }
 
@@ -163,6 +206,72 @@ fn flush_paragraph(lines: &mut Vec<&str>, blocks: &mut Vec<MarkdownBlock>) {
     if !trimmed.is_empty() {
         blocks.push(MarkdownBlock::Paragraph(parse_inline_spans(trimmed)));
     }
+}
+
+/// The cells of a line holding at least one unescaped pipe. `\|` is a literal
+/// pipe, and a pipe inside inline code does not split its cell.
+fn split_table_row(line: &str) -> Option<Vec<String>> {
+    let line = line.trim();
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut ends_with_pipe = false;
+    let mut i = 0;
+    while let Some(ch) = line[i..].chars().next() {
+        let mut next = i + ch.len_utf8();
+        ends_with_pipe = ch == '|';
+        match ch {
+            '|' => cells.push(std::mem::take(&mut cell)),
+            '\\' => {
+                let escaped = line[next..].chars().next();
+                if escaped != Some('|') {
+                    cell.push('\\');
+                }
+                if let Some(escaped) = escaped {
+                    cell.push(escaped);
+                    next += escaped.len_utf8();
+                }
+            }
+            '`' => {
+                let ticks = line[i..].len() - line[i..].trim_start_matches('`').len();
+                next = i + ticks;
+                if let Some(close) = find_closing_ticks(line, next, ticks) {
+                    next = close + ticks;
+                }
+                cell.push_str(&line[i..next].replace("\\|", "|"));
+            }
+            _ => cell.push(ch),
+        }
+        i = next;
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    if !ends_with_pipe {
+        cells.push(cell);
+    }
+    if line.starts_with('|') {
+        cells.remove(0);
+    }
+    Some(cells.iter().map(|cell| cell.trim().to_string()).collect())
+}
+
+fn parse_table_delimiter(line: &str) -> Option<Vec<CellAlign>> {
+    split_table_row(line)?
+        .iter()
+        .map(|cell| {
+            let left = cell.starts_with(':');
+            let right = cell.ends_with(':');
+            let dashes = cell.strip_prefix(':').unwrap_or(cell);
+            let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+            (!dashes.is_empty() && dashes.bytes().all(|b| b == b'-')).then_some(
+                match (left, right) {
+                    (true, true) => CellAlign::Center,
+                    (false, true) => CellAlign::Right,
+                    _ => CellAlign::Left,
+                },
+            )
+        })
+        .collect()
 }
 
 fn leading_spaces(line: &str) -> usize {
@@ -378,13 +487,16 @@ pub fn is_safe_markdown_url(url: &str) -> bool {
 pub fn markdown_links(blocks: &[MarkdownBlock]) -> Vec<String> {
     blocks
         .iter()
-        .filter_map(|block| match block {
+        .flat_map(|block| match block {
             MarkdownBlock::Heading { spans, .. }
             | MarkdownBlock::NumberedItem { spans, .. }
             | MarkdownBlock::Paragraph(spans)
             | MarkdownBlock::BulletItem(spans)
-            | MarkdownBlock::Blockquote(spans) => Some(spans),
-            MarkdownBlock::CodeBlock { .. } | MarkdownBlock::HorizontalRule => None,
+            | MarkdownBlock::Blockquote(spans) => vec![spans],
+            MarkdownBlock::Table { header, rows, .. } => {
+                header.iter().chain(rows.iter().flatten()).collect()
+            }
+            MarkdownBlock::CodeBlock { .. } | MarkdownBlock::HorizontalRule => Vec::new(),
         })
         .flatten()
         .filter_map(|span| match span {
@@ -822,6 +934,58 @@ fn main() {
                 code: format!("Get-Content \"{win_path}\""),
                 closed: true,
             }
+        );
+    }
+
+    #[test]
+    fn parses_pipe_tables_and_leaves_pipe_prose_alone() {
+        let text = |t: &str| vec![InlineSpan::Text(t.to_string())];
+        let code = |t: &str| vec![InlineSpan::Code(t.to_string())];
+        let doc = "Compare:\n| Name | Value |\n|:-----|------:|\n| `a|b` | x \\| y |\n| `c\\|d` | [z](https://example.com) |\n| part";
+        let blocks = parse_streaming_markdown(doc);
+        assert_eq!(
+            blocks,
+            vec![
+                MarkdownBlock::Paragraph(text("Compare:")),
+                MarkdownBlock::Table {
+                    alignments: vec![CellAlign::Left, CellAlign::Right],
+                    header: vec![text("Name"), text("Value")],
+                    rows: vec![
+                        vec![code("a|b"), text("x | y")],
+                        vec![
+                            code("c|d"),
+                            vec![InlineSpan::Link {
+                                label: "z".to_string(),
+                                url: "https://example.com/".to_string(),
+                            }],
+                        ],
+                        vec![text("part"), Vec::new()],
+                    ],
+                },
+            ]
+        );
+        assert_eq!(markdown_links(&blocks), ["https://example.com/"]);
+
+        // No matching delimiter row: still prose, including a header mid-stream.
+        for prose in [
+            "run a | b | c",
+            "| Name | Value |",
+            "| Name | Value |\n|---",
+            "a | b\n---",
+        ] {
+            assert!(
+                !parse_streaming_markdown(prose)
+                    .iter()
+                    .any(|block| matches!(block, MarkdownBlock::Table { .. })),
+                "{prose}"
+            );
+        }
+
+        // Cells are never dropped: a wider row and later prose end the table.
+        let ended = parse_streaming_markdown("a | b\n--|--\n1 | 2 | 3\nafter");
+        assert_eq!(
+            ended[1..],
+            [MarkdownBlock::Paragraph(text("1 | 2 | 3 after"))]
         );
     }
 }

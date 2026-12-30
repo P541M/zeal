@@ -9,7 +9,7 @@ use crate::activity_model::{
     task_status_label,
 };
 use crate::icons::{Icon, lucide_icon};
-use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
+use crate::markdown::{CellAlign, InlineSpan, MarkdownBlock, parse_streaming_markdown};
 use crate::settings_model::SettingsSection;
 use crate::state::{
     ChatBlock, MessageActionKind, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines,
@@ -22,7 +22,7 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FontStyle, FontWeight, HighlightStyle,
     InteractiveText, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
     ScrollHandle, SharedString, Styled, StyledText, UnderlineStyle, Window, anchored, canvas,
-    deferred, div, point, prelude::*, px,
+    deferred, div, point, prelude::*, px, rems,
 };
 use std::ops::Range;
 use std::time::Instant;
@@ -1682,6 +1682,23 @@ fn render_markdown_block(
     block_idx: usize,
     links: &mut LinkUi,
 ) -> impl IntoElement {
+    if let MarkdownBlock::Table {
+        alignments,
+        header,
+        rows,
+    } = block
+    {
+        let element_id = gpui::ElementId::NamedInteger(
+            format!("{}-table", id_prefix.0).into(),
+            id_prefix
+                .1
+                .saturating_mul(1_000)
+                .saturating_add(block_idx as u64),
+        );
+        return render_table(
+            alignments, header, rows, tokens, element_id, id_prefix, links,
+        );
+    }
     let mut inline = |spans| inline_content(spans, tokens, id_prefix, links);
     match block {
         MarkdownBlock::Heading { level, spans } => {
@@ -1738,6 +1755,8 @@ fn render_markdown_block(
             .child(inline(spans))
             .into_any_element(),
         MarkdownBlock::HorizontalRule => div().w_full().h(px(12.0)).into_any_element(),
+        // Returned above: it needs `links` for every cell.
+        MarkdownBlock::Table { .. } => gpui::Empty.into_any_element(),
         MarkdownBlock::CodeBlock { lang, code, closed } => render_code_block(
             lang.as_deref(),
             code,
@@ -1756,6 +1775,108 @@ fn render_markdown_block(
             links,
         ),
     }
+}
+
+/// The preferred and narrowest width of each table column, in rems.
+fn table_column_widths(
+    header: &[Vec<InlineSpan>],
+    rows: &[Vec<Vec<InlineSpan>>],
+) -> Vec<(f32, f32)> {
+    // Estimated from character counts: rows share one width per column only when
+    // it does not depend on each row's own layout.
+    const CHAR: f32 = 0.5;
+    const PADDING: f32 = 1.5;
+    (0..header.len())
+        .map(|column| {
+            let (mut longest, mut word) = (0, 0);
+            for row in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
+                let text: String = row
+                    .get(column)
+                    .into_iter()
+                    .flatten()
+                    .map(|span| match span {
+                        InlineSpan::Text(s)
+                        | InlineSpan::Bold(s)
+                        | InlineSpan::Italic(s)
+                        | InlineSpan::Code(s) => s.as_str(),
+                        InlineSpan::Link { label, .. } => label.as_str(),
+                    })
+                    .collect();
+                longest = longest.max(text.chars().count());
+                let row_word = text.split_whitespace().map(|w| w.chars().count()).max();
+                word = word.max(row_word.unwrap_or(0));
+            }
+            let width = |chars: usize| chars as f32 * CHAR + PADDING;
+            let preferred = width(longest).clamp(3.0, 18.0);
+            (preferred, preferred.min(width(word).clamp(7.5, 14.0)))
+        })
+        .collect()
+}
+
+/// A table fills the message and wraps its cells. Columns that cannot narrow any
+/// further pan inside the table, so the transcript keeps its width.
+fn render_table(
+    alignments: &[CellAlign],
+    header: &[Vec<InlineSpan>],
+    rows: &[Vec<Vec<InlineSpan>>],
+    tokens: &ThemeTokens,
+    element_id: gpui::ElementId,
+    message: (&'static str, u64),
+    ui: &mut LinkUi,
+) -> AnyElement {
+    let widths = table_column_widths(header, rows);
+    let min_width: f32 = widths.iter().map(|(_, min)| min).sum();
+    let mut table = div()
+        .flex_none()
+        .w_full()
+        .min_w(rems(min_width))
+        .flex()
+        .flex_col();
+    for (index, row) in std::iter::once(header)
+        .chain(rows.iter().map(Vec::as_slice))
+        .enumerate()
+    {
+        let mut line = div()
+            .w_full()
+            .flex()
+            .when(index == 0, |el| {
+                el.font_weight(FontWeight::SEMIBOLD)
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+            })
+            .when(index > 0 && index < rows.len(), |el| {
+                el.border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+            });
+        for ((spans, align), (preferred, min)) in row.iter().zip(alignments).zip(&widths) {
+            let mut cell = div()
+                .flex_basis(rems(*preferred))
+                .min_w(rems(*min))
+                .px_3()
+                .py_1p5();
+            cell.style().flex_grow = Some(*preferred);
+            cell.style().flex_shrink = Some(1.0);
+            let cell = match align {
+                CellAlign::Left => cell,
+                CellAlign::Center => cell.text_center(),
+                CellAlign::Right => cell.text_right(),
+            };
+            line = line.child(cell.child(inline_content(spans, tokens, message, ui)));
+        }
+        table = table.child(line);
+    }
+
+    // Wheel over the table scrolls the transcript, as over a code block.
+    let mut scroller = div()
+        .id(element_id)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .overflow_x_scroll()
+        .text_sm()
+        .text_color(ThemeTokens::color(tokens.text_primary));
+    scroller.style().restrict_scroll_to_axis = Some(true);
+    scroller.child(table).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
