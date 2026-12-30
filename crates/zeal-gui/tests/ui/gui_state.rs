@@ -4463,3 +4463,102 @@ fn about_titles_each_update_state() {
         assert_eq!(state.update_title(), title);
     }
 }
+
+#[test]
+fn streaming_reply_reveals_bursts_and_flushes_when_it_ends() {
+    use std::time::{Duration, Instant};
+    let token = |text: &str| ServerEvent::TokenDelta {
+        text: text.to_string(),
+    };
+    let shown = |state: &GuiState| {
+        let Some(ChatBlock::Assistant { markdown, .. }) = state.blocks.first() else {
+            panic!("no reply");
+        };
+        state.shown_reply(0, markdown).to_string()
+    };
+    let new_state = || {
+        let mut state = GuiState::new(String::new());
+        state.apply_event(env(
+            "s1",
+            0,
+            ServerEvent::SessionCreated {
+                session_id: "s1".to_string(),
+                title: "Reveal".to_string(),
+            },
+        ));
+        state
+    };
+    let mut now = Instant::now();
+    let mut frame = |state: &mut GuiState| {
+        now += Duration::from_millis(16);
+        state.advance_reply_reveal(now)
+    };
+    // A long code block of multi-scalar clusters, in one burst.
+    let cluster = "👩‍👩‍👧e\u{301}";
+    let burst = format!("```\n{}", cluster.repeat(2_000));
+    let mut state = new_state();
+    state.apply_event(env("s1", 1, token(&burst)));
+
+    assert!(frame(&mut state));
+    let first = shown(&state);
+    assert!(!first.is_empty() && first.len() < burst.len() / 2);
+    let mut frames = 1;
+    while frame(&mut state) {
+        let part = shown(&state);
+        assert!(burst.starts_with(&part));
+        if part.len() > 4 {
+            assert!(
+                part.ends_with("👩‍👩‍👧") || part.ends_with("e\u{301}"),
+                "split cluster"
+            );
+        }
+        frames += 1;
+        assert!(frames < 90, "catch-up is not bounded");
+    }
+    assert_eq!(shown(&state), burst);
+
+    for end in [
+        ServerEvent::TurnCompleted,
+        ServerEvent::TurnCancelled,
+        ServerEvent::Error {
+            message: "boom".to_string(),
+        },
+        ServerEvent::ToolCallStarted {
+            call_id: "c1".to_string(),
+            tool_name: "read_file".to_string(),
+            input_summary: "a".to_string(),
+            target: None,
+            detail: None,
+        },
+    ] {
+        let mut state = new_state();
+        state.apply_event(env("s1", 1, token(&burst)));
+        frame(&mut state);
+        state.apply_event(env("s1", 2, end));
+        assert_eq!(shown(&state), burst);
+    }
+
+    // Reduced motion shows everything received.
+    let mut state = new_state();
+    state.appearance.reduced_motion = true;
+    state.apply_event(env("s1", 1, token(&burst)));
+    assert!(!frame(&mut state));
+    assert_eq!(shown(&state), burst);
+
+    // Replayed text is never typed out again. Only what follows it is paced.
+    let mut state = new_state();
+    state.apply_event(env("s1", 1, token(&burst)));
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::ReplayComplete {
+            session_id: "s1".to_string(),
+            last_seq: 1,
+        },
+    ));
+    assert!(!frame(&mut state));
+    assert_eq!(shown(&state), burst);
+    state.apply_event(env("s1", 2, token(&burst)));
+    assert!(frame(&mut state));
+    assert!(shown(&state).len() > burst.len() && shown(&state).len() < 2 * burst.len());
+}
