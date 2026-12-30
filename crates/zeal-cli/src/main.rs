@@ -1642,7 +1642,7 @@ async fn run_health(
     // Sign-in checks run in the background. Past the limit, report what is known.
     let checks_done = async {
         while runtime_health.iter().any(|entry| {
-            entry.sign_in_checking || entry.accounts.iter().any(|acc| acc.sign_in_checking)
+            entry.sign_in_checking || entry.named_accounts.iter().any(|acc| acc.sign_in_checking)
         }) {
             match conn.recv_event().await {
                 Ok(Some(env)) => {
@@ -1761,7 +1761,7 @@ async fn run_health(
             }
             _ => println!("  {name:<18} {status}"),
         }
-        for account in &entry.accounts {
+        for account in &entry.named_accounts {
             let acc_sign_in = account.sign_in.map_or_else(
                 || "not checked".to_string(),
                 |state| {

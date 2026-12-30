@@ -1,9 +1,11 @@
 //! Pure desktop state and reducer for guided Codex and Claude Code sign-in.
 
+use zeal_core::{ProviderId, ZealConfig};
 use zeal_protocol::{
-    BackendKind, CliSignIn, ClientCommand, ProviderHealthEntry, ProviderHealthStatus,
-    ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase,
-    ProviderLoginStatus, SecretText,
+    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, ModelCatalog, ProviderAccountInfo,
+    ProviderHealthEntry, ProviderHealthStatus, ProviderLoginAction, ProviderLoginFailure,
+    ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus, ProviderModels,
+    ProviderQuotaStatus, ProviderQuotaWindow, SecretText,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,4 +516,216 @@ fn extract_https_host(raw: &str) -> Option<String> {
         authority.split(':').next()?
     };
     (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Concise label for the authentication method reported for an external CLI account.
+#[must_use]
+pub const fn auth_method_label(method: CliAuthMethod) -> &'static str {
+    match method {
+        CliAuthMethod::Subscription => "Subscription",
+        CliAuthMethod::ApiKey => "CLI API key",
+        CliAuthMethod::Other => "Signed in",
+    }
+}
+
+/// Secondary line for a reported provider account: actual auth method and known plan.
+#[must_use]
+pub fn account_subtitle(account: &ProviderAccountInfo) -> String {
+    let method = auth_method_label(account.auth_method);
+    match account
+        .plan
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        Some(plan) => format!("{method} · {plan}"),
+        None if account.auth_method == CliAuthMethod::ApiKey => {
+            format!("{method} · Billed separately")
+        }
+        None => method.to_string(),
+    }
+}
+
+/// Plain-language billing note shared by Settings -> Providers and onboarding.
+#[must_use]
+pub const fn cli_billing_note(sign_in: Option<CliSignIn>) -> &'static str {
+    match sign_in {
+        Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::ApiKey,
+        }) => "CLI is using an API key, which may incur separate API charges.",
+        Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription,
+        }) => "Uses your agent subscription. Billing is managed by the provider.",
+        _ => "Your CLI manages sign-in and billing.",
+    }
+}
+
+/// Concise recovery message and primary action label when a CLI has no active account.
+#[must_use]
+pub const fn cli_recovery_copy(
+    sign_in: Option<CliSignIn>,
+    checking: bool,
+) -> (&'static str, &'static str) {
+    if checking {
+        return ("Checking sign-in status…", "Manage");
+    }
+    match sign_in {
+        Some(CliSignIn::SignedOut) => ("Installed · Sign in to discover models", "Sign in"),
+        Some(CliSignIn::Expired) => (
+            "Sign-in expired — sign in again to continue.",
+            "Sign in again",
+        ),
+        Some(CliSignIn::SignedIn { .. }) => {
+            ("Signed in — account details not reported.", "Reconnect")
+        }
+        Some(CliSignIn::Unknown) | None => {
+            ("Sign-in not verified — check status or sign in.", "Sign in")
+        }
+    }
+}
+
+/// Human-readable relative freshness label for a Unix timestamp.
+#[must_use]
+pub fn format_relative_age(unix_secs: i64, now_unix: i64) -> String {
+    if unix_secs <= 0 {
+        return "Not checked".to_string();
+    }
+    let diff = (now_unix - unix_secs).max(0);
+    if diff < 45 {
+        "just now".to_string()
+    } else if diff < 3_600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3_600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+/// Human-readable reset countdown for a quota window reset timestamp.
+#[must_use]
+pub fn format_reset_time(resets_at_unix: i64, now_unix: i64) -> String {
+    let diff = resets_at_unix - now_unix;
+    if diff <= 0 {
+        "Resets soon".to_string()
+    } else if diff < 3_600 {
+        format!("Resets in {}m", (diff / 60).max(1))
+    } else if diff < 86_400 {
+        format!("Resets in {}h", diff / 3_600)
+    } else {
+        format!("Resets in {}d", diff / 86_400)
+    }
+}
+
+/// Accessible summary for one quota meter, labeling used vs remaining and reset time.
+#[must_use]
+pub fn quota_window_accessible_text(window: &ProviderQuotaWindow, now_unix: i64) -> String {
+    let used = window.used_percent.min(100);
+    let remaining = 100u8.saturating_sub(used);
+    match window.resets_at_unix {
+        Some(resets_at) => format!(
+            "{}: {used}% used ({remaining}% remaining) · {}",
+            window.label,
+            format_reset_time(resets_at, now_unix)
+        ),
+        None => format!("{}: {used}% used ({remaining}% remaining)", window.label),
+    }
+}
+
+/// Secondary detail line for account quota freshness, reset time, or unavailability.
+///
+/// Clearly separates provider-reported account limits from local token counts and API spend.
+#[must_use]
+pub fn account_quota_detail(account: &ProviderAccountInfo, now_unix: i64) -> Option<String> {
+    if !account.quota_windows.is_empty() {
+        let mut parts = Vec::new();
+        if account.quota_status == ProviderQuotaStatus::Stale {
+            parts.push("Limits stale".to_string());
+        } else if let Some(earliest_reset) = account
+            .quota_windows
+            .iter()
+            .filter_map(|w| w.resets_at_unix)
+            .min()
+        {
+            parts.push(format_reset_time(earliest_reset, now_unix));
+        }
+        if let Some(updated) = account.quota_updated_at_unix {
+            parts.push(format!(
+                "Updated {}",
+                format_relative_age(updated, now_unix)
+            ));
+        }
+        if !parts.is_empty() {
+            return Some(parts.join(" · "));
+        }
+    }
+    match account.quota_status {
+        ProviderQuotaStatus::Stale => Some("Account limits stale".to_string()),
+        ProviderQuotaStatus::Unavailable if account.auth_method == CliAuthMethod::ApiKey => {
+            Some("Billed via API key · Separate from subscription limits".to_string())
+        }
+        ProviderQuotaStatus::Unavailable => Some("Account limits unavailable".to_string()),
+        ProviderQuotaStatus::Reported => None,
+    }
+}
+
+/// Summarizes the default model and discovered model count for a provider card header.
+#[must_use]
+pub fn provider_model_summary(
+    id: &ProviderId,
+    config: &ZealConfig,
+    provider_models: &[ProviderModels],
+) -> Option<String> {
+    let entry = provider_models.iter().find(|p| match id {
+        ProviderId::Claude => p.backend == BackendKind::Claude && p.llm_provider.is_none(),
+        ProviderId::Codex => p.backend == BackendKind::Codex && p.llm_provider.is_none(),
+        ProviderId::Native(provider) => {
+            p.backend == BackendKind::Native && p.llm_provider == Some(*provider)
+        }
+        ProviderId::Acp(_) => false,
+    });
+
+    let configured_default = match id {
+        ProviderId::Native(provider) => {
+            let matches_provider = ProviderId::for_route(
+                BackendKind::Native,
+                Some(&config.llm.default_model),
+                None,
+                config,
+            ) == Some(ProviderId::Native(*provider));
+            let trimmed = config.llm.default_model.trim();
+            let model_name = trimmed
+                .split_once('/')
+                .map_or(trimmed, |(_, rest)| rest.trim());
+            (matches_provider && !model_name.is_empty()).then(|| model_name.to_string())
+        }
+        ProviderId::Claude | ProviderId::Codex | ProviderId::Acp(_) => None,
+    };
+
+    match entry.map(|p| &p.catalog) {
+        Some(ModelCatalog::Live { models } | ModelCatalog::Stale { models }) => {
+            let stale = matches!(entry.map(|p| &p.catalog), Some(ModelCatalog::Stale { .. }));
+            let default_name = configured_default
+                .or_else(|| {
+                    models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .map(|m| m.display_name.clone())
+                })
+                .unwrap_or_else(|| match id {
+                    ProviderId::Native(_) => "Configured".to_string(),
+                    _ => "Agent default".to_string(),
+                });
+            let count = models.len();
+            let noun = if count == 1 { "model" } else { "models" };
+            if stale {
+                Some(format!("{default_name} · {count} {noun} · Stale"))
+            } else {
+                Some(format!("{default_name} · {count} {noun}"))
+            }
+        }
+        Some(ModelCatalog::Empty) => Some("No models reported".to_string()),
+        Some(ModelCatalog::Failed) => Some("Model discovery failed".to_string()),
+        Some(ModelCatalog::Unsupported) | None => configured_default,
+    }
 }

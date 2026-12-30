@@ -139,6 +139,7 @@ fn probe_native_providers(
             sign_in_checking: false,
             setup: None,
             accounts: Vec::new(),
+            named_accounts: Vec::new(),
             last_checked_at: now_unix,
         });
     }
@@ -179,6 +180,7 @@ fn probe_native_providers(
         sign_in_checking: false,
         setup: None,
         accounts: Vec::new(),
+        named_accounts: Vec::new(),
         last_checked_at: now_unix,
     });
     entries.extend(per_provider_entries);
@@ -315,6 +317,7 @@ fn probe_cli_entry(
         sign_in_checking: false,
         setup,
         accounts: Vec::new(),
+        named_accounts: Vec::new(),
         last_checked_at: now_unix,
     }
 }
@@ -366,7 +369,7 @@ fn probe_cli_providers(
         rate_limits,
         now_unix,
     );
-    claude_entry.accounts = configured_cli_accounts(config, BackendKind::Claude);
+    claude_entry.named_accounts = configured_cli_accounts(config, BackendKind::Claude);
     entries.push(claude_entry);
 
     // Codex CLI.
@@ -384,7 +387,7 @@ fn probe_cli_providers(
         rate_limits,
         now_unix,
     );
-    codex_entry.accounts = configured_cli_accounts(config, BackendKind::Codex);
+    codex_entry.named_accounts = configured_cli_accounts(config, BackendKind::Codex);
     entries.push(codex_entry);
 
     // Built-in ACP presets (allowing user command overrides).
@@ -437,6 +440,7 @@ fn probe_cli_providers(
                     sign_in_checking: false,
                     setup: None,
                     accounts: Vec::new(),
+                    named_accounts: Vec::new(),
                     last_checked_at: now_unix,
                 });
             } else {
@@ -654,8 +658,9 @@ pub fn overlay_runtime_health(
                 entry.setup.clone_from(&runtime.setup);
             }
             entry.sign_in_checking = runtime.sign_in_checking;
-            if !runtime.accounts.is_empty() {
-                entry.accounts.clone_from(&runtime.accounts);
+            entry.accounts.clone_from(&runtime.accounts);
+            if !runtime.named_accounts.is_empty() {
+                entry.named_accounts.clone_from(&runtime.named_accounts);
             }
         }
         // An installed CLI always reports a state, also when the daemon has none.
@@ -663,7 +668,7 @@ pub fn overlay_runtime_health(
             && !matches!(entry.status, ProviderHealthStatus::Unavailable { .. })
         {
             entry.sign_in.get_or_insert(CliSignIn::Unknown);
-            for account in &mut entry.accounts {
+            for account in &mut entry.named_accounts {
                 account.sign_in.get_or_insert(CliSignIn::Unknown);
             }
         }
@@ -1055,6 +1060,7 @@ mod tests {
             sign_in_checking: false,
             setup: None,
             accounts: Vec::new(),
+            named_accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         }];
         overlay_runtime_health(&mut report, &runtime, None);

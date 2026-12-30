@@ -2088,7 +2088,7 @@ async fn two_isolated_accounts_report_independent_status_and_models() {
                                 method: CliAuthMethod::Subscription,
                             })
                         && !p.sign_in_checking
-                        && p.accounts.iter().any(|a| {
+                        && p.named_accounts.iter().any(|a| {
                             a.name == "Work"
                                 && a.dir == work_str
                                 && a.sign_in
@@ -2097,7 +2097,7 @@ async fn two_isolated_accounts_report_independent_status_and_models() {
                                     })
                                 && !a.sign_in_checking
                         })
-                        && p.accounts.iter().any(|a| {
+                        && p.named_accounts.iter().any(|a| {
                             a.name == "Missing"
                                 && a.dir == missing_str
                                 && a.sign_in == Some(CliSignIn::SignedOut)
@@ -2185,7 +2185,7 @@ async fn two_isolated_accounts_report_independent_status_and_models() {
                     == Some(CliSignIn::SignedIn {
                         method: CliAuthMethod::Subscription,
                     })
-                && p.accounts
+                && p.named_accounts
                     .iter()
                     .any(|a| a.name == "Work" && a.sign_in == Some(CliSignIn::SignedOut))
         })

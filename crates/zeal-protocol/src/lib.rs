@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 41;
+pub const PROTOCOL_VERSION: u32 = 42;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2042,6 +2042,65 @@ pub struct CliAccount {
     pub rate_limited_until: Option<i64>,
 }
 
+/// Reported status of an account's rate-limit or quota readout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderQuotaStatus {
+    /// Fresh quota windows reported by the provider's status interface.
+    Reported,
+    /// Previously reported for this account; the latest refresh failed or expired.
+    Stale,
+    /// Provider does not report quota windows or no windows were returned.
+    Unavailable,
+}
+
+/// One reported quota/usage window for a provider account (e.g. Session or Week).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderQuotaWindow {
+    /// Short window label (e.g. `"Session"`, `"Week"`).
+    pub label: String,
+    /// Percentage used (`0..=100`).
+    pub used_percent: u8,
+    /// Optional window duration in minutes when reported by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<u32>,
+    /// Optional Unix timestamp (seconds) when the window resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_unix: Option<i64>,
+}
+
+/// Non-sensitive summary of a reported provider account.
+///
+/// Raw emails and credentials never cross the wire; `masked_identity` is masked
+/// before leaving the CLI probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAccountInfo {
+    /// Masked account identifier (e.g. `"p•••@example.test"` or `"API key"`).
+    pub masked_identity: String,
+    /// Single uppercase character for the compact avatar monogram.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_initial: Option<char>,
+    /// Deterministic palette index (`0..8`) for the compact avatar.
+    #[serde(default)]
+    pub avatar_tone: u8,
+    /// Authentication method for this account.
+    pub auth_method: CliAuthMethod,
+    /// Known plan or subscription tier reported by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Whether this account is currently active for the provider.
+    #[serde(default)]
+    pub in_use: bool,
+    /// Freshness / availability of `quota_windows`.
+    pub quota_status: ProviderQuotaStatus,
+    /// Reported quota windows (empty when unavailable).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_windows: Vec<ProviderQuotaWindow>,
+    /// Unix timestamp (seconds) when quota data was last successfully reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_updated_at_unix: Option<i64>,
+}
+
 /// Health snapshot for one agent backend (or ACP preset).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderHealthEntry {
@@ -2065,9 +2124,12 @@ pub struct ProviderHealthEntry {
     /// Set for Claude Code and Codex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<CliSetup>,
+    /// Reported accounts for this provider (empty when signed out or unreported).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<ProviderAccountInfo>,
     /// Named accounts configured under `[accounts.claude]` or `[accounts.codex]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub accounts: Vec<CliAccount>,
+    pub named_accounts: Vec<CliAccount>,
     pub last_checked_at: i64,
 }
 

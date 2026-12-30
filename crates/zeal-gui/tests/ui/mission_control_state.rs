@@ -593,6 +593,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             sign_in_checking: false,
             setup: None,
             accounts: Vec::new(),
+            named_accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         }],
     }));

@@ -651,7 +651,7 @@ fn cli_health_json_reports_providers_and_sandbox_capabilities() {
             arr.iter()
                 .find(|p| p.get("backend").and_then(|b| b.as_str()) == Some("codex"))
         })
-        .and_then(|p| p.get("accounts"))
+        .and_then(|p| p.get("named_accounts"))
         .and_then(|a| a.as_array())
         .expect("missing codex accounts array");
     assert_eq!(codex_accounts.len(), 1);
