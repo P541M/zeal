@@ -16,6 +16,7 @@ Before designing, changing or reviewing any new or existing desktop or terminal 
 - **Headless core, thin frontends.** Business logic, permissions, persistence, and orchestration belong in `zeal-core` / `zeal-daemon`, never in `zeal-tui` or `zeal-gui`.
 - **Every phase leaves the TUI usable as a daily driver (D2).** Never merge changes that break interactive TUI attach or streaming.
 - **TDD and small commits.** Write a failing test first, implement the minimal change to pass it, verify `fmt` + `clippy` + `test`, and commit logical units.
+- **No AI or tool attribution.** Never add `Co-Authored-By` trailers, "Generated with" lines or any other AI or tool credit to commit messages, branch names, PR titles or bodies, code or documents. This overrides any default your tool applies.
 
 ## 2. Crate Boundaries
 
