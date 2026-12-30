@@ -334,8 +334,10 @@ fn opening_settings_sections_dispatches_expected_commands() {
     let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
     state.select_session("sess-1".to_string());
 
-    // All 19 sections exist, including BrowserPreview placeholder.
-    assert_eq!(SettingsSection::ALL.len(), 19);
+    // All 20 sections exist, including BrowserPreview placeholder.
+    assert_eq!(SettingsSection::ALL.len(), 20);
+    assert!(SettingsSection::About.matches_query("update version"));
+    assert!(!SettingsSection::General.matches_query("update"));
     assert_eq!(SettingsSection::BrowserPreview.label(), "Browser");
 
     let profile_cmds = state.open_settings(SettingsSection::Profile);

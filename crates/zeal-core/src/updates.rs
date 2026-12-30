@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast};
 use tokio::time::Instant;
 use tracing::warn;
-use zeal_protocol::{EventEnvelope, ServerEvent};
+use zeal_protocol::{EventEnvelope, ServerEvent, UpdateState};
 use zeal_update::{GithubReleases, ReleaseKey, ReleaseSource, UpdateError, Version};
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,6 +24,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(3600);
 const SETTING_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest time one check may take, however slowly the server answers.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const SELF_UPDATE: &str = "zeal update";
 const STATE_FILE: &str = "update.json";
 const MAX_STATE_BYTES: u64 = 4096;
 /// Longest text of a check that is shown to the user.
@@ -32,6 +33,11 @@ const MAX_TEXT_CHARS: usize = 300;
 /// Looks for a newer release.
 pub trait UpdateCheck: Send + Sync {
     fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = UpdateOutcome> + Send + 'a>>;
+
+    /// What the user runs to install a newer version.
+    fn upgrade_command(&self) -> &str {
+        SELF_UPDATE
+    }
 }
 
 /// Result of an [`UpdateCheck`].
@@ -40,8 +46,8 @@ pub enum UpdateOutcome {
     UpToDate,
     /// The newer version.
     Available(String),
-    /// Why it is unknown, as text for the user.
-    Unavailable(String),
+    /// Why it is unknown, and that reason as text for the user.
+    Unavailable(UpdateState, String),
 }
 
 /// The check of signed releases, which the `zeal` binary uses.
@@ -49,6 +55,8 @@ pub struct ReleaseCheck {
     source: Box<dyn ReleaseSource>,
     /// `None` in a build without a key, which then makes no request.
     key: Option<ReleaseKey>,
+    /// Set when a package manager owns the program.
+    package_manager_command: Option<&'static str>,
 }
 
 impl ReleaseCheck {
@@ -57,7 +65,15 @@ impl ReleaseCheck {
         Self {
             source: Box::new(source),
             key,
+            package_manager_command: None,
         }
+    }
+
+    /// For a program that a package manager installed, and so must upgrade.
+    #[must_use]
+    pub fn managed_by(mut self, upgrade_command: Option<&'static str>) -> Self {
+        self.package_manager_command = upgrade_command;
+        self
     }
 
     /// The published releases and the key built into this program.
@@ -68,22 +84,38 @@ impl ReleaseCheck {
 }
 
 impl UpdateCheck for ReleaseCheck {
+    fn upgrade_command(&self) -> &str {
+        self.package_manager_command.unwrap_or(SELF_UPDATE)
+    }
+
     fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = UpdateOutcome> + Send + 'a>> {
         Box::pin(async move {
             let Some(key) = &self.key else {
-                return UpdateOutcome::Unavailable(UpdateError::NoKey.to_string());
+                return unavailable(&UpdateError::NoKey);
             };
             let current = match Version::parse(CURRENT_VERSION) {
                 Ok(version) => version,
-                Err(err) => return UpdateOutcome::Unavailable(err.to_string()),
+                Err(err) => {
+                    return UpdateOutcome::Unavailable(UpdateState::Failed, err.to_string());
+                }
             };
             match zeal_update::check(self.source.as_ref(), key, &current).await {
                 Ok(None) => UpdateOutcome::UpToDate,
                 Ok(Some((version, _))) => UpdateOutcome::Available(version.to_string()),
-                Err(err) => UpdateOutcome::Unavailable(err.to_string()),
+                Err(err) => unavailable(&err),
             }
         })
     }
+}
+
+fn unavailable(err: &UpdateError) -> UpdateOutcome {
+    let state = match err {
+        UpdateError::NoKey | UpdateError::NoPackage => UpdateState::Unsupported,
+        UpdateError::NoRelease => UpdateState::NoRelease,
+        UpdateError::Network(_) => UpdateState::Offline,
+        _ => UpdateState::Failed,
+    };
+    UpdateOutcome::Unavailable(state, err.to_string())
 }
 
 /// The last result, kept so that restarts do not cause more requests.
@@ -94,6 +126,9 @@ struct Stored {
     #[serde(default)]
     latest_version: Option<String>,
     message: String,
+    /// Only failures carry it, and they are never written.
+    #[serde(skip)]
+    failure: Option<UpdateState>,
 }
 
 impl Stored {
@@ -102,6 +137,11 @@ impl Stored {
             current_version: CURRENT_VERSION.to_string(),
             latest_version: self.latest_version.as_deref().map(clean),
             message: clean(&self.message),
+            state: self.failure.unwrap_or(if self.latest_version.is_some() {
+                UpdateState::Available
+            } else {
+                UpdateState::Current
+            }),
         }
     }
 }
@@ -124,21 +164,26 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-fn stored(outcome: UpdateOutcome) -> Stored {
+fn stored(outcome: UpdateOutcome, upgrade_command: &str) -> Stored {
+    let mut failure = None;
     let (latest_version, message) = match outcome {
         UpdateOutcome::UpToDate => (None, format!("Zeal {CURRENT_VERSION} is up to date.")),
         UpdateOutcome::Available(version) => {
             let version = clean(&version);
-            let message = format!("Zeal {version} is available. Run `zeal update`.");
+            let message = format!("Zeal {version} is available. Run `{upgrade_command}`.");
             (Some(version), message)
         }
-        UpdateOutcome::Unavailable(reason) => (None, clean(&reason)),
+        UpdateOutcome::Unavailable(state, reason) => {
+            failure = Some(state);
+            (None, clean(&reason))
+        }
     };
     Stored {
         checked_at: unix_now(),
         current_version: CURRENT_VERSION.to_string(),
         latest_version,
         message,
+        failure,
     }
 }
 
@@ -166,10 +211,13 @@ impl Updates {
         let outcome = tokio::time::timeout(CHECK_TIMEOUT, self.checker.check())
             .await
             .unwrap_or_else(|_| {
-                UpdateOutcome::Unavailable("The update check timed out.".to_string())
+                UpdateOutcome::Unavailable(
+                    UpdateState::Offline,
+                    "The update check timed out.".to_string(),
+                )
             });
-        let failed = matches!(outcome, UpdateOutcome::Unavailable(_));
-        let result = stored(outcome);
+        let failed = matches!(outcome, UpdateOutcome::Unavailable(..));
+        let result = stored(outcome, self.checker.upgrade_command());
         if failed {
             return (result.event(), RETRY_INTERVAL);
         }
@@ -375,7 +423,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_check_is_repeated_after_an_hour() {
         let dir = TempDir::new().expect("tempdir");
-        let failed = UpdateOutcome::Unavailable("offline".to_string());
+        let failed = UpdateOutcome::Unavailable(UpdateState::Offline, "offline".to_string());
         let (engine, mut calls) = engine(&dir, UpdateChannel::Stable, failed);
         let start = Instant::now();
         let task = tokio::spawn(async move { engine.run_update_checks().await });
@@ -394,10 +442,13 @@ mod tests {
     #[tokio::test]
     async fn a_failed_check_does_not_hide_a_known_newer_version() {
         let dir = TempDir::new().expect("tempdir");
-        write_stored(&dir, &stored(UpdateOutcome::Available("9.9.9".to_string())));
+        write_stored(
+            &dir,
+            &stored(UpdateOutcome::Available("9.9.9".to_string()), "zeal update"),
+        );
         let checker = Arc::new(Counting {
             calls: mpsc::unbounded_channel().0,
-            outcome: UpdateOutcome::Unavailable("offline".to_string()),
+            outcome: UpdateOutcome::Unavailable(UpdateState::Offline, "offline".to_string()),
         });
         let updates = Updates::new(checker, dir.path());
         assert!(matches!(
@@ -432,6 +483,7 @@ mod tests {
                 current_version: CURRENT_VERSION.to_string(),
                 latest_version: Some("9.9.9".to_string()),
                 message: "Zeal 9.9.9 is available. Run `zeal update`.".to_string(),
+                state: UpdateState::Available,
             }
         );
         assert!(calls.try_recv().is_ok());
@@ -468,7 +520,10 @@ mod tests {
     #[tokio::test]
     async fn get_settings_also_answers_with_a_stored_newer_version() {
         let dir = TempDir::new().expect("tempdir");
-        write_stored(&dir, &stored(UpdateOutcome::Available("9.9.9".to_string())));
+        write_stored(
+            &dir,
+            &stored(UpdateOutcome::Available("9.9.9".to_string()), "zeal update"),
+        );
         let (engine, mut calls) = engine(&dir, UpdateChannel::Stable, UpdateOutcome::UpToDate);
         let mut others = engine.subscribe_broadcast();
 
@@ -490,12 +545,16 @@ mod tests {
 
     #[tokio::test]
     async fn get_settings_tells_nothing_about_other_stored_results() {
-        let newer = || stored(UpdateOutcome::Available("9.9.9".to_string()));
+        let newer = || stored(UpdateOutcome::Available("9.9.9".to_string()), "zeal update");
         let mut old = newer();
         old.checked_at -= INTERVAL.as_secs();
         let mut other_program = newer();
         other_program.current_version = "0.0.0".to_string();
-        for result in [old, other_program, stored(UpdateOutcome::UpToDate)] {
+        for result in [
+            old,
+            other_program,
+            stored(UpdateOutcome::UpToDate, "zeal update"),
+        ] {
             let dir = TempDir::new().expect("tempdir");
             write_stored(&dir, &result);
             let (engine, mut calls) = engine(&dir, UpdateChannel::Stable, UpdateOutcome::UpToDate);
@@ -510,10 +569,11 @@ mod tests {
 
     #[test]
     fn text_from_outside_is_short_and_has_no_control_characters() {
-        let result = stored(UpdateOutcome::Unavailable(format!(
-            "bad\u{1b}]0;x\u{7}\n\u{202e}{}",
-            "a".repeat(1000)
-        )));
+        let outcome = UpdateOutcome::Unavailable(
+            UpdateState::Failed,
+            format!("bad\u{1b}]0;x\u{7}\n\u{202e}{}", "a".repeat(1000)),
+        );
+        let result = stored(outcome, "zeal update");
         assert!(
             result.message.starts_with("bad]0;xaaa"),
             "{}",
@@ -528,7 +588,60 @@ mod tests {
         let outcome = ReleaseCheck::new(source, None).check().await;
         assert_eq!(
             outcome,
-            UpdateOutcome::Unavailable(UpdateError::NoKey.to_string())
+            UpdateOutcome::Unavailable(UpdateState::Unsupported, UpdateError::NoKey.to_string())
+        );
+    }
+
+    /// A release server that always fails in one way.
+    struct Failing(fn() -> UpdateError);
+
+    impl ReleaseSource for Failing {
+        fn manifest<'a>(
+            &'a self,
+        ) -> zeal_update::BoxFuture<'a, Result<(Vec<u8>, String), UpdateError>> {
+            Box::pin(async move { Err(self.0()) })
+        }
+
+        fn artifact<'a>(
+            &'a self,
+            _version: &'a Version,
+            _file: &'a str,
+        ) -> zeal_update::BoxFuture<'a, Result<zeal_update::ByteStream, UpdateError>> {
+            Box::pin(async move { Err(self.0()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn each_failed_check_has_its_own_state() {
+        let cases: [(fn() -> UpdateError, UpdateState); 4] = [
+            (
+                || UpdateError::Network("refused".into()),
+                UpdateState::Offline,
+            ),
+            (|| UpdateError::NoRelease, UpdateState::NoRelease),
+            (|| UpdateError::NoPackage, UpdateState::Unsupported),
+            (|| UpdateError::BadSignature, UpdateState::Failed),
+        ];
+        let key = "A".repeat(43) + "=";
+        for (error, state) in cases {
+            let key = ReleaseKey::from_base64(&key).expect("key");
+            let outcome = ReleaseCheck::new(Failing(error), Some(key)).check().await;
+            assert_eq!(
+                outcome,
+                UpdateOutcome::Unavailable(state, error().to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_managed_install_is_told_its_package_managers_command() {
+        let command = "winget upgrade P541M.Zeal";
+        let check = ReleaseCheck::github().managed_by(Some(command));
+        assert_eq!(check.upgrade_command(), command);
+        let result = stored(UpdateOutcome::Available("9.9.9".to_string()), command);
+        assert_eq!(
+            result.message,
+            "Zeal 9.9.9 is available. Run `winget upgrade P541M.Zeal`."
         );
     }
 }

@@ -1,8 +1,9 @@
-//! Full GPUI Settings overlay (`Ctrl/Cmd+,`) with 19-section left navigation rail,
+//! Full GPUI Settings overlay (`Ctrl/Cmd+,`) with 20-section left navigation rail,
 //! live Appearance controls, masked Keychain API key entry, Skills Hub (`SKILL.md`
 //! viewer/editor + New Skill wizard), Audit Log, Memory Browser, Usage export,
 //! Data & Storage cleanup, and comment-preserving raw `config.toml` editor.
 
+mod about;
 mod browser;
 mod general;
 mod git;
@@ -68,6 +69,7 @@ fn section_icon(section: SettingsSection) -> Icon {
         SettingsSection::DataStorage => Icon::HardDrive,
         SettingsSection::Projects => Icon::Folder,
         SettingsSection::ArchivedChats => Icon::Archive,
+        SettingsSection::About => Icon::Info,
     }
 }
 
@@ -442,6 +444,9 @@ pub(crate) fn render_settings_overlay(
         match settings.section {
             SettingsSection::Profile => {
                 profile::render_profile_section(app, tokens, cx).into_any_element()
+            }
+            SettingsSection::About => {
+                about::render_about_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::General => {
                 general::render_general_section(app, tokens, cx).into_any_element()

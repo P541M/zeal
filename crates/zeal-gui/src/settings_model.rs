@@ -75,7 +75,7 @@ impl SettingsGroup {
     }
 }
 
-/// All 19 sections listed in the Settings navigation rail.
+/// All 20 sections listed in the Settings navigation rail.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     #[default]
@@ -98,11 +98,12 @@ pub enum SettingsSection {
     DataStorage,
     Projects,
     ArchivedChats,
+    About,
 }
 
 impl SettingsSection {
     /// Ordered list of every Settings section shown in the left navigation rail.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Profile,
         Self::General,
         Self::Appearance,
@@ -122,6 +123,7 @@ impl SettingsSection {
         Self::DataStorage,
         Self::Projects,
         Self::ArchivedChats,
+        Self::About,
     ];
 
     /// Sidebar group that this section belongs to.
@@ -140,7 +142,9 @@ impl SettingsSection {
             | Self::Hooks
             | Self::BrowserPreview => SettingsGroup::Extensions,
             Self::Permissions => SettingsGroup::Safety,
-            Self::Usage | Self::GitWorktrees | Self::DataStorage => SettingsGroup::System,
+            Self::Usage | Self::GitWorktrees | Self::DataStorage | Self::About => {
+                SettingsGroup::System
+            }
             Self::Projects | Self::ArchivedChats => SettingsGroup::Workspace,
         }
     }
@@ -168,6 +172,7 @@ impl SettingsSection {
             Self::DataStorage => "Data & Storage",
             Self::Projects => "Projects",
             Self::ArchivedChats => "Archived Chats",
+            Self::About => "About & Updates",
         }
     }
 
@@ -176,9 +181,7 @@ impl SettingsSection {
     pub const fn keywords(self) -> &'static str {
         match self {
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
-            Self::General => {
-                "general default backend autonomy workspace logging daemon update version"
-            }
+            Self::General => "general default backend autonomy workspace logging daemon",
             Self::Appearance => {
                 "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"
             }
@@ -208,6 +211,7 @@ impl SettingsSection {
             Self::DataStorage => "data storage disk cleanup orphan worktrees database sqlite",
             Self::Projects => "projects workspace folders locate missing add open trust sidebar",
             Self::ArchivedChats => "archived chats restore history conversations",
+            Self::About => "about update version channel build release notes",
         }
     }
 
@@ -1745,6 +1749,7 @@ impl SettingsViewState {
                 }
             }
             SettingsSection::General
+            | SettingsSection::About
             | SettingsSection::Appearance
             | SettingsSection::Notifications
             | SettingsSection::Models

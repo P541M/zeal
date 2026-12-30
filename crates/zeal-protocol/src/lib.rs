@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 34;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3308,6 +3308,23 @@ pub struct EventEnvelope {
     pub event: ServerEvent,
 }
 
+/// What a signed update check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    /// No newer signed stable release.
+    Current,
+    Available,
+    /// The release server answered that nothing is published.
+    NoRelease,
+    /// The release server could not be reached.
+    Offline,
+    /// This build or platform cannot use signed updates.
+    Unsupported,
+    /// The check ran and could not be trusted or finished.
+    Failed,
+}
+
 /// Domain events broadcast from `zeal-daemon` to subscribed clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -3936,6 +3953,7 @@ pub enum ServerEvent {
         #[serde(default)]
         latest_version: Option<String>,
         message: String,
+        state: UpdateState,
     },
     /// Status update for an external CLI provider sign-in or sign-out flow.
     ProviderLoginUpdated {

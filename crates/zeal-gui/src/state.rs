@@ -1,5 +1,7 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
+use crate::about::BuildInfo;
+use crate::actions::sanitize_single_line;
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_untrusted_text};
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
@@ -41,7 +43,7 @@ use zeal_protocol::{
     HookStage, LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind,
     PermissionDecision, ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus,
     RepoPullDiscovery, ServerEvent, SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus,
-    WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    UpdateState, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -2187,6 +2189,11 @@ pub struct GuiState {
     /// The last thing the daemon said about new versions.
     pub update_result: Option<String>,
     pub update_check_pending: bool,
+    update_state: Option<UpdateState>,
+    /// The newer version of the last result.
+    pub update_latest: Option<String>,
+    pub build: BuildInfo,
+    pub build_copied: bool,
     /// The version of the last notice, which is not shown a second time.
     announced_update: Option<String>,
     /// Last `(session_id, reason)` shown for `CheckpointFailed` to avoid repeating identical notices.
@@ -2372,6 +2379,10 @@ impl GuiState {
             update: None,
             update_result: None,
             update_check_pending: false,
+            update_state: None,
+            update_latest: None,
+            build: BuildInfo::default(),
+            build_copied: false,
             announced_update: None,
             last_checkpoint_failure: None,
             changes_generation: 0,
@@ -3895,12 +3906,35 @@ impl GuiState {
         Some(ClientCommand::CheckForUpdate)
     }
 
+    /// The one line that says where updates stand.
+    #[must_use]
+    pub fn update_title(&self) -> String {
+        if self.update_check_pending {
+            return "Checking…".to_string();
+        }
+        let title = match self.update_state {
+            None => "No check result yet",
+            Some(UpdateState::Current) => "No newer stable release",
+            Some(UpdateState::Available) => {
+                let version = self.update_latest.as_deref().unwrap_or("A newer version");
+                return format!("Zeal {} is available", sanitize_single_line(version));
+            }
+            Some(UpdateState::NoRelease) => "No release published yet",
+            Some(UpdateState::Offline) => "Release server unreachable",
+            Some(UpdateState::Unsupported) => "Updates not supported",
+            Some(UpdateState::Failed) => "Update check failed",
+        };
+        title.to_string()
+    }
+
     pub fn dismiss_update(&mut self) {
         self.update = None;
     }
 
-    fn apply_update_status(&mut self, latest: Option<String>, message: String) {
+    fn apply_update_status(&mut self, latest: Option<String>, message: String, state: UpdateState) {
         self.update_check_pending = false;
+        self.update_state = Some(state);
+        self.update_latest.clone_from(&latest);
         self.update_result = Some(message.clone());
         if latest.is_some() && self.announced_update != latest {
             self.announced_update.clone_from(&latest);
@@ -8123,6 +8157,7 @@ impl GuiState {
     pub fn select_settings_section(&mut self, section: SettingsSection) -> Vec<ClientCommand> {
         let sid = self.active_session_id.clone();
         let ws = self.workspace_root.clone();
+        self.build_copied = false;
         let mut cmds = self
             .settings
             .commands_for_section(section, sid.as_deref(), &ws);
@@ -9014,6 +9049,7 @@ impl GuiState {
                 }
                 if std::mem::take(&mut self.update_check_pending) {
                     self.update_result = Some(format!("Rejected: {reason}"));
+                    self.update_state = Some(UpdateState::Failed);
                 }
                 if failed_worktree {
                     if let Some(pending) = self.pending_worktree_prompt.take() {
@@ -9758,8 +9794,9 @@ impl GuiState {
             ServerEvent::UpdateStatus {
                 latest_version,
                 message,
+                state,
                 ..
-            } => self.apply_update_status(latest_version, message),
+            } => self.apply_update_status(latest_version, message, state),
             ServerEvent::CheckpointFailed { kind, reason } => {
                 let label = match kind {
                     CheckpointKind::Turn => "Checkpoint",

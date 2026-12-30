@@ -728,6 +728,7 @@ fn event_store_refuses_phase_5_events() {
             current_version: "0.1.0".to_string(),
             latest_version: None,
             message: "up to date".to_string(),
+            state: zeal_protocol::UpdateState::Current,
         },
         ServerEvent::DaemonStopping {
             reason: "stop".to_string(),
