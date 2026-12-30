@@ -284,6 +284,9 @@ async fn resync_replays_from_the_start_without_duplicating_live_events() {
             .expect("send");
         loop {
             let env = recv_next(&mut client).await;
+            if matches!(env.event, ServerEvent::SessionList { .. }) {
+                continue;
+            }
             assert_eq!(env.seq, expected_seq, "live events continue after replay");
             expected_seq += 1;
             if matches!(&env.event, ServerEvent::AgentStateChanged { state } if state == "idle") {

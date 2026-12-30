@@ -2136,6 +2136,10 @@ pub struct GuiState {
     browser_watching: Option<String>,
     /// The watched page is to be watched anew.
     browser_rewatch: bool,
+    /// Settled logical size and display scale percent of the Browser page area.
+    pub browser_pane: Option<(u32, u32, u16)>,
+    /// Last browser pane size sent to the daemon, with its session.
+    browser_sized: Option<(String, (u32, u32, u16))>,
     pub left_pane_open: bool,
     pub right_pane_open: bool,
     pub saved_panes_before_focus: Option<(bool, bool)>,
@@ -2317,6 +2321,8 @@ impl GuiState {
             right_pane: RightPaneState::default(),
             browser_watching: None,
             browser_rewatch: false,
+            browser_pane: None,
+            browser_sized: None,
             left_pane_open: false,
             right_pane_open: false,
             saved_panes_before_focus: None,
@@ -2618,6 +2624,37 @@ impl GuiState {
             request_id: request_id.to_string(),
             reason: Some("denied in zeal-gui".to_string()),
         })
+    }
+
+    /// Returns `true` when the active session is already an untouched blank chat in
+    /// `workspace_root` that "New chat" should reuse in place instead of spawning another.
+    #[must_use]
+    pub fn can_reuse_active_blank_session(&self, workspace_root: &str) -> bool {
+        let Some(active_id) = self.active_session_id.as_deref() else {
+            return false;
+        };
+        if self.awaiting_session_create
+            || self.replaying
+            || self.streaming
+            || !same_workspace(&self.workspace_root, workspace_root)
+            || self.has_user_message()
+            || !self.blocks.is_empty()
+            || !self.pending_approvals.is_empty()
+            || self.active_worktree_id.is_some()
+            || self.worktree_pending
+            || !self.session_subagents.is_empty()
+        {
+            return false;
+        }
+        let is_default_title = self.session_title == zeal_core::DEFAULT_SESSION_TITLE
+            || self.session_title == "New chat";
+        if !is_default_title {
+            return false;
+        }
+        self.sessions
+            .iter()
+            .find(|s| s.session_id == active_id)
+            .is_none_or(|s| !s.pinned && !s.archived && s.title == zeal_core::DEFAULT_SESSION_TITLE)
     }
 
     /// Prepares UI state for a newly requested session (`+` button).
@@ -6748,15 +6785,30 @@ impl GuiState {
         // The daemon forgets what a lost connection watched.
         if self.disconnected.is_some() {
             self.browser_watching = None;
+            self.browser_sized = None;
             return Vec::new();
         }
         let visible = self.visible_browser_session().map(str::to_string);
         let rewatch = std::mem::take(&mut self.browser_rewatch) && visible.is_some();
-        if visible == self.browser_watching && !rewatch {
-            return Vec::new();
+        let watch_changed = visible != self.browser_watching || rewatch;
+        let mut commands = if watch_changed {
+            self.close_browser_watch()
+        } else {
+            Vec::new()
+        };
+        if let (Some(session_id), Some(pane @ (width, height, scale_percent))) =
+            (&visible, self.browser_pane)
+            && self.browser_sized.as_ref() != Some(&(session_id.clone(), pane))
+        {
+            self.browser_sized = Some((session_id.clone(), pane));
+            commands.push(ClientCommand::ResizeBrowser {
+                session_id: session_id.clone(),
+                width,
+                height,
+                scale_percent,
+            });
         }
-        let mut commands = self.close_browser_watch();
-        if let Some(session_id) = visible {
+        if watch_changed && let Some(session_id) = visible {
             self.browser_watching = Some(session_id.clone());
             commands.push(ClientCommand::WatchBrowser {
                 session_id,
@@ -6785,6 +6837,7 @@ impl GuiState {
     /// command that could not be sent.
     pub fn forget_browser(&mut self) {
         self.browser_watching = None;
+        self.browser_sized = None;
         self.right_pane.reset_browser();
     }
 
@@ -8049,10 +8102,39 @@ impl GuiState {
                         self.right_pane.clear_all_side_entries();
                     } else {
                         self.right_pane.reset_session_views();
+                        // A reused blank chat can have a draft. Text typed while waiting
+                        // for the session goes after it.
+                        if let Some(mut draft) = self
+                            .active_session_id
+                            .as_ref()
+                            .and_then(|id| self.session_drafts.remove(id))
+                        {
+                            let typed = self.take_composer_draft();
+                            if !typed.text.is_empty() {
+                                if !draft.text.is_empty() {
+                                    draft.text.push_str("\n\n");
+                                }
+                                draft.text.push_str(&typed.text);
+                                draft.selection = None;
+                            }
+                            for file in typed.attached_files {
+                                if !draft.attached_files.iter().any(|f| f.path == file.path) {
+                                    draft.attached_files.push(file);
+                                }
+                            }
+                            self.apply_composer_draft(draft);
+                        }
                     }
                     self.last_seq = envelope.seq;
                     self.last_checkpoint_failure = None;
-                    if !title.is_empty() {
+                    if let Some(summary) = self
+                        .active_session_id
+                        .as_deref()
+                        .and_then(|sid| self.sessions.iter().find(|s| s.session_id == sid))
+                        && !summary.title.is_empty()
+                    {
+                        self.session_title = summary.title.clone();
+                    } else if !title.is_empty() {
                         self.session_title = title;
                     }
                 }
@@ -8104,6 +8186,9 @@ impl GuiState {
                     self.sync_context_window_for_active_model();
                 }
                 self.sessions = sessions;
+                if self.palette.is_open() {
+                    self.palette.set_sessions(&self.sessions);
+                }
                 if self.awaiting_initial_workspace && !self.setup.open && !self.setup.resolving {
                     self.awaiting_initial_workspace = false;
                     if self.active_session_id.is_none() {

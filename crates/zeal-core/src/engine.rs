@@ -85,11 +85,12 @@ use zeal_browser::manager::{Launcher, ProcessLauncher};
 use zeal_llm::{InMemorySecretStore, SecretStore, parse_provider_and_model};
 use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, DiffHunk, DiffLine, DiffLineKind,
-    EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange, MemoryProvenance,
-    PermissionDecision, PermissionScope, ServerEvent, SessionSummary, TurnChangesSummary,
-    TurnFailureKind, TurnOutcome, TurnPullRequestRef, TurnPullRequestSource, TurnSummary,
-    TurnUsageSummary, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
+    AutonomyMode, BackendKind, CheckpointKind, ClientCommand, ClientKind, DiffHunk, DiffLine,
+    DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange,
+    MemoryProvenance, PermissionDecision, PermissionScope, ServerEvent, SessionSummary,
+    TurnChangesSummary, TurnFailureKind, TurnOutcome, TurnPullRequestRef, TurnPullRequestSource,
+    TurnSummary, TurnUsageSummary, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState,
+    WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
@@ -1360,6 +1361,13 @@ pub struct CoreEngine {
     pull_mutations: Arc<pull_requests::PullMutationStore>,
     next_caller_id: Arc<std::sync::atomic::AtomicU64>,
     caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>>,
+    clients: Arc<std::sync::Mutex<HashMap<CallerId, ClientSessions>>>,
+}
+
+/// The sessions one connected client has opened.
+struct ClientSessions {
+    kind: ClientKind,
+    open: HashSet<String>,
 }
 
 /// Opaque identity assigned to one authenticated transport connection.
@@ -1392,6 +1400,14 @@ impl Drop for CallerGuard {
             hook(self.caller_id);
         }
     }
+}
+
+fn lock_clients(
+    clients: &std::sync::Mutex<HashMap<CallerId, ClientSessions>>,
+) -> std::sync::MutexGuard<'_, HashMap<CallerId, ClientSessions>> {
+    clients
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl CoreEngine {
@@ -1523,12 +1539,15 @@ impl CoreEngine {
         }
         let caller_revocation_hooks: Arc<std::sync::Mutex<Vec<CallerRevokeHook>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
+        let clients: Arc<std::sync::Mutex<HashMap<CallerId, ClientSessions>>> = Arc::default();
         {
             let previews = Arc::clone(&feedback_previews);
             let mutations = Arc::clone(&pull_mutations);
+            let clients = Arc::clone(&clients);
             let hook: CallerRevokeHook = Arc::new(move |caller_id| {
                 previews.clear_caller(caller_id);
                 mutations.clear_caller(caller_id);
+                lock_clients(&clients).remove(&caller_id);
             });
             match caller_revocation_hooks.lock() {
                 Ok(mut guard) => guard.push(hook),
@@ -1584,7 +1603,48 @@ impl CoreEngine {
             pull_mutations,
             next_caller_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             caller_revocation_hooks,
+            clients,
         }
+    }
+
+    /// Like [`Self::register_caller`], and keeps track of the sessions that this client opens.
+    #[must_use]
+    pub fn register_client(&self, kind: ClientKind) -> CallerGuard {
+        let caller = self.register_caller();
+        lock_clients(&self.clients).insert(
+            caller.id(),
+            ClientSessions {
+                kind,
+                open: HashSet::new(),
+            },
+        );
+        caller
+    }
+
+    /// Notes that a client registered with [`Self::register_client`] opened `session_id`.
+    pub fn note_session_open(&self, caller_id: CallerId, session_id: &str) {
+        if let Some(client) = lock_clients(&self.clients).get_mut(&caller_id) {
+            client.open.insert(session_id.to_string());
+        }
+    }
+
+    /// The sessions other clients have open, if `caller_id` may get a blank chat back.
+    /// Scripts and ACP editors expect every session they create to be a new one.
+    fn blank_reuse_exclusions(&self, caller_id: CallerId) -> Option<Vec<String>> {
+        let clients = lock_clients(&self.clients);
+        if !matches!(
+            clients.get(&caller_id)?.kind,
+            ClientKind::Tui | ClientKind::Gui
+        ) {
+            return None;
+        }
+        Some(
+            clients
+                .iter()
+                .filter(|(id, _)| **id != caller_id)
+                .flat_map(|(_, client)| client.open.iter().cloned())
+                .collect(),
+        )
     }
 
     /// Registers one authenticated transport connection and returns a guard that
@@ -2258,6 +2318,32 @@ impl CoreEngine {
                     },
                 )
                 .await?;
+                let store = Arc::clone(&self.store);
+                let sid = session_id.clone();
+                let title_source = content.clone();
+                let updated_summaries = blocking(move || {
+                    if store
+                        .maybe_auto_title_session(&sid, &title_source)?
+                        .is_some()
+                    {
+                        Ok(Some(store.list_session_summaries()?))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await;
+                match updated_summaries {
+                    Ok(Some(sessions)) => {
+                        let _ = self.tx.send(EventEnvelope {
+                            session_id: String::new(),
+                            seq: 0,
+                            event: ServerEvent::SessionList { sessions },
+                        });
+                    }
+                    Ok(None) => {}
+                    // The message is already stored, so its turn must still run.
+                    Err(err) => warn!(error = %err, "could not title the session"),
+                }
                 (content, user_event.seq)
             }
             TurnPrompt::Retry(turn_seq) => {
@@ -2377,8 +2463,11 @@ impl CoreEngine {
                 let acp_agent = self.named_agent(resolved_backend, acp_agent);
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
+                let open_elsewhere = self
+                    .blank_reuse_exclusions(caller_id)
+                    .filter(|_| allow_privileged);
                 let (session_id, envelope) = tokio::task::spawn_blocking(move || {
-                    let session = store.create_session_full(
+                    let (session, reused) = store.create_or_reuse_blank_session(
                         &workspace_root,
                         title.as_deref(),
                         resolved_backend,
@@ -2386,7 +2475,11 @@ impl CoreEngine {
                         acp_agent.as_deref(),
                         reasoning_effort.as_deref(),
                         resolved_mode,
+                        open_elsewhere.as_deref(),
                     )?;
+                    if reused {
+                        return Ok::<_, CoreError>((session.id, None));
+                    }
                     let env = store.append_event(
                         &session.id,
                         None,
@@ -2395,12 +2488,16 @@ impl CoreEngine {
                             title: session.title,
                         },
                     )?;
-                    Ok::<_, CoreError>((session.id, env))
+                    Ok::<_, CoreError>((session.id, Some(env)))
                 })
                 .await
                 .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
 
-                let _ = self.tx.send(envelope);
+                self.note_session_open(caller_id, &session_id);
+
+                if let Some(envelope) = envelope {
+                    let _ = self.tx.send(envelope);
+                }
                 Ok(CommandOutcome::Accepted {
                     session_id: Some(session_id),
                 })
@@ -4356,6 +4453,7 @@ impl CoreEngine {
             | ClientCommand::BrowserUserInput { .. }
             | ClientCommand::BrowserTakeover { .. }
             | ClientCommand::WatchBrowser { .. }
+            | ClientCommand::ResizeBrowser { .. }
             | ClientCommand::CloseBrowser { .. }
             | ClientCommand::ClearBrowserProfile { .. }
             | ClientCommand::GetBrowserInfo { .. }) => self.handle_browser_command(command).await,

@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 30;
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2440,11 +2440,15 @@ pub enum BrowserInput {
         x: i32,
         y: i32,
         click_count: u8,
+        /// Size of the frame that the point was taken from.
+        page: (u32, u32),
     },
     Wheel {
         x: i32,
         y: i32,
         dy: i32,
+        /// Size of the frame that the point was taken from.
+        page: (u32, u32),
     },
     Text {
         text: SecretText,
@@ -3074,6 +3078,14 @@ pub enum ClientCommand {
         session_id: String,
         watch: bool,
     },
+    /// Fits `session_id`'s browser page to the pane that shows it. The size is in logical
+    /// pixels, and `scale_percent` is the display scale.
+    ResizeBrowser {
+        session_id: String,
+        width: u32,
+        height: u32,
+        scale_percent: u16,
+    },
     /// Closes `session_id`'s managed browser page (and browser process if it was the last page).
     CloseBrowser {
         session_id: String,
@@ -3198,6 +3210,7 @@ impl ClientCommand {
                 | Self::BrowserUserInput { .. }
                 | Self::BrowserTakeover { .. }
                 | Self::WatchBrowser { .. }
+                | Self::ResizeBrowser { .. }
                 | Self::CloseBrowser { .. }
                 | Self::ClearBrowserProfile { .. }
                 | Self::GetBrowserInfo { .. }

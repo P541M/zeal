@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use zeal_agents::{
     AcpServerHandler, AcpServerUpdate, ClaudeCodeConfig, CodexConfig, run_acp_server,
 };
@@ -354,21 +355,76 @@ enum AuthAction {
     ClearSecret { name: String },
 }
 
-fn init_tracing(level: &str, file: Option<std::fs::File>) {
+/// Destination for diagnostic tracing output.
+#[derive(Debug)]
+enum TracingTarget {
+    /// Standard error (non-TUI CLI subcommands and GUI fallback).
+    Stderr,
+    /// Plain-text log file under `state_dir` (TUI and GUI modes).
+    File(std::fs::File),
+    /// Silent sink used when TUI mode cannot open its log file so logs never
+    /// draw over the alternate screen.
+    Discard,
+}
+
+fn build_tracing_subscriber(
+    level: &str,
+    target: TracingTarget,
+) -> Box<dyn tracing::Subscriber + Send + Sync> {
     let filter = EnvFilter::try_from_default_env()
         .or_else(|_| EnvFilter::try_new(level))
         .unwrap_or_else(|_| EnvFilter::new("info"));
 
-    // Always write diagnostics to stderr, never stdout (required for TUI and
-    // scriptable stdout modes). `file` is for a window without a console.
+    // Never write diagnostics to stdout (required for TUI and scriptable stdout
+    // modes). Interactive TUI and desktop GUI modes write to files under
+    // `state_dir` so logs do not draw over the terminal or require a console.
     let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    let _ = match file {
-        Some(file) => builder
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
-            .try_init(),
-        None => builder.with_writer(std::io::stderr).try_init(),
-    };
+    match target {
+        TracingTarget::File(file) => Box::new(
+            builder
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .finish(),
+        ),
+        TracingTarget::Stderr => Box::new(builder.with_writer(std::io::stderr).finish()),
+        TracingTarget::Discard => Box::new(builder.with_writer(std::io::sink).finish()),
+    }
+}
+
+fn init_tracing(level: &str, target: TracingTarget) {
+    let _ = build_tracing_subscriber(level, target).try_init();
+}
+
+fn open_state_log(
+    paths: &ZealPaths,
+    filename: &str,
+    dirs_ok: bool,
+) -> (Option<std::fs::File>, Option<std::path::PathBuf>) {
+    // Only write inside `state_dir` once it already exists as a directory (or was
+    // created with owner-only ACLs by `ensure_dirs`).
+    if !dirs_ok && !paths.state_dir.is_dir() {
+        return (None, None);
+    }
+    let log_path = paths.state_dir.join(filename);
+    match std::fs::File::create(&log_path) {
+        Ok(file) => (Some(file), Some(log_path)),
+        Err(_) => (None, None),
+    }
+}
+
+fn tracing_target_for_command(command: Option<&Commands>, paths: &ZealPaths) -> TracingTarget {
+    if command.is_none() {
+        let dirs_ok = paths.ensure_dirs().is_ok();
+        let (log_file, _) = open_state_log(paths, "tui.log", dirs_ok);
+        // Never fall back to stderr in interactive TUI mode: stderr shares the
+        // terminal and would draw over the alternate screen.
+        match log_file {
+            Some(file) => TracingTarget::File(file),
+            None => TracingTarget::Discard,
+        }
+    } else {
+        TracingTarget::Stderr
+    }
 }
 
 /// The console window that Windows opens for this program when it is started without
@@ -615,7 +671,7 @@ async fn connect_client(
     if no_daemon {
         let engine = build_engine(paths, config)?;
         let _ = local.set(Arc::clone(&engine));
-        let client = InProcessClient::connect(engine).await?;
+        let client = InProcessClient::connect_as(engine, client_kind).await?;
         Ok(ClientConnection::InProcess(client))
     } else {
         let exe_path =
@@ -1914,23 +1970,6 @@ fn resolve_gui_workspace_root(
 }
 
 #[cfg(feature = "gui")]
-fn open_gui_log(
-    paths: &ZealPaths,
-    dirs_ok: bool,
-) -> (Option<std::fs::File>, Option<std::path::PathBuf>) {
-    // Only write inside `state_dir` once it already exists as a directory (or was
-    // created with owner-only ACLs by `ensure_dirs`).
-    if !dirs_ok && !paths.state_dir.is_dir() {
-        return (None, None);
-    }
-    let log_path = paths.state_dir.join("gui.log");
-    match std::fs::File::create(&log_path) {
-        Ok(file) => (Some(file), Some(log_path)),
-        Err(_) => (None, None),
-    }
-}
-
-#[cfg(feature = "gui")]
 fn append_gui_diagnostic(log_path: Option<&std::path::Path>, text: &str) {
     let Some(path) = log_path else {
         return;
@@ -2079,13 +2118,13 @@ fn main() -> Result<()> {
     // even when the configuration file is invalid or malformed.
     match cli.command {
         Some(Commands::Auth { action }) => {
-            init_tracing("info", None);
+            init_tracing("info", TracingTarget::Stderr);
             return run_auth(action);
         }
         Some(Commands::Sandbox {
             action: SandboxAction::Revoke,
         }) => {
-            init_tracing("info", None);
+            init_tracing("info", TracingTarget::Stderr);
             let paths = ZealPaths::resolve()?;
             return run_sandbox_revoke(&paths);
         }
@@ -2093,14 +2132,14 @@ fn main() -> Result<()> {
             action: Some(DaemonAction::Stop { force }),
             ..
         }) => {
-            init_tracing("info", None);
+            init_tracing("info", TracingTarget::Stderr);
             let paths = ZealPaths::resolve()?;
             return run_with_runtime(
                 async move { exit_with(update::stop_daemon(&paths, force).await) },
             );
         }
         Some(Commands::Update { check, force }) => {
-            init_tracing("info", None);
+            init_tracing("info", TracingTarget::Stderr);
             let paths = ZealPaths::resolve()?;
             return run_with_runtime(async move {
                 exit_with(update::update(&paths, check, force).await?)
@@ -2115,7 +2154,7 @@ fn main() -> Result<()> {
             let paths = match ZealPaths::resolve() {
                 Ok(paths) => paths,
                 Err(err) => {
-                    init_tracing("info", None);
+                    init_tracing("info", TracingTarget::Stderr);
                     return Err(report_gui_startup_error(
                         StartupErrorReport::from_paths_error(&err, None, None),
                         None,
@@ -2124,9 +2163,12 @@ fn main() -> Result<()> {
                 }
             };
             let dirs_result = paths.ensure_dirs();
-            let (log_file, log_path) = open_gui_log(&paths, dirs_result.is_ok());
+            let (log_file, log_path) = open_state_log(&paths, "gui.log", dirs_result.is_ok());
             // Initialize logging before loading `config.toml` so parse/IO errors are captured.
-            init_tracing("info", log_file);
+            init_tracing(
+                "info",
+                log_file.map_or(TracingTarget::Stderr, TracingTarget::File),
+            );
             if let Err(err) = dirs_result {
                 return Err(report_gui_startup_error(
                     StartupErrorReport::from_core_error(&err, Some(&paths), log_path),
@@ -2252,7 +2294,10 @@ fn main() -> Result<()> {
             bail!("{diagnostic}");
         }
     };
-    init_tracing(&config.logging.level, None);
+    init_tracing(
+        &config.logging.level,
+        tracing_target_for_command(cli.command.as_ref(), &paths),
+    );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2795,5 +2840,68 @@ mod tests {
             normalize_macos_launch_args(vec!["zeal".to_string()], true),
             expected_empty
         );
+    }
+
+    #[test]
+    fn tui_tracing_writes_to_state_log_file_and_never_falls_back_to_stderr() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let paths = ZealPaths::from_dirs(
+            dir.path().join("config"),
+            dir.path().join("state"),
+            "test-endpoint".to_string(),
+        );
+
+        // Non-TUI commands continue writing diagnostics to stderr and do not
+        // create `tui.log`.
+        let run_cmd = Commands::Run {
+            json: true,
+            prompt: None,
+        };
+        assert!(matches!(
+            tracing_target_for_command(Some(&run_cmd), &paths),
+            TracingTarget::Stderr
+        ));
+        let daemon_cmd = Commands::Daemon {
+            background: false,
+            action: None,
+        };
+        assert!(matches!(
+            tracing_target_for_command(Some(&daemon_cmd), &paths),
+            TracingTarget::Stderr
+        ));
+        assert!(!paths.state_dir.join("tui.log").exists());
+
+        // Interactive TUI mode (including `--no-daemon`) writes tracing output
+        // to `state_dir/tui.log` without ANSI codes.
+        let target = tracing_target_for_command(None, &paths);
+        assert!(matches!(target, TracingTarget::File(_)));
+        let subscriber = build_tracing_subscriber("info", target);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("provider sign-in flow finished");
+        });
+        let log_path = paths.state_dir.join("tui.log");
+        let contents = std::fs::read_to_string(&log_path).expect("read tui.log");
+        assert!(
+            contents.contains("provider sign-in flow finished"),
+            "expected tracing message in tui.log, got:\n{contents}"
+        );
+        assert!(
+            !contents.contains('\x1b'),
+            "expected plain-text log without ANSI escapes, got:\n{contents}"
+        );
+
+        // When `state_dir` cannot be created or opened, TUI mode discards logs
+        // instead of falling back to stderr (which would draw over the TUI).
+        let blocked_state = dir.path().join("state-blocker");
+        std::fs::write(&blocked_state, b"not a directory").expect("write blocker file");
+        let blocked_paths = ZealPaths::from_dirs(
+            dir.path().join("config"),
+            blocked_state,
+            "test-endpoint".to_string(),
+        );
+        assert!(matches!(
+            tracing_target_for_command(None, &blocked_paths),
+            TracingTarget::Discard
+        ));
     }
 }
