@@ -907,15 +907,28 @@ async fn health_check_reports_when_each_cli_check_ends() {
     };
 
     for round in 0..2 {
-        let CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated { providers }) = engine
-            .handle_command(ClientCommand::CheckProviderHealth, true)
-            .await
-            .unwrap()
-        else {
-            panic!("expected health");
-        };
-        assert!(cli(&providers, BackendKind::Claude).sign_in_checking);
-        assert!(cli(&providers, BackendKind::Codex).sign_in_checking);
+        // The last round's probe may still be listing models, and a running probe is not
+        // started again. So ask until one reply shows both checks running.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated { providers }) =
+                    engine
+                        .handle_command(ClientCommand::CheckProviderHealth, true)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected health");
+                };
+                if cli(&providers, BackendKind::Claude).sign_in_checking
+                    && cli(&providers, BackendKind::Codex).sign_in_checking
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both CLI checks start");
 
         // Only the first check changes a sign-in state: one reload per CLI.
         let mut reloads = 0;
