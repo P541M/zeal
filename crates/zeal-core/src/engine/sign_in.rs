@@ -1,5 +1,8 @@
 //! Provider CLI sign-in, sign-out, and sign-in status cache for `CoreEngine`.
 
+mod api_models;
+
+use self::api_models::ApiModels;
 use super::{CallerId, CoreEngine, SettingsChange, blocking, now_unix_secs};
 use crate::config::LiveConfig;
 use crate::health::evaluate_provider_health;
@@ -20,9 +23,10 @@ use zeal_agents::login::{
 };
 use zeal_llm::SecretStore;
 use zeal_protocol::{
-    AdvertisedModel, BackendKind, CliSignIn, EventEnvelope, ModelCatalog, ProviderHealthEntry,
-    ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase,
-    ProviderLoginStatus, ProviderModels, ServerEvent, explicit_model, same_model,
+    AdvertisedModel, BackendKind, CliSignIn, EventEnvelope, LlmProviderKind, ModelCatalog,
+    ProviderHealthEntry, ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod,
+    ProviderLoginPhase, ProviderLoginStatus, ProviderModels, ServerEvent, explicit_model,
+    same_model,
 };
 
 struct ActiveLogin {
@@ -52,6 +56,7 @@ struct SignInState {
     in_flight_probes: HashMap<BackendKind, u64>,
     /// Bumped by every change that makes a running probe's answer stale.
     generation: HashMap<BackendKind, u64>,
+    api: HashMap<LlmProviderKind, ApiModels>,
 }
 
 impl SignInState {
@@ -209,6 +214,8 @@ impl SignInState {
 /// Manages external CLI sign-in flows, sign-out, and cached sign-in status.
 pub(super) struct SignInService {
     state: Mutex<SignInState>,
+    /// One refresh of the API model lists reads keys at a time.
+    api_refresh: Mutex<()>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     shutdown: CancellationToken,
     config_dir: PathBuf,
@@ -237,6 +244,7 @@ impl SignInService {
     ) -> Self {
         Self {
             state: Mutex::new(SignInState::default()),
+            api_refresh: Mutex::new(()),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             config_dir,
@@ -951,6 +959,9 @@ fn apply_sign_in(state: &SignInState, providers: &mut [ProviderHealthEntry]) {
             entry.cli_version = state.versions.get(&entry.backend).cloned();
             entry.sign_in_checking = state.checking.contains_key(&entry.backend);
         }
+        if let Some(provider) = entry.llm_provider {
+            entry.sign_in_checking = state.api.get(&provider).is_some_and(|api| api.checking);
+        }
     }
 }
 
@@ -1014,10 +1025,12 @@ fn models_event_from(state: &SignInState) -> EventEnvelope {
         if let Some((_, catalog)) = state.models.get(&backend) {
             providers.push(ProviderModels {
                 backend,
+                llm_provider: None,
                 catalog: catalog.clone(),
             });
         }
     }
+    providers.extend(state.api_provider_models());
     EventEnvelope {
         session_id: String::new(),
         seq: 0,
@@ -1097,6 +1110,7 @@ mod tests {
             reasoning_efforts: efforts.iter().map(|e| e.to_string()).collect(),
             default_reasoning_effort: None,
             input_modalities: Vec::new(),
+            context_window_tokens: None,
         };
         let backend = BackendKind::Claude;
         let listed = vec![model("opus", &["high", "max"]), model("haiku", &[])];
@@ -1123,6 +1137,22 @@ mod tests {
             let sent = listed_effort(state, backend, model, Some(effort.to_string()));
             assert_eq!(sent.is_some(), passes, "{model:?} {effort}");
         }
+
+        // An API list names no efforts for OpenAI, so it must not drop the chosen one (#40).
+        let mut api = SignInState::default();
+        let provider = LlmProviderKind::OpenAi;
+        api.claim_api(provider, Some("key".to_string()), false);
+        api.finish_api(provider, "key", Ok(vec![model("gpt-x", &[])]));
+        let effort = Some("high".to_string());
+        assert_eq!(
+            listed_effort(
+                &api,
+                BackendKind::Native,
+                Some("openai/gpt-x"),
+                effort.clone()
+            ),
+            effort
+        );
     }
 
     #[test]
@@ -1157,6 +1187,7 @@ mod tests {
             reasoning_efforts: Vec::new(),
             default_reasoning_effort: None,
             input_modalities: Vec::new(),
+            context_window_tokens: None,
         };
         let signed_in = CliSignIn::SignedIn {
             method: CliAuthMethod::Subscription,

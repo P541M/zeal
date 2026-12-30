@@ -76,7 +76,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -566,7 +566,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -631,6 +631,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
         ClientCommand::CreateWorktree {
             session_id: "sess-3a".to_string(),
             label: Some("feature".to_string()),
+            base: None,
         },
         ClientCommand::ListWorktrees {
             session_id: "sess-3a".to_string(),
@@ -646,6 +647,18 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
             worktree_id: "wt-1".to_string(),
             force: true,
         },
+        ClientCommand::CreateWorktree {
+            session_id: "sess-3a".to_string(),
+            label: None,
+            base: Some("main".to_string()),
+        },
+        ClientCommand::ListCheckoutBranches {
+            session_id: "sess-3a".to_string(),
+        },
+        ClientCommand::SwitchCheckoutBranch {
+            session_id: "sess-3a".to_string(),
+            branch: "main".to_string(),
+        },
     ];
     for cmd in &commands {
         write_frame(&mut client, cmd).await.unwrap();
@@ -653,6 +666,10 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
         assert_eq!(decoded.as_ref(), Some(cmd));
     }
 
+    assert!(
+        commands[7..].iter().all(ClientCommand::is_privileged),
+        "choosing a branch must be privileged"
+    );
     assert!(
         commands[5].is_privileged(),
         "ApplyWorktreeHunks must be privileged"
@@ -746,7 +763,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -880,7 +897,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -1050,7 +1067,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1236,7 +1253,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1431,7 +1448,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1535,7 +1552,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1721,7 +1738,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2184,8 +2201,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_35() {
-    assert_eq!(PROTOCOL_VERSION, 35);
+fn protocol_version_is_37() {
+    assert_eq!(PROTOCOL_VERSION, 37);
 }
 
 #[tokio::test]
@@ -2590,7 +2607,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2742,7 +2759,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -2908,7 +2925,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3460,7 +3477,7 @@ async fn roundtrip_tool_activity_and_output_paging() {
 async fn roundtrip_live_task_plan_and_subagent_v19() {
     use zeal_protocol::{PlanEntry, PlanEntryStatus};
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
     let cmds = [
@@ -3726,7 +3743,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         TurnUsageSummary,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 35);
+    assert_eq!(PROTOCOL_VERSION, 37);
 
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
@@ -4016,6 +4033,7 @@ async fn provider_login_roundtrip_and_redaction() {
         providers: vec![
             ProviderModels {
                 backend: BackendKind::Codex,
+                llm_provider: None,
                 catalog: ModelCatalog::Live {
                     models: vec![AdvertisedModel {
                         id: "gpt-9-future".to_string(),
@@ -4029,15 +4047,40 @@ async fn provider_login_roundtrip_and_redaction() {
                         ],
                         default_reasoning_effort: Some("high".to_string()),
                         input_modalities: vec!["text".to_string(), "image".to_string()],
+                        context_window_tokens: None,
                     }],
                 },
             },
             ProviderModels {
                 backend: BackendKind::Claude,
+                llm_provider: None,
                 catalog: ModelCatalog::Failed,
+            },
+            ProviderModels {
+                backend: BackendKind::Native,
+                llm_provider: Some(LlmProviderKind::OpenAi),
+                catalog: ModelCatalog::Live {
+                    models: vec![AdvertisedModel {
+                        id: "openai/gpt-9".to_string(),
+                        display_name: "gpt-9".to_string(),
+                        description: String::new(),
+                        is_default: false,
+                        reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
+                        input_modalities: Vec::new(),
+                        context_window_tokens: Some(1_000_000),
+                    }],
+                },
             },
         ],
     };
+
+    // Both fields are optional on the wire.
+    let old: ProviderModels =
+        serde_json::from_str(r#"{"backend":"claude","catalog":{"state":"empty"}}"#).unwrap();
+    assert_eq!(old.llm_provider, None);
+    let old: AdvertisedModel = serde_json::from_str(r#"{"id":"a","display_name":"A"}"#).unwrap();
+    assert_eq!(old.context_window_tokens, None);
 
     for ev in [status_event, prompt_event, models_event] {
         assert!(ev.is_privileged());

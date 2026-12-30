@@ -162,12 +162,34 @@ impl WorktreeManager {
     /// Creates a new worktree at `<worktrees_dir>/<id>` on branch `zeal/<session_short>/<id>`
     /// branching from `HEAD`. A custom root must exist and not lead through a link.
     pub fn create(&self, session_short: &str, id: &str) -> Result<WorktreeInfo, WorkspaceError> {
+        self.create_from(session_short, id, None)
+    }
+
+    /// [`Self::create`] from the commit of the local branch `from` instead of `HEAD`.
+    pub fn create_from(
+        &self,
+        session_short: &str,
+        id: &str,
+        from: Option<&str>,
+    ) -> Result<WorktreeInfo, WorkspaceError> {
         validate_ident(session_short, "session_short")?;
         validate_ident(id, "worktree id")?;
 
-        let base_out = self
-            .git
-            .run_in_repo(&self.repo_root, ["rev-parse", "HEAD"])?;
+        let base_out = match from {
+            None => self
+                .git
+                .run_in_repo(&self.repo_root, ["rev-parse", "HEAD"])?,
+            // `show-ref --verify` takes a full ref name only, never an expression.
+            Some(branch) => self.git.run_in_repo(
+                &self.repo_root,
+                [
+                    "show-ref",
+                    "--verify",
+                    "--hash",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )?,
+        };
         let base_oid = String::from_utf8_lossy(&base_out).trim().to_string();
         if base_oid.is_empty() {
             return Err(WorkspaceError::Git {
@@ -520,14 +542,14 @@ impl WorktreeManager {
     }
 }
 
-struct PorcelainEntry {
-    path: PathBuf,
+pub(crate) struct PorcelainEntry {
+    pub(crate) path: PathBuf,
     head: String,
-    branch: String,
-    prunable: bool,
+    pub(crate) branch: String,
+    pub(crate) prunable: bool,
 }
 
-fn parse_porcelain(text: &str) -> Vec<PorcelainEntry> {
+pub(crate) fn parse_porcelain(text: &str) -> Vec<PorcelainEntry> {
     let mut entries = Vec::new();
     let mut current: Option<PorcelainEntry> = None;
 

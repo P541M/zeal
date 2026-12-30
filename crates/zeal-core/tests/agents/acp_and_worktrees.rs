@@ -206,6 +206,7 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
             ClientCommand::CreateWorktree {
                 session_id: sid.clone(),
                 label: Some("feat".to_string()),
+                base: None,
             },
             true,
         )
@@ -438,6 +439,7 @@ async fn new_worktree(engine: &CoreEngine, session_id: &str) -> WorktreeSummary 
     let command = ClientCommand::CreateWorktree {
         session_id: session_id.to_string(),
         label: None,
+        base: None,
     };
     match engine.handle_command(command, true).await.expect("create") {
         CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) => worktree,

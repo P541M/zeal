@@ -845,6 +845,7 @@ async fn pending_checkout_never_falls_back() {
                 ClientCommand::CreateWorktree {
                     session_id: sid_wt,
                     label: Some("delayed".to_string()),
+                    base: None,
                 },
                 true,
             )
@@ -4882,4 +4883,86 @@ async fn review_write_recovery() {
         }
         other => panic!("expected Succeeded with link_error, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn checkout_branches_switch_only_when_nothing_is_at_risk() {
+    let state_dir = TempDir::new().expect("state dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+    git::run_git(root, &["init", "-b", "main"]);
+    git::run_git(root, &["config", "core.autocrlf", "false"]);
+    std::fs::write(root.join("a.txt"), "main\n").expect("write");
+    git::run_git(root, &["add", "-A"]);
+    git::run_git(root, &["commit", "-m", "initial"]);
+    git::run_git(root, &["switch", "-q", "-c", "topic"]);
+    std::fs::write(root.join("a.txt"), "topic\n").expect("write");
+    git::run_git(root, &["commit", "-qam", "topic"]);
+    git::run_git(root, &["switch", "-q", "main"]);
+    let (engine, store) = echo_engine(&state_dir);
+    let session = store
+        .create_session(&root.to_string_lossy(), None)
+        .expect("session");
+    let switch = || ClientCommand::SwitchCheckoutBranch {
+        session_id: session.id.clone(),
+        branch: "topic".to_string(),
+    };
+    let list = || ClientCommand::ListCheckoutBranches {
+        session_id: session.id.clone(),
+    };
+    for command in [switch(), list()] {
+        let denied = engine.handle_command(command, false).await.expect("call");
+        assert!(matches!(denied, CommandOutcome::Rejected { .. }));
+    }
+
+    std::fs::write(root.join("a.txt"), "edited\n").expect("edit");
+    let CommandOutcome::Direct(ServerEvent::CheckoutBranches { list: shown, .. }) =
+        engine.handle_command(list(), true).await.expect("list")
+    else {
+        panic!("expected CheckoutBranches");
+    };
+    assert_eq!(shown.current.as_deref(), Some("main"));
+    assert!(shown.dirty && shown.switch_blocked.is_some());
+    assert!(shown.worktree_blocked.is_none());
+    let refused = engine.handle_command(switch(), true).await.expect("switch");
+    assert!(matches!(refused, CommandOutcome::Rejected { .. }));
+    git::run_git(root, &["checkout", "-q", "a.txt"]);
+
+    let switched = engine.handle_command(switch(), true).await.expect("switch");
+    assert!(matches!(
+        switched,
+        CommandOutcome::Direct(ServerEvent::CheckoutSwitched { .. })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).expect("read"),
+        "topic\n"
+    );
+
+    // A worktree starts at the chosen branch, and the chat then keeps to it.
+    let created = engine
+        .handle_command(
+            ClientCommand::CreateWorktree {
+                session_id: session.id.clone(),
+                label: None,
+                base: Some("main".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("create");
+    let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) = created else {
+        panic!("expected a worktree, got {created:?}");
+    };
+    let copy = std::path::Path::new(&worktree.path).join("a.txt");
+    assert_eq!(std::fs::read_to_string(copy).expect("read"), "main\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).expect("read"),
+        "topic\n"
+    );
+    let CommandOutcome::Direct(ServerEvent::CheckoutBranches { list: shown, .. }) =
+        engine.handle_command(list(), true).await.expect("list")
+    else {
+        panic!("expected CheckoutBranches");
+    };
+    assert!(shown.switch_blocked.is_some() && shown.worktree_blocked.is_some());
 }

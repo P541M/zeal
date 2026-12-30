@@ -460,6 +460,7 @@ pub(crate) fn advertised_model(
         reasoning_efforts: Vec::new(),
         default_reasoning_effort: None,
         input_modalities: Vec::new(),
+        context_window_tokens: None,
     })
 }
 

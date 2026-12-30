@@ -5,6 +5,7 @@ pub mod actions;
 pub mod activity_model;
 pub mod anim;
 mod backdrop;
+pub mod branch_picker;
 pub mod bridge;
 pub mod browser_model;
 pub mod connections;

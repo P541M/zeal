@@ -35,6 +35,7 @@ use zeal_protocol::{
 };
 
 const CHAT_COLUMN_MAX_WIDTH: f32 = 720.0;
+const CHAT_GUTTER: f32 = 24.0;
 const CHAT_MD_ID: &str = "chat-md-code";
 const USER_BUBBLE_MAX_WIDTH: f32 = 560.0;
 // chat-scroll uses px_6() (24px * 2 = 48px) + center pane border_1() (2px).
@@ -61,7 +62,6 @@ pub(crate) fn render_chat_canvas(
     let mut column = div()
         .w_full()
         .min_w_0()
-        .max_w(px(CHAT_COLUMN_MAX_WIDTH))
         .flex()
         .flex_col()
         .gap(px(if compact { 8.0 } else { 16.0 }))
@@ -436,15 +436,15 @@ pub(crate) fn render_chat_canvas(
                             }),
                         )
                         .child(
-                            // A row here overestimates the column height in narrow windows, and
-                            // auto-scroll then lands in blank space.
+                            // The width cap sits here, not on the column. Text under a capped child is
+                            // measured at the uncapped width, so auto-scroll stops short of the end.
+                            // A row here overestimates the height instead and scrolls into blank space.
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .px_6()
+                                .max_w(px(CHAT_COLUMN_MAX_WIDTH + 2.0 * CHAT_GUTTER))
+                                .mx_auto()
+                                .px(px(CHAT_GUTTER))
                                 .child(column),
                         ),
                 )

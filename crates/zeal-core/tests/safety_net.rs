@@ -1451,6 +1451,7 @@ async fn a_failed_gate_in_a_worktree_keeps_trust_unless_settings_changed() {
             .command(ClientCommand::CreateWorktree {
                 session_id: h.session_id.clone(),
                 label: None,
+                base: None,
             })
             .await;
         let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) = created

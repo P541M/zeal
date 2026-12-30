@@ -4054,6 +4054,7 @@ fn composer_separates_default_requested_and_reported_model() {
     state.model = None;
     state.provider_models = vec![ProviderModels {
         backend: BackendKind::Claude,
+        llm_provider: None,
         catalog: ModelCatalog::Live {
             models: vec![
                 AdvertisedModel {
@@ -4068,6 +4069,7 @@ fn composer_separates_default_requested_and_reported_model() {
                     ],
                     default_reasoning_effort: None,
                     input_modalities: Vec::new(),
+                    context_window_tokens: None,
                 },
                 AdvertisedModel {
                     id: "claude-opus-4-6".to_string(),
@@ -4082,6 +4084,7 @@ fn composer_separates_default_requested_and_reported_model() {
                     ],
                     default_reasoning_effort: None,
                     input_modalities: Vec::new(),
+                    context_window_tokens: None,
                 },
             ],
         },
@@ -5224,5 +5227,90 @@ fn review_files_expand_independently_and_refresh_open_diffs() {
         numbers
             .iter()
             .any(|(old, new)| old.is_none() && new.is_some())
+    );
+}
+
+#[test]
+fn branch_picker_filters_explains_and_refreshes_after_a_switch() {
+    let mut state = session_state();
+    assert!(matches!(
+        state.open_branch_picker(),
+        Some(ClientCommand::ListCheckoutBranches { session_id }) if session_id == "s1"
+    ));
+    assert_eq!(state.key_target(), KeyTarget::BranchPicker);
+    let branch = |name: &str, worktree: Option<&str>| zeal_protocol::CheckoutBranch {
+        name: name.to_string(),
+        worktree_path: worktree.map(str::to_string),
+    };
+    let listed = zeal_protocol::CheckoutBranchList {
+        current: Some("main".to_string()),
+        branches: vec![
+            branch("busy", Some("E:\\other")),
+            branch("main", None),
+            branch("topic", None),
+        ],
+        switch_blocked: Some("Uncommitted changes.".to_string()),
+        ..Default::default()
+    };
+    let list_event = |list| {
+        env(
+            "s1",
+            0,
+            ServerEvent::CheckoutBranches {
+                session_id: "s1".to_string(),
+                list,
+            },
+        )
+    };
+    state.apply_event(list_event(listed.clone()));
+    // The highlight starts on the current branch, which needs no switch.
+    assert_eq!(state.branch_picker.as_ref().map(|p| p.selected), Some(1));
+
+    state.set_branch_query("TOP");
+    assert_eq!(state.activate_branch_row(0), None);
+    let error = state.branch_picker.as_ref().and_then(|p| p.error.clone());
+    assert_eq!(error.as_deref(), Some("Uncommitted changes."));
+
+    // The pinned action follows the matches. It picks a base for a worktree instead.
+    state.set_branch_query("");
+    assert_eq!(state.activate_branch_row(3), None);
+    assert!(matches!(
+        state.activate_branch_row(2),
+        Some(ClientCommand::CreateWorktree { base: Some(base), .. }) if base == "topic"
+    ));
+    assert!(state.worktree_pending);
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "no space".to_string(),
+    }));
+    assert_eq!(state.checkout_mode, CheckoutMode::Local);
+    let error = state.branch_picker.as_ref().and_then(|p| p.error.clone());
+    assert_eq!(error.as_deref(), Some("no space"));
+
+    // Escape leaves the choice of a base first, then closes.
+    state.escape_branch_picker();
+    assert!(state.branch_picker.is_some());
+    state.apply_event(list_event(zeal_protocol::CheckoutBranchList {
+        switch_blocked: None,
+        ..listed
+    }));
+    state.set_branch_query("topic");
+    assert!(matches!(
+        state.activate_branch_row(0),
+        Some(ClientCommand::SwitchCheckoutBranch { branch, .. }) if branch == "topic"
+    ));
+    state.apply_event(env(
+        "s1",
+        0,
+        ServerEvent::CheckoutSwitched {
+            session_id: "s1".to_string(),
+            branch: "topic".to_string(),
+        },
+    ));
+    assert!(state.branch_picker.is_none());
+    assert!(
+        state
+            .take_git_commands()
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetSessionChanges { .. }))
     );
 }

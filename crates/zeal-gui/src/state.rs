@@ -2086,6 +2086,8 @@ pub struct GuiState {
     pub active_worktree_id: Option<String>,
     pub active_worktree_path: Option<String>,
     pub active_worktree_branch: Option<String>,
+    /// The open branch and worktree picker.
+    pub branch_picker: Option<crate::branch_picker::BranchPicker>,
     pub worktree_pending: bool,
     pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
@@ -2176,7 +2178,7 @@ pub struct GuiState {
     pub connections: ConnectionsHubState,
     pub provider_login: ProviderLoginState,
     pending_connection_commands: Vec<ClientCommand>,
-    pending_git_commands: Vec<ClientCommand>,
+    pub(crate) pending_git_commands: Vec<ClientCommand>,
     pub theme_preference: ThemePreference,
     pub system_dark: bool,
     pub theme_mode: ThemeMode,
@@ -2298,6 +2300,7 @@ impl GuiState {
             active_worktree_id: None,
             active_worktree_path: None,
             active_worktree_branch: None,
+            branch_picker: None,
             worktree_pending: false,
             pending_worktree_prompt: None,
             blocks: Vec::new(),
@@ -2798,6 +2801,7 @@ impl GuiState {
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
         self.model_search_query.clear();
+        self.branch_picker = None;
         self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
@@ -2990,24 +2994,43 @@ impl GuiState {
         if !connected {
             return Some("Not set up");
         }
-        let Some(backend) = cli else {
-            return Some("Suggested");
-        };
-        match self
-            .provider_models
+        let catalog = match crate::models::API_BRANDS
             .iter()
-            .find(|p| p.backend == backend)
-            .map(|p| &p.catalog)
+            .find(|(_, api)| *api == brand)
         {
-            Some(zeal_protocol::ModelCatalog::Live { .. } | zeal_protocol::ModelCatalog::Empty) => {
-                None
-            }
+            Some(&(provider, _)) => crate::models::api_catalog(&self.provider_models, provider),
+            None => self
+                .provider_models
+                .iter()
+                .find(|p| Some(p.backend) == cli)
+                .map(|p| &p.catalog),
+        };
+        match catalog {
+            Some(zeal_protocol::ModelCatalog::Live { .. }) => None,
+            // An empty API list keeps the suggestions, an empty CLI list has none.
+            Some(zeal_protocol::ModelCatalog::Empty) if cli.is_some() => None,
             Some(zeal_protocol::ModelCatalog::Stale { .. }) => Some("May be out of date"),
             Some(
-                zeal_protocol::ModelCatalog::Unsupported | zeal_protocol::ModelCatalog::Failed,
+                zeal_protocol::ModelCatalog::Empty
+                | zeal_protocol::ModelCatalog::Unsupported
+                | zeal_protocol::ModelCatalog::Failed,
             )
             | None => Some("Suggested"),
         }
+    }
+
+    /// Whether an API connection that is in use has not reported its models yet.
+    #[must_use]
+    pub fn api_models_unchecked(&self) -> bool {
+        crate::models::API_BRANDS.iter().any(|&(provider, _)| {
+            self.has_api_key(provider)
+                && self
+                    .settings
+                    .parsed_config
+                    .providers
+                    .is_enabled(&ProviderId::Native(provider))
+                && crate::models::api_catalog(&self.provider_models, provider).is_none()
+        })
     }
 
     fn has_api_key(&self, provider: LlmProviderKind) -> bool {
@@ -3181,8 +3204,8 @@ impl GuiState {
         }
     }
 
-    /// Returns the status notices shown below the model list for CLI model discovery,
-    /// in Claude, Codex order for visible provider groups only.
+    /// Returns the status notices shown below the model list for model discovery, for
+    /// visible provider groups only: Claude, Codex, then the API connections.
     #[must_use]
     pub fn catalog_notices(&self) -> Vec<&'static str> {
         let visible = self.visible_model_groups();
@@ -3240,6 +3263,26 @@ impl GuiState {
                 notices.push(text);
             }
         }
+        let (mut listed, mut suggested) = (false, false);
+        for (provider, brand) in crate::models::API_BRANDS {
+            if !self.has_api_key(provider) || !visible.iter().any(|g| g.brand == brand) {
+                continue;
+            }
+            match crate::models::api_catalog(&self.provider_models, provider) {
+                Some(
+                    zeal_protocol::ModelCatalog::Live { .. }
+                    | zeal_protocol::ModelCatalog::Stale { .. },
+                ) => listed = true,
+                _ => suggested = true,
+            }
+        }
+        // One line, so that the notices do not crowd out the model list.
+        notices.extend(match (listed, suggested) {
+            (true, false) => Some("Listed API models aren't checked for access."),
+            (false, true) => Some("Suggested API models. Search provider/model for others."),
+            (true, true) => Some("API access isn't checked. Search provider/model for others."),
+            (false, false) => None,
+        });
         notices
     }
 
@@ -3456,6 +3499,9 @@ impl GuiState {
         }
         if self.palette.is_open() {
             return KeyTarget::Palette;
+        }
+        if self.branch_picker.is_some() {
+            return KeyTarget::BranchPicker;
         }
         if self.model_menu_open {
             return KeyTarget::ModelSearch;
@@ -8566,6 +8612,8 @@ impl GuiState {
                 | ServerEvent::DiffUpdated { .. }
                 | ServerEvent::SessionChanges { .. }
                 | ServerEvent::BranchChanges { .. }
+                | ServerEvent::CheckoutBranches { .. }
+                | ServerEvent::CheckoutSwitched { .. }
                 | ServerEvent::SessionPulls { .. }
                 | ServerEvent::SessionPullsUpdated { .. }
                 | ServerEvent::GitHubAccounts { .. }
@@ -9258,6 +9306,7 @@ impl GuiState {
                 }
                 self.clear_tool_loading_flags();
                 let failed_worktree = std::mem::take(&mut self.worktree_pending);
+                self.reject_branch_choice(&reason);
                 let was_saving_api_key = self.settings.saving_api_key;
                 self.settings.apply_rejection(&reason);
                 self.connections.apply_rejection(&reason);
@@ -9336,6 +9385,7 @@ impl GuiState {
                     self.active_worktree_path = Some(worktree.path);
                     self.active_worktree_branch = Some(worktree.branch);
                     self.checkout_mode = CheckoutMode::Worktree;
+                    self.finish_branch_worktree();
                 } else {
                     if self.active_worktree_id.as_deref() == Some(worktree.id.as_str()) {
                         self.active_worktree_id = None;
@@ -9470,6 +9520,16 @@ impl GuiState {
                         git_branch,
                         is_git_repo,
                     });
+                }
+            }
+            ServerEvent::CheckoutBranches { session_id, list } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.apply_checkout_branches(list);
+                }
+            }
+            ServerEvent::CheckoutSwitched { session_id, branch } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.apply_checkout_switched(branch);
                 }
             }
             ServerEvent::CheckpointList {

@@ -1,8 +1,8 @@
 use std::path::Path;
 use tempfile::TempDir;
 use zeal_workspace::{
-    CleanRemoval, WorkspaceError, WorktreeInfo, WorktreeManager, find_git,
-    resolve_worktree_execution_dir,
+    CleanRemoval, WorkspaceError, WorktreeInfo, WorktreeManager, checkout_state, find_git,
+    resolve_worktree_execution_dir, switch_branch,
 };
 
 #[path = "support/git.rs"]
@@ -496,4 +496,157 @@ fn assert_unavailable(mgr: &WorktreeManager, info: &WorktreeInfo) {
             .trim()
             .is_empty()
     );
+}
+
+#[test]
+fn switch_keeps_uncommitted_and_unreachable_work() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    init_repo_with_commit(root);
+    run_git(root, &["branch", "-M", "main"]);
+    run_git(root, &["switch", "-q", "-c", "topic"]);
+    std::fs::write(root.join("local.env"), "theirs\n").expect("write");
+    run_git(root, &["add", "local.env"]);
+    run_git(root, &["commit", "-qm", "topic"]);
+    run_git(root, &["switch", "-q", "main"]);
+    run_git(root, &["branch", "busy"]);
+    let git = find_git(None, root).expect("find git");
+    let mgr = WorktreeManager::new(git.clone(), root.to_path_buf()).expect("manager");
+    let other = TempDir::new().expect("tempdir");
+    let busy = other.path().join("busy");
+    run_git(
+        root,
+        &["worktree", "add", "-q", &busy.to_string_lossy(), "busy"],
+    );
+    let head = || {
+        run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string()
+    };
+    let refused = |branch: &str, expected: &str| {
+        let err = switch_branch(&git, root, branch)
+            .expect_err(branch)
+            .to_string();
+        assert!(err.contains(expected), "{branch}: {err}");
+    };
+
+    let state = checkout_state(&git, root).expect("state");
+    let names: Vec<_> = state.branches.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["busy", "main", "topic"]);
+    assert_eq!(state.current.as_deref(), Some("main"));
+    assert!(!state.dirty);
+    assert!(state.branches[0].checked_out_at.is_some());
+    assert!(state.branches[1].checked_out_at.is_none());
+
+    refused("busy", "worktree");
+    refused("--force", "no local branch");
+    // Windows also finds this ref, and git would then be on a branch with a wrong name.
+    refused("Topic", "no local branch");
+
+    std::fs::write(root.join("README.md"), "edited\n").expect("edit");
+    assert!(checkout_state(&git, root).expect("state").dirty);
+    refused("topic", "uncommitted");
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md")).expect("read"),
+        "edited\n"
+    );
+    run_git(root, &["checkout", "-q", "README.md"]);
+
+    // An ignored file of the same name is not replaced.
+    std::fs::write(root.join(".git/info/exclude"), "local.env\n").expect("exclude");
+    std::fs::write(root.join("local.env"), "mine\n").expect("write");
+    refused("topic", "local.env");
+    assert_eq!(
+        std::fs::read_to_string(root.join("local.env")).expect("read"),
+        "mine\n"
+    );
+    std::fs::remove_file(root.join("local.env")).expect("remove");
+
+    // A worktree from another branch leaves this checkout alone.
+    let info = mgr
+        .create_from("sess1", "wt-topic", Some("topic"))
+        .expect("create");
+    assert!(info.path.join("local.env").is_file());
+    assert!(!root.join("local.env").exists());
+    assert_eq!(head(), "main");
+
+    switch_branch(&git, root, "topic").expect("switch");
+    assert_eq!(head(), "topic");
+
+    // Commits that only a detached HEAD holds are not left behind.
+    run_git(root, &["switch", "-q", "--detach"]);
+    std::fs::write(root.join("README.md"), "detached\n").expect("edit");
+    run_git(root, &["commit", "-qam", "detached"]);
+    let state = checkout_state(&git, root).expect("state");
+    assert!(state.current.is_none() && state.detached_at.is_some());
+    refused("main", "on no branch");
+}
+
+#[test]
+fn line_ending_settings_of_the_machine_do_not_make_a_checkout_dirty() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    init_repo_with_commit(root);
+    // Git for Windows sets `core.autocrlf` in the system config, which the user's git reads.
+    let theirs = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(root)
+            .output()
+            .expect("git");
+        assert!(out.status.success());
+        out.stdout
+    };
+    let readme = root.join("README.md");
+    std::fs::remove_file(&readme).expect("remove");
+    theirs(&["checkout", "-q", "README.md"]);
+    // Same content with a new time, so git has to read the file again.
+    let content = std::fs::read(&readme).expect("read");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&readme, content).expect("write");
+    let changed = theirs(&["status", "--porcelain", "--untracked-files=no"]);
+    let git = find_git(None, root).expect("find git");
+    let state = checkout_state(&git, root).expect("state");
+    assert_eq!(state.dirty, !changed.is_empty());
+}
+
+#[test]
+fn switch_refuses_files_that_git_could_not_write_completely() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().join("origin");
+    std::fs::create_dir(&root).expect("dir");
+    init_repo_with_commit(&root);
+    run_git(&root, &["branch", "-M", "main"]);
+    run_git(&root, &["config", "uploadpack.allowFilter", "true"]);
+    run_git(&root, &["switch", "-q", "-c", "filtered"]);
+    std::fs::write(root.join(".gitattributes"), "*.bin filter=lfs\n").expect("write");
+    std::fs::write(root.join("a.bin"), "stored form\n").expect("write");
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "filtered"]);
+    run_git(&root, &["switch", "-q", "main"]);
+    run_git(&root, &["switch", "-q", "-c", "topic"]);
+    run_git(&root, &["rm", "-q", "README.md"]);
+    std::fs::write(root.join("new.txt"), "new\n").expect("write");
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "topic"]);
+    run_git(&root, &["switch", "-q", "main"]);
+    let git = find_git(None, &root).expect("find git");
+
+    // Only the target branch says that the file is filtered.
+    let err = switch_branch(&git, &root, "filtered").expect_err("filtered");
+    assert!(err.to_string().contains("a.bin"), "{err}");
+    assert!(!root.join("a.bin").exists());
+
+    // In a partial clone, git deletes README.md before it misses new.txt.
+    let url = format!("file:///{}", root.to_string_lossy().replace('\\', "/"));
+    run_git(
+        dir.path(),
+        &["clone", "-q", "--filter=blob:none", &url, "clone"],
+    );
+    let clone = dir.path().join("clone");
+    run_git(&clone, &["branch", "-q", "topic", "origin/topic"]);
+    let err = switch_branch(&git, &clone, "topic").expect_err("missing");
+    assert!(err.to_string().contains("does not have all files"), "{err}");
+    assert!(clone.join("README.md").is_file());
 }

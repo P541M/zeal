@@ -1,0 +1,21 @@
+{
+  "models": [
+    {
+      "name": "models/gemini-9-pro",
+      "displayName": "Gemini 9 Pro",
+      "description": "Large model",
+      "inputTokenLimit": 2000000,
+      "supportedGenerationMethods": ["generateContent", "countTokens"]
+    },
+    {
+      "name": "models/gemini-embedding-001",
+      "displayName": "Embedding",
+      "supportedGenerationMethods": ["embedContent"]
+    },
+    {
+      "name": "models/gemini-9-flash-tts",
+      "displayName": "Speech",
+      "supportedGenerationMethods": ["generateContent"]
+    }
+  ]
+}
