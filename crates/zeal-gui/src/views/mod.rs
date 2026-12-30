@@ -651,6 +651,7 @@ impl ZealGuiApp {
         let previous = self.state.active_session_id.clone();
         let merged = matches!(envelope.event, ServerEvent::WorktreeMerged { .. });
         let is_session_changes = matches!(envelope.event, ServerEvent::SessionChanges { .. });
+        let is_branch_changes = matches!(envelope.event, ServerEvent::BranchChanges { .. });
         let is_pulls_updated = matches!(envelope.event, ServerEvent::SessionPullsUpdated { .. });
         let is_turn_completed = matches!(envelope.event, ServerEvent::TurnCompleted);
         let refresh_changes = matches!(
@@ -802,6 +803,9 @@ impl ZealGuiApp {
         }
         if merged && let Some(session_id) = active {
             self.send(ClientCommand::ListWorktrees { session_id });
+        }
+        if is_branch_changes && let Some(cmd) = self.state.take_branch_detail() {
+            self.send(cmd);
         }
         if is_session_changes && let Some(cmd) = self.state.take_detail_refresh() {
             self.send(cmd);

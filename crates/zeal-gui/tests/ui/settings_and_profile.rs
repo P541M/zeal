@@ -380,9 +380,9 @@ fn opening_settings_sections_dispatches_expected_commands() {
             Some("Default model"),
         ),
         (
-            "diff layout",
+            "open changed files",
             SettingsSection::FilesDiffs,
-            Some("Diff layout"),
+            Some("Open changed files"),
         ),
         (
             "scrollback limit",
@@ -2861,4 +2861,30 @@ fn connections_hub_polish_groups_badges_sizing_and_disclosure() {
     assert!(normal_scroll_details < normal_scroll);
     assert!(normal_scroll_no_search > normal_scroll);
     assert!(tiny_scroll_details >= 80.0);
+}
+
+#[test]
+fn files_preferences_persist_and_reset_in_one_write() {
+    let raw =
+        "# mine\n[files]\nword_wrap = true\ntab_width = 8\n\n[appearance]\ndensity = \"compact\"\n";
+    let mut settings = zeal_gui::settings_model::SettingsViewState::default();
+    settings.apply_settings_update(
+        SecretText::new(raw.to_string()),
+        "sha".to_string(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+    );
+    assert!(settings.parsed_config.files.word_wrap);
+    assert_eq!(settings.parsed_config.files.tab_width, 8);
+
+    let Some(ClientCommand::UpdateSettings { raw_toml, .. }) = settings.build_reset_files_command()
+    else {
+        panic!("one write");
+    };
+    assert_eq!(
+        raw_toml.expose(),
+        "# mine\n[files]\n\n[appearance]\ndensity = \"compact\"\n"
+    );
 }

@@ -708,6 +708,40 @@ pub struct PrivacyConfig {
     pub generic_notifications: bool,
 }
 
+/// How the desktop Files viewer and Review show text (`[files]`, global config
+/// only). Display only: file contents and hunks are never changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesConfig {
+    pub word_wrap: bool,
+    pub line_numbers: bool,
+    /// Columns between tab stops, 1 to 16.
+    pub tab_width: u8,
+    /// Review opens the diffs of changed files when it first lists them.
+    pub expand_diffs: bool,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            word_wrap: false,
+            line_numbers: true,
+            tab_width: 4,
+            expand_diffs: false,
+        }
+    }
+}
+
+impl FilesConfig {
+    fn validate(&self) -> Result<(), String> {
+        if (1..=16).contains(&self.tab_width) {
+            Ok(())
+        } else {
+            Err("tab_width must be 1 to 16".to_string())
+        }
+    }
+}
+
 /// Keyboard shortcuts of the graphical client (`[keybindings]`, global config only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1047,6 +1081,7 @@ pub struct ZealConfig {
     pub desktop: DesktopConfig,
     pub notifications: NotificationConfig,
     pub privacy: PrivacyConfig,
+    pub files: FilesConfig,
     pub keybindings: KeybindingsConfig,
     pub tui: TuiConfig,
     pub browser: BrowserSettings,
@@ -1147,6 +1182,7 @@ impl ZealConfig {
             .validate()
             .map_err(section("keybindings"))?;
         self.tui.validate().map_err(section("tui"))?;
+        self.files.validate().map_err(section("files"))?;
         self.worktrees.validate().map_err(section("worktrees"))?;
         self.review.validate().map_err(section("review"))?;
         self.tool_output.validate().map_err(section("tool_output"))
@@ -1888,5 +1924,16 @@ mod tests {
         );
         assert!(reset_tui_shortcuts_toml("[tui]\nshortcuts = { help = \"f2\" }\n").is_err());
         assert!(reset_tui_shortcuts_toml("tui.shortcuts.help = \"f2\"\n").is_err());
+    }
+
+    #[test]
+    fn files_preferences_have_defaults_and_bounds() {
+        let parse = |raw: &str| ZealConfig::parse(Path::new("config.toml"), raw);
+        let defaults = parse("").expect("empty").files;
+        assert!(defaults.line_numbers && !defaults.word_wrap && !defaults.expand_diffs);
+        assert_eq!(defaults.tab_width, 4);
+        assert!(parse("[files]\ntab_width = 2\n").is_ok());
+        assert!(parse("[files]\ntab_width = 0\n").is_err());
+        assert!(parse("[files]\ntab_width = 17\n").is_err());
     }
 }

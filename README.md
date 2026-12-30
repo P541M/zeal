@@ -424,6 +424,12 @@ Sandboxed processes cannot trace other processes, mount, create namespaces, or l
   mode = false                  # desktop app masks emails, folder paths, project and account names
   generic_notifications = false # also on whenever `mode` is
 
+  [files]                       # Desktop Files viewer and Review; also in Settings > Files & Diffs
+  word_wrap = false
+  line_numbers = true
+  tab_width = 4                 # columns between tab stops, 1 to 16
+  expand_diffs = false          # Review opens up to 10 changed files when it lists them
+
   [review]
   # default_reviewer = "codex"
   require_pre_merge_review = false
