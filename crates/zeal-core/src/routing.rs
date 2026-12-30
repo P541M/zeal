@@ -3,15 +3,7 @@
 use crate::config::{LiveConfig, RoutingConfig, ZealConfig};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use zeal_protocol::{BackendKind, ProviderHealthEntry, ProviderHealthStatus};
-
-/// Default backends included in provider health snapshots.
-pub const TRACKED_PROVIDERS: &[BackendKind] = &[
-    BackendKind::Claude,
-    BackendKind::Codex,
-    BackendKind::Native,
-    BackendKind::Acp,
-];
+use zeal_protocol::{BackendKind, ProviderHealthStatus};
 
 /// Thread-safe reactive tracker recording per-backend rate-limit cooldown
 /// windows and resolving fallback candidates along `[routing].fallback_order`.
@@ -145,23 +137,5 @@ impl RateLimitTracker {
         }
         on.retain(|backend| *backend != BackendKind::Native);
         self.resolve_available(preferred, &on, now_unix)
-    }
-
-    /// Produces a [`ProviderHealthEntry`] snapshot for each backend in `available`.
-    #[must_use]
-    pub fn snapshot(&self, available: &[BackendKind], now_unix: i64) -> Vec<ProviderHealthEntry> {
-        available
-            .iter()
-            .copied()
-            .map(|backend| ProviderHealthEntry {
-                backend,
-                acp_agent: None,
-                llm_provider: None,
-                detail: None,
-                status: self.status(backend, now_unix),
-                sign_in: None,
-                last_checked_at: now_unix,
-            })
-            .collect()
     }
 }

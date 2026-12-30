@@ -1,9 +1,9 @@
 //! Pure desktop state and reducer for guided Codex and Claude Code sign-in.
 
 use zeal_protocol::{
-    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, ProviderHealthEntry,
-    ProviderHealthStatus, ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod,
-    ProviderLoginPhase, ProviderLoginStatus, SecretText,
+    BackendKind, CliSignIn, ClientCommand, ProviderHealthEntry, ProviderHealthStatus,
+    ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase,
+    ProviderLoginStatus, SecretText,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,20 +381,7 @@ pub fn cli_sign_in_label(entry: &ProviderHealthEntry) -> &'static str {
     if matches!(entry.status, ProviderHealthStatus::Unavailable { .. }) {
         return "Not installed";
     }
-    match entry.sign_in {
-        Some(CliSignIn::SignedIn {
-            method: CliAuthMethod::Subscription,
-        }) => "Signed in with subscription",
-        Some(CliSignIn::SignedIn {
-            method: CliAuthMethod::ApiKey,
-        }) => "Uses an API key",
-        Some(CliSignIn::SignedIn {
-            method: CliAuthMethod::Other,
-        }) => "Signed in",
-        Some(CliSignIn::SignedOut) => "Signed out",
-        Some(CliSignIn::Expired) => "Sign-in needed again",
-        Some(CliSignIn::Unknown) | None => "Sign-in not verified",
-    }
+    entry.sign_in.unwrap_or(CliSignIn::Unknown).label()
 }
 
 /// Short display name for a CLI provider.

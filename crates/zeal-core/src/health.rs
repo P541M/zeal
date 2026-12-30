@@ -10,11 +10,14 @@ use crate::permissions::redact_secrets;
 use crate::routing::RateLimitTracker;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+use zeal_agents::login::terminal_command;
 use zeal_agents::{builtin_acp_presets, process::resolve_cli};
 use zeal_llm::{SecretStore, parse_provider_and_model, provider_env_var};
 use zeal_protocol::{
-    ApiKeySource, BackendKind, LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus,
+    ApiKeySource, BackendKind, CliSignIn, LlmProviderKind, ProviderHealthEntry,
+    ProviderHealthStatus, ProviderLoginMethod,
 };
 use zeal_workspace::find_git;
 
@@ -25,7 +28,7 @@ pub const NATIVE_PROVIDERS: &[LlmProviderKind] = &[
     LlmProviderKind::Gemini,
 ];
 
-const CLI_AUTH_UNVERIFIED_DETAIL: &str = "CLI executable found; authentication not verified";
+const CLI_AUTH_UNVERIFIED_DETAIL: &str = "CLI executable found";
 
 /// Readiness of Git-backed workspace checkpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +133,8 @@ fn probe_native_providers(
             detail: source,
             status,
             sign_in: None,
+            cli_version: None,
+            sign_in_checking: false,
             last_checked_at: now_unix,
         });
     }
@@ -166,6 +171,8 @@ fn probe_native_providers(
         detail: aggregate_detail,
         status: overlay_cooldown(&native_cooldown, aggregate_local),
         sign_in: None,
+        cli_version: None,
+        sign_in_checking: false,
         last_checked_at: now_unix,
     });
     entries.extend(per_provider_entries);
@@ -179,6 +186,25 @@ fn probe_native_providers(
     }
 }
 
+/// [`resolve_cli`] returns a path unchanged, so an absolute path that is not a
+/// file, such as a deleted custom binary, is rejected here.
+pub(crate) fn find_cli(command: &Path, workspace_root: &Path) -> io::Result<PathBuf> {
+    let resolved = resolve_cli(command, workspace_root)?;
+    let runs = !resolved.is_absolute()
+        || resolved.is_file()
+        || (cfg!(windows)
+            && resolved.extension().is_none()
+            && resolved.with_extension("exe").is_file());
+    if runs {
+        Ok(resolved)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "program path is not a file",
+        ))
+    }
+}
+
 fn probe_cli_entry(
     backend: BackendKind,
     acp_agent: Option<String>,
@@ -188,7 +214,7 @@ fn probe_cli_entry(
     now_unix: i64,
 ) -> ProviderHealthEntry {
     let cooldown = rate_limits.status(backend, now_unix);
-    let (local_status, detail) = match resolve_cli(command, workspace_root) {
+    let (local_status, detail) = match find_cli(command, workspace_root) {
         Ok(resolved) => (
             ProviderHealthStatus::ExecutableFound {
                 detail: CLI_AUTH_UNVERIFIED_DETAIL.to_string(),
@@ -209,6 +235,8 @@ fn probe_cli_entry(
         detail,
         status: overlay_cooldown(&cooldown, local_status),
         sign_in: None,
+        cli_version: None,
+        sign_in_checking: false,
         last_checked_at: now_unix,
     }
 }
@@ -304,6 +332,8 @@ fn probe_cli_providers(
                         },
                     ),
                     sign_in: None,
+                    cli_version: None,
+                    sign_in_checking: false,
                     last_checked_at: now_unix,
                 });
             } else {
@@ -458,7 +488,9 @@ pub fn evaluate_health_report(
                     default_backend.as_str()
                 ));
             }
-            ProviderHealthStatus::ExecutableFound { .. } => {
+            // Claude and Codex are advised from their sign-in state, which only
+            // the daemon knows; see `overlay_runtime_health`.
+            ProviderHealthStatus::ExecutableFound { .. } if default_backend == BackendKind::Acp => {
                 recommendations.push(format!(
                     "'{}' executable was found, but authentication is not verified without a live request; sign in with the CLI before running turns",
                     default_backend.as_str()
@@ -497,9 +529,34 @@ pub fn evaluate_health_report(
     }
 }
 
-/// Overlays runtime rate-limit cooldowns from a daemon `ProviderHealthUpdated`
-/// snapshot onto `report`, preserving exact `reset_at_unix` values (including `None`).
-pub fn overlay_rate_limits(report: &mut HealthReport, runtime_health: &[ProviderHealthEntry]) {
+/// Overlays what only the daemon knows from a `ProviderHealthUpdated` snapshot
+/// onto `report`: CLI sign-in states and versions, and rate-limit cooldowns with
+/// their exact `reset_at_unix` values (including `None`). Then advises on the
+/// default backend's sign-in; `custom_codex` is `[codex] binary`.
+pub fn overlay_runtime_health(
+    report: &mut HealthReport,
+    runtime_health: &[ProviderHealthEntry],
+    custom_codex: Option<&str>,
+) {
+    for entry in &mut report.providers {
+        let runtime = runtime_health.iter().find(|runtime| {
+            runtime.backend == entry.backend
+                && runtime.acp_agent == entry.acp_agent
+                && runtime.llm_provider == entry.llm_provider
+        });
+        if let Some(runtime) = runtime {
+            entry.sign_in = runtime.sign_in;
+            entry.cli_version = runtime.cli_version.clone();
+            entry.sign_in_checking = runtime.sign_in_checking;
+        }
+        // An installed CLI always reports a state, also when the daemon has none.
+        if matches!(entry.backend, BackendKind::Claude | BackendKind::Codex)
+            && !matches!(entry.status, ProviderHealthStatus::Unavailable { .. })
+        {
+            entry.sign_in.get_or_insert(CliSignIn::Unknown);
+        }
+    }
+    advise_sign_in(report, custom_codex);
     let mut cooldowns: HashMap<BackendKind, Option<i64>> = HashMap::new();
     for entry in runtime_health {
         if let ProviderHealthStatus::RateLimited { reset_at_unix } = entry.status {
@@ -517,6 +574,46 @@ pub fn overlay_rate_limits(report: &mut HealthReport, runtime_health: &[Provider
             report.defaults.default_backend,
             reset_at_unix,
         );
+    }
+}
+
+fn advise_sign_in(report: &mut HealthReport, custom_codex: Option<&str>) {
+    let backend = report.defaults.default_backend;
+    if !matches!(backend, BackendKind::Claude | BackendKind::Codex) {
+        return;
+    }
+    let Some(entry) = report
+        .providers
+        .iter()
+        .find(|entry| entry.backend == backend)
+    else {
+        return;
+    };
+    if matches!(entry.status, ProviderHealthStatus::Unavailable { .. }) {
+        return;
+    }
+    let name = backend.as_str();
+    let sign_in = entry.sign_in.unwrap_or(CliSignIn::Unknown);
+    let command = terminal_command(backend, ProviderLoginMethod::Browser, custom_codex);
+    match sign_in {
+        CliSignIn::SignedIn { .. } => {}
+        CliSignIn::SignedOut => {
+            report
+                .warnings
+                .push(format!("default backend '{name}' is signed out"));
+            report.recommendations.push(format!("run `{command}`"));
+        }
+        CliSignIn::Expired => {
+            report
+                .warnings
+                .push(format!("default backend '{name}' needs sign-in again"));
+            report
+                .recommendations
+                .push(format!("sign in again with `{command}`"));
+        }
+        CliSignIn::Unknown => report.recommendations.push(format!(
+            "'{name}' executable was found, but sign-in is not verified; if turns fail, run `{command}`"
+        )),
     }
 }
 
@@ -755,6 +852,71 @@ mod tests {
     }
 
     #[test]
+    fn overlay_copies_sign_in_and_advises_the_default_backend() {
+        let dir = TempDir::new().expect("tempdir");
+        let config = ZealConfig::default();
+        let tracker = RateLimitTracker::new(config.routing.clone());
+        // Stands in for the CLI, so the test does not depend on what is installed.
+        let exe = std::env::current_exe().expect("exe");
+        let installed = probe_cli_entry(BackendKind::Claude, None, &exe, dir.path(), &tracker, 1);
+        let subscription = CliSignIn::SignedIn {
+            method: zeal_protocol::CliAuthMethod::Subscription,
+        };
+        for (sign_in, warning, advice) in [
+            (Some(subscription), None, None),
+            (
+                Some(CliSignIn::SignedOut),
+                Some("signed out"),
+                Some("auth login"),
+            ),
+            (
+                Some(CliSignIn::Expired),
+                Some("sign-in again"),
+                Some("sign in again"),
+            ),
+            (Some(CliSignIn::Unknown), None, Some("not verified")),
+            (None, None, Some("not verified")),
+        ] {
+            let mut report =
+                evaluate_health_report(&config, BackendKind::Claude, None, &tracker, dir.path(), 1);
+            report.providers = vec![installed.clone()];
+            report.warnings.clear();
+            report.recommendations.clear();
+            let mut runtime = installed.clone();
+            runtime.sign_in = sign_in;
+            runtime.cli_version = Some("2.1.358".to_string());
+            runtime.status = ProviderHealthStatus::RateLimited {
+                reset_at_unix: Some(9),
+            };
+            overlay_runtime_health(&mut report, &[runtime], None);
+
+            let entry = &report.providers[0];
+            assert_eq!(entry.sign_in, Some(sign_in.unwrap_or(CliSignIn::Unknown)));
+            assert_eq!(entry.cli_version.as_deref(), Some("2.1.358"));
+            let warnings = report.warnings.join("\n");
+            assert!(warnings.contains("rate-limited"), "{warnings}");
+            assert!(warnings.contains(warning.unwrap_or("")), "{warnings}");
+            let advised = report.recommendations.join("\n");
+            match advice {
+                Some(advice) => assert!(advised.contains(advice), "{sign_in:?}: {advised}"),
+                None => assert!(!advised.contains("auth login"), "{advised}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_absolute_cli_is_unavailable() {
+        let dir = TempDir::new().expect("tempdir");
+        let tracker = RateLimitTracker::new(ZealConfig::default().routing);
+        let gone = dir.path().join("codex-gone");
+        let entry = probe_cli_entry(BackendKind::Codex, None, &gone, dir.path(), &tracker, 1);
+        assert!(matches!(
+            entry.status,
+            ProviderHealthStatus::Unavailable { .. }
+        ));
+    }
+
+    #[test]
     fn overlay_rate_limits_preserves_none_reset_and_warns_for_default_backend() {
         let dir = TempDir::new().expect("tempdir");
         let config = ZealConfig::default();
@@ -777,9 +939,11 @@ mod tests {
                 reset_at_unix: None,
             },
             sign_in: None,
+            cli_version: None,
+            sign_in_checking: false,
             last_checked_at: 1_760_000_000,
         }];
-        overlay_rate_limits(&mut report, &runtime);
+        overlay_runtime_health(&mut report, &runtime, None);
 
         let claude = report
             .providers

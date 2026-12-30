@@ -10,7 +10,7 @@ use crate::extensions::{
     Extensions, check_server_prerequisites, connections_revision, load_plugins, plugin_skill_dirs,
     project_connections_with_statuses,
 };
-use crate::health::evaluate_provider_health;
+use crate::health::{evaluate_provider_health, find_cli};
 use crate::instructions::{
     DisabledSkills, SkillSources, find_skill, save_global_skill, toggle_skill,
 };
@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
-use zeal_agents::{builtin_acp_presets, process::resolve_cli};
+use zeal_agents::builtin_acp_presets;
 use zeal_llm::{SecretStore, SecretString};
 use zeal_protocol::{
     ApiKeySource, BackendAvailability, BackendKind, ConnectionKey, ConnectionMutation,
@@ -153,7 +153,7 @@ fn probe_available_backends(config: &ZealConfig, probe_dir: &Path) -> Vec<Backen
     out.push(BackendAvailability {
         backend: BackendKind::Claude,
         acp_agent: None,
-        available: resolve_cli(Path::new("claude"), probe_dir).is_ok(),
+        available: find_cli(Path::new("claude"), probe_dir).is_ok(),
     });
     let codex_bin = config
         .codex
@@ -164,7 +164,7 @@ fn probe_available_backends(config: &ZealConfig, probe_dir: &Path) -> Vec<Backen
     out.push(BackendAvailability {
         backend: BackendKind::Codex,
         acp_agent: None,
-        available: resolve_cli(Path::new(codex_bin), probe_dir).is_ok(),
+        available: find_cli(Path::new(codex_bin), probe_dir).is_ok(),
     });
 
     let mut seen_acp = std::collections::BTreeSet::new();
@@ -180,7 +180,7 @@ fn probe_available_backends(config: &ZealConfig, probe_dir: &Path) -> Vec<Backen
         out.push(BackendAvailability {
             backend: BackendKind::Acp,
             acp_agent: Some(preset.name),
-            available: resolve_cli(cmd, probe_dir).is_ok(),
+            available: find_cli(cmd, probe_dir).is_ok(),
         });
     }
     let mut custom_names: Vec<&String> = config.acp.agents.keys().collect();
@@ -191,7 +191,7 @@ fn probe_available_backends(config: &ZealConfig, probe_dir: &Path) -> Vec<Backen
         }
         if let Some(entry) = config.acp.agents.get(name) {
             let available = !entry.command.trim().is_empty()
-                && resolve_cli(Path::new(&entry.command), probe_dir).is_ok();
+                && find_cli(Path::new(&entry.command), probe_dir).is_ok();
             out.push(BackendAvailability {
                 backend: BackendKind::Acp,
                 acp_agent: Some(name.clone()),
