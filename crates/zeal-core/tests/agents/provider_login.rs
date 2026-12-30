@@ -1504,3 +1504,44 @@ async fn api_model_lists_follow_the_key_and_stay_apart_from_cli_accounts() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn removing_a_key_during_its_model_check_still_ends_the_check() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let engine = engine_with(
+        &dir,
+        claude_program("claude_signed_out", &log, &[]),
+        codex_program("codex_ok", &log, &[]),
+        BackendRegistry::new(),
+        &format!("[llm]\nopenai_base_url = \"{url}\"\n"),
+        Arc::new(InMemorySecretStore::default()),
+    );
+    let caller = engine.register_caller();
+    let provider = LlmProviderKind::OpenAi;
+    let set = ClientCommand::SetProviderApiKey {
+        provider,
+        api_key: "sk-key-a".into(),
+    };
+    engine
+        .handle_command_from_caller(set, true, caller.id())
+        .await
+        .expect("set key");
+    let (request, _) = listener.accept().await.expect("list request");
+    let mut rx = engine.subscribe_broadcast();
+    let delete = ClientCommand::DeleteProviderApiKey { provider };
+    engine
+        .handle_command_from_caller(delete, true, caller.id())
+        .await
+        .expect("delete key");
+    drop(request);
+    // No CLI is probed here, so only the ended request can send this.
+    recv_until(&mut rx, |env| {
+        matches!(&env.event, ServerEvent::ProviderHealthUpdated { providers }
+            if providers.iter().all(|p| !p.sign_in_checking))
+    })
+    .await;
+    engine.shutdown().await;
+}

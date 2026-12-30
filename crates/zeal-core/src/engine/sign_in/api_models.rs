@@ -212,11 +212,11 @@ impl SignInService {
                 }
                 {
                     let mut state = service.lock_state();
-                    if !state.finish_api(provider, &connection, result) {
-                        return;
+                    if state.finish_api(provider, &connection, result) {
+                        service.send_models(&state);
                     }
-                    service.send_models(&state);
                 }
+                // Also after a late answer: clients still wait for the check of a removed key.
                 service.broadcast_health(Some(secrets)).await;
             }));
         }

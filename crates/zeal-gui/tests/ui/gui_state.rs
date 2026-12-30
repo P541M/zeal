@@ -4379,7 +4379,7 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
             Some("May be out of date"),
             "Listed API models aren't checked for access.",
         ),
-        (ModelCatalog::Empty, None, suggested),
+        (ModelCatalog::Empty, Some("Suggested"), suggested),
     ] {
         state.provider_models = vec![api(catalog)];
         assert_eq!(state.group_note(ProviderBrand::Anthropic), note);

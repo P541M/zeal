@@ -3001,12 +3001,14 @@ impl GuiState {
                 .map(|p| &p.catalog),
         };
         match catalog {
-            Some(zeal_protocol::ModelCatalog::Live { .. } | zeal_protocol::ModelCatalog::Empty) => {
-                None
-            }
+            Some(zeal_protocol::ModelCatalog::Live { .. }) => None,
+            // An empty API list keeps the suggestions, an empty CLI list has none.
+            Some(zeal_protocol::ModelCatalog::Empty) if cli.is_some() => None,
             Some(zeal_protocol::ModelCatalog::Stale { .. }) => Some("May be out of date"),
             Some(
-                zeal_protocol::ModelCatalog::Unsupported | zeal_protocol::ModelCatalog::Failed,
+                zeal_protocol::ModelCatalog::Empty
+                | zeal_protocol::ModelCatalog::Unsupported
+                | zeal_protocol::ModelCatalog::Failed,
             )
             | None => Some("Suggested"),
         }
