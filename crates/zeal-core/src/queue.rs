@@ -229,6 +229,12 @@ impl TaskQueueScheduler {
         self.state.lock().await.running.len()
     }
 
+    /// Keeps tasks from starting while the result lives. `None` if one runs already.
+    pub(crate) async fn hold_if_idle(&self) -> Option<impl Sized> {
+        let state = self.state.lock().await;
+        state.running.is_empty().then_some(state)
+    }
+
     /// Stops the scheduler loop and cancels all active background tasks.
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
@@ -667,7 +673,7 @@ impl TaskQueueScheduler {
                     let git = find_git(git_bin.as_deref(), &root)
                         .map_err(|e| CoreError::Internal(e.to_string()))?;
                     let (info, mgr) = locations
-                        .create(git, &root, &s_short, &wt_id)
+                        .create(git, &root, &s_short, &wt_id, None)
                         .map_err(CoreError::Internal)?;
                     let work_dir =
                         resolve_worktree_execution_dir(&root, mgr.repo_root(), &info.path);

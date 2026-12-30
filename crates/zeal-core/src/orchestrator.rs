@@ -442,7 +442,7 @@ impl Orchestrator {
                 let git = find_git(git_bin.as_deref(), &root)
                     .map_err(|err| CoreError::Internal(err.to_string()))?;
                 locations
-                    .create(git, &root, &session_short, &wt_id)
+                    .create(git, &root, &session_short, &wt_id, None)
                     .map(|(info, _)| info)
                     .map_err(CoreError::Internal)
             })

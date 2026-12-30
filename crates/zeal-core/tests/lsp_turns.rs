@@ -1017,7 +1017,7 @@ async fn cancelling_during_the_wait_ends_the_turn() {
 }
 
 #[tokio::test]
-async fn worktree_merge_and_rewind_stop_the_server_first() {
+async fn worktree_merge_rewind_and_switch_stop_the_server_first() {
     let dir = TempDir::new().expect("dir");
     let ws = dir.path().join("ws");
     write_ws_file(
@@ -1060,6 +1060,7 @@ async fn worktree_merge_and_rewind_stop_the_server_first() {
     let created = run(ClientCommand::CreateWorktree {
         session_id,
         label: None,
+        base: None,
     })
     .await;
     let ServerEvent::WorktreeStatusChanged { worktree } = created else {
@@ -1124,6 +1125,16 @@ async fn worktree_merge_and_rewind_stop_the_server_first() {
         *h.source_at_exit.lock().expect("sources"),
         ["pub fn ok() {}\n", "pub fn changed() {}\n"]
     );
+
+    run_git(&h.ws, &["branch", "other"]);
+    h.turn("read once more").await;
+    let session_id = h.session_id.clone();
+    run(ClientCommand::SwitchCheckoutBranch {
+        session_id,
+        branch: "other".to_string(),
+    })
+    .await;
+    assert_eq!(stopped(), 3, "switch");
 }
 
 /// External agents may edit files without asking, so no server runs during their turn.

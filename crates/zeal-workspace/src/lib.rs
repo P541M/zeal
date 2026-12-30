@@ -1,5 +1,6 @@
 //! Shadow Git checkpoints of a workspace, isolated from the user's own repository.
 
+mod branches;
 mod compare;
 mod diff;
 mod filter;
@@ -8,6 +9,7 @@ mod git_view;
 mod shadow;
 mod worktree;
 
+pub use branches::{CheckoutState, LocalBranch, checkout_state, switch_branch};
 pub use compare::{
     BranchChoices, ComparedRevisions, branch_choices, compare_detail, compare_summary,
     resolve_comparison,

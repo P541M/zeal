@@ -2085,6 +2085,8 @@ pub struct GuiState {
     pub active_worktree_id: Option<String>,
     pub active_worktree_path: Option<String>,
     pub active_worktree_branch: Option<String>,
+    /// The open branch and worktree picker.
+    pub branch_picker: Option<crate::branch_picker::BranchPicker>,
     pub worktree_pending: bool,
     pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
@@ -2175,7 +2177,7 @@ pub struct GuiState {
     pub connections: ConnectionsHubState,
     pub provider_login: ProviderLoginState,
     pending_connection_commands: Vec<ClientCommand>,
-    pending_git_commands: Vec<ClientCommand>,
+    pub(crate) pending_git_commands: Vec<ClientCommand>,
     pub theme_preference: ThemePreference,
     pub system_dark: bool,
     pub theme_mode: ThemeMode,
@@ -2297,6 +2299,7 @@ impl GuiState {
             active_worktree_id: None,
             active_worktree_path: None,
             active_worktree_branch: None,
+            branch_picker: None,
             worktree_pending: false,
             pending_worktree_prompt: None,
             blocks: Vec::new(),
@@ -2797,6 +2800,7 @@ impl GuiState {
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
         self.model_search_query.clear();
+        self.branch_picker = None;
         self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
@@ -3494,6 +3498,9 @@ impl GuiState {
         }
         if self.palette.is_open() {
             return KeyTarget::Palette;
+        }
+        if self.branch_picker.is_some() {
+            return KeyTarget::BranchPicker;
         }
         if self.model_menu_open {
             return KeyTarget::ModelSearch;
@@ -8550,6 +8557,8 @@ impl GuiState {
                 | ServerEvent::DiffUpdated { .. }
                 | ServerEvent::SessionChanges { .. }
                 | ServerEvent::BranchChanges { .. }
+                | ServerEvent::CheckoutBranches { .. }
+                | ServerEvent::CheckoutSwitched { .. }
                 | ServerEvent::SessionPulls { .. }
                 | ServerEvent::SessionPullsUpdated { .. }
                 | ServerEvent::GitHubAccounts { .. }
@@ -9242,6 +9251,7 @@ impl GuiState {
                 }
                 self.clear_tool_loading_flags();
                 let failed_worktree = std::mem::take(&mut self.worktree_pending);
+                self.reject_branch_choice(&reason);
                 let was_saving_api_key = self.settings.saving_api_key;
                 self.settings.apply_rejection(&reason);
                 self.connections.apply_rejection(&reason);
@@ -9320,6 +9330,7 @@ impl GuiState {
                     self.active_worktree_path = Some(worktree.path);
                     self.active_worktree_branch = Some(worktree.branch);
                     self.checkout_mode = CheckoutMode::Worktree;
+                    self.finish_branch_worktree();
                 } else {
                     if self.active_worktree_id.as_deref() == Some(worktree.id.as_str()) {
                         self.active_worktree_id = None;
@@ -9454,6 +9465,16 @@ impl GuiState {
                         git_branch,
                         is_git_repo,
                     });
+                }
+            }
+            ServerEvent::CheckoutBranches { session_id, list } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.apply_checkout_branches(list);
+                }
+            }
+            ServerEvent::CheckoutSwitched { session_id, branch } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.apply_checkout_switched(branch);
                 }
             }
             ServerEvent::CheckpointList {

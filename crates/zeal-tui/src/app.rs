@@ -3365,6 +3365,8 @@ impl TuiApp {
             | ServerEvent::BrowserInfo { .. }
             | ServerEvent::SessionChanges { .. }
             | ServerEvent::BranchChanges { .. }
+            | ServerEvent::CheckoutBranches { .. }
+            | ServerEvent::CheckoutSwitched { .. }
             | ServerEvent::SessionPulls { .. }
             | ServerEvent::SessionPullsUpdated { .. }
             | ServerEvent::GitHubAccounts { .. }

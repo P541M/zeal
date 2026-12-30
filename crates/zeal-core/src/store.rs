@@ -3585,6 +3585,8 @@ fn insert_event(
             | ServerEvent::UpdateStatus { .. }
             | ServerEvent::SessionChanges { .. }
             | ServerEvent::BranchChanges { .. }
+            | ServerEvent::CheckoutBranches { .. }
+            | ServerEvent::CheckoutSwitched { .. }
             | ServerEvent::SessionPulls { .. }
             | ServerEvent::SessionPullsUpdated { .. }
             | ServerEvent::GitHubAccounts { .. }
@@ -4487,6 +4489,8 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::DiffUpdated { .. } => "diff_updated",
         ServerEvent::SessionChanges { .. } => "session_changes",
         ServerEvent::BranchChanges { .. } => "branch_changes",
+        ServerEvent::CheckoutBranches { .. } => "checkout_branches",
+        ServerEvent::CheckoutSwitched { .. } => "checkout_switched",
         ServerEvent::SessionPulls { .. } => "session_pulls",
         ServerEvent::SessionPullsUpdated { .. } => "session_pulls_updated",
         ServerEvent::GitHubAccounts { .. } => "github_accounts",

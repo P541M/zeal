@@ -20,6 +20,8 @@ pub struct GitBinary {
     path: PathBuf,
     /// Overrides `core.worktree` of the repository.
     work_tree: Option<PathBuf>,
+    /// The user's line ending settings, for commands that compare or write their files.
+    line_endings: Vec<String>,
 }
 
 impl GitBinary {
@@ -48,6 +50,50 @@ impl GitBinary {
         }
     }
 
+    /// The same git, which reads and writes files with the line endings that the user's git
+    /// uses in `repo`. Git for Windows sets them in the system config, which isolated
+    /// commands skip. Only these values are taken over, none that names a program.
+    pub(crate) fn with_line_endings(&self, repo: &Path) -> Result<Self, WorkspaceError> {
+        let mut line_endings = Vec::new();
+        for (key, allowed) in [
+            ("core.autocrlf", ["true", "false", "input"]),
+            ("core.eol", ["lf", "crlf", "native"]),
+        ] {
+            let mut cmd = Command::new(&self.path);
+            cmd.env_clear()
+                .envs(isolated_base_env())
+                .args(["config", "--get", key])
+                .current_dir(repo)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            // Else git looks up the folder in `core.worktree`, which can be on a server.
+            cmd.env("GIT_WORK_TREE", repo);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let output = run_with_timeout(&mut cmd, None, GIT_TIMEOUT, None).map_err(|detail| {
+                WorkspaceError::Git {
+                    command: "config".to_string(),
+                    detail,
+                }
+            })?;
+            let value = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .to_ascii_lowercase();
+            if allowed.contains(&value.as_str()) {
+                line_endings.push(format!("{key}={value}"));
+            }
+        }
+        Ok(Self {
+            line_endings,
+            ..self.clone()
+        })
+    }
+
     /// Runs git in a repository of the user, returning `Ok(None)` if git exits
     /// with a non-zero status (used for read-only lookups such as `rev-parse`
     /// or `config --get`).
@@ -69,8 +115,8 @@ impl GitBinary {
         }
     }
 
-    /// Runs `cat-file` with input on stdin. Without `--filters` or `--textconv`
-    /// it starts no repository programs, so no overrides are needed.
+    /// Runs a command such as `cat-file` with input on stdin. It must start no repository
+    /// programs, because none are overridden.
     pub(crate) fn run_in_repo_with_stdin<I, S>(
         &self,
         cwd: &Path,
@@ -121,7 +167,14 @@ impl GitBinary {
             .is_some_and(|name| {
                 matches!(
                     name,
-                    "branch" | "diff" | "diff-tree" | "ls-files" | "reset" | "status" | "worktree"
+                    "branch"
+                        | "diff"
+                        | "diff-tree"
+                        | "ls-files"
+                        | "reset"
+                        | "status"
+                        | "switch"
+                        | "worktree"
                 )
             });
         let mut overrides = BTreeMap::new();
@@ -212,6 +265,9 @@ impl GitBinary {
             "gc.auto=0",
             &format!("core.hooksPath={hooks_null}"),
         ] {
+            cmd.arg("-c").arg(setting);
+        }
+        for setting in &self.line_endings {
             cmd.arg("-c").arg(setting);
         }
         cmd.args(args)
@@ -345,6 +401,7 @@ fn find_git_with_timeout(
         Some(version) if version >= MIN_GIT_VERSION => Ok(GitBinary {
             path,
             work_tree: None,
+            line_endings: Vec::new(),
         }),
         Some((major, minor)) => Err(WorkspaceError::GitUnavailable(format!(
             "git {major}.{minor} is too old; {}.{} or newer is required",

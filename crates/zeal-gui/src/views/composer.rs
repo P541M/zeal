@@ -14,16 +14,17 @@ use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_pr
 use crate::settings_model::{SettingsSection, format_compact_number};
 use crate::text_cursor::caret_index;
 use crate::theme::{ThemeTokens, font_size, radius};
+use crate::views::branch_picker::render_branch_picker;
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
-    Animation, AnimationExt, Bounds, BoxShadow, Context, Corners, Edges, FontWeight,
+    Animation, AnimationExt, Bounds, BoxShadow, Context, Corner, Corners, Edges, FontWeight,
     HighlightStyle, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    PathBuilder, Pixels, Point, Styled, StyledText, anchored, canvas, div, point, prelude::*, px,
-    quad, rgba, size,
+    PathBuilder, Pixels, Point, Styled, StyledText, anchored, canvas, deferred, div, point,
+    prelude::*, px, quad, rgba, size,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
-use zeal_protocol::{AutonomyMode, CheckoutMode};
+use zeal_protocol::AutonomyMode;
 
 const COMPOSER_MODEL_MAX_W_PX: f32 = 220.0;
 const COMPOSER_BRANCH_MAX_W_PX: f32 = 180.0;
@@ -90,7 +91,7 @@ pub(crate) fn render_composer(
     } else if worktree_locked {
         format!("Session is bound to worktree {execution_dir} ({branch_label})")
     } else {
-        "Toggle between local checkout and isolated Git worktree".to_string()
+        "Choose a branch or a new worktree".to_string()
     };
     let ring_fill = app.context_ring_fill;
     let has_content = !state.composer_text.trim().is_empty() || !state.attached_files.is_empty();
@@ -617,11 +618,25 @@ pub(crate) fn render_composer(
                         // the branch label alone or drops it below the viewport edge.
                         .child(
                             div()
+                                .relative()
                                 .flex()
                                 .items_center()
                                 .gap_1()
                                 .min_w_0()
                                 .max_w_full()
+                                // The popover grows upward from the checkout button.
+                                .when_some(state.branch_picker.as_ref(), |row, picker| {
+                                    row.child(
+                                        div().absolute().left_0().bottom(px(32.0)).child(deferred(
+                                            anchored()
+                                                .anchor(Corner::BottomLeft)
+                                                .snap_to_window_with_margin(px(8.0))
+                                                .child(render_branch_picker(
+                                                    app, picker, tokens, cx,
+                                                )),
+                                        )),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("toggle-checkout")
@@ -639,7 +654,7 @@ pub(crate) fn render_composer(
                                         .focus(|s| {
                                             s.border_color(ThemeTokens::color(tokens.border_focus))
                                         })
-                                        .when(!worktree_locked, |el| {
+                                        .when(!state.worktree_pending, |el| {
                                             el.cursor_pointer()
                                                 .hover(|s| {
                                                     s.bg(ThemeTokens::color(tokens.surface_subtle))
@@ -650,17 +665,14 @@ pub(crate) fn render_composer(
                                                             tokens.border_focus,
                                                         ))
                                                 })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|_app, _ev, _w, cx| {
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
                                                 .on_click(cx.listener(|app, _ev, _w, cx| {
-                                                    let next = match app.state.checkout_mode {
-                                                        CheckoutMode::Local => {
-                                                            CheckoutMode::Worktree
-                                                        }
-                                                        CheckoutMode::Worktree => {
-                                                            CheckoutMode::Local
-                                                        }
-                                                    };
-                                                    app.state.set_checkout_mode(next);
-                                                    cx.notify();
+                                                    app.toggle_branch_picker(cx);
                                                 }))
                                         })
                                         .when(worktree_locked && !state.worktree_pending, |el| {
@@ -671,7 +683,9 @@ pub(crate) fn render_composer(
                                             ))
                                         })
                                         .child(checkout_label)
-                                        .tooltip(text_tooltip(checkout_tooltip, tokens)),
+                                        .when(state.branch_picker.is_none(), |el| {
+                                            el.tooltip(text_tooltip(checkout_tooltip, tokens))
+                                        }),
                                 )
                                 .child(
                                     div()

@@ -2039,6 +2039,7 @@ async fn a_chosen_worktree_folder_is_checked_and_never_silently_replaced() {
     let create = || ClientCommand::CreateWorktree {
         session_id: repo.session_id.clone(),
         label: None,
+        base: None,
     };
 
     hub.update("[logging]\nlevel = \"info\"\n").await;

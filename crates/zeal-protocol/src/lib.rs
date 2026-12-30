@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -686,6 +686,35 @@ pub enum SessionChangesStatus {
 pub struct RevisionPair {
     pub merge_base_oid: String,
     pub tip_oid: String,
+}
+
+/// One local branch of a checkout, by its short name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutBranch {
+    pub name: String,
+    /// The other worktree that has the branch checked out.
+    pub worktree_path: Option<String>,
+}
+
+/// What the checkout of a chat is on, and what it can change to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutBranchList {
+    pub project: String,
+    /// `None` when `HEAD` is detached.
+    pub current: Option<String>,
+    /// Short commit of a detached `HEAD`.
+    pub detached_at: Option<String>,
+    pub branches: Vec<CheckoutBranch>,
+    /// Whether there are more branches than listed.
+    pub partial: bool,
+    /// Whether tracked files have uncommitted changes.
+    pub dirty: bool,
+    /// Why there are no branches to show.
+    pub unavailable: Option<String>,
+    /// Why this checkout cannot change branches now.
+    pub switch_blocked: Option<String>,
+    /// Why the chat cannot move to a new worktree.
+    pub worktree_blocked: Option<String>,
 }
 
 /// What a branch comparison compares, and what else can be chosen. Refs are full names.
@@ -2648,6 +2677,18 @@ pub enum ClientCommand {
         session_id: String,
         #[serde(default)]
         label: Option<String>,
+        /// Local branch to start from instead of `HEAD` (privileged when given).
+        #[serde(default)]
+        base: Option<String>,
+    },
+    /// Lists the local branches of the chat's checkout. Reads local Git data only.
+    ListCheckoutBranches {
+        session_id: String,
+    },
+    /// Switches the chat's local checkout. Refused when work could be lost.
+    SwitchCheckoutBranch {
+        session_id: String,
+        branch: String,
     },
     ListWorktrees {
         session_id: String,
@@ -3229,6 +3270,9 @@ impl ClientCommand {
                 | Self::RemoveWorktree { .. }
                 | Self::GetSessionChanges { .. }
                 | Self::GetBranchChanges { .. }
+                | Self::ListCheckoutBranches { .. }
+                | Self::SwitchCheckoutBranch { .. }
+                | Self::CreateWorktree { base: Some(_), .. }
                 | Self::SetSessionPull { .. }
                 | Self::GetSessionPulls { .. }
                 | Self::SetPullDiscovery { .. }
@@ -3553,6 +3597,16 @@ pub enum ServerEvent {
         generation: u64,
         comparison: BranchComparison,
         status: SessionChangesStatus,
+    },
+    /// Direct reply to [`ClientCommand::ListCheckoutBranches`] (never persisted).
+    CheckoutBranches {
+        session_id: String,
+        list: CheckoutBranchList,
+    },
+    /// Direct reply to [`ClientCommand::SwitchCheckoutBranch`] (never persisted).
+    CheckoutSwitched {
+        session_id: String,
+        branch: String,
     },
     /// Direct reply to [`ClientCommand::GetSessionPulls`] (never persisted).
     SessionPulls {
@@ -4002,6 +4056,8 @@ impl ServerEvent {
             | Self::UpdateStatus { .. }
             | Self::SessionChanges { .. }
             | Self::BranchChanges { .. }
+            | Self::CheckoutBranches { .. }
+            | Self::CheckoutSwitched { .. }
             | Self::SessionPulls { .. }
             | Self::SessionPullsUpdated { .. }
             | Self::GitHubAccounts { .. }
