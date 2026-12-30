@@ -18,8 +18,8 @@ use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, Bounds, BoxShadow, Context, Corners, Edges, FontWeight,
     HighlightStyle, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    PathBuilder, Pixels, Point, Styled, StyledText, canvas, div, point, prelude::*, px, quad, rgba,
-    size,
+    PathBuilder, Pixels, Point, Styled, StyledText, anchored, canvas, div, point, prelude::*, px,
+    quad, rgba, size,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
@@ -1062,13 +1062,12 @@ pub(crate) fn render_model_popover_anchored(
     let effort_footer =
         render_thermal_matrix_slider(app, &active_spec, display_reasoning, tokens, cx);
 
-    div()
+    let popover = div()
         .id("model-selector-popover")
         .occlude()
-        .absolute()
-        .left(px(0.0))
-        .when(open_downward, |el| el.top_full())
-        .when(!open_downward, |el| el.bottom(px(36.0)))
+        .when(!open_downward, |el| {
+            el.absolute().left(px(0.0)).bottom(px(36.0))
+        })
         .w(px(256.0))
         .rounded(px(radius::POPOVER))
         .border_1()
@@ -1277,7 +1276,22 @@ pub(crate) fn render_model_popover_anchored(
                     el.opacity(delta).bottom(px(28.0 + delta * 8.0))
                 }
             },
+        );
+    if !open_downward {
+        return popover.into_any_element();
+    }
+    // Below a new chat's composer the popup can be taller than the room left, so it
+    // moves up as far as it needs to stay in the window.
+    div()
+        .absolute()
+        .left(px(0.0))
+        .top_full()
+        .child(
+            anchored()
+                .snap_to_window_with_margin(px(8.0))
+                .child(popover),
         )
+        .into_any_element()
 }
 
 /// Zeal's compact OLED Compute-Core Dot-Matrix reasoning slider:
