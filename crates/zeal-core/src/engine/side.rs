@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use zeal_agents::{AgentBackend, AgentError, SideQuestion};
-use zeal_protocol::{BackendKind, ServerEvent};
+use zeal_protocol::{BackendKind, ServerEvent, SideChatTarget, explicit_model};
 
 /// Running side question state for one session.
 pub(super) struct RunningSideChat {
@@ -99,6 +99,10 @@ fn rejected(reason: impl Into<String>) -> CommandOutcome {
     }
 }
 
+fn explicit(value: Option<String>) -> Option<String> {
+    explicit_model(value.as_deref()).map(str::to_string)
+}
+
 impl CoreEngine {
     pub(super) async fn ask_side_question(
         &self,
@@ -107,6 +111,7 @@ impl CoreEngine {
         fresh: bool,
         thread_id: Option<String>,
         quote: Option<String>,
+        target: Option<SideChatTarget>,
     ) -> Result<CommandOutcome, CoreError> {
         if content.trim().is_empty() {
             return Ok(rejected("a side question must not be empty"));
@@ -150,19 +155,39 @@ impl CoreEngine {
             Err(reason) => return Ok(rejected(reason)),
         };
         let shared = self.shared();
-        let model = shared
-            .config
-            .side_chat
-            .model
-            .clone()
-            .filter(|model| !model.trim().is_empty())
-            .or_else(|| {
-                (session.active_backend == BackendKind::Native)
-                    .then(|| session.model.clone())
-                    .flatten()
-            });
         let config = self.config();
-        if let Some(off) = config.off_provider(BackendKind::Native, model.as_deref(), None) {
+        let (model, reasoning_effort) = match target {
+            Some(target) if target.backend != BackendKind::Native => {
+                let name = ProviderId::for_route(
+                    target.backend,
+                    None,
+                    target.acp_agent.as_deref(),
+                    &config,
+                )
+                .map_or_else(|| "this agent".to_string(), |id| id.label());
+                return Ok(rejected(format!(
+                    "side chat cannot use {name}. It runs on API models only. Choose an Anthropic, \
+                     OpenAI or Gemini API model for this side chat; usage is billed to that API key."
+                )));
+            }
+            Some(target) => (explicit(target.model), explicit(target.reasoning_effort)),
+            None => (
+                shared
+                    .config
+                    .side_chat
+                    .model
+                    .clone()
+                    .filter(|model| !model.trim().is_empty())
+                    .or_else(|| {
+                        (session.active_backend == BackendKind::Native)
+                            .then(|| session.model.clone())
+                            .flatten()
+                    }),
+                None,
+            ),
+        };
+        let model = model.unwrap_or_else(|| config.llm.default_model.clone());
+        if let Some(off) = config.off_provider(BackendKind::Native, Some(&model), None) {
             // A chat that already talks to this provider may also ask it on the side.
             let main = ProviderId::for_route(
                 session.active_backend,
@@ -180,11 +205,18 @@ impl CoreEngine {
             ));
         };
 
+        let route = SideChatTarget {
+            backend: BackendKind::Native,
+            model: Some(model),
+            acp_agent: None,
+            reasoning_effort,
+        };
         let question = ServerEvent::SideChatQuestion {
             content: content.clone(),
             fresh,
             thread_id,
             quote,
+            target: Some(route.clone()),
         };
         let sid = session_id.clone();
         let question_seq = shared
@@ -209,7 +241,7 @@ impl CoreEngine {
                 backend,
                 question_seq,
                 content,
-                model,
+                route,
                 claim,
             )
             .await;
@@ -306,7 +338,7 @@ async fn answer_side_question(
     backend: Arc<dyn AgentBackend>,
     question_seq: u64,
     content: String,
-    model: Option<String>,
+    route: SideChatTarget,
     claim: SideClaim,
 ) {
     let cancel = claim.cancel.clone();
@@ -314,7 +346,8 @@ async fn answer_side_question(
     let question = SideQuestion {
         session_id: session.id.clone(),
         question_seq,
-        model: model.clone(),
+        model: route.model.clone(),
+        reasoning_effort: route.reasoning_effort,
         question: content,
         attachments,
     };
@@ -338,7 +371,7 @@ async fn answer_side_question(
             Err("cancelled".to_string()),
             Some(resolve_ledger_model(
                 BackendKind::Native,
-                model.as_deref(),
+                route.model.as_deref(),
                 &shared.config.llm.default_model,
             )),
         ),

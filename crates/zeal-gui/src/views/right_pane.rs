@@ -949,9 +949,11 @@ fn render_side_chat_tab(
         side.draft.clone()
     };
 
-    let active_spec = state.active_model_spec();
-    let active_reasoning = state.active_reasoning_level();
+    let active_spec = state.side_model_spec(tab_id);
+    let active_reasoning = state.side_reasoning_level(tab_id);
     let inline_reasoning = active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
+    let side_menu_open = app.side_model_menu_tab == Some(tab_id);
+    let side_trigger = state.side_chat_model_trigger(tab_id);
 
     let side_composer = div()
         .relative()
@@ -1306,12 +1308,12 @@ fn render_side_chat_tab(
         .child(
             div().flex().items_center().justify_between().px_1().child(
                 div()
-                    .id("side-model-selector-btn")
+                    .id(("side-model-selector-btn", tab_id))
                     .cursor_pointer()
                     .px_2()
                     .py_1()
                     .rounded(px(radius::TRIGGER))
-                    .when(app.side_model_menu_open, |el| {
+                    .when(side_menu_open, |el| {
                         el.bg(ThemeTokens::color(tokens.surface_subtle))
                     })
                     .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
@@ -1319,7 +1321,7 @@ fn render_side_chat_tab(
                     .items_center()
                     .gap_1p5()
                     .text_size(px(font_size::TRIGGER))
-                    .text_color(ThemeTokens::color(if app.side_model_menu_open {
+                    .text_color(ThemeTokens::color(if side_menu_open {
                         tokens.text_primary
                     } else {
                         tokens.text_secondary
@@ -1329,15 +1331,14 @@ fn render_side_chat_tab(
                         13.0,
                         tokens.text_secondary,
                     ))
-                    .child({
-                        let trigger = state.side_chat_model_trigger();
+                    .child(
                         div()
                             .min_w_0()
                             .max_w(px(180.0))
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(sanitize_single_line(&trigger.name))
-                    })
+                            .child(sanitize_single_line(&side_trigger.name)),
+                    )
                     .when_some(inline_reasoning, |btn, lvl| {
                         btn.child(
                             div()
@@ -1349,7 +1350,7 @@ fn render_side_chat_tab(
                         )
                     })
                     .tooltip(text_tooltip(
-                        sanitize_single_line(&state.side_chat_model_trigger().tooltip),
+                        sanitize_single_line(&side_trigger.tooltip),
                         tokens,
                     ))
                     .on_mouse_down(
@@ -1358,19 +1359,19 @@ fn render_side_chat_tab(
                             cx.stop_propagation();
                         }),
                     )
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
                         cx.stop_propagation();
-                        if app.side_model_menu_open {
+                        if app.side_model_menu_tab == Some(tab_id) {
                             app.dismiss_model_picker(false);
                         } else {
-                            app.open_model_picker(super::ModelPickerOrigin::Side);
+                            app.open_model_picker(super::ModelPickerOrigin::Side(tab_id));
                         }
                         cx.notify();
                     })),
             ),
         )
         // Reuse the main central composer's compact Model Selector popover
-        .when(app.side_model_menu_open, |el| {
+        .when(side_menu_open, |el| {
             el.child(composer::render_model_popover_anchored(
                 app,
                 is_empty_chat,
@@ -1529,10 +1530,15 @@ fn render_side_chat_tab(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px_4()
-                .flex()
-                .justify_center()
-                .child(entries_col),
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_4()
+                        .flex()
+                        .justify_center()
+                        .child(entries_col),
+                ),
         )
         .child(
             div()

@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +60,19 @@ impl std::fmt::Debug for Hello {
 pub enum HelloResponse {
     Accepted { daemon_pid: u32 },
     Rejected { reason: String },
+}
+
+/// Route of a side chat question, separate from the session's own selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideChatTarget {
+    pub backend: BackendKind,
+    /// `None`: the default model of that backend.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Autonomy policy controlling how much freedom an agent session has.
@@ -2820,6 +2833,8 @@ pub enum ClientCommand {
         thread_id: Option<String>,
         #[serde(default)]
         quote: Option<String>,
+        #[serde(default)]
+        target: Option<SideChatTarget>,
     },
     /// Promotes a side chat exchange into the next main turn as data.
     PromoteSideChatToMain {
@@ -3597,6 +3612,8 @@ pub enum ServerEvent {
         thread_id: Option<String>,
         #[serde(default)]
         quote: Option<String>,
+        #[serde(default)]
+        target: Option<SideChatTarget>,
     },
     SideChatAnswer {
         question_seq: u64,

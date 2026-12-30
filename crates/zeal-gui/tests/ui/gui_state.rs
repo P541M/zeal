@@ -3853,3 +3853,101 @@ fn provider_models_updated_drives_codex_notice_and_clears_on_missing_entry() {
         Some("Suggested Codex models. Not checked yet.")
     );
 }
+
+#[test]
+fn long_completed_replay_and_deliberate_scroll_discipline() {
+    use zeal_gui::state::ChatScrollState;
+
+    // Wheel scroll upward from bottom unpins immediately even for small deltas inside 24px.
+    let mut scroll = ChatScrollState::default();
+    scroll.apply_wheel_scroll(-900.0, 900.0, 12.0);
+    assert!(!scroll.pinned_to_bottom);
+    scroll.mark_streaming_content();
+    assert!(scroll.unseen_while_scrolled);
+
+    // Horizontal-only wheel delta preserves the deliberate unpinned state.
+    scroll.apply_wheel_scroll(-888.0, 900.0, 0.0);
+    assert!(!scroll.pinned_to_bottom);
+    assert!(scroll.unseen_while_scrolled);
+
+    // Scrolling downward partway stays unpinned; reaching near bottom re-pins.
+    scroll.apply_wheel_scroll(-500.0, 900.0, -100.0);
+    assert!(!scroll.pinned_to_bottom);
+    scroll.apply_wheel_scroll(-860.0, 900.0, -30.0);
+    assert!(scroll.pinned_to_bottom);
+    assert!(!scroll.unseen_while_scrolled);
+
+    // Non-scrollable content remains pinned.
+    scroll.apply_wheel_scroll(0.0, 0.0, 40.0);
+    assert!(scroll.pinned_to_bottom);
+
+    // Keyboard scroll upward from bottom unpins even inside 24px; End re-pins.
+    scroll.apply_keyboard_scroll(-890.0, 900.0, true, false);
+    assert!(!scroll.pinned_to_bottom);
+    scroll.mark_streaming_content();
+    assert!(scroll.unseen_while_scrolled);
+    scroll.apply_keyboard_scroll(-900.0, 900.0, false, true);
+    assert!(scroll.pinned_to_bottom);
+    assert!(!scroll.unseen_while_scrolled);
+
+    // Reopening a completed multiline session replays all 56 token deltas and pins to bottom.
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.select_session("s-long".to_string());
+    state.apply_event(env(
+        "s-long",
+        1,
+        ServerEvent::UserMessage {
+            content: "Compare the builds.".to_string(),
+        },
+    ));
+    let mut expected = String::new();
+    for i in 1..=56 {
+        let line = if i == 1 {
+            "echo: Compare the builds.\n".to_string()
+        } else if i == 56 {
+            "Line 56: final tail line".to_string()
+        } else {
+            format!("Line {i}: details for build comparison\n")
+        };
+        expected.push_str(&line);
+        state.apply_event(env("s-long", 1 + i, ServerEvent::TokenDelta { text: line }));
+    }
+    state.apply_event(env("s-long", 58, ServerEvent::TurnCompleted));
+    state.apply_event(env(
+        "s-long",
+        59,
+        ServerEvent::ReplayComplete {
+            session_id: "s-long".to_string(),
+            last_seq: 59,
+        },
+    ));
+
+    assert!(!state.replaying);
+    assert!(!state.streaming);
+    assert!(state.chat_scroll_state.pinned_to_bottom);
+    assert!(!state.chat_scroll_state.unseen_while_scrolled);
+    assert_eq!(state.blocks.len(), 2);
+    match &state.blocks[1] {
+        ChatBlock::Assistant {
+            markdown,
+            streaming,
+            ..
+        } => {
+            assert!(!*streaming);
+            assert_eq!(markdown, &expected);
+            assert!(markdown.starts_with("echo: Compare the builds.\n"));
+            assert!(markdown.ends_with("Line 56: final tail line"));
+        }
+        other => panic!("expected completed assistant block, got {other:?}"),
+    }
+
+    // Deliberately scroll up, switch away, and reopen: reopening re-pins to bottom.
+    state
+        .chat_scroll_state
+        .apply_wheel_scroll(-900.0, 900.0, 80.0);
+    assert!(!state.chat_scroll_state.pinned_to_bottom);
+    state.select_session("s-other".to_string());
+    assert!(state.chat_scroll_state.pinned_to_bottom);
+    state.select_session("s-long".to_string());
+    assert!(state.chat_scroll_state.pinned_to_bottom);
+}
