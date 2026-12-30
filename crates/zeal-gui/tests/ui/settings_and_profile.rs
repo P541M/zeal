@@ -2543,3 +2543,181 @@ fn a_project_review_default_survives_set_change_and_remove() {
     .expect_err("a remove that does nothing");
     assert!(message.contains("raw config.toml"), "{message}");
 }
+
+#[test]
+fn connections_hub_polish_groups_badges_sizing_and_disclosure() {
+    use zeal_gui::connections::{
+        ConnectionsHubState, dialog_max_height, list_scroll_max_height, should_show_health_badge,
+    };
+    use zeal_protocol::{
+        ConnectionAccessHint, ConnectionEntry, ConnectionHealth, ConnectionKey,
+        ConnectionMembership, ConnectionSourceKind,
+    };
+
+    fn make_entry(
+        source: ConnectionSourceKind,
+        id: &str,
+        membership: ConnectionMembership,
+        health: ConnectionHealth,
+    ) -> ConnectionEntry {
+        ConnectionEntry {
+            key: ConnectionKey {
+                source,
+                id: id.to_string(),
+            },
+            name: id.to_string(),
+            source,
+            scope: ExtensionScope::Plugin,
+            membership,
+            health,
+            access: ConnectionAccessHint::ReadOnly,
+            purpose: None,
+            target: None,
+            mentions: Vec::new(),
+            example_mentions: Vec::new(),
+            tools: Vec::new(),
+            tools_discovered: false,
+            requirements: Vec::new(),
+            actions: Vec::new(),
+            detail: None,
+            server_name: None,
+        }
+    }
+
+    // 1. Visible group collapsing: 0 entries -> no sections.
+    let mut hub = ConnectionsHubState::new();
+    assert!(hub.filtered_groups().visible_sections().is_empty());
+
+    // 1 available entry -> only Available section.
+    let available = make_entry(
+        ConnectionSourceKind::BuiltinPreset,
+        "github",
+        ConnectionMembership::Available,
+        ConnectionHealth::Idle,
+    );
+    hub.entries = vec![available.clone()];
+    let one_section = hub.filtered_groups();
+    let labels: Vec<&str> = one_section
+        .visible_sections()
+        .iter()
+        .map(|(title, _)| *title)
+        .collect();
+    assert_eq!(labels, vec!["Available"]);
+
+    // Mixed entries -> all four non-empty sections in display order.
+    let connected = make_entry(
+        ConnectionSourceKind::InstalledPlugin,
+        "tracker",
+        ConnectionMembership::Connected,
+        ConnectionHealth::Ready,
+    );
+    let workspace = make_entry(
+        ConnectionSourceKind::ProjectMcp,
+        "repo-tools",
+        ConnectionMembership::Workspace,
+        ConnectionHealth::Restricted,
+    );
+    let invalid = make_entry(
+        ConnectionSourceKind::InvalidPlugin,
+        "broken",
+        ConnectionMembership::NeedsAttention,
+        ConnectionHealth::Invalid,
+    );
+    hub.entries = vec![
+        connected.clone(),
+        available.clone(),
+        workspace.clone(),
+        invalid.clone(),
+    ];
+    let mixed_groups = hub.filtered_groups();
+    let mixed_labels: Vec<&str> = mixed_groups
+        .visible_sections()
+        .iter()
+        .map(|(title, _)| *title)
+        .collect();
+    assert_eq!(
+        mixed_labels,
+        vec![
+            "Connected",
+            "Available",
+            "Workspace connections · current project",
+            "Needs attention",
+        ]
+    );
+
+    // Search hides groups with no matches.
+    hub.set_query("broken".to_string());
+    let filtered = hub.filtered_groups();
+    let filtered_labels: Vec<&str> = filtered
+        .visible_sections()
+        .iter()
+        .map(|(title, _)| *title)
+        .collect();
+    assert_eq!(filtered_labels, vec!["Needs attention"]);
+
+    // 2. Redundant Idle badge is suppressed only for unconnected Available entries.
+    assert!(!should_show_health_badge(&available));
+    for health in [
+        ConnectionHealth::Ready,
+        ConnectionHealth::Starting,
+        ConnectionHealth::NeedsSetup,
+        ConnectionHealth::Failed,
+        ConnectionHealth::Restricted,
+        ConnectionHealth::Invalid,
+    ] {
+        let e = make_entry(
+            ConnectionSourceKind::BuiltinPreset,
+            "preset",
+            ConnectionMembership::Available,
+            health,
+        );
+        assert!(
+            should_show_health_badge(&e),
+            "expected badge for Available + {health:?}"
+        );
+    }
+    for membership in [
+        ConnectionMembership::Connected,
+        ConnectionMembership::Workspace,
+        ConnectionMembership::NeedsAttention,
+    ] {
+        let e = make_entry(
+            ConnectionSourceKind::GlobalMcp,
+            "srv",
+            membership,
+            ConnectionHealth::Idle,
+        );
+        assert!(
+            should_show_health_badge(&e),
+            "expected badge for {membership:?} + Idle"
+        );
+    }
+
+    // 3. Manifest folder disclosure defaults closed and resets on close().
+    assert!(!hub.manifest_details_open);
+    hub.open = true;
+    hub.manifest_details_open = true;
+    hub.close();
+    assert!(!hub.manifest_details_open);
+    assert!(!hub.open);
+
+    // 4. Viewport-relative modal and scroll max-height helpers.
+    assert_eq!(dialog_max_height(200.0), 260.0);
+    assert_eq!(dialog_max_height(600.0), 536.0);
+    assert_eq!(dialog_max_height(900.0), 620.0);
+
+    let normal_dlg = dialog_max_height(760.0);
+    let small_dlg = dialog_max_height(420.0);
+    let tiny_dlg = dialog_max_height(240.0);
+
+    let normal_scroll = list_scroll_max_height(normal_dlg, true, false);
+    let normal_scroll_details = list_scroll_max_height(normal_dlg, true, true);
+    let normal_scroll_no_search = list_scroll_max_height(normal_dlg, false, false);
+    let small_scroll = list_scroll_max_height(small_dlg, true, false);
+    let tiny_scroll_details = list_scroll_max_height(tiny_dlg, true, true);
+
+    assert!(normal_scroll > small_scroll);
+    assert!(normal_scroll_details < normal_scroll);
+    assert!(normal_scroll_no_search > normal_scroll);
+    assert!(tiny_scroll_details >= 80.0);
+}

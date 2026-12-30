@@ -3,9 +3,36 @@
 
 use crate::actions::{InputFocus, sanitize_single_line};
 use zeal_protocol::{
-    ClientCommand, ConnectionEntry, ConnectionKey, ConnectionMembership, ConnectionMutation,
-    ConnectionPrerequisiteCheck, ConnectionSourceKind, ExtensionScope,
+    ClientCommand, ConnectionEntry, ConnectionHealth, ConnectionKey, ConnectionMembership,
+    ConnectionMutation, ConnectionPrerequisiteCheck, ConnectionSourceKind, ExtensionScope,
 };
+
+/// Maximum modal height for `viewport_height`, keeping breathing room around
+/// the dialog while clamping to a readable range.
+#[must_use]
+pub fn dialog_max_height(viewport_height: f32) -> f32 {
+    (viewport_height - 64.0).clamp(260.0, 620.0)
+}
+
+/// Maximum scrollable list height inside the dialog so short lists hug their
+/// content and long lists scroll cleanly within `dialog_max_h`.
+#[must_use]
+pub fn list_scroll_max_height(dialog_max_h: f32, show_search: bool, details_open: bool) -> f32 {
+    let header_h = 52.0;
+    let search_h = if show_search { 52.0 } else { 0.0 };
+    let footer_h = if details_open { 108.0 } else { 36.0 };
+    (dialog_max_h - header_h - search_h - footer_h).max(80.0)
+}
+
+/// Returns whether a list row should display its health badge.
+///
+/// Omits the redundant `"Idle"` badge on unconnected `Available` rows while
+/// keeping status badges visible for active, workspace, attention, and any
+/// non-`Idle` entries.
+#[must_use]
+pub fn should_show_health_badge(entry: &ConnectionEntry) -> bool {
+    !(entry.membership == ConnectionMembership::Available && entry.health == ConnectionHealth::Idle)
+}
 
 /// Where the Plugins & Connections hub was opened from so close restores origin.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -53,6 +80,30 @@ pub struct HubGroups<'a> {
     pub needs_attention: Vec<&'a ConnectionEntry>,
 }
 
+impl<'a> HubGroups<'a> {
+    /// Returns only non-empty groups in display order with their headings.
+    #[must_use]
+    pub fn visible_sections(&self) -> Vec<(&'static str, &[&'a ConnectionEntry])> {
+        let mut sections = Vec::new();
+        if !self.connected.is_empty() {
+            sections.push(("Connected", self.connected.as_slice()));
+        }
+        if !self.available.is_empty() {
+            sections.push(("Available", self.available.as_slice()));
+        }
+        if !self.workspace.is_empty() {
+            sections.push((
+                "Workspace connections · current project",
+                self.workspace.as_slice(),
+            ));
+        }
+        if !self.needs_attention.is_empty() {
+            sections.push(("Needs attention", self.needs_attention.as_slice()));
+        }
+        sections
+    }
+}
+
 /// Authoritative snapshot and dialog-local navigation state shared between the
 /// Plugins & Connections popup and Settings → Plugins & Connections.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +147,7 @@ pub struct ConnectionsHubState {
     pub saved_refresh_needed: bool,
     pub announcement: Option<String>,
     pub list_scroll_index: usize,
+    pub manifest_details_open: bool,
 }
 
 impl Default for ConnectionsHubState {
@@ -138,6 +190,7 @@ impl ConnectionsHubState {
             saved_refresh_needed: false,
             announcement: None,
             list_scroll_index: 0,
+            manifest_details_open: false,
         }
     }
 
@@ -614,6 +667,7 @@ impl ConnectionsHubState {
         self.open = false;
         self.detail_open = false;
         self.confirmation = None;
+        self.manifest_details_open = false;
         self.focus = HubFocus::Search;
         if !self.awaiting_post_save_refresh {
             self.pending_list = None;

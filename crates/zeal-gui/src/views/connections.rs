@@ -7,10 +7,12 @@
 
 use crate::actions::sanitize_single_line;
 use crate::anim::{ease_out_cubic, popup_duration};
-use crate::connections::{HubConfirmation, HubFocus};
+use crate::connections::{
+    HubConfirmation, HubFocus, dialog_max_height, list_scroll_max_height, should_show_health_badge,
+};
 use crate::icons::{Icon, lucide_icon};
 use crate::theme::{ThemeTokens, font_size, radius};
-use crate::views::{MONO_FONT, ZealGuiApp, caret_bar};
+use crate::views::{MONO_FONT, ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, ClipboardItem, Context, FontWeight, IntoElement, MouseButton,
     ParentElement, Styled, div, prelude::*, px,
@@ -210,8 +212,25 @@ fn icon_action_button(
         .child(label)
 }
 
+fn connection_icon(entry: &ConnectionEntry) -> Icon {
+    match entry.source {
+        ConnectionSourceKind::BuiltinPreset => {
+            if entry.key.id.to_ascii_lowercase().contains("github") {
+                Icon::GitBranch
+            } else {
+                Icon::Puzzle
+            }
+        }
+        ConnectionSourceKind::InstalledPlugin => Icon::Puzzle,
+        ConnectionSourceKind::GlobalMcp => Icon::Plug,
+        ConnectionSourceKind::ProjectMcp => Icon::FolderOpen,
+        ConnectionSourceKind::InvalidPlugin => Icon::TriangleExclamationPoint,
+    }
+}
+
 pub(crate) fn render_connections_modal(
     app: &ZealGuiApp,
+    viewport_height: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> Option<impl IntoElement> {
@@ -221,11 +240,12 @@ pub(crate) fn render_connections_modal(
     }
     let dur = popup_duration(app.state.appearance.reduced_motion);
     let has_confirmation = hub.confirmation.is_some();
+    let max_h = dialog_max_height(viewport_height);
 
     let body = if hub.detail_open {
-        render_detail_view(app, tokens, cx).into_any_element()
+        render_detail_view(app, max_h, tokens, cx).into_any_element()
     } else {
-        render_list_view(app, tokens, cx).into_any_element()
+        render_list_view(app, max_h, tokens, cx).into_any_element()
     };
 
     Some(
@@ -251,8 +271,8 @@ pub(crate) fn render_connections_modal(
                     .relative()
                     .w_full()
                     .max_w(px(680.0))
-                    .h_full()
-                    .max_h(px(620.0))
+                    .max_h(px(max_h))
+                    .when(has_confirmation, |dlg| dlg.min_h(px(280.0_f32.min(max_h))))
                     .overflow_hidden()
                     .rounded(px(radius::MODAL))
                     .border_1()
@@ -284,6 +304,7 @@ pub(crate) fn render_connections_modal(
 
 fn render_list_view(
     app: &ZealGuiApp,
+    dialog_max_h: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -297,25 +318,21 @@ fn render_list_view(
     let info_note = hub.info_note.clone();
     let announcement = hub.announcement.clone();
     let plugins_dir_hint = hub.plugins_dir_hint.clone();
+    let details_open = hub.manifest_details_open;
 
     let groups = hub.filtered_groups();
-    let connected_count = groups.connected.len();
-    let available_count = groups.available.len();
-    let workspace_count = groups.workspace.len();
-    let attention_count = groups.needs_attention.len();
-    let visible_total = connected_count + available_count + workspace_count + attention_count;
+    let sections = groups.visible_sections();
+    let visible_total: usize = sections.iter().map(|(_, items)| items.len()).sum();
     let has_any_entries = !hub.entries.is_empty();
-    let only_connected = has_any_entries
-        && query.trim().is_empty()
-        && connected_count > 0
-        && available_count == 0
-        && workspace_count == 0
-        && attention_count == 0;
+    let show_search = has_any_entries || !query.is_empty();
+    let scroll_max_h = list_scroll_max_height(dialog_max_h, show_search, details_open);
 
     let mut scroll = div()
         .id("connections-list-scroll")
-        .flex_1()
+        .w_full()
+        .flex_shrink()
         .min_h_0()
+        .max_h(px(scroll_max_h))
         .overflow_y_scroll()
         .px_4()
         .py_3()
@@ -458,33 +475,57 @@ fn render_list_view(
     } else if !has_any_entries {
         scroll = scroll.child(
             div()
-                .py_8()
+                .py_6()
+                .px_4()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap_2()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(lucide_icon(Icon::Puzzle, 18.0, tokens.text_secondary))
-                .child("No plugins or connections found")
                 .child(
-                    action_button(
-                        "connections-empty-refresh",
-                        "Refresh",
-                        false,
-                        false,
-                        loading,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.refresh_connections_hub(cx);
-                    })),
+                    div()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded(px(radius::ROW))
+                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(lucide_icon(Icon::Puzzle, 18.0, tokens.text_secondary)),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .text_size(px(font_size::BASE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child("No plugins or connections yet"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("Add a preset or local plugin manifest, then refresh."),
+                )
+                .child(
+                    div().pt_1().child(
+                        action_button(
+                            "connections-empty-refresh",
+                            "Refresh",
+                            false,
+                            false,
+                            loading,
+                            tokens,
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.refresh_connections_hub(cx);
+                        })),
+                    ),
                 ),
         );
     } else if visible_total == 0 {
         scroll = scroll.child(
             div()
-                .py_8()
+                .py_6()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -513,65 +554,32 @@ fn render_list_view(
         );
     } else {
         let mut row_uid = 0usize;
-        scroll = scroll.child(render_group_section(
-            "Connected",
-            &groups.connected,
-            &mut row_uid,
-            app,
-            tokens,
-            cx,
-        ));
-        scroll = scroll.child(render_group_section(
-            "Available",
-            &groups.available,
-            &mut row_uid,
-            app,
-            tokens,
-            cx,
-        ));
-        if !groups.workspace.is_empty() {
+        for (heading, entries) in sections {
             scroll = scroll.child(render_group_section(
-                "Workspace connections · current project",
-                &groups.workspace,
+                heading,
+                entries,
                 &mut row_uid,
                 app,
                 tokens,
                 cx,
             ));
-        }
-        if !groups.needs_attention.is_empty() {
-            scroll = scroll.child(render_group_section(
-                "Needs attention",
-                &groups.needs_attention,
-                &mut row_uid,
-                app,
-                tokens,
-                cx,
-            ));
-        }
-        if only_connected {
-            scroll = scroll.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("No additional plugins"),
-            );
         }
     }
 
-    let footer_hint = match plugins_dir_hint {
-        Some(dir) if !dir.trim().is_empty() => format!(
-            "Local manifests read from {}. Click Refresh after adding or editing files.",
-            sanitize_single_line(&dir)
-        ),
-        _ => "Click Refresh after adding or editing local plugin manifests.".to_string(),
+    let clean_dir_hint = plugins_dir_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(sanitize_single_line);
+
+    let troubleshooting_text = if clean_dir_hint.is_some() {
+        "Add or edit local plugin manifests in this folder, then click Refresh. Invalid manifests appear under Needs attention."
+    } else {
+        "Click Refresh after adding or editing local plugin manifests. Invalid manifests appear under Needs attention."
     };
 
     div()
         .w_full()
-        .h_full()
         .flex()
         .flex_col()
         .min_h_0()
@@ -617,6 +625,7 @@ fn render_list_view(
                                 loading,
                                 tokens,
                             )
+                            .tooltip(text_tooltip("Refresh plugins and connections", tokens))
                             .on_click(cx.listener(
                                 |app, _ev, _w, cx| {
                                     app.refresh_connections_hub(cx);
@@ -631,6 +640,7 @@ fn render_list_view(
                                 false,
                                 tokens,
                             )
+                            .tooltip(text_tooltip("Close (Esc)", tokens))
                             .on_click(cx.listener(
                                 |app, _ev, _w, cx| {
                                     app.close_connections_hub(cx);
@@ -639,91 +649,192 @@ fn render_list_view(
                         ),
                 ),
         )
-        // Search row
-        .child(
-            div().flex_shrink_0().px_4().pt_3().pb_2().child(
-                div()
-                    .id("connections-search-input")
-                    .cursor_text()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .rounded(px(radius::CONTROL))
-                    .border_1()
-                    .border_color(ThemeTokens::color(if search_focused {
-                        tokens.accent
-                    } else {
-                        tokens.border_subtle
-                    }))
-                    .bg(ThemeTokens::color(tokens.surface_input_subtle))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.state.connections.focus = HubFocus::Search;
-                        cx.notify();
-                    }))
-                    .child(lucide_icon(Icon::Search, 14.0, tokens.text_secondary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .text_size(px(font_size::BASE))
-                            .text_color(ThemeTokens::color(if query.is_empty() {
-                                tokens.text_secondary
-                            } else {
-                                tokens.text_primary
-                            }))
-                            .when(search_focused && query.is_empty(), |row| {
-                                row.child(caret_bar(app.caret_visible, 14.0, tokens))
-                            })
-                            .child(div().min_w_0().truncate().child(if query.is_empty() {
-                                "Search plugins and connections…".to_string()
-                            } else {
-                                sanitize_single_line(&query)
-                            }))
-                            .when(search_focused && !query.is_empty(), |row| {
-                                row.child(caret_bar(app.caret_visible, 14.0, tokens))
-                            }),
-                    )
-                    .when(!query.is_empty(), |row| {
-                        row.child(
+        // Search row (hidden when empty and query is empty)
+        .when(show_search, |root| {
+            root.child(
+                div().flex_shrink_0().px_4().pt_3().pb_2().child(
+                    div()
+                        .id("connections-search-input")
+                        .cursor_text()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(ThemeTokens::color(if search_focused {
+                            tokens.accent
+                        } else {
+                            tokens.border_subtle
+                        }))
+                        .bg(ThemeTokens::color(tokens.surface_input_subtle))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.connections.focus = HubFocus::Search;
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(Icon::Search, 14.0, tokens.text_secondary))
+                        .child(
                             div()
-                                .id("connections-search-clear")
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(radius::KEYCAP))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child("Clear")
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    app.state.connections.set_query(String::new());
-                                    app.state.connections.focus = HubFocus::Search;
-                                    cx.notify();
-                                })),
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .text_size(px(font_size::BASE))
+                                .text_color(ThemeTokens::color(if query.is_empty() {
+                                    tokens.text_secondary
+                                } else {
+                                    tokens.text_primary
+                                }))
+                                .when(search_focused && query.is_empty(), |row| {
+                                    row.child(caret_bar(app.caret_visible, 14.0, tokens))
+                                })
+                                .child(div().min_w_0().truncate().child(if query.is_empty() {
+                                    "Search plugins and connections…".to_string()
+                                } else {
+                                    sanitize_single_line(&query)
+                                }))
+                                .when(search_focused && !query.is_empty(), |row| {
+                                    row.child(caret_bar(app.caret_visible, 14.0, tokens))
+                                }),
                         )
-                    }),
-            ),
-        )
+                        .when(!query.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .id("connections-search-clear")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(radius::KEYCAP))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("Clear")
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        app.state.connections.set_query(String::new());
+                                        app.state.connections.focus = HubFocus::Search;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                ),
+            )
+        })
         // Scrolling list body
         .child(scroll)
-        // Footer
+        // Footer disclosure
         .child(
             div()
                 .flex_shrink_0()
                 .px_4()
-                .py_2p5()
+                .py_2()
                 .border_t_1()
                 .border_color(ThemeTokens::color(tokens.border_hairline))
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(footer_hint),
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .id("connections-manifest-details-toggle")
+                        .cursor_pointer()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
+                        .tooltip(text_tooltip(
+                            "Show or hide local manifest path and troubleshooting tips",
+                            tokens,
+                        ))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.connections.manifest_details_open =
+                                !app.state.connections.manifest_details_open;
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(
+                            if details_open {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            13.0,
+                            tokens.text_secondary,
+                        ))
+                        .child("Manifest folder & troubleshooting"),
+                )
+                .when(details_open, |footer| {
+                    footer.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .pb_1()
+                            .when_some(clean_dir_hint.clone(), |col, dir| {
+                                let copy_dir = dir.clone();
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(px(radius::ROW))
+                                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_family(MONO_FONT)
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child(dir),
+                                        )
+                                        .child(
+                                            icon_action_button(
+                                                "connections-copy-manifest-dir",
+                                                Icon::Copy,
+                                                "Copy",
+                                                false,
+                                                tokens,
+                                            )
+                                            .tooltip(text_tooltip(
+                                                "Copy manifest folder path",
+                                                tokens,
+                                            ))
+                                            .on_click(
+                                                cx.listener(move |app, _ev, _w, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(copy_dir.clone()),
+                                                    );
+                                                    app.state.connections.info_note = Some(
+                                                        "Copied manifest folder path to clipboard."
+                                                            .to_string(),
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(troubleshooting_text),
+                            ),
+                    )
+                }),
         )
 }
 
@@ -739,44 +850,16 @@ fn render_group_section(
     let list_focused = app.state.connections.focus == HubFocus::List
         && app.state.connections.confirmation.is_none();
 
-    let mut section = div().flex().flex_col().gap_1p5().child(
-        div()
-            .px_1()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(
-                div()
-                    .text_size(px(font_size::SECTION_HEADER))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(title.to_string()),
-            )
-            .child(
-                div()
-                    .px_1p5()
-                    .rounded_full()
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .text_size(px(11.0))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(entries.len().to_string()),
-            ),
-    );
+    let mut list = div()
+        .w_full()
+        .rounded(px(radius::ROW))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .overflow_hidden()
+        .flex()
+        .flex_col();
 
-    if entries.is_empty() {
-        return section.child(
-            div()
-                .px_3()
-                .py_2()
-                .rounded(px(radius::ROW))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child("None"),
-        );
-    }
-
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let uid = *row_uid;
         *row_uid += 1;
         let is_selected = selected_key == Some(&entry.key);
@@ -788,96 +871,196 @@ fn render_group_section(
             ConnectionMembership::Workspace | ConnectionMembership::NeedsAttention => "Details",
         };
         let is_connect = entry.membership == ConnectionMembership::Available;
-        let row_meta = format!(
-            "{} · {} · {}",
-            source_label(entry.source),
-            scope_label(entry.scope),
-            access_label(entry.access)
+        let is_error = matches!(
+            entry.health,
+            ConnectionHealth::Invalid | ConnectionHealth::Failed
         );
+        let icon_bg = if is_error {
+            tokens.status_danger_bg
+        } else {
+            tokens.surface_subtle
+        };
+        let icon_fg = if is_error {
+            tokens.danger
+        } else {
+            tokens.text_secondary
+        };
 
-        section = section.child(
+        let error_detail = if is_error {
+            entry
+                .detail
+                .as_deref()
+                .map(sanitize_single_line)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let (secondary_text, secondary_is_error) = if let Some(err) = error_detail {
+            (err, true)
+        } else if let Some(purpose) = entry
+            .purpose
+            .as_deref()
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+        {
+            (purpose, false)
+        } else {
+            (
+                format!(
+                    "{} · {}",
+                    source_label(entry.source),
+                    access_label(entry.access)
+                ),
+                false,
+            )
+        };
+
+        let indicator_color = if is_selected && list_focused {
+            tokens.accent
+        } else if is_selected {
+            tokens.border_focus
+        } else {
+            0x0000_0000
+        };
+
+        list = list.child(
             div()
-                .id(("connections-row", uid))
-                .cursor_pointer()
                 .w_full()
-                .px_3()
-                .py_2p5()
-                .rounded(px(radius::ROW))
-                .border_1()
-                .border_color(ThemeTokens::color(if is_selected && list_focused {
-                    tokens.accent
-                } else if is_selected {
-                    tokens.border_focus
-                } else {
-                    tokens.border_hairline
-                }))
-                .when(is_selected, |el| {
-                    el.bg(ThemeTokens::color(tokens.surface_active_item))
+                .when(idx > 0, |el| {
+                    el.border_t_1()
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
                 })
-                .when(!is_selected, |el| {
-                    el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
-                })
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.state.connections.open_detail(key_open.clone());
-                    cx.notify();
-                }))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(180.0))
+                        .id(("connections-row", uid))
+                        .cursor_pointer()
+                        .w_full()
+                        .px_2p5()
+                        .py_2()
+                        .border_l_2()
+                        .border_color(ThemeTokens::color(indicator_color))
+                        .when(is_selected, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        })
+                        .when(!is_selected, |el| {
+                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                        })
                         .flex()
-                        .flex_col()
-                        .gap_0p5()
+                        .items_center()
+                        .gap_2p5()
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.connections.open_detail(key_open.clone());
+                            cx.notify();
+                        }))
                         .child(
                             div()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .flex_shrink_0()
+                                .rounded(px(radius::TRIGGER))
+                                .bg(ThemeTokens::color(icon_bg))
                                 .flex()
-                                .flex_wrap()
                                 .items_center()
-                                .gap_2()
+                                .justify_center()
+                                .child(lucide_icon(connection_icon(entry), 14.0, icon_fg)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
                                 .child(
                                     div()
+                                        .w_full()
+                                        .truncate()
                                         .text_size(px(font_size::BASE))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text_primary))
                                         .child(sanitize_single_line(&entry.name)),
                                 )
-                                .child(health_badge(entry.health, tokens)),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(if secondary_is_error {
+                                            tokens.danger
+                                        } else {
+                                            tokens.text_secondary
+                                        }))
+                                        .child(secondary_text),
+                                ),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(row_meta),
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(should_show_health_badge(entry), |el| {
+                                    el.child(health_badge(entry.health, tokens))
+                                })
+                                .child(
+                                    action_button(
+                                        ("connections-row-action", uid),
+                                        primary_label,
+                                        is_connect,
+                                        false,
+                                        false,
+                                        tokens,
+                                    )
+                                    .min_w(px(68.0))
+                                    .justify_center()
+                                    .on_click(cx.listener(
+                                        move |app, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            app.state.connections.open_detail(key_btn.clone());
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
                         ),
-                )
-                .child(
-                    action_button(
-                        ("connections-row-action", uid),
-                        primary_label,
-                        is_connect,
-                        false,
-                        false,
-                        tokens,
-                    )
-                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        cx.stop_propagation();
-                        app.state.connections.open_detail(key_btn.clone());
-                        cx.notify();
-                    })),
                 ),
         );
     }
 
-    section
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .px_1()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(font_size::SECTION_HEADER))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .rounded_full()
+                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                        .text_size(px(11.0))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(entries.len().to_string()),
+                ),
+        )
+        .child(list)
 }
 
 fn render_detail_view(
     app: &ZealGuiApp,
+    dialog_max_h: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -890,7 +1073,6 @@ fn render_detail_view(
     let Some(entry) = selected_entry else {
         return div()
             .w_full()
-            .h_full()
             .flex()
             .flex_col()
             .child(
@@ -910,6 +1092,7 @@ fn render_detail_view(
                             false,
                             tokens,
                         )
+                        .tooltip(text_tooltip("Back to connections list", tokens))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.connections.back_from_detail();
                             cx.notify();
@@ -923,6 +1106,7 @@ fn render_detail_view(
                             false,
                             tokens,
                         )
+                        .tooltip(text_tooltip("Close (Esc)", tokens))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.close_connections_hub(cx);
                         })),
@@ -948,11 +1132,14 @@ fn render_detail_view(
     let active_session = app.state.active_session_id.clone();
     let error = hub.error.clone();
     let info_note = hub.info_note.clone();
+    let scroll_max_h = (dialog_max_h - 112.0).max(80.0);
 
     let mut content = div()
         .id("connections-detail-scroll")
-        .flex_1()
+        .w_full()
+        .flex_shrink()
         .min_h_0()
+        .max_h(px(scroll_max_h))
         .overflow_y_scroll()
         .px_4()
         .py_3()
@@ -1129,6 +1316,7 @@ fn render_detail_view(
                             false,
                             tokens,
                         )
+                        .tooltip(text_tooltip("Copy example mention", tokens))
                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(ex_copy.clone()));
                             app.state.connections.info_note =
@@ -1315,6 +1503,7 @@ fn render_detail_view(
                                         false,
                                         tokens,
                                     )
+                                    .tooltip(text_tooltip("Copy setup command", tokens))
                                     .on_click(cx.listener(
                                         move |app, _ev, _w, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1354,6 +1543,7 @@ fn render_detail_view(
                         checking_setup || mutating,
                         tokens,
                     )
+                    .tooltip(text_tooltip("Recheck prerequisite setup", tokens))
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                         app.recheck_connection_setup(recheck_key.clone(), cx);
                     })),
@@ -1447,6 +1637,7 @@ fn render_detail_view(
                             mutating,
                             tokens,
                         )
+                        .tooltip(text_tooltip("Restart MCP server", tokens))
                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                             app.send(zeal_protocol::ClientCommand::RestartMcpServer {
                                 session_id: sid.clone(),
@@ -1479,7 +1670,6 @@ fn render_detail_view(
 
     div()
         .w_full()
-        .h_full()
         .flex()
         .flex_col()
         .min_h_0()
@@ -1504,6 +1694,7 @@ fn render_detail_view(
                         false,
                         tokens,
                     )
+                    .tooltip(text_tooltip("Back to connections list", tokens))
                     .on_click(cx.listener(|app, _ev, _w, cx| {
                         app.state.connections.back_from_detail();
                         cx.notify();
@@ -1511,6 +1702,7 @@ fn render_detail_view(
                 )
                 .child(
                     icon_action_button("connections-detail-close", Icon::X, "Close", false, tokens)
+                        .tooltip(text_tooltip("Close (Esc)", tokens))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.close_connections_hub(cx);
                         })),
