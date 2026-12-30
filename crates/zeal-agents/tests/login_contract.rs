@@ -914,3 +914,97 @@ async fn a_cli_that_rejects_what_zeal_needs_is_incompatible_and_a_silent_one_is_
     .await;
     assert!(!probe.incompatible);
 }
+
+#[tokio::test]
+async fn codex_probe_masks_account_identity_and_parses_reported_quotas_without_inventing_empty_tracks()
+ {
+    use zeal_agents::login::{mask_account_identity, parse_codex_rate_limits};
+    use zeal_protocol::ProviderQuotaStatus;
+
+    assert_eq!(
+        mask_account_identity("person@example.test").as_deref(),
+        Some("p\u{2022}\u{2022}\u{2022}@example.test")
+    );
+    assert_eq!(
+        mask_account_identity("a@example.test").as_deref(),
+        Some("\u{2022}@example.test")
+    );
+    assert_eq!(mask_account_identity("   "), None);
+
+    let (unknown, _) = parse_codex_rate_limits(&serde_json::json!({
+        "rateLimits": {"secondary": {"usedPercent": 15}}
+    }));
+    assert!(unknown.is_empty());
+
+    // Partial quota data: only primary window reported -> only 1 window returned, no empty Week track.
+    let (partial_windows, partial_plan) = parse_codex_rate_limits(&serde_json::json!({
+        "rateLimits": {
+            "primary": { "usedPercent": 42.4, "windowDurationMins": 300, "resetsAt": 1_760_003_600 },
+            "planType": "plus"
+        }
+    }));
+    assert_eq!(partial_windows.len(), 1);
+    assert_eq!(partial_windows[0].label, "Session");
+    assert_eq!(partial_windows[0].used_percent, 42);
+    assert_eq!(partial_windows[0].resets_at_unix, Some(1_760_003_600));
+    assert_eq!(partial_plan.as_deref(), Some("ChatGPT Plus"));
+
+    // Full Codex probe with account/rateLimits/read returning Session + Week windows.
+    let stream = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.180.0"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"account":{"type":"chatgpt","email":"secret.user@example.test","planType":"plus"},"requiresOpenaiAuth":true}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"result":{"data":[],"nextCursor":null}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":100,"result":{"rateLimits":{"primary":{"usedPercent":60,"windowDurationMins":300,"resetsAt":1760003600},"secondary":{"usedPercent":25,"windowDurationMins":10080,"resetsAt":1760500000}}}}"#,
+        "\n"
+    );
+    let probe = run_codex_probe_protocol(
+        BufReader::new(stream.as_bytes()),
+        tokio::io::sink(),
+        Duration::from_secs(2),
+        |_, _| {},
+    )
+    .await;
+    assert_eq!(probe.accounts.len(), 1);
+    let acc = &probe.accounts[0];
+    assert_eq!(
+        acc.masked_identity,
+        "s\u{2022}\u{2022}\u{2022}@example.test"
+    );
+    assert!(!acc.masked_identity.contains("secret.user@example.test"));
+    assert_eq!(acc.plan.as_deref(), Some("ChatGPT Plus"));
+    assert!(acc.in_use);
+    assert_eq!(acc.quota_status, ProviderQuotaStatus::Reported);
+    assert_eq!(acc.quota_windows.len(), 2);
+    assert_eq!(acc.quota_windows[0].label, "Session");
+    assert_eq!(acc.quota_windows[0].used_percent, 60);
+    assert_eq!(acc.quota_windows[1].label, "Week");
+    assert_eq!(acc.quota_windows[1].used_percent, 25);
+
+    // Unsupported account/rateLimits/read -> Unavailable with zero windows.
+    let no_limits = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.180.0"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"account":{"type":"chatgpt","email":"secret.user@example.test","planType":"pro"},"requiresOpenaiAuth":true}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"result":{"data":[],"nextCursor":null}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":100,"error":{"code":-32601,"message":"method not found"}}"#,
+        "\n"
+    );
+    let probe_no_limits = run_codex_probe_protocol(
+        BufReader::new(no_limits.as_bytes()),
+        tokio::io::sink(),
+        Duration::from_secs(2),
+        |_, _| {},
+    )
+    .await;
+    assert_eq!(probe_no_limits.accounts.len(), 1);
+    assert_eq!(
+        probe_no_limits.accounts[0].quota_status,
+        ProviderQuotaStatus::Unavailable
+    );
+    assert!(probe_no_limits.accounts[0].quota_windows.is_empty());
+}

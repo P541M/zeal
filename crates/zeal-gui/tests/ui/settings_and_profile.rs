@@ -2390,6 +2390,7 @@ fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1,
         }],
     );
@@ -2887,5 +2888,103 @@ fn files_preferences_persist_and_reset_in_one_write() {
     assert_eq!(
         raw_toml.expose(),
         "# mine\n[files]\n\n[appearance]\ndensity = \"compact\"\n"
+    );
+}
+
+#[test]
+fn provider_account_and_quota_formatting_distinguishes_routes_and_freshness() {
+    use zeal_core::{ProviderId, ZealConfig};
+    use zeal_gui::provider_login::{
+        account_quota_detail, account_subtitle, cli_billing_note, cli_recovery_copy,
+        provider_model_summary, quota_window_accessible_text,
+    };
+    use zeal_protocol::{
+        AdvertisedModel, BackendKind, CliAuthMethod, CliSignIn, ModelCatalog, ProviderAccountInfo,
+        ProviderModels, ProviderQuotaStatus, ProviderQuotaWindow,
+    };
+
+    let now = 1_760_000_000;
+    let sub_account = ProviderAccountInfo {
+        masked_identity: "z•••@example.test".to_string(),
+        avatar_initial: Some('Z'),
+        avatar_tone: 3,
+        auth_method: CliAuthMethod::Subscription,
+        plan: Some("ChatGPT Plus".to_string()),
+        in_use: true,
+        quota_status: ProviderQuotaStatus::Reported,
+        quota_windows: vec![ProviderQuotaWindow {
+            label: "Session".to_string(),
+            used_percent: 60,
+            window_minutes: Some(300),
+            resets_at_unix: Some(now + 7_200),
+        }],
+        quota_updated_at_unix: Some(now - 10),
+    };
+    assert_eq!(
+        account_subtitle(&sub_account),
+        "Subscription · ChatGPT Plus"
+    );
+    assert_eq!(
+        quota_window_accessible_text(&sub_account.quota_windows[0], now),
+        "Session: 60% used (40% remaining) · Resets in 2h"
+    );
+    assert_eq!(
+        account_quota_detail(&sub_account, now).as_deref(),
+        Some("Resets in 2h · Updated just now")
+    );
+
+    // CLI API-key mode clearly separates API billing from subscription limits.
+    let api_cli_account = ProviderAccountInfo {
+        masked_identity: "API key".to_string(),
+        avatar_initial: Some('A'),
+        avatar_tone: 0,
+        auth_method: CliAuthMethod::ApiKey,
+        plan: None,
+        in_use: true,
+        quota_status: ProviderQuotaStatus::Unavailable,
+        quota_windows: Vec::new(),
+        quota_updated_at_unix: None,
+    };
+    assert_eq!(
+        account_subtitle(&api_cli_account),
+        "CLI API key · Billed separately"
+    );
+    assert!(
+        account_quota_detail(&api_cli_account, now)
+            .expect("detail")
+            .contains("Separate from subscription limits")
+    );
+    assert!(
+        cli_billing_note(Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::ApiKey
+        }))
+        .contains("separate API charges")
+    );
+
+    // Signed-out recovery copy matches compact header expectation.
+    let (msg, btn) = cli_recovery_copy(Some(CliSignIn::SignedOut), false);
+    assert_eq!(msg, "Installed · Sign in to discover models");
+    assert_eq!(btn, "Sign in");
+
+    // Model summary reports default model, count and stale state.
+    let models = vec![ProviderModels {
+        backend: BackendKind::Codex,
+        llm_provider: None,
+        catalog: ModelCatalog::Stale {
+            models: vec![AdvertisedModel {
+                id: "gpt-5.4".to_string(),
+                display_name: "GPT-5.4".to_string(),
+                description: String::new(),
+                is_default: true,
+                reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
+                input_modalities: Vec::new(),
+                context_window_tokens: None,
+            }],
+        },
+    }];
+    assert_eq!(
+        provider_model_summary(&ProviderId::Codex, &ZealConfig::default(), &models).as_deref(),
+        Some("GPT-5.4 · 1 model · Stale")
     );
 }

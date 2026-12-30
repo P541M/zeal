@@ -560,6 +560,31 @@ fn run_fake_codex(
                     write_json(&mut out, &reply);
                 }
             }
+            "account/rateLimits/read" => {
+                if let Some(id) = id {
+                    let models_override = models_path
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                    let reply = match models_override {
+                        Some(ref v) if v.get("rateLimitsError").is_some() => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": v["rateLimitsError"]
+                        }),
+                        Some(ref v) if v.get("rateLimits").is_some() => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "rateLimits": v["rateLimits"] }
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "method not found" }
+                        }),
+                    };
+                    write_json(&mut out, &reply);
+                }
+            }
             "account/logout" => {
                 if let Some(sp) = state_path {
                     let _ = std::fs::write(sp, "signed_out");

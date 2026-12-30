@@ -460,7 +460,7 @@ pub(crate) fn render_settings_workspace(
                 render_notifications_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::Models => {
-                providers::render_providers_section(app, tokens, cx).into_any_element()
+                providers::render_providers_section(app, width, tokens, cx).into_any_element()
             }
             SettingsSection::Agents => {
                 agent_behavior::render_agent_behavior_section(app, tokens, cx).into_any_element()
