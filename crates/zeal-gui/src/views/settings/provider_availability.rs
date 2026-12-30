@@ -4,7 +4,7 @@ use super::{group_label, grouped_card, setting_row, toggle_switch};
 use crate::actions::sanitize_single_line;
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*};
+use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_core::provider_rows;
 
 pub(super) fn render(
@@ -24,7 +24,14 @@ pub(super) fn render(
     for (idx, row) in rows.into_iter().enumerate() {
         let detail = format!("{} · {}", row.ready_text, row.account_text);
         let id = row.id.clone();
+        // The ring has to show against both the accent and the off track.
+        let ring = ThemeTokens::color(tokens.text_primary);
         let control = toggle_switch(("provider-switch", idx), row.enabled, tokens)
+            .p(px(1.0))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .tab_index(0)
+            .focus(move |style| style.border_color(ring))
             .when(locked, |el| el.opacity(0.5).cursor_default())
             .when(!locked, |el| {
                 el.on_click(cx.listener(move |app, _ev, _w, cx| {

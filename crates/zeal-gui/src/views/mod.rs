@@ -4030,6 +4030,10 @@ impl ZealGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // A confirmation dialog owns Enter and Escape, even over the button that opened it.
+        if self.state.pending_confirmation.is_some() {
+            return false;
+        }
         let ks = &event.keystroke;
         let settings = &self.state.settings;
         let tab_cycles = (self.state.setup.open && self.state.setup.step == SetupStep::Agent)
