@@ -159,7 +159,10 @@ pub(super) fn render_about_section(
     } else if checking {
         None
     } else {
-        app.state.update_result.as_deref().map(sanitize_single_line)
+        app.state
+            .update_result
+            .as_deref()
+            .map(|result| app.state.shown(&sanitize_single_line(result)))
     };
 
     let updates_card = grouped_card(tokens)

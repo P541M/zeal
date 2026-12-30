@@ -2249,6 +2249,7 @@ fn main() -> Result<()> {
                 )
             });
             let reduced_motion = config.appearance.reduced_motion;
+            let privacy_mode = config.privacy.mode;
             let in_process_engine = if cli.no_daemon {
                 match build_engine(&paths, config) {
                     Ok(engine) => Some(engine),
@@ -2288,6 +2289,7 @@ fn main() -> Result<()> {
                 build,
                 log_path: log_path.clone(),
                 reduced_motion,
+                privacy_mode,
                 paths,
                 exe_path,
                 no_daemon: cli.no_daemon,

@@ -117,7 +117,11 @@ fn render_project_picker(
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| s.workspace_root.clone());
-            (s.session_id.clone(), name, s.workspace_root.clone())
+            (
+                s.session_id.clone(),
+                app.state.shown_project(&s.workspace_root, &name),
+                app.state.shown(&s.workspace_root),
+            )
         })
         .collect();
 

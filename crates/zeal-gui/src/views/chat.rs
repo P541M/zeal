@@ -81,7 +81,7 @@ pub(crate) fn render_chat_canvas(
         .as_ref()
         .filter(|b| b.is_restricted())
     {
-        column = column.child(render_trust_banner(banner, tokens, cx));
+        column = column.child(render_trust_banner(app, banner, tokens, cx));
     }
 
     if app.state.active_session_id.is_some() {
@@ -97,7 +97,14 @@ pub(crate) fn render_chat_canvas(
     for (p_idx, rec) in app.state.pulls.iter().enumerate() {
         if rec.link.first_seq < first_block_seq || rec.link.first_seq == 0 {
             placed[p_idx] = true;
-            column = column.child(render_pull_card(p_idx, rec, mono_family, tokens, cx));
+            column = column.child(render_pull_card(
+                p_idx,
+                rec,
+                mono_family,
+                app.state.privacy_mode(),
+                tokens,
+                cx,
+            ));
         }
     }
 
@@ -345,14 +352,28 @@ pub(crate) fn render_chat_canvas(
         for (p_idx, rec) in app.state.pulls.iter().enumerate() {
             if !placed[p_idx] && rec.link.first_seq >= this_seq && rec.link.first_seq < next_seq {
                 placed[p_idx] = true;
-                column = column.child(render_pull_card(p_idx, rec, mono_family, tokens, cx));
+                column = column.child(render_pull_card(
+                    p_idx,
+                    rec,
+                    mono_family,
+                    app.state.privacy_mode(),
+                    tokens,
+                    cx,
+                ));
             }
         }
     }
 
     for (p_idx, rec) in app.state.pulls.iter().enumerate() {
         if !placed[p_idx] {
-            column = column.child(render_pull_card(p_idx, rec, mono_family, tokens, cx));
+            column = column.child(render_pull_card(
+                p_idx,
+                rec,
+                mono_family,
+                app.state.privacy_mode(),
+                tokens,
+                cx,
+            ));
         }
     }
 
@@ -361,6 +382,7 @@ pub(crate) fn render_chat_canvas(
             s_idx,
             suggestion,
             mono_family,
+            app.state.privacy_mode(),
             tokens,
             cx,
         ));
@@ -3673,6 +3695,7 @@ fn render_tool_group(
 }
 
 fn render_trust_banner(
+    app: &ZealGuiApp,
     banner: &WorkspaceTrustBanner,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -3726,7 +3749,7 @@ fn render_trust_banner(
                         .child(
                             div()
                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(banner.workspace_root.clone()),
+                                .child(app.state.shown(&banner.workspace_root)),
                         ),
                 )
                 .child(
@@ -3784,7 +3807,10 @@ fn render_trust_banner(
                 div()
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(format!("Files: {}", file_paths.join(", "))),
+                    .child(
+                        app.state
+                            .shown(&format!("Files: {}", file_paths.join(", "))),
+                    ),
             )
         })
         .when(!banner.notices.is_empty(), |el| {
@@ -3792,7 +3818,10 @@ fn render_trust_banner(
                 div()
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(format!("Notices: {}", banner.notices.join(" · "))),
+                    .child(
+                        app.state
+                            .shown(&format!("Notices: {}", banner.notices.join(" · "))),
+                    ),
             )
         })
 }
@@ -4413,6 +4442,7 @@ fn render_pull_card(
     idx: usize,
     rec: &PullRecord,
     mono_family: &'static str,
+    private: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -4465,7 +4495,11 @@ fn render_pull_card(
                                 .font_family(mono_family)
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("{}/{}", key.owner, key.repo)),
+                                .child(if private {
+                                    crate::privacy::HIDDEN.to_string()
+                                } else {
+                                    format!("{}/{}", key.owner, key.repo)
+                                }),
                         )
                         .child(
                             div()
@@ -4637,6 +4671,7 @@ fn render_pull_suggestion(
     idx: usize,
     suggestion: &PullSuggestion,
     mono_family: &'static str,
+    private: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -4674,12 +4709,16 @@ fn render_pull_suggestion(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(format!(
-                                    "{}/{} #{}",
-                                    suggestion.key.owner,
-                                    suggestion.key.repo,
-                                    suggestion.key.number
-                                )),
+                                .child(if private {
+                                    format!("#{}", suggestion.key.number)
+                                } else {
+                                    format!(
+                                        "{}/{} #{}",
+                                        suggestion.key.owner,
+                                        suggestion.key.repo,
+                                        suggestion.key.number
+                                    )
+                                }),
                         )
                         .child(
                             div()

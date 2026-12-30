@@ -140,8 +140,11 @@ pub(super) fn render_mcp_section(
                 let is_expanded = settings.is_detail_expanded(&detail_key);
                 let detail_key_click = detail_key.clone();
                 let srv_name = srv.name.clone();
-                let sanitized_target = sanitize_single_line(&srv.target);
-                let sanitized_detail = srv.detail.as_deref().map(sanitize_single_line);
+                let sanitized_target = app.state.shown(&sanitize_single_line(&srv.target));
+                let sanitized_detail = srv
+                    .detail
+                    .as_deref()
+                    .map(|detail| app.state.shown(&sanitize_single_line(detail)));
                 let tool_count_text = format!("{} tool(s)", srv.tools.len());
 
                 card = card.child(

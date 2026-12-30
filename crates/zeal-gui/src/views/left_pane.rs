@@ -293,7 +293,8 @@ pub(crate) fn render_left_pane(
 
         for (proj_idx, (ws_root, sessions)) in grouped.into_iter().enumerate() {
             let norm_key = ws_root.replace('\\', "/").to_lowercase();
-            let display_name = state.left_pane.project_display_name(&ws_root);
+            let display_name =
+                state.shown_project(&ws_root, &state.left_pane.project_display_name(&ws_root));
             let is_pinned = state.left_pane.is_project_pinned(&ws_root);
             let is_collapsed = state.left_pane.is_project_collapsed(&ws_root);
             let expand_progress = app
@@ -882,6 +883,7 @@ pub(crate) fn render_left_pane(
                                 .child(prompt),
                         )
                         .when_some(error_preview, |el, err| {
+                            let err = app.state.shown(&err);
                             el.child(
                                 div()
                                     .id(keyed_element_id("task-error", &task.id))
@@ -1411,7 +1413,9 @@ pub(crate) fn render_thread_menu_overlay(
                     != current_ws_norm
         })
         .map(|ws| {
-            let label = app.state.left_pane.project_display_name(&ws);
+            let label = app
+                .state
+                .shown_project(&ws, &app.state.left_pane.project_display_name(&ws));
             (ws, label)
         })
         .collect();

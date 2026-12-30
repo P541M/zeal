@@ -543,6 +543,7 @@ pub(crate) fn render_pull_review(
         branch_pair.as_deref(),
         fallback_url.as_deref(),
         mono_family,
+        app.state.privacy_mode(),
         tokens,
         cx,
     );
@@ -574,7 +575,13 @@ pub(crate) fn render_pull_review(
             .child(header)
             .when_some(outcome_banner, |el, b| el.child(b))
             .when_some(confirmation_panel, |el, p| el.child(p))
-            .child(render_draft_view(&review, mono_family, tokens, cx))
+            .child(render_draft_view(
+                &review,
+                mono_family,
+                app.state.privacy_mode(),
+                tokens,
+                cx,
+            ))
             .into_any_element();
     }
 
@@ -585,7 +592,14 @@ pub(crate) fn render_pull_review(
         None
     };
     let body_content = if review.disconnected {
-        render_disconnected_state(&review, fallback_url.as_deref(), tokens, cx).into_any_element()
+        render_disconnected_state(
+            &review,
+            fallback_url.as_deref(),
+            app.state.privacy_mode(),
+            tokens,
+            cx,
+        )
+        .into_any_element()
     } else if review.unlinked {
         render_unlinked_state(fallback_url.as_deref(), tokens, cx).into_any_element()
     } else if review.account_id.is_none() {
@@ -648,15 +662,23 @@ fn render_header(
     branch_pair: Option<&str>,
     fallback_url: Option<&str>,
     mono_family: &'static str,
+    private: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
+    let shown_name = |name: &str| {
+        if private {
+            crate::privacy::HIDDEN.to_string()
+        } else {
+            sanitize_single_line(name)
+        }
+    };
     let title = if review.draft_mode {
         if let Some(ref pull) = review.draft.existing_pull {
             format!(
                 "Edit PR · {}/{} #{}",
-                sanitize_single_line(&pull.owner),
-                sanitize_single_line(&pull.repo),
+                shown_name(&pull.owner),
+                shown_name(&pull.repo),
                 pull.number
             )
         } else {
@@ -665,8 +687,8 @@ fn render_header(
     } else if let Some(target) = &review.target {
         format!(
             "{}/{} #{}",
-            sanitize_single_line(&target.pull.owner),
-            sanitize_single_line(&target.pull.repo),
+            shown_name(&target.pull.owner),
+            shown_name(&target.pull.repo),
             target.pull.number
         )
     } else {
@@ -678,13 +700,13 @@ fn render_header(
         review
             .account_label
             .as_deref()
-            .map(|l| format!("{} · Disconnected", sanitize_single_line(l)))
+            .map(|l| format!("{} · Disconnected", shown_name(l)))
             .unwrap_or_else(|| "Disconnected".to_string())
     } else {
         review
             .account_label
             .as_deref()
-            .map(sanitize_single_line)
+            .map(shown_name)
             .unwrap_or_else(|| "No account".to_string())
     };
 
@@ -1029,6 +1051,7 @@ fn render_recovery_banner(
 fn render_disconnected_state(
     review: &PullReviewState,
     fallback_url: Option<&str>,
+    private: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
@@ -1038,7 +1061,11 @@ fn render_disconnected_state(
         .map(|l| {
             format!(
                 "Private review details for {} were cleared. Durable PR links remain intact.",
-                sanitize_single_line(l)
+                if private {
+                    crate::privacy::HIDDEN.to_string()
+                } else {
+                    sanitize_single_line(l)
+                }
             )
         })
         .unwrap_or_else(|| {
@@ -1244,9 +1271,17 @@ fn render_proposed_diff(
 fn render_draft_view(
     review: &PullReviewState,
     mono_family: &'static str,
+    private: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
+    let shown_name = move |name: &str| {
+        if private {
+            crate::privacy::HIDDEN.to_string()
+        } else {
+            sanitize_single_line(name)
+        }
+    };
     let draft = &review.draft;
     let evidence = draft.evidence.as_ref();
     let is_update = draft.existing_pull.is_some();
@@ -1397,8 +1432,8 @@ fn render_draft_view(
                             let label = format!(
                                 "{}: {}/{}",
                                 sanitize_single_line(&rem.remote_name),
-                                sanitize_single_line(&rem.owner),
-                                sanitize_single_line(&rem.repo)
+                                shown_name(&rem.owner),
+                                shown_name(&rem.repo)
                             );
                             action_button(("pull-draft-remote", idx), label, selected, tokens)
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
@@ -1413,26 +1448,22 @@ fn render_draft_view(
                     .font_family(mono_family)
                     .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(format!(
-                        "Target: {}/{}",
-                        sanitize_single_line(o),
-                        sanitize_single_line(r)
-                    )),
+                    .child(format!("Target: {}/{}", shown_name(o), shown_name(r))),
             );
         }
 
         if ev.is_fork {
             let head_label = format!(
                 "{}/{}:{}",
-                sanitize_single_line(ev.head_owner.as_deref().unwrap_or("unknown")),
-                sanitize_single_line(ev.head_repo.as_deref().unwrap_or("unknown")),
+                shown_name(ev.head_owner.as_deref().unwrap_or("unknown")),
+                shown_name(ev.head_repo.as_deref().unwrap_or("unknown")),
                 sanitize_single_line(&draft.head_branch)
             );
             let base_label = match draft.selected_remote.as_ref().or(ev.target_repo.as_ref()) {
                 Some((o, r)) => format!(
                     "{}/{}:{}",
-                    sanitize_single_line(o),
-                    sanitize_single_line(r),
+                    shown_name(o),
+                    shown_name(r),
                     sanitize_single_line(&draft.base_branch)
                 ),
                 None => sanitize_single_line(&draft.base_branch),

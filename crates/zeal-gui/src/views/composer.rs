@@ -84,7 +84,7 @@ pub(crate) fn render_composer(
     let checkout_label = state.checkout_label();
     let worktree_locked = state.is_worktree_locked();
     let branch_label = state.displayed_branch_label();
-    let execution_dir = state.execution_directory().to_string();
+    let execution_dir = state.shown(state.execution_directory());
     let checkout_tooltip = if state.worktree_pending {
         "Creating isolated Git worktree…".to_string()
     } else if worktree_locked {

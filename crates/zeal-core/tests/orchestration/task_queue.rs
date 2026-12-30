@@ -367,6 +367,7 @@ async fn enforces_concurrency_limits_and_completes_tasks_in_isolated_worktrees()
     init_git_repo(&repo);
 
     let mut cfg = ZealConfig::default();
+    cfg.privacy.generic_notifications = true;
     cfg.queue.max_concurrent = 2;
     cfg.queue.max_per_backend = 2;
     let worktree_root = TempDir::new().expect("worktree root");
@@ -447,9 +448,13 @@ async fn enforces_concurrency_limits_and_completes_tasks_in_isolated_worktrees()
         !entries.iter().any(|name| name.starts_with("task-")),
         "primary checkout must not receive task files automatically: {entries:?}"
     );
+    let events = notifier.events.lock().expect("notifier").clone();
+    assert!(!events.is_empty(), "expected completion notifications");
     assert!(
-        !notifier.events.lock().expect("notifier").is_empty(),
-        "expected completion notifications"
+        events
+            .iter()
+            .all(|(_, body)| body == "Open Zeal for details."),
+        "{events:?}"
     );
     engine.shutdown().await;
 }

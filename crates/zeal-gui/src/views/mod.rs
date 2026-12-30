@@ -301,6 +301,7 @@ impl ZealGuiApp {
         };
         state.state_dir = Some(opts.paths.state_dir.clone());
         state.build = opts.build.clone();
+        state.settings.parsed_config.privacy.mode = opts.privacy_mode;
         state.set_theme(opts.theme_mode, opts.surface_style);
         if let Some(backend) = opts.backend {
             state.active_backend = backend;
@@ -6037,7 +6038,10 @@ impl Render for ZealGuiApp {
                                     div()
                                         .text_color(ThemeTokens::color(tokens.text_primary))
                                         .truncate()
-                                        .child(sanitize_single_line(&notice.message)),
+                                        .child(
+                                            self.state
+                                                .shown(&sanitize_single_line(&notice.message)),
+                                        ),
                                 )
                                 .child(
                                     div()

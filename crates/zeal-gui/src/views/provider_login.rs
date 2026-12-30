@@ -144,7 +144,7 @@ pub(crate) fn render_provider_login_panel(
     if let Some(status) = status {
         let phase = status.phase;
         let is_sign_out = status.action == ProviderLoginAction::SignOut;
-        let summary = phase_summary_text(status);
+        let summary = app.state.shown(phase_summary_text(status));
 
         container = container.child(
             div()

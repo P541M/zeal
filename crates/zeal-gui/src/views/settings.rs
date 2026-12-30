@@ -576,11 +576,17 @@ pub(crate) fn render_settings_workspace(
                             .bg(ThemeTokens::color(tokens.surface_raised))
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.danger))
-                            .child(format!("config.toml: {}", sanitize_single_line(problem))),
+                            .child(
+                                app.state.shown(&format!(
+                                    "config.toml: {}",
+                                    sanitize_single_line(problem)
+                                )),
+                            ),
                     )
                 })
                 // Feedback banner
                 .when_some(settings.feedback_message.clone(), |el, msg| {
+                    let msg = app.state.shown(&msg);
                     let is_err = settings.feedback_is_error;
                     el.child(
                         div()

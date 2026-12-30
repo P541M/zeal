@@ -438,7 +438,7 @@ pub(super) fn render_browser_section(
         .and_then(|choice| choice.path.as_deref())
         .map_or_else(
             || "The first installed browser that is found.".to_string(),
-            sanitize_single_line,
+            |path| app.state.shown(&sanitize_single_line(path)),
         );
     let mut selector = div().flex().flex_row().items_center().gap_1();
     for (index, choice) in choices.into_iter().enumerate() {

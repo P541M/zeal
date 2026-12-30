@@ -50,7 +50,7 @@ fn path_block(
     path: &str,
     tokens: &ThemeTokens,
 ) -> gpui::Div {
-    let full = sanitize_single_line(path);
+    let full = app.state.shown(&sanitize_single_line(path));
     let mono_family = app.state.appearance.mono_font_family();
     div()
         .w_full()
@@ -339,7 +339,10 @@ fn accounts_card(
     let mut has_content = false;
 
     if let Some(error) = &settings.github_error {
-        card = card.child(note(sanitize_single_line(error), tokens.danger));
+        card = card.child(note(
+            app.state.shown(&sanitize_single_line(error)),
+            tokens.danger,
+        ));
         has_content = true;
     }
 
@@ -353,7 +356,12 @@ fn accounts_card(
             if has_content {
                 card = card.child(row_divider(tokens));
             }
-            let (read, write) = account_lines(account, now);
+            let (mut read, write) = account_lines(account, now);
+            if app.state.privacy_mode()
+                && let Some(login) = &account.read_login
+            {
+                read = read.replace(login, crate::privacy::HIDDEN);
+            }
             let badge = if account.write_configured && !account.identity_matched {
                 status_badge("Mismatch", tokens.warning, tokens.status_warning_bg)
             } else if account.read_configured {
@@ -367,13 +375,16 @@ fn accounts_card(
             };
             card = card.child(setting_row(
                 app,
-                sanitize_single_line(&account.label),
+                app.state.shown_name(&sanitize_single_line(&account.label)),
                 Some(&sanitize_single_line(&format!("{read} · {write}"))),
                 badge,
                 tokens,
             ));
             if let Some(error) = &account.last_error {
-                card = card.child(note(sanitize_single_line(error), tokens.warning));
+                card = card.child(note(
+                    app.state.shown(&sanitize_single_line(error)),
+                    tokens.warning,
+                ));
             }
             has_content = true;
         }

@@ -8304,6 +8304,59 @@ impl GuiState {
         true
     }
 
+    /// Whether identifying values are hidden in what is drawn.
+    #[must_use]
+    pub fn privacy_mode(&self) -> bool {
+        self.settings.parsed_config.privacy.mode
+    }
+
+    /// `text` as it may be drawn: without emails or folder paths in privacy mode.
+    #[must_use]
+    pub fn shown(&self, text: &str) -> String {
+        if self.privacy_mode() {
+            crate::privacy::mask_text(text)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// An account, login, or repository name as it may be drawn.
+    #[must_use]
+    pub fn shown_name(&self, name: &str) -> String {
+        if self.privacy_mode() {
+            crate::privacy::HIDDEN.to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// The label `name` of the project at `root` as it may be drawn. Privacy mode
+    /// numbers the projects, so that they can still be told apart.
+    #[must_use]
+    pub fn shown_project(&self, root: &str, name: &str) -> String {
+        if !self.privacy_mode() {
+            return name.to_string();
+        }
+        let key = |root: &str| {
+            root.replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        };
+        let mut roots: Vec<String> = self
+            .sessions
+            .iter()
+            .map(|session| key(&session.workspace_root))
+            .chain([key(&self.workspace_root)])
+            .filter(|root| !root.is_empty())
+            .collect();
+        roots.sort();
+        roots.dedup();
+        match roots.binary_search(&key(root)) {
+            Ok(index) => format!("Project {}", index + 1),
+            Err(_) => "Project".to_string(),
+        }
+    }
+
     /// Opens the Settings overlay on `section` and returns commands to load its data.
     #[must_use]
     pub fn open_settings(&mut self, section: SettingsSection) -> Vec<ClientCommand> {

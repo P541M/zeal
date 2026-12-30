@@ -1,32 +1,61 @@
-//! Privacy settings section: grounded summary of local data storage and honest
-//! placeholders for upcoming screen-sharing and notification privacy controls.
+//! Privacy settings section: local data storage, privacy mode, and notification text.
 
 use super::{
-    disabled_setting_row, group_label, grouped_card, option_pill, row_divider, section_heading,
-    setting_row, status_badge,
+    group_label, grouped_card, option_pill, row_divider, section_heading, setting_row,
+    status_badge, toggle_switch,
 };
+use crate::privacy::mask_text;
 use crate::settings_model::SettingsSection;
 use crate::theme::{ThemeTokens, font_size};
 use crate::views::{MONO_FONT, ZealGuiApp};
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
 
-fn static_toggle_preview(tokens: &ThemeTokens) -> gpui::Div {
+/// Synthetic values, shown through the same masking that the app uses.
+fn mask_preview(on: bool, tokens: &ThemeTokens) -> gpui::Div {
+    let line = |label: &'static str, sample: &'static str, masked: String| {
+        let value = if on { masked } else { sample.to_string() };
+        div()
+            .flex()
+            .gap_2()
+            .text_size(px(font_size::TRIGGER))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(96.0))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(MONO_FONT)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(value),
+            )
+    };
+    let email = "sam@example.com";
+    let folder = r"C:\Users\sam\code\atlas";
     div()
-        .flex_shrink_0()
-        .w(px(40.0))
-        .h(px(23.0))
-        .p(px(2.5))
-        .rounded_full()
-        .bg(ThemeTokens::color(tokens.surface_subtle))
+        .w_full()
+        .px(px(12.0))
+        .py(px(10.0))
         .flex()
-        .items_center()
-        .justify_start()
+        .flex_col()
+        .gap(px(2.0))
         .child(
             div()
-                .size(px(18.0))
-                .rounded_full()
-                .bg(ThemeTokens::color(tokens.text_muted)),
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(if on {
+                    "Example, as drawn now"
+                } else {
+                    "Example, with privacy mode off"
+                }),
         )
+        .child(line("Account", email, mask_text(email)))
+        .child(line("Folder", folder, mask_text(folder)))
+        .child(line("Project", "atlas", "Project 1".to_string()))
 }
 
 fn storage_tag(label: &str, tokens: &ThemeTokens) -> gpui::Div {
@@ -83,24 +112,61 @@ pub(super) fn render_privacy_section(
             tokens,
         ));
 
+    let privacy = &app.state.settings.parsed_config.privacy;
+    let (mode, generic) = (privacy.mode, privacy.generic_notifications);
+    let toggle =
+        |id: &'static str, key: &'static str, value: bool, cx: &mut Context<ZealGuiApp>| {
+            toggle_switch((id, 0), value, tokens).on_click(cx.listener(move |app, _ev, _w, cx| {
+                let next = if value { "false" } else { "true" };
+                app.set_config_value("privacy", key, next, cx);
+            }))
+        };
+    // Stretched by the column: a percentage width is measured wrongly around wrapped rows.
     let screen_card = grouped_card(tokens)
-        .child(disabled_setting_row(
+        .w_auto()
+        .child(setting_row(
             app,
             "Privacy mode",
-            Some("Hide emails and local file paths while sharing your screen."),
-            "Not yet available — tracked in #205.",
-            static_toggle_preview(tokens),
+            Some("Desktop app: mask emails, folder paths, project names and GitHub accounts and repositories. Notifications become generic."),
+            toggle("privacy-mode", "mode", mode, cx),
             tokens,
         ))
+        .child(mask_preview(mode, tokens))
         .child(row_divider(tokens))
-        .child(disabled_setting_row(
+        .child(setting_row(
             app,
-            "Notification previews",
-            Some("Use generic alert text instead of prompt or tool details in desktop notifications."),
-            "Not yet available — tracked in #205.",
-            static_toggle_preview(tokens),
+            "Generic notification text",
+            Some(if mode {
+                "On while privacy mode is on: notifications say only what happened, not prompts, tools or errors."
+            } else {
+                "Notifications say only what happened, without prompt, tool or error details."
+            }),
+            if mode {
+                // Privacy mode forces it, so it shows on and does not react.
+                toggle_switch(("privacy-generic-notifications", 0), true, tokens)
+                    .opacity(0.5)
+                    .cursor_default()
+            } else {
+                toggle(
+                    "privacy-generic-notifications",
+                    "generic_notifications",
+                    generic,
+                    cx,
+                )
+            },
             tokens,
         ));
+    let limits = div()
+        .px(px(2.0))
+        .text_size(px(font_size::TRIGGER))
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .child(
+            "Masking is not a guarantee. Chats, chat titles, terminal output, diffs, files, \
+             branch names, pull request text, the browser, fields you are editing, system file \
+             dialogs, the startup error window and the terminal client \
+             stay readable. The window can still be captured, so check it before you share. \
+             API keys are redacted whether these are on or off.",
+        );
 
     div()
         .flex()
@@ -115,4 +181,5 @@ pub(super) fn render_privacy_section(
         .child(local_data_card)
         .child(group_label("Screen sharing & notifications", tokens))
         .child(screen_card)
+        .child(limits)
 }

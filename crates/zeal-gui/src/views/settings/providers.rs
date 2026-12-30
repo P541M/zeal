@@ -199,6 +199,7 @@ fn render_cli_provider_card(
     };
 
     let (badge_label, badge_fg, badge_bg, detail) = cli_status_display(row, health, tokens);
+    let detail = detail.map(|detail| app.state.shown(&detail));
     let login_backend = match row.id {
         ProviderId::Claude => Some(BackendKind::Claude),
         ProviderId::Codex => Some(BackendKind::Codex),

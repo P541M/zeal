@@ -13,6 +13,7 @@ pub mod icons;
 pub mod markdown;
 pub mod models;
 pub mod palette;
+pub mod privacy;
 pub mod projects;
 pub mod provider_login;
 pub mod right_pane;
@@ -103,6 +104,8 @@ pub struct GuiLaunchOptions {
     pub theme_mode: ThemeMode,
     pub surface_style: SurfaceStyle,
     pub reduced_motion: bool,
+    /// `[privacy] mode`, so that nothing is drawn unmasked before settings arrive.
+    pub privacy_mode: bool,
     pub log_path: Option<PathBuf>,
     pub build: about::BuildInfo,
 }

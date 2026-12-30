@@ -5,7 +5,7 @@
 use crate::CoreError;
 use crate::activity;
 use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_DEPTH};
-use crate::config::{LiveConfig, NotificationConfig};
+use crate::config::{LiveConfig, NotificationConfig, PrivacyConfig};
 use crate::engine::background::{Ledger, Permissions, Role, add_usage, client_event};
 use crate::engine::{
     BackendRegistry, PendingPermission, persist_and_broadcast, resolve_acp_agent_config,
@@ -54,7 +54,7 @@ pub struct OsNotifier;
 impl Notifier for OsNotifier {
     fn notify(&self, title: &str, body: &str) {
         let title = title.to_string();
-        let body = redact_secrets(body);
+        let body = body.to_string();
         std::thread::spawn(move || {
             if let Err(err) = notify_rust::Notification::new()
                 .summary(&title)
@@ -73,6 +73,15 @@ pub struct NoopNotifier;
 
 impl Notifier for NoopNotifier {
     fn notify(&self, _title: &str, _body: &str) {}
+}
+
+/// The body a notification may show. Titles are fixed text.
+fn notification_body(privacy: &PrivacyConfig, body: &str) -> String {
+    if privacy.mode || privacy.generic_notifications {
+        "Open Zeal for details.".to_string()
+    } else {
+        redact_secrets(body)
+    }
 }
 
 /// Parameters for enqueuing a new background task.
@@ -182,7 +191,7 @@ impl TaskQueueScheduler {
             return;
         }
         if let Ok(sink) = self.notifier.read() {
-            sink.notify(title, body);
+            sink.notify(title, &notification_body(&config.privacy, body));
         }
     }
 
@@ -1234,4 +1243,26 @@ fn parse_gate_command(raw: &str) -> Result<Vec<String>, String> {
         return Err("verification_gate command is empty".to_string());
     }
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_bodies_hide_details_when_private_and_keys_always() {
+        let body = "task-1: use sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+        let shown = notification_body(&PrivacyConfig::default(), body);
+        assert!(
+            shown.starts_with("task-1:") && !shown.contains("abcdefghij"),
+            "{shown}"
+        );
+        for (mode, generic_notifications) in [(true, false), (false, true)] {
+            let privacy = PrivacyConfig {
+                mode,
+                generic_notifications,
+            };
+            assert_eq!(notification_body(&privacy, body), "Open Zeal for details.");
+        }
+    }
 }

@@ -162,7 +162,7 @@ pub(crate) fn render_palette_modal(
         uniform_list(
             "palette-items-list",
             row_count,
-            cx.processor(move |_app, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
                 range
                     .map(|row_idx| match &display_rows[row_idx] {
                         PaletteDisplayRow::Header { title, has_divider } => div()
@@ -194,6 +194,7 @@ pub(crate) fn render_palette_modal(
                         PaletteDisplayRow::Item { filtered_index } => {
                             let idx = *filtered_index;
                             let (icon, label, shortcut) = &filtered[idx];
+                            let shown_label = app.state.shown(label);
                             let is_sel = selected == Some(idx);
                             let icon_color = if is_sel {
                                 tokens_copy.text_primary
@@ -220,7 +221,7 @@ pub(crate) fn render_palette_modal(
                                     })
                                 })
                                 .when(!label.is_empty(), |row| {
-                                    row.tooltip(text_tooltip(label.clone(), &tokens_copy))
+                                    row.tooltip(text_tooltip(shown_label.clone(), &tokens_copy))
                                 })
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                     app.confirm_palette_index(idx, cx);
@@ -242,7 +243,7 @@ pub(crate) fn render_palette_modal(
                                                     tokens_copy.text_primary,
                                                 ))
                                                 .truncate()
-                                                .child(label.clone()),
+                                                .child(shown_label.clone()),
                                         ),
                                 )
                                 .when_some(shortcut.clone(), |row, sc| {
@@ -380,7 +381,13 @@ pub(crate) fn render_confirmation_modal(
 ) -> Option<impl IntoElement> {
     let pending = app.state.pending_confirmation.as_ref()?;
     let title = pending.title();
-    let description = pending.description();
+    let mut description = app.state.shown(&pending.description());
+    if app.state.privacy_mode()
+        && let crate::actions::PendingConfirmation::DeleteProject { display_name, .. }
+        | crate::actions::PendingConfirmation::HideProject { display_name, .. } = pending
+    {
+        description = description.replace(display_name.as_str(), "this project");
+    }
     let confirm_label = pending.confirm_label();
     let is_auto_warning = matches!(
         pending,
@@ -792,9 +799,13 @@ pub(crate) fn render_new_project_form_fields(
             NEW_PROJECT_FOLDER_VISIBLE_CHARS,
         )
     });
-    let folder_elided = (!folder_focused && !folder_empty)
-        .then(|| elide_path_middle(&sanitized_folder, NEW_PROJECT_FOLDER_VISIBLE_CHARS));
-    let folder_tooltip = (!folder_empty).then(|| sanitized_folder.clone());
+    let folder_elided = (!folder_focused && !folder_empty).then(|| {
+        elide_path_middle(
+            &app.state.shown(&sanitized_folder),
+            NEW_PROJECT_FOLDER_VISIBLE_CHARS,
+        )
+    });
+    let folder_tooltip = (!folder_empty).then(|| app.state.shown(&sanitized_folder));
     let expand_preview = folder_focused || (mode == NewProjectMode::CreateNew && name_focused);
     let preview_info = modal.target_path().map(|p| {
         let label = if mode == NewProjectMode::CreateNew {
@@ -802,7 +813,7 @@ pub(crate) fn render_new_project_form_fields(
         } else {
             "Opens"
         };
-        let target_str = sanitize_single_line(&p.to_string_lossy());
+        let target_str = app.state.shown(&sanitize_single_line(&p.to_string_lossy()));
         let full = format!("{label}: {target_str}");
         let display = if expand_preview {
             full.clone()
