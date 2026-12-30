@@ -225,13 +225,28 @@ fn thread_history_back_and_forward_navigation_and_pane_toggles() {
     assert_eq!(state.navigate_forward().as_deref(), Some("s3"));
     assert_eq!(state.navigate_forward(), None);
 
-    // Pane toggles.
+    // Pane toggles. An empty closed right pane opens the compact tool chooser
+    // instead of expanding an empty inspector pane.
     let left_before = state.left_pane_open;
-    let right_before = state.right_pane_open;
     state.toggle_left_pane();
-    state.toggle_right_pane();
     assert_eq!(state.left_pane_open, !left_before);
-    assert_eq!(state.right_pane_open, !right_before);
+    assert!(!state.right_pane_open);
+    state.toggle_right_pane();
+    assert!(!state.right_pane_open);
+    assert!(state.right_pane.tool_chooser.open);
+    state.toggle_right_pane();
+    assert!(!state.right_pane.tool_chooser.open);
+    assert!(!state.right_pane_open);
+
+    // Once a tool tab exists, toggling opens and closes the right pane directly.
+    state.select_tool_from_chooser(zeal_gui::right_pane::RightPaneTab::Files);
+    assert!(state.right_pane_open);
+    state.toggle_right_pane();
+    assert!(!state.right_pane_open);
+    assert!(!state.right_pane.tool_chooser.open);
+    state.toggle_right_pane();
+    assert!(state.right_pane_open);
+    assert!(!state.right_pane.tool_chooser.open);
 }
 
 #[test]

@@ -30,6 +30,33 @@ pub enum PaletteAction {
     OpenFile(String),
 }
 
+/// Direction of a keyboard selection movement inside the Command Palette list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteNavDirection {
+    Up,
+    Down,
+    Nearest,
+}
+
+/// One-shot scroll reveal request produced by Command Palette state transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteRevealRequest {
+    ResetTop,
+    RevealSelected { direction: PaletteNavDirection },
+}
+
+/// Pure scroll adjustment plan derived from viewport geometry and a reveal request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteScrollPlan {
+    KeepCurrent,
+    ResetTop,
+    ScrollToRow {
+        row_index: usize,
+        align_top: bool,
+        leading_context_rows: usize,
+    },
+}
+
 /// Visual row inside the grouped Command Palette list (either a section header or a selectable item).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteDisplayRow {
@@ -56,6 +83,85 @@ pub fn build_palette_display_rows(filtered: &[&PaletteItem]) -> Vec<PaletteDispl
         });
     }
     rows
+}
+
+/// Maps a filtered item index to its row index in `rows`, or `None` if absent.
+#[must_use]
+pub fn display_row_for_filtered_index(
+    rows: &[PaletteDisplayRow],
+    filtered_index: usize,
+) -> Option<usize> {
+    rows.iter().position(|row| {
+        matches!(
+            row,
+            PaletteDisplayRow::Item {
+                filtered_index: idx
+            } if *idx == filtered_index
+        )
+    })
+}
+
+/// Maps a display row index back to its filtered item index, returning `None` for
+/// section headers or out-of-bounds indices.
+#[must_use]
+pub fn filtered_index_for_display_row(
+    rows: &[PaletteDisplayRow],
+    display_row: usize,
+) -> Option<usize> {
+    match rows.get(display_row) {
+        Some(PaletteDisplayRow::Item { filtered_index }) => Some(*filtered_index),
+        Some(PaletteDisplayRow::Header { .. }) | None => None,
+    }
+}
+
+/// Computes the minimal scroll action needed to honor `request` for the current viewport.
+#[must_use]
+pub fn plan_palette_scroll(
+    rows: &[PaletteDisplayRow],
+    selected_filtered: Option<usize>,
+    request: PaletteRevealRequest,
+    scroll_top_px: f32,
+    viewport_height_px: f32,
+    row_height_px: f32,
+) -> PaletteScrollPlan {
+    let Some(selected) = selected_filtered else {
+        return PaletteScrollPlan::ResetTop;
+    };
+    if rows.is_empty() || request == PaletteRevealRequest::ResetTop {
+        return PaletteScrollPlan::ResetTop;
+    }
+    let Some(row_idx) = display_row_for_filtered_index(rows, selected) else {
+        return PaletteScrollPlan::ResetTop;
+    };
+    let leading_header = usize::from(
+        row_idx > 0
+            && matches!(
+                rows.get(row_idx - 1),
+                Some(PaletteDisplayRow::Header { .. })
+            ),
+    );
+    let row_top = row_idx as f32 * row_height_px;
+    let row_bottom = row_top + row_height_px;
+    let top_edge = if row_idx == 1 && leading_header == 1 {
+        0.0
+    } else {
+        row_top
+    };
+    if top_edge >= scroll_top_px - 0.5 && row_bottom <= scroll_top_px + viewport_height_px + 0.5 {
+        PaletteScrollPlan::KeepCurrent
+    } else if top_edge < scroll_top_px - 0.5 {
+        PaletteScrollPlan::ScrollToRow {
+            row_index: row_idx,
+            align_top: true,
+            leading_context_rows: leading_header,
+        }
+    } else {
+        PaletteScrollPlan::ScrollToRow {
+            row_index: row_idx,
+            align_top: false,
+            leading_context_rows: 0,
+        }
+    }
 }
 
 /// One searchable entry displayed in the Command Palette.
@@ -108,7 +214,15 @@ pub struct CommandPaletteState {
     query: String,
     items: Vec<IndexedItem>,
     filtered_indices: Vec<usize>,
-    selected_index: usize,
+    selected_index: Option<usize>,
+    pending_reveal: Option<PaletteRevealRequest>,
+}
+
+struct SelectionSnapshot {
+    prev_selected_index: Option<usize>,
+    prev_display_row: Option<usize>,
+    prev_first_action: Option<PaletteAction>,
+    prev_chosen_action: Option<PaletteAction>,
 }
 
 impl CommandPaletteState {
@@ -124,7 +238,8 @@ impl CommandPaletteState {
         self.query.clear();
         self.items = items.into_iter().map(IndexedItem::new).collect();
         self.filtered_indices = (0..self.items.len()).collect();
-        self.selected_index = 0;
+        self.selected_index = (!self.filtered_indices.is_empty()).then_some(0);
+        self.pending_reveal = Some(PaletteRevealRequest::ResetTop);
     }
 
     /// Closes the palette and resets the query and selection.
@@ -132,7 +247,8 @@ impl CommandPaletteState {
         self.open = false;
         self.query.clear();
         self.filtered_indices.clear();
-        self.selected_index = 0;
+        self.selected_index = None;
+        self.pending_reveal = None;
     }
 
     /// Returns `true` while the Command Palette modal is open.
@@ -147,28 +263,51 @@ impl CommandPaletteState {
         &self.query
     }
 
-    /// Returns the currently highlighted row index within [`Self::filtered_items`].
+    /// Returns the currently highlighted row index within [`Self::filtered_items`],
+    /// defaulting to `0` when no item is selected.
     #[must_use]
     pub const fn selected_index(&self) -> usize {
-        self.selected_index
+        match self.selected_index {
+            Some(idx) => idx,
+            None => 0,
+        }
+    }
+
+    /// Returns the currently highlighted filtered item index when the palette is open.
+    #[must_use]
+    pub const fn selected_filtered_index(&self) -> Option<usize> {
+        if self.open { self.selected_index } else { None }
+    }
+
+    /// Returns the display row index corresponding to the active selection within `rows`.
+    #[must_use]
+    pub fn selected_display_row(&self, rows: &[PaletteDisplayRow]) -> Option<usize> {
+        display_row_for_filtered_index(rows, self.selected_filtered_index()?)
+    }
+
+    /// Returns the pending scroll reveal request without consuming it.
+    #[must_use]
+    pub const fn pending_reveal(&self) -> Option<PaletteRevealRequest> {
+        self.pending_reveal
+    }
+
+    /// Consumes and returns the pending scroll reveal request, if any.
+    pub fn take_pending_reveal(&mut self) -> Option<PaletteRevealRequest> {
+        self.pending_reveal.take()
     }
 
     /// Updates the filter query, recomputes ranked matches, and selects the best one.
     pub fn set_query(&mut self, q: String) {
         self.query = q;
-        self.selected_index = 0;
         self.recompute_filtered();
+        self.selected_index = (!self.filtered_indices.is_empty()).then_some(0);
+        self.pending_reveal = Some(PaletteRevealRequest::ResetTop);
     }
 
     /// Replaces the workspace files among the items with the ones found for the query, and
     /// highlights the best match, unless the user chose another item.
     pub fn set_files(&mut self, files: impl IntoIterator<Item = String>) {
-        let selected = self
-            .filtered_indices
-            .get(self.selected_index)
-            .filter(|_| self.selected_index > 0)
-            .and_then(|&idx| self.items.get(idx))
-            .map(|indexed| indexed.item.action.clone());
+        let snapshot = self.capture_selection_snapshot();
         self.items
             .retain(|indexed| !matches!(indexed.item.action, PaletteAction::OpenFile(_)));
         self.items.extend(
@@ -177,22 +316,13 @@ impl CommandPaletteState {
                 .map(|path| IndexedItem::new(file_item(path))),
         );
         self.recompute_filtered();
-        self.selected_index = self
-            .filtered_items()
-            .iter()
-            .position(|item| Some(&item.action) == selected.as_ref())
-            .unwrap_or(0);
+        self.reconcile_selection_after_refresh(snapshot);
     }
 
     /// Replaces the chat session items while preserving commands, open files, the active
     /// query, and the current selection when still present.
     pub fn set_sessions(&mut self, sessions: &[SessionSummary]) {
-        let selected = self
-            .filtered_indices
-            .get(self.selected_index)
-            .filter(|_| self.selected_index > 0)
-            .and_then(|&idx| self.items.get(idx))
-            .map(|indexed| indexed.item.action.clone());
+        let snapshot = self.capture_selection_snapshot();
         self.items
             .retain(|indexed| !matches!(indexed.item.action, PaletteAction::SwitchSession(_)));
         let insert_at = self
@@ -211,11 +341,68 @@ impl CommandPaletteState {
         });
         self.items.splice(insert_at..insert_at, session_items);
         self.recompute_filtered();
-        self.selected_index = self
-            .filtered_items()
-            .iter()
-            .position(|item| Some(&item.action) == selected.as_ref())
-            .unwrap_or(0);
+        self.reconcile_selection_after_refresh(snapshot);
+    }
+
+    fn capture_selection_snapshot(&self) -> SelectionSnapshot {
+        let prev_filtered = self.filtered_items();
+        let prev_display_rows = build_palette_display_rows(&prev_filtered);
+        let prev_selected_index = self.selected_index;
+        let prev_display_row = prev_selected_index
+            .and_then(|idx| display_row_for_filtered_index(&prev_display_rows, idx));
+        let prev_first_action = prev_filtered.first().map(|item| item.action.clone());
+        let prev_chosen_action = prev_selected_index
+            .filter(|&idx| idx > 0)
+            .and_then(|idx| prev_filtered.get(idx))
+            .map(|item| item.action.clone());
+        SelectionSnapshot {
+            prev_selected_index,
+            prev_display_row,
+            prev_first_action,
+            prev_chosen_action,
+        }
+    }
+
+    fn reconcile_selection_after_refresh(&mut self, snapshot: SelectionSnapshot) {
+        if self.filtered_indices.is_empty() {
+            self.selected_index = None;
+            self.pending_reveal = Some(PaletteRevealRequest::ResetTop);
+            return;
+        }
+
+        let new_filtered = self.filtered_items();
+        let (new_idx, fell_back) = if let Some(ref chosen) = snapshot.prev_chosen_action {
+            match new_filtered.iter().position(|item| &item.action == chosen) {
+                Some(pos) => (pos, false),
+                None => (0, true),
+            }
+        } else {
+            (0, false)
+        };
+        let new_first_action = new_filtered.first().map(|item| item.action.clone());
+        let new_display_row = if snapshot.prev_chosen_action.is_some() && !fell_back {
+            let new_display_rows = build_palette_display_rows(&new_filtered);
+            display_row_for_filtered_index(&new_display_rows, new_idx)
+        } else {
+            None
+        };
+        drop(new_filtered);
+
+        self.selected_index = Some(new_idx);
+        if snapshot.prev_selected_index.is_none()
+            || (new_idx == 0
+                && snapshot.prev_selected_index == Some(0)
+                && new_first_action != snapshot.prev_first_action)
+        {
+            self.pending_reveal = Some(PaletteRevealRequest::ResetTop);
+        } else if fell_back
+            || (snapshot.prev_chosen_action.is_some()
+                && new_display_row != snapshot.prev_display_row)
+        {
+            self.pending_reveal = Some(PaletteRevealRequest::RevealSelected {
+                direction: PaletteNavDirection::Nearest,
+            });
+        }
     }
 
     /// Returns the currently matching palette items ordered by relevance score.
@@ -227,32 +414,58 @@ impl CommandPaletteState {
             .collect()
     }
 
-    /// Moves the selection highlight up by one row, clamping at `0`.
+    /// Moves the selection highlight up by one row, clamping at `0`, and always
+    /// requests reveal when matches exist so tracking resumes after wheel scrolling.
     pub fn move_up(&mut self) {
-        if self.filtered_indices.is_empty() {
-            self.selected_index = 0;
-        } else {
-            self.selected_index = self.selected_index.saturating_sub(1);
-        }
+        self.move_page_up(1);
     }
 
-    /// Moves the selection highlight down by one row, clamping at the last match.
+    /// Moves the selection highlight down by one row, clamping at the last match, and
+    /// always requests reveal when matches exist so tracking resumes after wheel scrolling.
     pub fn move_down(&mut self) {
+        self.move_page_down(1);
+    }
+
+    /// Moves the selection highlight up by `step` rows, clamping at `0`, and requests reveal.
+    pub fn move_page_up(&mut self, step: usize) {
         if self.filtered_indices.is_empty() {
-            self.selected_index = 0;
-        } else {
-            self.selected_index = (self.selected_index + 1).min(self.filtered_indices.len() - 1);
+            self.selected_index = None;
+            self.pending_reveal = None;
+            return;
         }
+        self.selected_index = Some(self.selected_index.unwrap_or(0).saturating_sub(step));
+        self.pending_reveal = Some(PaletteRevealRequest::RevealSelected {
+            direction: PaletteNavDirection::Up,
+        });
+    }
+
+    /// Moves the selection highlight down by `step` rows, clamping at the last match,
+    /// and requests reveal.
+    pub fn move_page_down(&mut self, step: usize) {
+        if self.filtered_indices.is_empty() {
+            self.selected_index = None;
+            self.pending_reveal = None;
+            return;
+        }
+        let max_idx = self.filtered_indices.len() - 1;
+        self.selected_index = Some(
+            self.selected_index
+                .map_or(0, |idx| idx.saturating_add(step).min(max_idx)),
+        );
+        self.pending_reveal = Some(PaletteRevealRequest::RevealSelected {
+            direction: PaletteNavDirection::Down,
+        });
     }
 
     /// Confirms the highlighted item, closing the palette and returning its
     /// [`PaletteAction`]. Returns `None` without closing if there are no matches
     /// or the palette is closed.
     pub fn confirm(&mut self) -> Option<PaletteAction> {
-        if !self.open || self.filtered_indices.is_empty() {
+        if !self.open {
             return None;
         }
-        let item_idx = *self.filtered_indices.get(self.selected_index)?;
+        let sel = self.selected_index?;
+        let &item_idx = self.filtered_indices.get(sel)?;
         let action = self.items.get(item_idx)?.item.action.clone();
         self.close();
         Some(action)
@@ -316,9 +529,10 @@ impl CommandPaletteState {
 
     fn clamp_selection(&mut self) {
         if self.filtered_indices.is_empty() {
-            self.selected_index = 0;
+            self.selected_index = None;
         } else {
-            self.selected_index = self.selected_index.min(self.filtered_indices.len() - 1);
+            let max_idx = self.filtered_indices.len() - 1;
+            self.selected_index = Some(self.selected_index.unwrap_or(0).min(max_idx));
         }
     }
 }
@@ -946,6 +1160,409 @@ mod tests {
                 ("SETTINGS", true),
                 ("FILES", true),
             ]
+        );
+    }
+
+    fn large_grouped_items() -> Vec<PaletteItem> {
+        let mut items = Vec::with_capacity(60);
+        for i in 0..15 {
+            items.push(item(
+                format!("Chat {i:02}"),
+                "Chats",
+                None,
+                "",
+                PaletteAction::SwitchSession(format!("chat-{i}")),
+            ));
+        }
+        for i in 0..15 {
+            items.push(item(
+                format!("Command {i:02}"),
+                "Commands",
+                None,
+                "",
+                PaletteAction::OpenSideChat,
+            ));
+        }
+        for i in 0..15 {
+            items.push(item(
+                format!("Setting {i:02}"),
+                "Settings",
+                None,
+                "",
+                PaletteAction::OpenSettings,
+            ));
+        }
+        for i in 0..15 {
+            items.push(file_item(format!("src/file_{i:02}.rs")));
+        }
+        items
+    }
+
+    #[test]
+    fn keyboard_navigation_spans_categories_skips_headers_and_plans_minimal_scroll() {
+        const ROW_H: f32 = 36.0;
+        const VIEWPORT_H: f32 = 360.0; // 10 visible rows
+
+        let mut palette = CommandPaletteState::new();
+        palette.open(large_grouped_items());
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::ResetTop)
+        );
+        assert_eq!(palette.selected_filtered_index(), Some(0));
+
+        let filtered = palette.filtered_items();
+        let rows = build_palette_display_rows(&filtered);
+        assert_eq!(rows.len(), 64, "60 items + 4 headers (> 3 viewports)");
+
+        // Headers are strictly non-selectable.
+        for (row_idx, row) in rows.iter().enumerate() {
+            match row {
+                PaletteDisplayRow::Header { .. } => {
+                    assert_eq!(filtered_index_for_display_row(&rows, row_idx), None);
+                }
+                PaletteDisplayRow::Item { filtered_index } => {
+                    assert_eq!(
+                        filtered_index_for_display_row(&rows, row_idx),
+                        Some(*filtered_index)
+                    );
+                    assert_eq!(
+                        display_row_for_filtered_index(&rows, *filtered_index),
+                        Some(row_idx)
+                    );
+                }
+            }
+        }
+
+        // Simulate viewport tracking as user arrows down across every category boundary.
+        let mut scroll_top = 0.0_f32;
+        for expected_idx in 1..60 {
+            palette.move_down();
+            assert_eq!(palette.selected_filtered_index(), Some(expected_idx));
+            let req = palette.take_pending_reveal().expect("reveal requested");
+            let expected_row = display_row_for_filtered_index(&rows, expected_idx).unwrap();
+            assert_eq!(palette.selected_display_row(&rows), Some(expected_row));
+            let plan = plan_palette_scroll(
+                &rows,
+                palette.selected_filtered_index(),
+                req,
+                scroll_top,
+                VIEWPORT_H,
+                ROW_H,
+            );
+            match plan {
+                PaletteScrollPlan::KeepCurrent => {
+                    let row_top = expected_row as f32 * ROW_H;
+                    let row_bottom = row_top + ROW_H;
+                    assert!(row_top >= scroll_top - 0.5);
+                    assert!(row_bottom <= scroll_top + VIEWPORT_H + 0.5);
+                }
+                PaletteScrollPlan::ScrollToRow {
+                    row_index,
+                    align_top: false,
+                    leading_context_rows: 0,
+                } => {
+                    assert_eq!(row_index, expected_row);
+                    // Minimal scroll: align row bottom to viewport bottom instead of jumping to top.
+                    scroll_top = (row_index + 1) as f32 * ROW_H - VIEWPORT_H;
+                }
+                other => panic!("unexpected plan moving down to {expected_idx}: {other:?}"),
+            }
+        }
+        assert!(scroll_top > VIEWPORT_H * 3.0);
+
+        // Arrow back up across every category boundary; leading header is revealed.
+        for expected_idx in (0..59).rev() {
+            palette.move_up();
+            assert_eq!(palette.selected_filtered_index(), Some(expected_idx));
+            let req = palette.take_pending_reveal().expect("reveal requested");
+            let expected_row = display_row_for_filtered_index(&rows, expected_idx).unwrap();
+            let is_first_in_cat = matches!(
+                rows.get(expected_row - 1),
+                Some(PaletteDisplayRow::Header { .. })
+            );
+            let plan = plan_palette_scroll(
+                &rows,
+                palette.selected_filtered_index(),
+                req,
+                scroll_top,
+                VIEWPORT_H,
+                ROW_H,
+            );
+            match plan {
+                PaletteScrollPlan::KeepCurrent => {}
+                PaletteScrollPlan::ScrollToRow {
+                    row_index,
+                    align_top: true,
+                    leading_context_rows,
+                } => {
+                    assert_eq!(row_index, expected_row);
+                    assert_eq!(leading_context_rows, usize::from(is_first_in_cat));
+                    scroll_top = row_index.saturating_sub(leading_context_rows) as f32 * ROW_H;
+                }
+                other => panic!("unexpected plan moving up to {expected_idx}: {other:?}"),
+            }
+        }
+        assert_eq!(scroll_top, 0.0);
+    }
+
+    #[test]
+    fn wheel_scroll_away_then_arrow_resumes_tracking_including_at_bounds() {
+        const ROW_H: f32 = 36.0;
+        const VIEWPORT_H: f32 = 360.0;
+
+        let mut palette = CommandPaletteState::new();
+        palette.open(large_grouped_items());
+        let _ = palette.take_pending_reveal();
+        let filtered = palette.filtered_items();
+        let rows = build_palette_display_rows(&filtered);
+
+        // Clamped at 0 after user manually scrolls far down: Arrow Up still requests reveal.
+        palette.move_up();
+        assert_eq!(palette.selected_filtered_index(), Some(0));
+        let req = palette
+            .take_pending_reveal()
+            .expect("clamped move_up must still request reveal");
+        assert_eq!(
+            plan_palette_scroll(
+                &rows,
+                palette.selected_filtered_index(),
+                req,
+                1200.0,
+                VIEWPORT_H,
+                ROW_H
+            ),
+            PaletteScrollPlan::ScrollToRow {
+                row_index: 1,
+                align_top: true,
+                leading_context_rows: 1,
+            }
+        );
+
+        // Partially scrolled past header 0 (row 0 half hidden): reveals row 0 too.
+        assert_eq!(
+            plan_palette_scroll(&rows, Some(0), req, 18.0, VIEWPORT_H, ROW_H),
+            PaletteScrollPlan::ScrollToRow {
+                row_index: 1,
+                align_top: true,
+                leading_context_rows: 1,
+            }
+        );
+
+        // Clamped at last item (59) after user manually scrolls back to top: Arrow Down reveals bottom.
+        palette.move_page_down(100);
+        assert_eq!(palette.selected_filtered_index(), Some(59));
+        let _ = palette.take_pending_reveal();
+        palette.move_down();
+        assert_eq!(palette.selected_filtered_index(), Some(59));
+        let req = palette
+            .take_pending_reveal()
+            .expect("clamped move_down must still request reveal");
+        assert_eq!(
+            plan_palette_scroll(
+                &rows,
+                palette.selected_filtered_index(),
+                req,
+                0.0,
+                VIEWPORT_H,
+                ROW_H
+            ),
+            PaletteScrollPlan::ScrollToRow {
+                row_index: 63,
+                align_top: false,
+                leading_context_rows: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn filtering_empty_clear_reopen_and_confirm_behavior() {
+        let mut palette = CommandPaletteState::new();
+        palette.open(large_grouped_items());
+        palette.move_page_down(25);
+        assert_eq!(palette.selected_filtered_index(), Some(25));
+        let _ = palette.take_pending_reveal();
+
+        // Filter 60 items down to 1 exact match: resets to top.
+        palette.set_query("file_14".to_string());
+        assert_eq!(palette.filtered_items().len(), 1);
+        assert_eq!(palette.selected_filtered_index(), Some(0));
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::ResetTop)
+        );
+
+        // Zero results clear stale selection and prevent confirm from closing.
+        palette.set_query("no_such_item_xyz".to_string());
+        assert!(palette.filtered_items().is_empty());
+        assert_eq!(palette.selected_filtered_index(), None);
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::ResetTop)
+        );
+        assert_eq!(palette.confirm(), None);
+        assert!(palette.is_open());
+        palette.move_up();
+        palette.move_down();
+        assert_eq!(palette.pending_reveal(), None);
+
+        // Clearing query restores valid visible selection at top.
+        palette.set_query(String::new());
+        assert_eq!(palette.filtered_items().len(), 60);
+        assert_eq!(palette.selected_filtered_index(), Some(0));
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::ResetTop)
+        );
+
+        // Filter to a single file and confirm executes exact visible match.
+        palette.set_query("file_07".to_string());
+        assert_eq!(
+            palette.confirm(),
+            Some(PaletteAction::OpenFile("src/file_07.rs".to_string()))
+        );
+        assert!(!palette.is_open());
+        assert_eq!(palette.selected_filtered_index(), None);
+        assert_eq!(palette.pending_reveal(), None);
+
+        // Reopening resets query, selection, and requests ResetTop.
+        palette.open(large_grouped_items());
+        assert!(palette.query().is_empty());
+        assert_eq!(palette.selected_filtered_index(), Some(0));
+        assert_eq!(
+            palette.pending_reveal(),
+            Some(PaletteRevealRequest::ResetTop)
+        );
+    }
+
+    #[test]
+    fn unchanged_background_refresh_does_not_overwrite_scroll_state() {
+        let session = |id: &str, title: &str| SessionSummary {
+            session_id: id.to_string(),
+            title: title.to_string(),
+            workspace_root: "/repo".to_string(),
+            autonomy_mode: AutonomyMode::Supervised,
+            active_backend: zeal_protocol::BackendKind::Native,
+            model: None,
+            acp_agent: None,
+            reasoning_effort: None,
+            pinned: false,
+            archived: false,
+            last_message_at: 0,
+            created_at: 0,
+        };
+
+        let mut palette = CommandPaletteState::new();
+        palette.open(build_palette_items(
+            &[session("s1", "First chat"), session("s2", "Second chat")],
+            &["src/a.rs".to_string()],
+        ));
+        palette.move_down();
+        palette.move_down();
+        let chosen = palette.filtered_items()[2].action.clone();
+        let _ = palette.take_pending_reveal();
+
+        // Adding a file below the selection does not move its display row -> no reveal!
+        palette.set_files(["src/a.rs".to_string(), "src/b.rs".to_string()]);
+        assert_eq!(palette.selected_filtered_index(), Some(2));
+        assert_eq!(palette.filtered_items()[2].action, chosen);
+        assert_eq!(palette.pending_reveal(), None);
+
+        // Adding a session keeps non-session items before Chats at the same display row -> no reveal.
+        palette.set_sessions(&[
+            session("s1", "First chat"),
+            session("s2", "Second chat"),
+            session("s3", "Third chat"),
+        ]);
+        assert_eq!(palette.selected_filtered_index(), Some(2));
+        assert_eq!(palette.pending_reveal(), None);
+
+        // Now select a file so shifting Chats above it changes its display row -> Nearest reveal.
+        palette.move_page_down(100);
+        let file_action = palette.filtered_items()[palette.selected_index()]
+            .action
+            .clone();
+        assert_eq!(file_action, PaletteAction::OpenFile("src/b.rs".to_string()));
+        let _ = palette.take_pending_reveal();
+
+        palette.set_sessions(&[
+            session("s1", "First chat"),
+            session("s2", "Second chat"),
+            session("s3", "Third chat"),
+            session("s4", "Fourth chat"),
+        ]);
+        assert_eq!(
+            palette.filtered_items()[palette.selected_index()].action,
+            file_action
+        );
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::RevealSelected {
+                direction: PaletteNavDirection::Nearest
+            })
+        );
+
+        // Removing the selected file falls back to index 0 with Nearest reveal.
+        palette.set_files(["src/only.rs".to_string()]);
+        assert_eq!(palette.selected_filtered_index(), Some(0));
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::RevealSelected {
+                direction: PaletteNavDirection::Nearest
+            })
+        );
+
+        // Refreshing when index 0 is selected and index 0 changes triggers ResetTop.
+        palette.set_query("only".to_string());
+        let _ = palette.take_pending_reveal();
+        palette.set_files(["src/only_best.rs".to_string()]);
+        assert_eq!(palette.selected_filtered_index(), Some(0));
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::ResetTop)
+        );
+    }
+
+    #[test]
+    fn page_up_and_page_down_clamp_and_request_reveal() {
+        let mut palette = CommandPaletteState::new();
+        palette.open(large_grouped_items());
+        let _ = palette.take_pending_reveal();
+
+        palette.move_page_down(10);
+        assert_eq!(palette.selected_filtered_index(), Some(10));
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::RevealSelected {
+                direction: PaletteNavDirection::Down
+            })
+        );
+
+        palette.move_page_down(999);
+        assert_eq!(palette.selected_filtered_index(), Some(59));
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::RevealSelected {
+                direction: PaletteNavDirection::Down
+            })
+        );
+
+        palette.move_page_up(15);
+        assert_eq!(palette.selected_filtered_index(), Some(44));
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::RevealSelected {
+                direction: PaletteNavDirection::Up
+            })
+        );
+
+        palette.move_page_up(999);
+        assert_eq!(palette.selected_filtered_index(), Some(0));
+        assert_eq!(
+            palette.take_pending_reveal(),
+            Some(PaletteRevealRequest::RevealSelected {
+                direction: PaletteNavDirection::Up
+            })
         );
     }
 }
