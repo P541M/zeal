@@ -222,11 +222,12 @@ fn or_fallback(
 fn fallback_dirs() -> Vec<PathBuf> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     let mut dirs: Vec<PathBuf> = [
-        (HKEY_CURRENT_USER, "Environment"),
+        // The order of a new terminal: the machine's folders come first.
         (
             HKEY_LOCAL_MACHINE,
             r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
         ),
+        (HKEY_CURRENT_USER, "Environment"),
     ]
     .into_iter()
     .filter_map(|(root, key)| registry_path(root, key))
@@ -323,6 +324,29 @@ fn resolve_outside_workspace_in(
 ) -> io::Result<PathBuf> {
     let workspace = std::fs::canonicalize(workspace_root)?;
     resolve_outside_canonical(binary, &[workspace], path_var)
+}
+
+/// The process `PATH` without relative entries and folders inside `workspace_roots`,
+/// for a child that looks up programs itself, like `node` in npm's files.
+#[must_use]
+pub fn search_path_outside_workspaces(workspace_roots: &[PathBuf]) -> OsString {
+    search_path_outside_workspaces_in(
+        workspace_roots,
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )
+}
+
+fn search_path_outside_workspaces_in(workspace_roots: &[PathBuf], path_var: &OsStr) -> OsString {
+    let workspaces: Vec<PathBuf> = workspace_roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    let dirs = std::env::split_paths(path_var).filter(|dir| {
+        dir.is_absolute()
+            && std::fs::canonicalize(dir)
+                .is_ok_and(|real| !workspaces.iter().any(|ws| real.starts_with(ws)))
+    });
+    std::env::join_paths(dirs).unwrap_or_default()
 }
 
 /// Like [`resolve_outside_workspace`], but skips every one of `workspace_roots`.
@@ -859,7 +883,7 @@ mod resolve_tests {
     #[cfg(windows)]
     use super::resolve_cli_in;
     use super::resolve_outside_workspace_in;
-    use super::{or_fallback, resolve_outside_workspaces_in};
+    use super::{or_fallback, resolve_outside_workspaces_in, search_path_outside_workspaces_in};
     #[cfg(windows)]
     use std::ffi::OsString;
     use std::fs;
@@ -944,6 +968,22 @@ mod resolve_tests {
         assert_eq!(find("empty", "new install"), Some(new_install));
         assert_eq!(find("tools", "new install"), Some(on_path));
         assert_eq!(find("empty", "ws"), None);
+    }
+
+    #[test]
+    fn a_childs_search_path_has_no_workspace_or_relative_folder() {
+        let dirs = Dirs::new("child-path");
+        let tools = dirs.file(&format!("tools/{TOOL_EXT}"), "");
+        let tools = tools.parent().expect("parent").to_path_buf();
+        let bin = dirs.file(&format!("ws/node_modules/.bin/{TOOL_EXT}"), "");
+        let path = std::env::join_paths([
+            PathBuf::from("."),
+            bin.parent().expect("parent").to_path_buf(),
+            tools.clone(),
+        ])
+        .expect("PATH");
+        let kept = search_path_outside_workspaces_in(&[dirs.base.join("ws")], &path);
+        assert_eq!(kept, tools.into_os_string());
     }
 
     #[test]

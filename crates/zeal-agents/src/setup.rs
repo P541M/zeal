@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-use zeal_process::{ManagedChild, apply_scrubbed_tool_env};
+use zeal_process::{ManagedChild, apply_scrubbed_tool_env, search_path_outside_workspaces};
 use zeal_protocol::{
     BackendKind, CliInstallState, CliSignIn, ProviderLoginAction, ProviderLoginFailure,
 };
@@ -428,6 +428,8 @@ pub async fn run_setup(
         ),
         None => return failed,
     };
+    // npm's files look up `node` themselves, which no repository may supply.
+    cmd.env("PATH", search_path_outside_workspaces(&ctx.excluded_roots));
     let Ok(mut child) = ManagedChild::spawn(&mut cmd) else {
         return failed;
     };

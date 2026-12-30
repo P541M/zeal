@@ -229,9 +229,13 @@ impl SignInService {
                 previous.cancelled().await;
             }
             service
-                .finish_setup(started, plan, program, ctx, before, cancel)
+                .finish_setup(started, plan, program.clone(), ctx, before, cancel)
                 .await;
             drop(guard);
+            // `[codex]` changed meanwhile, so the wrong program was checked.
+            if service.program_for(backend) != Some(program) {
+                service.codex_changed(settings_change.clone());
+            }
             service
                 .broadcast_sign_in_changed(settings_change, true)
                 .await;

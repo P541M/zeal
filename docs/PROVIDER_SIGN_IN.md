@@ -44,7 +44,7 @@ Desktop onboarding and **Settings → Providers** show a panel for Claude Code a
 States (`ProviderHealthEntry::setup`):
 
 - **Missing:** the executable does not resolve. Zeal searches the daemon's `PATH`, then the current user and machine `Path` from the registry and `~\.local\bin` (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` on Unix).
-- **Incompatible:** the CLI reports a version but `codex app-server` exits before `initialize`, or `claude auth status --json` fails with an unknown option or command. Timeouts stay unknown.
+- **Incompatible:** the CLI reports a version but `codex app-server` exits before `initialize` and its help does not know `app-server`, or `claude auth status --json` fails with an unknown option or command. Timeouts stay unknown.
 - **Update available / Up to date:** compared with the npm `dist-tags` (`latest`, or `stable` for the Homebrew cask `claude-code`). Zeal asks the registry only after **Check for updates**.
 - **Not checked:** no readable version or no answer yet.
 
@@ -64,7 +64,7 @@ A missing custom `[codex] binary` gets no install action. ACP agents get instruc
 
 A click sends the shown command back. Core rebuilds the plan and runs its own fixed argument list only if the text matches; client text is never executed. An install or update takes the CLI's sign-in slot and an exclusive per-CLI lock. Turns, side questions, compaction, reviews and status checks hold that lock shared, so a CLI is not replaced while Zeal uses it, and a turn that starts meanwhile waits (Stop still works). Closing the window does not stop an installer, and `CancelProviderLogin` refuses it. It ends after 10 minutes or at engine shutdown. Its output is discarded. Success needs the CLI to resolve and report a version, and an update needs a changed version.
 
-Child processes keep the daemon's `PATH`, so an npm shim cannot find a Node.js that was installed after Zeal started.
+Child processes keep the daemon's `PATH` (installers and updaters without relative entries and folders inside a known workspace), so an npm shim cannot find a Node.js that was installed after Zeal started.
 
 ## Security Invariants
 

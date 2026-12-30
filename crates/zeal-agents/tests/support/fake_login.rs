@@ -130,6 +130,8 @@ fn serve() {
         }
         if scenario == "codex_old" {
             println!("codex-cli 0.40.0");
+        } else if scenario == "codex_bad_config" {
+            println!("codex-cli 0.180.0");
         } else {
             println!("\n2.1.358 (Claude Code)");
         }
@@ -177,6 +179,14 @@ fn serve() {
     if scenario == "codex_old" {
         eprintln!("error: unrecognized subcommand 'app-server'");
         std::process::exit(2);
+    }
+    if scenario == "codex_bad_config" {
+        if args.iter().any(|a| a == "--help") {
+            println!("Usage: codex app-server [OPTIONS] [COMMAND]");
+            std::process::exit(0);
+        }
+        eprintln!("Error loading config.toml");
+        std::process::exit(1);
     }
     if scenario == "claude_no_auth" {
         eprintln!("error: unknown command 'auth'");

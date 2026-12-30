@@ -884,6 +884,13 @@ async fn a_cli_that_rejects_what_zeal_needs_is_incompatible_and_a_silent_one_is_
     assert!(probe.incompatible);
     assert_eq!(probe.version.as_deref(), Some("0.40.0"));
 
+    // A broken config also ends `app-server`, but an update would not help.
+    let mut broken = fake_login::codex_program("codex_bad_config", &log, &[]);
+    broken.extra_args.push("--".to_string());
+    let probe = probe_cli(BackendKind::Codex, &broken, &ctx, |_, _| {}).await;
+    assert!(!probe.incompatible);
+    assert_eq!(probe.version.as_deref(), Some("0.180.0"));
+
     let old_claude = fake_login::claude_program("claude_no_auth", &log, &[]);
     let probe = probe_cli(BackendKind::Claude, &old_claude, &ctx, |_, _| {}).await;
     assert!(probe.incompatible);

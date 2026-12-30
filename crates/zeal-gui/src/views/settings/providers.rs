@@ -199,6 +199,9 @@ fn render_cli_provider_card(
     };
 
     let (badge_label, badge_fg, badge_bg, detail) = cli_status_display(row, health, tokens);
+    // The row usually names the executable already.
+    let show_path =
+        health.is_some_and(|entry| detail != entry.detail.as_deref().map(sanitize_single_line));
     let detail = detail.map(|detail| app.state.shown(&detail));
     let login_backend = match row.id {
         ProviderId::Claude => Some(BackendKind::Claude),
@@ -216,8 +219,6 @@ fn render_cli_provider_card(
                 s.expanded || (s.is_active() && s.setup_status().is_none()) || s.confirm_sign_out
             });
     let setup_panel = health.and_then(|entry| {
-        // The row above usually names the executable already.
-        let show_path = detail != entry.detail.as_deref().map(sanitize_single_line);
         crate::views::provider_login::render_cli_setup_panel(
             app,
             entry,

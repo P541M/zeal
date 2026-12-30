@@ -624,7 +624,10 @@ pub(crate) fn render_cli_setup_panel(
         && setup.state != CliInstallState::Missing
         && let Some(path) = &entry.detail
     {
-        panel = panel.child(line(sanitize_single_line(path), tokens.text_secondary));
+        panel = panel.child(line(
+            app.state.shown(&sanitize_single_line(path)),
+            tokens.text_secondary,
+        ));
     }
     if setup.check_failed {
         panel = panel.child(line(
@@ -655,14 +658,17 @@ pub(crate) fn render_cli_setup_panel(
                     .font_family(app.state.appearance.mono_font_family())
                     .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(command.clone()),
+                    .child(app.state.shown(command)),
             );
         }
         None => {
-            panel = panel.child(line(
-                "Update it with the tool that installed it.".to_string(),
-                tokens.text_secondary,
-            ));
+            // Only a custom `[codex] binary` is missing without a proposal.
+            let hint = if setup.state == CliInstallState::Missing {
+                "The program set as [codex] binary was not found. Correct or clear that setting."
+            } else {
+                "Update it with the tool that installed it."
+            };
+            panel = panel.child(line(hint.to_string(), tokens.text_secondary));
         }
     }
     if setup.runnable {

@@ -598,10 +598,24 @@ async fn probe_codex_cli(
     let _ = child.wait().await;
     probe.incompatible = false;
     if exited && let Some(version) = read_codex_version(program, ctx).await {
-        probe.incompatible = true;
+        // A broken config ends the CLI too, but then it still knows the command.
+        probe.incompatible = !knows_codex_app_server(program, ctx).await;
         probe.version = Some(version);
     }
     probe
+}
+
+/// A Codex without `app-server` takes the word as a prompt and shows its general help.
+async fn knows_codex_app_server(program: &CliProgram, ctx: &LoginContext) -> bool {
+    let args = claude_args(program, &["app-server", "--help"]);
+    read_cli_output(BackendKind::Codex, program, &args, ctx, Stdio::null())
+        .await
+        .is_some_and(|output| {
+            output
+                .stdout
+                .lines()
+                .any(|line| line.starts_with("Usage:") && line.contains("app-server"))
+        })
 }
 
 /// `codex --version` prints `codex-cli 0.125.0`.
