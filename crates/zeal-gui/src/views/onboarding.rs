@@ -811,6 +811,13 @@ fn render_cli_choices(
         .children(rows.into_iter().enumerate().map(
             |(idx, (backend, acp, name, label, launchable))| {
                 let selected = backend == selected_backend && acp == selected_acp;
+                let config = &app.state.settings.parsed_config;
+                let off = !config.route_enabled(backend, None, acp.as_deref());
+                let label = match (off, selected) {
+                    (true, true) => format!("{label} · Off; saving as default turns it on"),
+                    (true, false) => format!("{label} · Off for new chats"),
+                    (false, _) => label.to_string(),
+                };
                 div()
                     .id(("onboarding-cli-row", idx))
                     .cursor_pointer()
@@ -990,6 +997,21 @@ fn render_api_key_choices(
                             }))
                     }),
                 ),
+        )
+        .when(
+            !app.state
+                .settings
+                .parsed_config
+                .providers
+                .is_enabled(&zeal_core::ProviderId::Native(selected)),
+            |col| {
+                col.child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.warning))
+                        .child("Off for new chats. Saving it as default turns it on."),
+                )
+            },
         )
         .when(source == ApiKeySource::Environment, |col| {
             col.child(

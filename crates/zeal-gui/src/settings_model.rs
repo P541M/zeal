@@ -5,12 +5,12 @@
 use crate::actions::{reveal_hidden_characters, sanitize_single_line};
 use crate::text_cursor::TextCursor;
 use std::fmt;
-use zeal_core::ZealConfig;
+use zeal_core::{ProviderId, ZealConfig, set_provider_enabled_toml};
 use zeal_protocol::{
-    ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DetectedBrowser,
-    DiskUsageReport, ExtensionScope, GitHubAccountSummary, KeptWorktree, LlmProviderKind,
-    McpServerInfo, MemoryEntry, PluginInfo, ProfileStats, ProviderKeyStatus, SandboxSupport,
-    SecretText, SkillInfo, SkillState, UsageRow, redact_secrets,
+    ApiKeySource, AuditLogEntry, BackendAvailability, BackendKind, ClientCommand,
+    DailyActivityBucket, DetectedBrowser, DiskUsageReport, ExtensionScope, GitHubAccountSummary,
+    KeptWorktree, LlmProviderKind, McpServerInfo, MemoryEntry, PluginInfo, ProfileStats,
+    ProviderKeyStatus, SandboxSupport, SecretText, SkillInfo, SkillState, UsageRow, redact_secrets,
 };
 
 /// Longest time that the daemon reports usage for.
@@ -170,7 +170,9 @@ impl SettingsSection {
             Self::Models => {
                 "models api keys keychain anthropic openai gemini claude codex provider default model"
             }
-            Self::Agents => "agents subagents acp parallel concurrency",
+            Self::Agents => {
+                "agents subagents acp parallel concurrency provider enable disable turn off"
+            }
             Self::SkillsHub => "skills hub skill.md custom prompt new skill",
             Self::Plugins => "plugins extensions marketplace",
             Self::McpServers => "mcp model context protocol servers stdio http restart",
@@ -1893,6 +1895,33 @@ impl SettingsViewState {
         }
     }
 
+    /// Builds `UpdateSettings` that turns one provider on or off for new work.
+    pub fn build_set_provider_enabled_command(
+        &mut self,
+        provider: &ProviderId,
+        enabled: bool,
+    ) -> Option<ClientCommand> {
+        if !self.can_save_config() {
+            return None;
+        }
+        match set_provider_enabled_toml(self.config_toml.expose(), provider, enabled) {
+            Ok(updated) => {
+                self.saving_config = true;
+                self.feedback_message = None;
+                self.feedback_is_error = false;
+                Some(ClientCommand::UpdateSettings {
+                    raw_toml: SecretText::new(updated),
+                    expected_sha256: (!self.config_sha256.is_empty())
+                        .then(|| self.config_sha256.clone()),
+                })
+            }
+            Err(message) => {
+                self.show_error(&message);
+                None
+            }
+        }
+    }
+
     /// Removes a key from `config.toml` via [`remove_toml_key`] and builds `UpdateSettings`.
     pub fn build_remove_config_key_command(
         &mut self,
@@ -2525,4 +2554,89 @@ pub fn format_cost_micros(micros: Option<u64>) -> String {
         || "-".to_string(),
         |m| format!("${}.{:02}", m / 1_000_000, (m % 1_000_000) / 10_000),
     )
+}
+
+/// One switch of "Available for new chats".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRow {
+    pub id: ProviderId,
+    pub enabled: bool,
+    /// Installed, or holding an API key.
+    pub ready: bool,
+    pub ready_text: &'static str,
+    pub account_text: &'static str,
+}
+
+/// The switches: both CLIs, every ACP agent and the three direct APIs.
+///
+/// Built from what the daemon can offer, not from health checks, which may not have run.
+#[must_use]
+pub fn provider_rows(
+    available_backends: &[BackendAvailability],
+    provider_keys: &[ProviderKeyStatus],
+    config: &ZealConfig,
+) -> Vec<ProviderRow> {
+    let installed = |backend, agent: Option<&str>| {
+        available_backends.iter().any(|b| {
+            b.available
+                && b.backend == backend
+                && (agent.is_none() || b.acp_agent.as_deref() == agent)
+        })
+    };
+    let mut ids = vec![ProviderId::Claude, ProviderId::Codex];
+    let agents = available_backends
+        .iter()
+        .filter(|b| b.backend == BackendKind::Acp)
+        .filter_map(|b| b.acp_agent.clone().map(ProviderId::Acp));
+    // An agent that was removed keeps its switch while it is off.
+    let removed = config
+        .providers
+        .disabled
+        .iter()
+        .filter(|id| matches!(id, ProviderId::Acp(_)))
+        .cloned();
+    for id in agents.chain(removed) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids.extend(
+        [
+            LlmProviderKind::Anthropic,
+            LlmProviderKind::OpenAi,
+            LlmProviderKind::Gemini,
+        ]
+        .map(ProviderId::Native),
+    );
+
+    ids.into_iter()
+        .map(|id| {
+            let (ready, ready_text, account_text) = match &id {
+                ProviderId::Native(provider) => {
+                    let ready = provider_keys
+                        .iter()
+                        .any(|k| k.provider == *provider && k.source != ApiKeySource::None);
+                    let text = if ready { "API key set" } else { "No API key" };
+                    (ready, text, "Direct API, billed separately")
+                }
+                cli => {
+                    let ready = match cli {
+                        ProviderId::Claude => installed(BackendKind::Claude, None),
+                        ProviderId::Codex => installed(BackendKind::Codex, None),
+                        ProviderId::Acp(agent) => installed(BackendKind::Acp, Some(agent)),
+                        ProviderId::Native(_) => false,
+                    };
+                    let text = if ready { "Installed" } else { "Not installed" };
+                    (ready, text, "Sign-in not verified")
+                }
+            };
+            ProviderRow {
+                enabled: config.providers.is_enabled(&id),
+                id,
+                ready,
+                ready_text,
+                account_text,
+            }
+        })
+        .collect()
 }

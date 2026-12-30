@@ -7,6 +7,7 @@ mod browser;
 mod general;
 mod keybindings;
 mod permissions;
+mod provider_availability;
 
 use crate::actions::{PendingConfirmation, sanitize_single_line, sanitize_untrusted_text};
 use crate::anim::{ease_out_cubic, popup_duration};
@@ -2467,6 +2468,7 @@ fn render_agents_section(
             "Live subscription/CLI health, task queue concurrency, and review gates.",
             tokens,
         ))
+        .child(provider_availability::render(app, tokens, cx))
         .child(
             div()
                 .px_1()

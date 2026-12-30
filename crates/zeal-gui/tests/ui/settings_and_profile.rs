@@ -1,3 +1,4 @@
+use zeal_core::ProviderId;
 use zeal_gui::actions::{
     InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
 };
@@ -6,11 +7,12 @@ use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::settings_model::{
     HeatmapGrid, NewSkillForm, OriginList, SettingsFocus, SettingsSection, TomlEditError,
     can_edit_skill, check_origin_entry, editor_lines, export_usage_csv, export_usage_json,
-    set_toml_value, step_value, validate_skill_markdown, weekday_from_iso,
+    provider_rows, set_toml_value, step_value, validate_skill_markdown, weekday_from_iso,
 };
 use zeal_gui::shortcuts::{Movement, ShortcutAction};
 use zeal_gui::state::{ChatBlock, GuiState};
 use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity};
+use zeal_protocol::BackendAvailability;
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, BackendKind, ClientCommand, DailyActivityBucket, DetectedBrowser,
     DiskUsageReport, EventEnvelope, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo,
@@ -2048,4 +2050,92 @@ fn hub_projection() {
         state.connections.error.as_deref(),
         Some("Saved, refresh needed: daemon is unavailable.")
     );
+}
+
+#[test]
+fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
+    let raw = "[routing]\ndefault_backend = \"codex\"\n";
+    let mut state = GuiState::new_without_workspace();
+    state.available_backends = [BackendKind::Claude, BackendKind::Codex]
+        .map(|backend| BackendAvailability {
+            backend,
+            acp_agent: None,
+            available: true,
+        })
+        .to_vec();
+    let load = |state: &mut GuiState, raw: &str| {
+        state.apply_event(global_env(ServerEvent::SettingsSnapshot {
+            raw_toml: SecretText::new(raw.to_string()),
+            sha256: "hash".to_string(),
+            provider_keys: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+            available_backends: state.available_backends.clone(),
+            has_prior_sessions: true,
+            provider_health: Vec::new(),
+            sandbox_support: Default::default(),
+            setup_status: None,
+        }));
+    };
+    load(&mut state, raw);
+    state.active_backend = BackendKind::Codex;
+    let offers_codex = |state: &GuiState| {
+        state
+            .visible_model_groups()
+            .iter()
+            .flat_map(|group| &group.models)
+            .filter(|model| model.backend == BackendKind::Codex)
+            .count()
+    };
+    let all = offers_codex(&state);
+    assert!(all > 1);
+
+    // Turning off asks first, and cancelling sends nothing.
+    assert!(state.toggle_provider(&ProviderId::Codex).is_none());
+    let text = state
+        .pending_confirmation
+        .as_ref()
+        .expect("dialog")
+        .description();
+    assert!(text.contains("Codex is your default"), "{text}");
+    state.cancel_confirmation();
+    assert!(state.confirm_pending_action().is_empty());
+
+    state.toggle_provider(&ProviderId::Codex);
+    let commands = state.confirm_pending_action();
+    let [
+        ClientCommand::UpdateSettings {
+            raw_toml,
+            expected_sha256,
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected one save, got {commands:?}");
+    };
+    assert_eq!(expected_sha256.as_deref(), Some("hash"));
+    assert!(raw_toml.expose().contains("disabled = [\"codex\"]"));
+
+    load(&mut state, raw_toml.expose());
+    let rows = provider_rows(
+        &state.available_backends,
+        &state.settings.provider_keys,
+        &state.settings.parsed_config,
+    );
+    let codex = rows
+        .iter()
+        .find(|r| r.id == ProviderId::Codex)
+        .expect("row");
+    assert!(!codex.enabled && codex.ready);
+    // The empty chat keeps only the entry it is on, and says why.
+    assert_eq!(offers_codex(&state), 1);
+    assert!(
+        state
+            .provider_off_notice()
+            .expect("notice")
+            .contains("Codex is off")
+    );
+    // A chat with messages keeps its provider.
+    state.blocks.push(ChatBlock::User("hi".to_string()));
+    assert_eq!(offers_codex(&state), all);
+    assert!(state.provider_off_notice().is_none());
 }
