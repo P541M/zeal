@@ -879,25 +879,14 @@ pub struct ModelTrigger {
 }
 
 /// Compact token usage state powering the composer `◔` context window gauge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContextGauge {
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub cost_micros: u64,
+    /// `0` while no limit is known.
     pub window_tokens: u64,
-}
-
-impl Default for ContextGauge {
-    fn default() -> Self {
-        Self {
-            input_tokens: 0,
-            cached_tokens: 0,
-            output_tokens: 0,
-            cost_micros: 0,
-            window_tokens: 0,
-        }
-    }
 }
 
 impl ContextGauge {
