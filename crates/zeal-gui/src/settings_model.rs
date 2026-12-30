@@ -5,7 +5,7 @@
 use crate::actions::{reveal_hidden_characters, sanitize_single_line};
 use crate::text_cursor::TextCursor;
 use std::fmt;
-use zeal_core::{DEFAULT_NEW_TAB_URL, ZealConfig};
+use zeal_core::{DEFAULT_NEW_TAB_URL, ProviderId, ZealConfig, set_provider_enabled_toml};
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DetectedBrowser,
     DiskUsageReport, ExtensionScope, GitHubAccountSummary, KeptWorktree, LlmProviderKind,
@@ -180,7 +180,9 @@ impl SettingsSection {
             Self::Models => {
                 "models api keys keychain anthropic openai gemini claude codex provider default model"
             }
-            Self::Agents => "agents subagents acp parallel concurrency",
+            Self::Agents => {
+                "agents subagents acp parallel concurrency provider enable disable turn off"
+            }
             Self::SkillsHub => "skills hub skill.md custom prompt new skill",
             Self::Plugins => "plugins extensions marketplace",
             Self::McpServers => "mcp model context protocol servers stdio http restart",
@@ -1949,6 +1951,33 @@ impl SettingsViewState {
             Err(TomlEditError::UnsafeToEdit(msg)) => {
                 self.feedback_message = Some(msg);
                 self.feedback_is_error = true;
+                None
+            }
+        }
+    }
+
+    /// Builds `UpdateSettings` that turns one provider on or off for new work.
+    pub fn build_set_provider_enabled_command(
+        &mut self,
+        provider: &ProviderId,
+        enabled: bool,
+    ) -> Option<ClientCommand> {
+        if !self.can_save_config() {
+            return None;
+        }
+        match set_provider_enabled_toml(self.config_toml.expose(), provider, enabled) {
+            Ok(updated) => {
+                self.saving_config = true;
+                self.feedback_message = None;
+                self.feedback_is_error = false;
+                Some(ClientCommand::UpdateSettings {
+                    raw_toml: SecretText::new(updated),
+                    expected_sha256: (!self.config_sha256.is_empty())
+                        .then(|| self.config_sha256.clone()),
+                })
+            }
+            Err(message) => {
+                self.show_error(&message);
                 None
             }
         }

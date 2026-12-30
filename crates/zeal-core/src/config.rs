@@ -1,5 +1,6 @@
 use crate::CoreError;
 use crate::permissions::redact_secrets;
+use crate::providers::ProviderId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
@@ -944,6 +945,20 @@ impl ToolOutputConfig {
     }
 }
 
+/// `[providers]` of the user's own `config.toml`. Project files cannot set it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProvidersConfig {
+    pub disabled: Vec<ProviderId>,
+}
+
+impl ProvidersConfig {
+    #[must_use]
+    pub fn is_enabled(&self, id: &ProviderId) -> bool {
+        !self.disabled.contains(id)
+    }
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -974,6 +989,7 @@ pub struct ZealConfig {
     pub browser: BrowserSettings,
     pub updates: UpdateSettings,
     pub tool_output: ToolOutputConfig,
+    pub providers: ProvidersConfig,
 }
 
 impl ZealConfig {
@@ -1270,15 +1286,53 @@ pub fn reset_tui_defaults_toml(raw: &str) -> Result<String, String> {
     Ok(updated)
 }
 
+/// Turns one provider on or off in `[providers] disabled`, keeping the other entries.
+///
+/// Returns `raw` unchanged when the provider already is in that state.
+pub fn set_provider_enabled_toml(
+    raw: &str,
+    id: &ProviderId,
+    enabled: bool,
+) -> Result<String, String> {
+    let mut disabled = ZealConfig::parse(Path::new("config.toml"), raw)
+        .map_err(|err| err.to_string())?
+        .providers
+        .disabled;
+    if disabled.contains(id) != enabled {
+        return Ok(raw.to_string());
+    }
+    disabled.retain(|other| other != id);
+    if !enabled {
+        disabled.push(id.clone());
+    }
+    let mut names: Vec<String> = disabled.iter().map(ToString::to_string).collect();
+    names.sort();
+    names.dedup();
+    let value = toml::Value::Array(names.into_iter().map(toml::Value::String).collect());
+    let updated = upsert_toml_key(raw, "providers", "disabled", value)?;
+    ZealConfig::parse(Path::new("config.toml"), &updated).map_err(|err| err.to_string())?;
+    Ok(updated)
+}
+
 fn upsert_toml_string_key(
     raw: &str,
     target_table: &str,
     target_key: &str,
     value: &str,
 ) -> Result<String, String> {
+    let value = toml::Value::String(value.to_string());
+    upsert_toml_key(raw, target_table, target_key, value)
+}
+
+fn upsert_toml_key(
+    raw: &str,
+    target_table: &str,
+    target_key: &str,
+    value: toml::Value,
+) -> Result<String, String> {
     let before: toml::Table = toml::from_str(raw)
         .map_err(|_| "config.toml has syntax errors; edit it in Settings -> Config".to_string())?;
-    let value_literal = toml::Value::String(value.to_string()).to_string();
+    let value_literal = value.to_string();
     let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
 
     let mut lines = split_toml_lines(raw);
@@ -1431,10 +1485,7 @@ fn upsert_toml_string_key(
             "[{target_table}] is not a table; edit config.toml directly"
         ));
     };
-    tbl.insert(
-        target_key.to_string(),
-        toml::Value::String(value.to_string()),
-    );
+    tbl.insert(target_key.to_string(), value);
     if after != expected {
         return Err(format!(
             "refused to apply ambiguous edit to [{target_table}].{target_key}"

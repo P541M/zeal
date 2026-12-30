@@ -58,19 +58,37 @@ impl Hub {
         backends: impl FnOnce(&Arc<EventStore>, &LiveConfig, &Path) -> BackendRegistry,
     ) -> Self {
         let dir = TempDir::new().expect("temp dir");
+        Self::open(dir, Arc::new(InMemorySecretStore::new()), backends)
+    }
+
+    /// A new engine on the same directories, as after a daemon restart.
+    fn reopen(
+        self,
+        backends: impl FnOnce(&Arc<EventStore>, &LiveConfig, &Path) -> BackendRegistry,
+    ) -> Self {
+        let Self { dir, secrets, .. } = self;
+        Self::open(dir, secrets, backends)
+    }
+
+    fn open(
+        dir: TempDir,
+        secrets: Arc<InMemorySecretStore>,
+        backends: impl FnOnce(&Arc<EventStore>, &LiveConfig, &Path) -> BackendRegistry,
+    ) -> Self {
         let config_dir = dir.path().join("config");
         let state_dir = dir.path().join("state");
         std::fs::create_dir_all(&config_dir).expect("config dir");
         std::fs::create_dir_all(&state_dir).expect("state dir");
         let store = Arc::new(EventStore::open(&state_dir.join("zeal.db")).expect("open store"));
-        let config = LiveConfig::new(ZealConfig::default());
+        let config = LiveConfig::new(
+            ZealConfig::load_or_default(&config_dir.join("config.toml")).expect("config"),
+        );
         let registry = backends(&store, &config, &config_dir);
         let default = if registry.get(BackendKind::Claude).is_some() {
             BackendKind::Claude
         } else {
             registry.kinds()[0]
         };
-        let secrets = Arc::new(InMemorySecretStore::new());
         let engine = CoreEngine::with_shared_store(
             Arc::clone(&store),
             config,
@@ -1999,4 +2017,262 @@ async fn hub_edit_conflict() {
     assert!(!removed_text.contains("drop-me"));
     assert!(!removed_text.contains("X-Test"));
     assert!(removed_text.contains("[plugins.github]"));
+}
+
+const CODEX_OFF: &str = "[providers]\ndisabled = [\"codex\"]\n";
+
+#[allow(clippy::type_complexity)]
+fn gated_codex() -> (
+    impl FnOnce(&Arc<EventStore>, &LiveConfig, &Path) -> BackendRegistry,
+    mpsc::UnboundedReceiver<Started>,
+    watch::Sender<bool>,
+) {
+    let (codex, started, gate) = Gated::new(BackendKind::Codex);
+    let (claude, _, _) = Gated::new(BackendKind::Claude);
+    let registry = |_: &Arc<EventStore>, _: &LiveConfig, _: &Path| {
+        let mut registry = BackendRegistry::new();
+        registry.register(codex);
+        registry.register(claude);
+        registry.register(Gated::new(BackendKind::Native).0);
+        registry
+    };
+    (registry, started, gate)
+}
+
+fn on(session_id: &str, backend: BackendKind, effort: Option<&str>) -> ClientCommand {
+    ClientCommand::SetSessionBackend {
+        session_id: session_id.to_string(),
+        backend,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: effort.map(str::to_string),
+    }
+}
+
+fn task(workspace: &Path, prompt: &str, backend: Option<BackendKind>) -> ClientCommand {
+    ClientCommand::EnqueueTask {
+        workspace_root: text(workspace),
+        prompt: prompt.to_string(),
+        backend,
+        model: None,
+        acp_agent: None,
+        isolation: TaskIsolation::Local,
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        verification_gate: None,
+    }
+}
+
+#[tokio::test]
+async fn a_turned_off_provider_takes_no_new_chat_but_keeps_existing_ones() {
+    let (registry, mut started, gate) = gated_codex();
+    gate.send(true).expect("open the gate");
+    let hub = Hub::with(registry);
+    let workspace = hub.folder("ws");
+    let mut rx = hub.engine.subscribe_broadcast();
+    let existing = hub.session(&workspace, AutonomyMode::Supervised).await;
+    hub.accept(on(&existing, BackendKind::Codex, None)).await;
+    hub.prompt(&existing, "one").await;
+    event_where(&mut rx, |event| {
+        matches!(event, ServerEvent::TurnSummary { .. })
+    })
+    .await;
+
+    let fresh = hub.session(&workspace, AutonomyMode::Supervised).await;
+    hub.accept(on(&fresh, BackendKind::Codex, None)).await;
+    hub.update(CODEX_OFF).await;
+    let message = |session_id: &str| ClientCommand::SendMessage {
+        session_id: session_id.to_string(),
+        content: "hello".to_string(),
+    };
+    assert!(hub.reject(message(&fresh)).await.contains("turned off"));
+    assert!(!hub.store.has_user_message(&fresh).expect("events"));
+    // Changing effort on the current provider is allowed, moving to it is not.
+    hub.accept(on(&fresh, BackendKind::Codex, Some("high")))
+        .await;
+    hub.accept(on(&fresh, BackendKind::Claude, None)).await;
+    assert!(
+        hub.reject(on(&fresh, BackendKind::Codex, None))
+            .await
+            .contains("turned off")
+    );
+    hub.accept(on(&existing, BackendKind::Codex, Some("low")))
+        .await;
+
+    hub.update(
+        "[providers]\ndisabled = [\"codex\", \"acp/first\", \"native/anthropic\"]\n\
+         [acp.agents.first]\ncommand = \"zeal-missing\"\n\
+         [acp.agents.second]\ncommand = \"zeal-missing\"\n",
+    )
+    .await;
+    let acp = hub.session(&workspace, AutonomyMode::Supervised).await;
+    let agent = |name: &str| ClientCommand::SetSessionBackend {
+        session_id: acp.clone(),
+        backend: BackendKind::Acp,
+        model: None,
+        acp_agent: Some(name.to_string()),
+        reasoning_effort: None,
+    };
+    assert!(hub.reject(agent("first")).await.contains("turned off"));
+    hub.accept(agent("second")).await;
+    let side = ClientCommand::SendSideChatMessage {
+        session_id: fresh.clone(),
+        content: "why?".to_string(),
+        fresh: true,
+        thread_id: None,
+        quote: None,
+    };
+    assert!(hub.reject(side).await.contains("Anthropic API"));
+    let stored = hub.store.events_since(&fresh, 0).expect("events");
+    assert!(
+        !stored
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::SideChatQuestion { .. }))
+    );
+    hub.update(CODEX_OFF).await;
+
+    let (registry, mut restarted, gate) = gated_codex();
+    gate.send(true).expect("open the gate");
+    let hub = hub.reopen(registry);
+    let other = hub.session(&workspace, AutonomyMode::Supervised).await;
+    assert!(
+        hub.reject(on(&other, BackendKind::Codex, None))
+            .await
+            .contains("turned off")
+    );
+    hub.prompt(&existing, "two").await;
+    within("the existing chat", restarted.recv())
+        .await
+        .expect("turn");
+    assert!(started.try_recv().is_ok(), "only the first turn ran before");
+    hub.update("").await;
+    hub.accept(on(&other, BackendKind::Codex, None)).await;
+    hub.prompt(&other, "three").await;
+}
+
+#[tokio::test]
+async fn a_queued_task_waits_while_its_provider_is_off() {
+    let (registry, mut started, gate) = gated_codex();
+    let hub = Hub::with(registry);
+    hub.update("[queue]\nmax_concurrent = 1\nmax_per_backend = 1\n")
+        .await;
+    let workspace = hub.folder("ws");
+    let mut rx = hub.engine.subscribe_broadcast();
+    for prompt in ["one", "two"] {
+        hub.direct(task(&workspace, prompt, Some(BackendKind::Codex)))
+            .await;
+    }
+    within("the first task", started.recv())
+        .await
+        .expect("task");
+    hub.update(CODEX_OFF).await;
+    assert!(
+        hub.reject(task(&workspace, "three", Some(BackendKind::Codex)))
+            .await
+            .contains("turned off")
+    );
+    assert_eq!(hub.store.list_tasks().expect("tasks").len(), 2);
+
+    // The running task finishes and the waiting one stays queued.
+    gate.send(true).expect("open the gate");
+    let status = |tasks: &ServerEvent, done: usize| {
+        matches!(tasks, ServerEvent::TaskQueueUpdated { tasks }
+            if tasks.iter().filter(|t| t.status == TaskStatus::Done).count() == done)
+    };
+    event_where(&mut rx, |event| status(event, 1)).await;
+    assert!(started.try_recv().is_err(), "the second task must wait");
+
+    hub.update("").await;
+    within("the second task", started.recv())
+        .await
+        .expect("task");
+}
+
+#[tokio::test]
+async fn auto_tasks_already_queued_do_not_move_to_the_paid_api() {
+    let (codex, _, _) = Gated::new(BackendKind::Codex);
+    let (claude, mut on_claude, claude_gate) = Gated::new(BackendKind::Claude);
+    let (native, mut on_native, native_gate) = Gated::new(BackendKind::Native);
+    let hub = Hub::with(|_, _, _| {
+        let mut registry = BackendRegistry::new();
+        registry.register(codex);
+        registry.register(claude);
+        registry.register(native);
+        registry
+    });
+    let settings = "[routing]\ndefault_backend = \"native\"\n\
+                    [queue]\nmax_concurrent = 1\nmax_per_backend = 1\n";
+    hub.update(settings).await;
+    let workspace = hub.folder("ws");
+    for prompt in ["one", "two"] {
+        hub.direct(task(&workspace, prompt, None)).await;
+    }
+    within("the first task", on_claude.recv())
+        .await
+        .expect("task");
+    hub.update(&format!(
+        "{settings}[providers]\ndisabled = [\"claude\", \"codex\"]\n"
+    ))
+    .await;
+    assert!(
+        hub.reject(task(&workspace, "no", None))
+            .await
+            .contains("--backend native")
+    );
+    hub.direct(task(&workspace, "three", Some(BackendKind::Native)))
+        .await;
+    claude_gate.send(true).expect("open the gate");
+    native_gate.send(true).expect("open the gate");
+    // Tasks are dispatched oldest first, so the waiting one was passed over.
+    let first = within("the explicit task", on_native.recv())
+        .await
+        .expect("task");
+    assert!(first.request.prompt.contains("three"));
+}
+
+#[tokio::test]
+async fn a_new_default_does_not_move_a_chat_onto_a_turned_off_provider() {
+    let (native, _started, gate) = Gated::new(BackendKind::Native);
+    gate.send(true).expect("open the gate");
+    let hub = Hub::with(|_, _, _| {
+        let mut registry = BackendRegistry::new();
+        registry.register(native);
+        registry
+    });
+    let workspace = hub.folder("ws");
+    let mut rx = hub.engine.subscribe_broadcast();
+    let chat = hub.session(&workspace, AutonomyMode::Supervised).await;
+    hub.prompt(&chat, "one").await;
+    event_where(
+        &mut rx,
+        |event| matches!(event, ServerEvent::AgentStateChanged { state } if state == "idle"),
+    )
+    .await;
+
+    // The provider the chat ran on stays usable after it is turned off.
+    hub.update("[providers]\ndisabled = [\"native/anthropic\"]\n")
+        .await;
+    hub.prompt(&chat, "two").await;
+    event_where(
+        &mut rx,
+        |event| matches!(event, ServerEvent::AgentStateChanged { state } if state == "idle"),
+    )
+    .await;
+    hub.update(
+        "[llm]\ndefault_model = \"openai/gpt-5.4\"\n\
+         [providers]\ndisabled = [\"native/openai\"]\n",
+    )
+    .await;
+    let message = ClientCommand::SendMessage {
+        session_id: chat.clone(),
+        content: "three".to_string(),
+    };
+    assert!(hub.reject(message).await.contains("OpenAI API"));
+
+    // An ACP chat without an agent is given the default one, and stays with it.
+    hub.accept(on(&chat, BackendKind::Acp, None)).await;
+    let session = hub.store.get_session(&chat).expect("session");
+    assert_eq!(
+        session.acp_agent,
+        Some(ZealConfig::default().acp.default_agent)
+    );
 }

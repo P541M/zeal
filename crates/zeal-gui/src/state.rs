@@ -22,8 +22,9 @@ use crate::theme::{
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use zeal_core::AppearanceConfig;
 use zeal_core::config::{LinkTarget, set_default_backend_toml, set_setup_status_toml};
+use zeal_core::{AppearanceConfig, ProviderId, provider_rows, set_provider_enabled_toml};
+use zeal_protocol::ProviderKeyStatus;
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
@@ -2675,6 +2676,87 @@ impl GuiState {
         None
     }
 
+    fn has_user_message(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|block| matches!(block, ChatBlock::User(_)))
+    }
+
+    fn active_provider(&self) -> Option<ProviderId> {
+        ProviderId::for_route(
+            self.active_backend,
+            self.requested_model(),
+            self.acp_agent.as_deref(),
+            &self.settings.parsed_config,
+        )
+    }
+
+    /// What an empty chat shows when it cannot start on its provider.
+    #[must_use]
+    pub fn provider_off_notice(&self) -> Option<String> {
+        let config = &self.settings.parsed_config;
+        if !self.settings.config_loaded || self.has_user_message() {
+            return None;
+        }
+        let off = self
+            .active_provider()
+            .filter(|id| !config.providers.is_enabled(id))?;
+        let rows = provider_rows(
+            &self.available_backends,
+            &self.settings.provider_keys,
+            config,
+        );
+        Some(if rows.iter().any(|row| row.ready && row.enabled) {
+            format!(
+                "{} is off for new chats. Choose a model or open Settings.",
+                crate::actions::sanitize_single_line(&off.label())
+            )
+        } else {
+            "Every connected provider is off for new chats. Turn one on in Settings.".to_string()
+        })
+    }
+
+    /// Turning a provider on saves at once. Turning it off asks first.
+    pub fn toggle_provider(&mut self, provider: &ProviderId) -> Option<ClientCommand> {
+        let config = &self.settings.parsed_config;
+        if !config.providers.is_enabled(provider) {
+            return self
+                .settings
+                .build_set_provider_enabled_command(provider, true);
+        }
+        let mut notes = Vec::new();
+        let name = provider.label();
+        let default = config.routing.default_backend.unwrap_or_default();
+        if ProviderId::for_route(default, None, None, config).as_ref() == Some(provider) {
+            notes.push(format!(
+                "{name} is your default. New chats will ask you to choose a model until you set another default."
+            ));
+        }
+        let side = config.side_chat.model.as_deref();
+        if ProviderId::for_route(BackendKind::Native, side, None, config).as_ref() == Some(provider)
+        {
+            notes.push(
+                "Side chats use this provider and will stop working in other chats.".to_string(),
+            );
+        }
+        let rows = provider_rows(
+            &self.available_backends,
+            &self.settings.provider_keys,
+            config,
+        );
+        if !rows
+            .iter()
+            .any(|row| row.ready && row.enabled && row.id != *provider)
+        {
+            notes.push("No other connected provider is on.".to_string());
+        }
+        self.request_confirmation(PendingConfirmation::DisableProvider {
+            provider: provider.clone(),
+            notes,
+        });
+        None
+    }
+
     /// Truthful model identity for the active session, combining selection and report.
     #[must_use]
     pub fn model_identity(&self) -> zeal_protocol::ModelIdentity<'_> {
@@ -2688,9 +2770,39 @@ impl GuiState {
     /// Returns the provider-grouped models visible in the composer model selector popup.
     #[must_use]
     pub fn visible_model_groups(&self) -> Vec<ProviderGroup> {
+        let config = &self.settings.parsed_config;
+        // A chat with messages keeps offering the provider it already uses.
+        let kept = self
+            .has_user_message()
+            .then(|| self.active_provider())
+            .flatten();
+        let offered = |id: Option<ProviderId>| {
+            id.is_none_or(|id| config.providers.is_enabled(&id) || kept.as_ref() == Some(&id))
+        };
+        let keys: Vec<ProviderKeyStatus> = self
+            .settings
+            .provider_keys
+            .iter()
+            .filter(|k| offered(Some(ProviderId::Native(k.provider))))
+            .cloned()
+            .collect();
+        let backends: Vec<BackendAvailability> = self
+            .available_backends
+            .iter()
+            .filter(|b| {
+                b.backend == BackendKind::Native
+                    || offered(ProviderId::for_route(
+                        b.backend,
+                        None,
+                        b.acp_agent.as_deref(),
+                        config,
+                    ))
+            })
+            .cloned()
+            .collect();
         visible_provider_groups(
-            &self.settings.provider_keys,
-            &self.available_backends,
+            &keys,
+            &backends,
             self.active_backend,
             self.requested_model(),
             self.acp_agent.as_deref(),
@@ -3178,7 +3290,14 @@ impl GuiState {
             backend,
             model,
             acp_agent,
-        ) {
+        )
+        // Choosing a provider as the default also turns it on.
+        .and_then(|toml| {
+            match ProviderId::for_route(backend, model, acp_agent, &self.settings.parsed_config) {
+                Some(id) => set_provider_enabled_toml(&toml, &id, true),
+                None => Ok(toml),
+            }
+        }) {
             Ok(toml) => toml,
             Err(err) => {
                 self.setup.default_save_error = Some(err);
@@ -6213,6 +6332,13 @@ impl GuiState {
             PendingConfirmation::DeleteProviderApiKey { .. } => {
                 self.settings.saving_api_key = true;
             }
+            PendingConfirmation::DisableProvider { provider, .. } => {
+                return self
+                    .settings
+                    .build_set_provider_enabled_command(provider, false)
+                    .into_iter()
+                    .collect();
+            }
             PendingConfirmation::CleanupOrphanWorktrees { .. } => {
                 self.settings.cleaning_worktrees = true;
             }
@@ -8384,6 +8510,14 @@ impl GuiState {
                 self.blocks.push(ChatBlock::SystemNotice(format!(
                     "Rewound to {checkpoint_id} ({restored_files} restored, {deleted_files} deleted)"
                 )));
+                // Part of the conversation may no longer exist; load what is left.
+                if !self.replaying
+                    && let Some(session_id) = self.active_session_id.clone()
+                {
+                    self.replaying = true;
+                    self.pending_connection_commands
+                        .push(ClientCommand::ResyncSession { session_id });
+                }
             }
             ServerEvent::HookCompleted {
                 stage,
