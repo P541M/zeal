@@ -889,6 +889,7 @@ impl ZealGuiApp {
         self.state.autonomy_menu_open = false;
         self.state.slash_open = false;
         self.state.mention_suggestions.clear();
+        let _ = self.state.dismiss_transient_activity();
         self.reasoning_dragging = false;
         self.reasoning_drag_fraction = None;
         self.reasoning_drag_preview_level = None;
@@ -906,17 +907,16 @@ impl ZealGuiApp {
         }
         self.model_selected_provider = Some(self.picker_spec().provider);
         self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
-        let codex_available = self
-            .state
-            .available_backends
-            .iter()
-            .any(|b| b.backend == BackendKind::Codex && b.available);
-        let codex_checked = self
-            .state
-            .provider_models
-            .iter()
-            .any(|p| p.backend == BackendKind::Codex);
-        if codex_available && !codex_checked && !self.checking_providers {
+        let needs_model_check = [BackendKind::Claude, BackendKind::Codex]
+            .into_iter()
+            .any(|b| {
+                self.state
+                    .available_backends
+                    .iter()
+                    .any(|entry| entry.backend == b && entry.available)
+                    && !self.state.provider_models.iter().any(|p| p.backend == b)
+            });
+        if needs_model_check && !self.checking_providers {
             self.check_agents();
         }
     }
@@ -2894,6 +2894,15 @@ impl ZealGuiApp {
         if let Some(cmd) = self.state.toggle_activity() {
             self.send(cmd);
         }
+        if self.state.activity.is_expanded() {
+            self.state.autonomy_menu_open = false;
+            if self.state.model_menu_open || self.side_model_menu_tab.is_some() {
+                self.dismiss_model_picker(false);
+            }
+            let _ = self.state.close_message_menu();
+            let _ = self.state.right_pane.close_split_menu();
+            let _ = self.state.right_pane.close_tab_overflow();
+        }
         if self.state.activity.is_expanded()
             && self.state.active_session_id.is_some()
             && (!self.state.pulls.is_empty() || self.state.pull_discovery_enabled)
@@ -3294,6 +3303,14 @@ impl ZealGuiApp {
             }
             _ => None,
         };
+        if matches!(action, ActivityAction::OpenTerminal) {
+            let (rows, cols) = self.terminal_grid();
+            if let Some(cmd) = self.state.open_terminal_from_activity(rows, cols) {
+                self.send(cmd);
+            }
+            cx.notify();
+            return;
+        }
         if let ActivityAction::ReviewPull(key) = action {
             if !self.state.activity.pinned {
                 self.state.activity.open = false;

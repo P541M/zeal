@@ -13,11 +13,12 @@ Credentials remain owned and stored exclusively by each provider's CLI.
 - Zeal opens the validated `https://` URL only in the client window that started the login; device-code flows never open a browser automatically.
 - Note: Codex writes its own login log under `CODEX_HOME`. That file is managed by the Codex CLI, not Zeal.
 
-### Claude Code (`claude auth`)
+### Claude Code (`claude auth` & model discovery)
 - Zeal runs `claude auth login --claudeai`, `claude auth status --json`, and `claude auth logout`.
 - Browser flow only; device-code login is reported as unsupported with the exact terminal fallback (`claude auth login`).
 - Stdout and stderr from `claude auth login` are drained and discarded without parsing or storing output.
 - When a Claude login ends (success, failure, cancellation, timeout, or shutdown), Zeal terminates only the CLI process chain (`stop_cli_only`) so any browser window opened by Claude stays open.
+- When `claude auth status --json` reports `SignedIn`, Zeal spawns a short-lived `claude -p --verbose --input-format stream-json --output-format stream-json --safe-mode` process and sends a single `initialize` control request (`{"type":"control_request","request_id":"zeal-models","request":{"subtype":"initialize"}}`). No user prompt is sent, so no model turn starts; `--safe-mode` prevents user `SessionStart` hooks from running in the background and is never retried without it. Older CLIs that reject `--safe-mode` or lack the `models` array are reported as `unsupported`, and Desktop falls back to suggested Claude aliases (`opus`, `sonnet`, `haiku`), the CLI default, and manual ID entry.
 
 ### Status & Refresh
 - Probed sign-in states (`SignedIn { Subscription | ApiKey | Other }`, `SignedOut`, `Expired`, `Unknown`) are carried alongside rate-limit cooldowns in `ProviderHealthEntry::sign_in`.
@@ -26,7 +27,7 @@ Credentials remain owned and stored exclusively by each provider's CLI.
 - On Desktop, Tab and Shift+Tab move between the sign-in buttons, Enter or Space presses one, and the sign-out confirmation starts on Cancel.
 - A permission request hides the TUI sign-in modal, withdraws an open sign-out question and takes the keys.
 - After a sign-in or sign-out completes, Zeal broadcasts `ProviderHealthUpdated` and `SettingsReloaded` so open clients refresh without a restart.
-- During a Codex status probe (when signed in or unknown), Zeal also pages `model/list` in the same `codex app-server` process and broadcasts `ProviderModelsUpdated` (privileged, never stored) with one of five states: `live`, `stale` (cached for the same account after a failed refresh or expired sign-in), `empty`, `unsupported`, or `failed`. It refreshes on privileged `CheckProviderHealth`, after Codex sign-in/sign-out completes, and when `[codex]` settings change. Account identity is hashed in memory only to detect account switches and is never sent, stored, or logged.
+- During a Codex status probe (when signed in or unknown) and a Claude Code status probe (when signed in), Zeal queries the CLI's model catalog (`model/list` in `codex app-server`, or a prompt-free `--safe-mode` `initialize` control request in `claude`) and broadcasts `ProviderModelsUpdated` (privileged, never stored) with one of five states: `live`, `stale` (cached for the same account after a failed refresh or expired sign-in), `empty`, `unsupported`, or `failed`. It refreshes on privileged `CheckProviderHealth`, after Claude or Codex sign-in/sign-out completes, and when `[codex]` settings change. Account identity is hashed in memory only (excluding rotating fields such as Claude's `loginExpiresAt`) to detect account switches and is never sent, stored, or logged.
 - Environment note: the daemon inherits `PATH`, `CODEX_HOME`, and `CLAUDE_CONFIG_DIR` from the environment that started it. If you change those in a new shell, restart the daemon to pick them up.
 
 ## Security Invariants

@@ -194,6 +194,9 @@ impl ModelSpec {
 pub fn provider_default_spec(backend: BackendKind, catalog: &[ModelSpec]) -> ModelSpec {
     let mut common_reasoning: Option<Vec<ReasoningLevel>> = None;
     for entry in catalog.iter().filter(|m| m.backend == backend) {
+        if backend == BackendKind::Claude && entry.supported_reasoning.is_empty() {
+            continue;
+        }
         match &mut common_reasoning {
             None => common_reasoning = Some(entry.supported_reasoning.clone()),
             Some(stops) => stops.retain(|lvl| entry.supported_reasoning.contains(lvl)),
@@ -448,46 +451,46 @@ pub fn curated_catalog(
         },
         // Claude Code (CLI — BackendKind::Claude)
         ModelSpec {
-            id: "claude-opus-4-6".to_string(),
-            display_name: "Claude Opus 4.6".to_string(),
-            description: "Flagship reasoning via local Claude Code CLI.".to_string(),
+            id: "opus".to_string(),
+            display_name: "Opus".to_string(),
+            description: "Latest Opus your CLI offers.".to_string(),
             provider: ProviderBrand::ClaudeCode,
             backend: BackendKind::Claude,
             acp_agent: None,
             supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
-            default_reasoning: Some(R::Medium),
-            unset_display_reasoning: Some(R::Medium),
-            context_window_tokens: 200_000,
-            speed: 3,
-            intelligence: 5,
+            default_reasoning: None,
+            unset_display_reasoning: None,
+            context_window_tokens: 0,
+            speed: 0,
+            intelligence: 0,
         },
         ModelSpec {
-            id: "claude-sonnet-4-6".to_string(),
-            display_name: "Claude Sonnet 4.6".to_string(),
-            description: "Everyday coding via local Claude Code CLI.".to_string(),
+            id: "sonnet".to_string(),
+            display_name: "Sonnet".to_string(),
+            description: "Latest Sonnet your CLI offers.".to_string(),
             provider: ProviderBrand::ClaudeCode,
             backend: BackendKind::Claude,
             acp_agent: None,
             supported_reasoning: vec![R::Low, R::Medium, R::High],
-            default_reasoning: Some(R::Medium),
-            unset_display_reasoning: Some(R::Medium),
-            context_window_tokens: 200_000,
-            speed: 4,
-            intelligence: 4,
+            default_reasoning: None,
+            unset_display_reasoning: None,
+            context_window_tokens: 0,
+            speed: 0,
+            intelligence: 0,
         },
         ModelSpec {
-            id: "claude-haiku-4-5".to_string(),
-            display_name: "Claude Haiku 4.5".to_string(),
-            description: "Fast lightweight turns via Claude Code CLI.".to_string(),
+            id: "haiku".to_string(),
+            display_name: "Haiku".to_string(),
+            description: "Latest Haiku your CLI offers.".to_string(),
             provider: ProviderBrand::ClaudeCode,
             backend: BackendKind::Claude,
             acp_agent: None,
-            supported_reasoning: vec![R::Off, R::Low, R::Medium],
-            default_reasoning: Some(R::Off),
-            unset_display_reasoning: Some(R::Off),
-            context_window_tokens: 200_000,
-            speed: 5,
-            intelligence: 3,
+            supported_reasoning: Vec::new(),
+            default_reasoning: None,
+            unset_display_reasoning: None,
+            context_window_tokens: 0,
+            speed: 0,
+            intelligence: 0,
         },
         // Codex (CLI — BackendKind::Codex)
         ModelSpec {
@@ -534,25 +537,20 @@ pub fn curated_catalog(
         },
     ];
 
-    // Replace curated Codex suggestions when a live, stale, or empty catalog was reported.
-    if let Some(codex) = provider_models
-        .iter()
-        .find(|p| p.backend == BackendKind::Codex)
-    {
-        match &codex.catalog {
-            ModelCatalog::Live { models: discovered }
-            | ModelCatalog::Stale { models: discovered } => {
-                models.retain(|m| m.backend != BackendKind::Codex);
-                models.extend(
-                    discovered
-                        .iter()
-                        .map(|m| advertised_to_spec(BackendKind::Codex, m)),
-                );
+    // Replace curated CLI suggestions when a live, stale, or empty catalog was reported.
+    for backend in [BackendKind::Claude, BackendKind::Codex] {
+        if let Some(provider) = provider_models.iter().find(|p| p.backend == backend) {
+            match &provider.catalog {
+                ModelCatalog::Live { models: discovered }
+                | ModelCatalog::Stale { models: discovered } => {
+                    models.retain(|m| m.backend != backend);
+                    models.extend(discovered.iter().map(|m| advertised_to_spec(backend, m)));
+                }
+                ModelCatalog::Empty => {
+                    models.retain(|m| m.backend != backend);
+                }
+                ModelCatalog::Unsupported | ModelCatalog::Failed => {}
             }
-            ModelCatalog::Empty => {
-                models.retain(|m| m.backend != BackendKind::Codex);
-            }
-            ModelCatalog::Unsupported | ModelCatalog::Failed => {}
         }
     }
 
@@ -738,10 +736,10 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
         .split_whitespace()
         .map(|tok| tok.to_ascii_lowercase())
         .collect();
-    let allow_manual_codex = !trimmed.chars().any(char::is_whitespace);
+    let allow_manual = !trimmed.chars().any(char::is_whitespace);
 
     // Kept for the end, so that Enter picks a real match of a later provider first.
-    let mut manual_only = None;
+    let mut manual_only = Vec::new();
     let mut filtered: Vec<ProviderGroup> = groups
         .iter()
         .filter_map(|group| {
@@ -761,16 +759,22 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
                 .cloned()
                 .collect();
             let no_match = models.is_empty();
-            if group.brand == ProviderBrand::Codex
-                && allow_manual_codex
+            let manual_backend = match group.brand {
+                ProviderBrand::ClaudeCode => Some(BackendKind::Claude),
+                ProviderBrand::Codex => Some(BackendKind::Codex),
+                _ => None,
+            };
+            if let Some(backend) = manual_backend
+                && allow_manual
                 && !group.models.iter().any(|m| m.id == trimmed)
             {
+                let label = group.brand.label();
                 models.push(ModelSpec {
                     id: trimmed.to_string(),
-                    display_name: format!("Use \"{trimmed}\" with Codex"),
-                    description: "Send this model ID directly to Codex.".to_string(),
-                    provider: ProviderBrand::Codex,
-                    backend: BackendKind::Codex,
+                    display_name: format!("Use \"{trimmed}\" with {label}"),
+                    description: format!("Send this model ID directly to {label}."),
+                    provider: group.brand,
+                    backend,
                     acp_agent: None,
                     supported_reasoning: Vec::new(),
                     default_reasoning: None,
@@ -788,7 +792,7 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
                 models,
             };
             if no_match {
-                manual_only = Some(found);
+                manual_only.push(found);
                 return None;
             }
             Some(found)
@@ -964,8 +968,7 @@ pub fn clamp_reasoning_for_switch(
     let Some(cur) = current else {
         return target
             .default_reasoning
-            .filter(|d| target.supported_reasoning.contains(d))
-            .or_else(|| target.supported_reasoning.first().copied());
+            .filter(|d| target.supported_reasoning.contains(d));
     };
     if target.supported_reasoning.contains(&cur) {
         return Some(cur);
@@ -1378,5 +1381,130 @@ mod tests {
             .expect("Codex group for exact match");
         assert_eq!(exact_codex.models.len(), 1);
         assert_eq!(exact_codex.models[0].display_name, "GPT-9 Future");
+    }
+
+    #[test]
+    fn discovered_claude_catalog_replaces_aliases_preserves_efforts_and_supports_manual_entry() {
+        let clis = vec![cli(BackendKind::Claude, None, true)];
+
+        // Fallback aliases: opus/sonnet/haiku, no invented effort on switch, default row keeps stops despite haiku having none.
+        let fallback_catalog = curated_catalog(&clis, &[]);
+        let opus = fallback_catalog
+            .iter()
+            .find(|m| m.backend == BackendKind::Claude && m.id == "opus")
+            .expect("opus alias");
+        let haiku = fallback_catalog
+            .iter()
+            .find(|m| m.backend == BackendKind::Claude && m.id == "haiku")
+            .expect("haiku alias");
+        assert!(haiku.supported_reasoning.is_empty());
+        assert_eq!(clamp_reasoning_for_switch(opus, None), None);
+        let default_row = provider_default_spec(BackendKind::Claude, &fallback_catalog);
+        assert_eq!(
+            default_row.supported_reasoning,
+            vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High
+            ]
+        );
+
+        // Live discovered catalog replaces aliases.
+        let live = vec![ProviderModels {
+            backend: BackendKind::Claude,
+            catalog: ModelCatalog::Live {
+                models: vec![
+                    AdvertisedModel {
+                        id: "default".to_string(),
+                        display_name: "Default (recommended)".to_string(),
+                        description: "Future 9".to_string(),
+                        is_default: true,
+                        reasoning_efforts: vec![
+                            "low".to_string(),
+                            "medium".to_string(),
+                            "high".to_string(),
+                        ],
+                        default_reasoning_effort: None,
+                        input_modalities: Vec::new(),
+                    },
+                    AdvertisedModel {
+                        id: "claude-future-9".to_string(),
+                        display_name: "Future 9".to_string(),
+                        description: "Discovered".to_string(),
+                        is_default: false,
+                        reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
+                        input_modalities: Vec::new(),
+                    },
+                ],
+            },
+        }];
+
+        let groups = visible_provider_groups(&[], &clis, &live, BackendKind::Claude, None, None);
+        let claude = groups
+            .iter()
+            .find(|g| g.brand == ProviderBrand::ClaudeCode)
+            .expect("Claude group");
+        let ids: Vec<&str> = claude.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["", "default", "claude-future-9"]);
+        assert!(!ids.contains(&"opus"));
+        // Default row keeps effort stops even though claude-future-9 has none.
+        assert_eq!(
+            claude.models[0].supported_reasoning,
+            vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High
+            ]
+        );
+        // Advertised `default` row has no default effort so switching with None stays None.
+        assert_eq!(clamp_reasoning_for_switch(&claude.models[1], None), None);
+
+        // Failed keeps alias fallbacks.
+        let failed = vec![ProviderModels {
+            backend: BackendKind::Claude,
+            catalog: ModelCatalog::Failed,
+        }];
+        let failed_groups =
+            visible_provider_groups(&[], &clis, &failed, BackendKind::Claude, None, None);
+        let failed_claude = failed_groups
+            .iter()
+            .find(|g| g.brand == ProviderBrand::ClaudeCode)
+            .expect("Claude group on Failed");
+        assert!(failed_claude.models.iter().any(|m| m.id == "opus"));
+
+        // Manual entry works for Claude, and real matches of a later provider stay ahead of both manual rows.
+        let manual = filter_provider_groups(&groups, "custom-claude-1");
+        let manual_claude = manual
+            .iter()
+            .find(|g| g.brand == ProviderBrand::ClaudeCode)
+            .expect("Claude manual group");
+        assert_eq!(manual_claude.models.len(), 1);
+        assert_eq!(manual_claude.models[0].id, "custom-claude-1");
+        assert_eq!(
+            manual_claude.models[0].display_name,
+            "Use \"custom-claude-1\" with Claude Code"
+        );
+        assert_eq!(manual_claude.models[0].backend, BackendKind::Claude);
+
+        let both_and_acp = [
+            cli(BackendKind::Claude, None, true),
+            cli(BackendKind::Codex, None, true),
+            cli(BackendKind::Acp, Some("agy"), true),
+        ];
+        let all_groups =
+            visible_provider_groups(&[], &both_and_acp, &live, BackendKind::Claude, None, None);
+        let brands: Vec<_> = filter_provider_groups(&all_groups, "agy")
+            .iter()
+            .map(|g| g.brand)
+            .collect();
+        assert_eq!(
+            brands,
+            [
+                ProviderBrand::Acp,
+                ProviderBrand::ClaudeCode,
+                ProviderBrand::Codex
+            ]
+        );
     }
 }

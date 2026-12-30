@@ -419,6 +419,49 @@ pub(crate) fn with_redacted_stderr(err: AgentError, stderr: &str) -> AgentError 
     }
 }
 
+/// Maximum number of unique models collected from a provider CLI model list.
+pub(crate) const MAX_MODEL_LIST_MODELS: usize = 500;
+
+/// Builds a base [`zeal_protocol::AdvertisedModel`] with validated ID,
+/// single-line display name (falling back to `raw_id`), and description.
+pub(crate) fn advertised_model(
+    raw_id: &str,
+    item: &serde_json::Value,
+) -> Option<zeal_protocol::AdvertisedModel> {
+    use serde_json::Value;
+
+    if raw_id.is_empty() || raw_id.len() > 200 || raw_id.chars().any(char::is_control) {
+        return None;
+    }
+    let raw_display = item
+        .get("displayName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_id);
+    let display_name = {
+        let truncated = truncate_single_line(raw_display, 120);
+        if truncated.is_empty() {
+            truncate_single_line(raw_id, 120)
+        } else {
+            truncated
+        }
+    };
+    let description = item
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|s| truncate_single_line(s, 200))
+        .unwrap_or_default();
+    Some(zeal_protocol::AdvertisedModel {
+        id: raw_id.to_string(),
+        display_name,
+        description,
+        is_default: false,
+        reasoning_efforts: Vec::new(),
+        default_reasoning_effort: None,
+        input_modalities: Vec::new(),
+    })
+}
+
 /// Truncates a string to `max_chars` on a single sanitized, secret-redacted line.
 pub(crate) fn truncate_single_line(s: &str, max_chars: usize) -> String {
     let redacted = zeal_protocol::redact_secrets(s);

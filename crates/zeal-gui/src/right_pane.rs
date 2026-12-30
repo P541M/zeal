@@ -2551,9 +2551,17 @@ impl RightPaneState {
             .filter(|(l, r)| l != r && has_id(*l) && has_id(*r));
     }
 
-    /// Opens `tab` in the right pane's tab strip (focusing an existing instance
-    /// if already open, or creating one) and switches away from the launcher.
+    /// Opens `tab` in the right pane's tab strip (focusing the active or first
+    /// existing instance if already open, or creating one) and switches away
+    /// from the launcher.
     pub fn open_tab(&mut self, tab: RightPaneTab) {
+        if let Some(active) = self.active_entry()
+            && active.kind == tab
+        {
+            self.launcher_open = false;
+            self.suppress_auto_split_after_close = false;
+            return;
+        }
         if let Some(existing) = self.tab_entries.iter().find(|e| e.kind == tab).copied() {
             self.activate_tab_id(existing.id);
         } else {

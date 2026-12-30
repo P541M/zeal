@@ -1017,3 +1017,55 @@ fn claude_reports_only_the_model_of_the_main_conversation() {
         assert_eq!(reported.as_deref(), *expected_model, "case: {label}");
     }
 }
+
+#[test]
+fn build_args_forwards_model_unchanged_or_omits_when_empty() {
+    let backend = ClaudeCodeBackend::new(ClaudeCodeConfig::default());
+    let cases: &[(&str, Option<&str>, Option<&str>)] = &[
+        ("alias opus", Some("opus"), Some("opus")),
+        ("explicit default", Some("default"), Some("default")),
+        ("context variant", Some("sonnet[1m]"), Some("sonnet[1m]")),
+        (
+            "unknown future id",
+            Some("claude-future-9"),
+            Some("claude-future-9"),
+        ),
+        ("none omits flag", None, None),
+        ("empty omits flag", Some(""), None),
+    ];
+
+    for (label, input, expected) in cases {
+        let req = BackendTurnRequest {
+            session_id: "s1".to_string(),
+            workspace_root: PathBuf::from("."),
+            prompt: "hi".to_string(),
+            external_session_id: None,
+            model: input.map(str::to_string),
+            effort: None,
+            project_config_trusted: true,
+            after_tool: None,
+            sandbox_policy: None,
+            protected_globs: Vec::new(),
+            turn_seq: 1,
+            allow_auto_compact: false,
+            external_tools: None,
+            attachments: Vec::new(),
+            bridge_endpoint: None,
+        };
+        let args = backend.build_args(&req);
+        let model_flags: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a == "--model").then_some(i))
+            .collect();
+        match expected {
+            Some(val) => {
+                assert_eq!(model_flags.len(), 1, "case: {label}");
+                assert_eq!(args[model_flags[0] + 1], *val, "case: {label}");
+            }
+            None => {
+                assert!(model_flags.is_empty(), "case: {label}");
+            }
+        }
+    }
+}
