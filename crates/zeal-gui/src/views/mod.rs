@@ -4379,6 +4379,16 @@ impl ZealGuiApp {
         }
 
         if target == KeyTarget::Composer && primary_mod {
+            if !self.state.is_launchpad() && matches!(key, "home" | "end") {
+                let movement = if key == "home" {
+                    Movement::First
+                } else {
+                    Movement::Last
+                };
+                self.scroll_chat_by(movement);
+                cx.notify();
+                return;
+            }
             if key.eq_ignore_ascii_case("a") {
                 let len = self.state.composer_text.len();
                 self.state.composer_selection = (len > 0).then_some((0, len));
@@ -4516,18 +4526,7 @@ impl ZealGuiApp {
             _ => None,
         });
         if let Some(movement) = movement {
-            self.state.highlighted_source_seq = None;
-            self.state.highlighted_source_at = None;
-            scroll_by(&self.chat_scroll, movement);
-            let off = self.chat_scroll.offset();
-            let max = self.chat_scroll.max_offset();
-            if matches!(movement, Movement::Last) {
-                self.state.chat_scroll_state.pin_to_bottom();
-            } else {
-                self.state
-                    .chat_scroll_state
-                    .update_from_scroll(f32::from(off.y), f32::from(max.height));
-            }
+            self.scroll_chat_by(movement);
         } else if key == "t" && plain {
             self.state.toggle_latest_thinking();
         } else if key == "space" && plain {
@@ -4729,6 +4728,12 @@ impl ZealGuiApp {
             }
             (KeyTarget::Composer, "home") => self.move_composer_caret(CursorStep::LineStart, shift),
             (KeyTarget::Composer, "end") => self.move_composer_caret(CursorStep::LineEnd, shift),
+            (KeyTarget::Composer, "pageup") if !shift && !self.state.is_launchpad() => {
+                self.scroll_chat_by(Movement::PageUp);
+            }
+            (KeyTarget::Composer, "pagedown") if !shift && !self.state.is_launchpad() => {
+                self.scroll_chat_by(Movement::PageDown);
+            }
             (KeyTarget::Composer, "down" | "up" | "tab" | "enter")
                 if !self.state.mention_suggestions.is_empty() =>
             {
@@ -4751,6 +4756,30 @@ impl ZealGuiApp {
         }
         cx.notify();
         true
+    }
+
+    fn scroll_chat_by(&mut self, movement: Movement) {
+        self.state.highlighted_source_seq = None;
+        self.state.highlighted_source_at = None;
+        let to_end = matches!(movement, Movement::Last);
+        let upward = matches!(movement, Movement::Up | Movement::PageUp | Movement::First);
+        if to_end {
+            self.state.chat_scroll_state.pin_to_bottom();
+            self.chat_scroll.scroll_to_bottom();
+        } else {
+            scroll_by(&self.chat_scroll, movement);
+            let off = self.chat_scroll.offset();
+            let max = self.chat_scroll.max_offset();
+            self.state.chat_scroll_state.apply_keyboard_scroll(
+                f32::from(off.y),
+                f32::from(max.height),
+                upward,
+                false,
+            );
+            if self.state.chat_scroll_state.pinned_to_bottom {
+                self.chat_scroll.scroll_to_bottom();
+            }
+        }
     }
 }
 
