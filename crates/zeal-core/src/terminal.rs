@@ -845,7 +845,7 @@ pub fn detect_shells() -> Vec<DetectedShell> {
 
     #[cfg(not(windows))]
     {
-        let mut candidates = |bin: &str, static_paths: &[&str]| -> Vec<PathBuf> {
+        let candidates = |bin: &str, static_paths: &[&str]| -> Vec<PathBuf> {
             let mut list: Vec<PathBuf> = static_paths.iter().map(PathBuf::from).collect();
             if let Some(p) = find_in_absolute_path(bin) {
                 list.push(p);
