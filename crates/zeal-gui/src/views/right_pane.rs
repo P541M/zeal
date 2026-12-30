@@ -21,6 +21,7 @@ use crate::views::browser::render_browser_tab;
 use crate::views::{
     PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, chat, composer, text_tooltip,
 };
+use crate::zeal_mark::ZealMark;
 use gpui::{
     Animation, AnimationExt, BoxShadow, Context, CursorStyle, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, ScrollDelta, Styled, StyledText, canvas, div, point, prelude::*,
@@ -1432,11 +1433,23 @@ fn render_side_chat_tab(
 
         match &entry.answer {
             None => {
+                let since = state.side_thinking_since(side, q_seq);
                 card = card.child(
                     div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("Thinking…"),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            ZealMark::relay_when(since.is_some(), since)
+                                .foreground(tokens)
+                                .reduced_motion(state.appearance.reduced_motion),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("Thinking…"),
+                        ),
                 );
             }
             Some(Ok(ans)) => {
@@ -2978,6 +2991,7 @@ fn render_files_tab(
                                 }
                                 app.state.composer_text.push_str(&m_main);
                                 app.state.composer_text.push(' ');
+                                app.state.composer_selection = None;
                                 app.state.focus_composer();
                                 cx.notify();
                             })),

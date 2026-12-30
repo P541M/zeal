@@ -14,6 +14,7 @@ use crate::state::{
 };
 use crate::theme::{ThemeTokens, font_size, radius, space};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
+use crate::zeal_mark::ZealMark;
 use gpui::{
     ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
     ParentElement, ScrollHandle, Styled, StyledText, canvas, div, prelude::*, px,
@@ -60,6 +61,14 @@ pub(crate) fn render_chat_canvas(
         .gap(px(if compact { 8.0 } else { 16.0 }))
         .py(px(if compact { 12.0 } else { 24.0 }));
 
+    if app.state.replaying && app.state.blocks.is_empty() && app.state.disconnected.is_none() {
+        column = column.child(super::Loading::new(
+            "Restoring session…",
+            32.,
+            tokens,
+            app.state.appearance.reduced_motion,
+        ));
+    }
     if let Some(banner) = app
         .state
         .trust_banner
@@ -88,6 +97,7 @@ pub(crate) fn render_chat_canvas(
 
     let now = Instant::now();
     let conversation_focused = app.state.key_target() == KeyTarget::Conversation;
+    let live_thinking = app.state.live_thinking_block();
     for (idx, block) in app.state.blocks.iter().enumerate() {
         let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
         let menu_open = app
@@ -229,7 +239,7 @@ pub(crate) fn render_chat_canvas(
                         thinking,
                         *thinking_expanded,
                         markdown,
-                        *streaming,
+                        live_thinking == Some(idx),
                         app.state.thinking_started_at,
                         &app.state.appearance,
                         tokens,
@@ -1459,7 +1469,7 @@ fn render_assistant_block(
     thinking: &str,
     thinking_expanded: bool,
     markdown: &str,
-    streaming: bool,
+    thinking_live: bool,
     thinking_started_at: Option<Instant>,
     appearance: &crate::theme::GuiAppearance,
     tokens: &ThemeTokens,
@@ -1470,7 +1480,7 @@ fn render_assistant_block(
     let elapsed_secs = thinking_started_at.map(|t| t.elapsed().as_secs());
     let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
     if let Some(pres) =
-        build_thinking_row_presentation(thinking, streaming, elapsed_secs, reduced_motion)
+        build_thinking_row_presentation(thinking, thinking_live, elapsed_secs, reduced_motion)
     {
         let show_detail = thinking_expanded && pres.has_detail;
         let chevron = if show_detail {
@@ -1478,7 +1488,7 @@ fn render_assistant_block(
         } else {
             Icon::ChevronRight
         };
-        let border_color = if streaming {
+        let border_color = if thinking_live {
             tokens.accent
         } else {
             tokens.border_subtle
@@ -1518,6 +1528,12 @@ fn render_assistant_block(
                             cx.notify();
                         }))
                         .child(lucide_icon(chevron, 12.0, tokens.text_secondary))
+                        // Finished rows keep the static mark, so nothing shifts.
+                        .child(
+                            ZealMark::relay_when(thinking_live, thinking_started_at)
+                                .foreground(tokens)
+                                .reduced_motion(reduced_motion),
+                        )
                         .child(
                             div()
                                 .flex_shrink_0()

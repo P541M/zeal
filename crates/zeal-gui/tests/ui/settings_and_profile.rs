@@ -2,6 +2,7 @@ use zeal_gui::actions::{
     InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
 };
 use zeal_gui::palette::{PaletteAction, build_palette_items};
+use zeal_gui::projects::{FolderStatus, probe_folder};
 use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::settings_model::{
     HeatmapGrid, NewSkillForm, OriginList, SettingsFocus, SettingsSection, TomlEditError,
@@ -12,11 +13,12 @@ use zeal_gui::shortcuts::{Movement, ShortcutAction};
 use zeal_gui::state::{ChatBlock, GuiState};
 use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity};
 use zeal_protocol::{
-    ApiKeySource, AuditLogEntry, BackendKind, ClientCommand, DailyActivityBucket, DetectedBrowser,
-    DiskUsageReport, EventEnvelope, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo,
-    McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope, NamedCount,
-    PermissionDecision, PluginInfo, ProfileStats, ProviderKeyStatus, SecretText, ServerEvent,
-    SkillInfo, SkillState, UsageRow, WorktreeLocation,
+    ApiKeySource, AuditLogEntry, AutonomyMode, BackendKind, ClientCommand, DailyActivityBucket,
+    DetectedBrowser, DiskUsageReport, EventEnvelope, ExtensionScope, KeptWorktree, LlmProviderKind,
+    McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
+    NamedCount, PermissionDecision, PluginInfo, ProfileStats, ProviderKeyStatus, SecretText,
+    ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow, WorkspaceRef,
+    WorkspaceTrustState, WorktreeLocation,
 };
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
@@ -329,8 +331,8 @@ fn opening_settings_sections_dispatches_expected_commands() {
     let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
     state.select_session("sess-1".to_string());
 
-    // All 17 sections exist, including BrowserPreview placeholder.
-    assert_eq!(SettingsSection::ALL.len(), 17);
+    // All 19 sections exist, including BrowserPreview placeholder.
+    assert_eq!(SettingsSection::ALL.len(), 19);
     assert_eq!(SettingsSection::BrowserPreview.label(), "Browser");
 
     let profile_cmds = state.open_settings(SettingsSection::Profile);
@@ -394,6 +396,15 @@ fn opening_settings_sections_dispatches_expected_commands() {
         c,
         ClientCommand::GetBrowserInfo { workspace_root: Some(root) } if root == "E:\\workspace\\zeal"
     )));
+
+    for section in [SettingsSection::Projects, SettingsSection::ArchivedChats] {
+        assert!(
+            state
+                .select_settings_section(section)
+                .iter()
+                .any(|c| matches!(c, ClientCommand::ListSessions))
+        );
+    }
 
     // Command Palette exposes Open Settings and dispatches it cleanly.
     state.close_settings_force();
@@ -2118,4 +2129,168 @@ fn a_window_without_the_git_page_follows_a_discovery_choice_of_another() {
         state.take_git_commands().as_slice(),
         [ClientCommand::GetSessionPulls { session_id, .. }] if session_id == "sess-1"
     ));
+}
+
+fn summary(id: &str, root: &str, archived: bool, at: i64) -> SessionSummary {
+    SessionSummary {
+        session_id: id.to_string(),
+        title: format!("Chat {id}"),
+        workspace_root: root.to_string(),
+        autonomy_mode: AutonomyMode::Supervised,
+        active_backend: BackendKind::Claude,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: None,
+        pinned: false,
+        archived,
+        last_message_at: at,
+        created_at: at,
+    }
+}
+
+fn trust_status(root: &str, state: WorkspaceTrustState) -> ServerEvent {
+    ServerEvent::WorkspaceTrustStatus {
+        workspace_root: root.to_string(),
+        state,
+        bundle_sha256: None,
+        files: Vec::new(),
+        notices: Vec::new(),
+    }
+}
+
+#[test]
+fn projects_page_lists_roots_and_reads_trust_without_granting_it() {
+    let mut state = GuiState::new(String::new());
+    state.apply_event(global_env(ServerEvent::SessionList {
+        sessions: vec![
+            summary("old", "/work/app", false, 10),
+            summary("new", "/work/app", false, 20),
+            summary("done", "/work/app", true, 30),
+            summary("other", "/home/app", true, 5),
+            summary("loose", "", true, 1),
+        ],
+    }));
+
+    // Duplicate folder names stay separate rows.
+    let rows = state.project_rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].name.as_str(), rows[0].initial), ("app", 'A'));
+    assert_eq!((rows[0].chats, rows[0].archived), (2, 1));
+    assert_eq!(rows[0].open_session.as_deref(), Some("new"));
+    assert_eq!((rows[1].chats, rows[1].open_session.clone()), (0, None));
+    state.projects_page.search = "HOME".to_string();
+    assert_eq!(state.project_rows()[0].root, "/home/app");
+    state.projects_page.search.clear();
+
+    // Only a folder that is there is asked for its trust state, and nothing is granted.
+    assert_eq!(state.start_project_probes(), ["/work/app", "/home/app"]);
+    assert!(state.start_project_probes().is_empty(), "already running");
+    assert!(matches!(
+        state.apply_folder_status("/work/app", FolderStatus::Available),
+        Some(ClientCommand::GetWorkspaceTrust {
+            workspace: WorkspaceRef::Path { workspace_root }
+        }) if workspace_root == "/work/app"
+    ));
+    assert_eq!(
+        state.apply_folder_status("/home/app", FolderStatus::Missing),
+        None
+    );
+
+    state.apply_event(global_env(trust_status(
+        "/work/app",
+        WorkspaceTrustState::Untrusted,
+    )));
+    // A state replayed from history is old and does not count.
+    state.select_session("new".to_string());
+    state.apply_event(env(
+        "new",
+        7,
+        trust_status("/work/app", WorkspaceTrustState::Trusted),
+    ));
+    let rows = state.project_rows();
+    assert_eq!(rows[0].trust, Some(WorkspaceTrustState::Untrusted));
+    assert_eq!(rows[1].folder, Some(FolderStatus::Missing));
+
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(probe_folder(dir.path()), FolderStatus::Available);
+    assert_eq!(
+        probe_folder(&dir.path().join("gone")),
+        FolderStatus::Missing
+    );
+    #[cfg(windows)]
+    {
+        let free = ('D'..='Z')
+            .map(|letter| format!("{letter}:\\"))
+            .find(|root| !std::path::Path::new(root).exists())
+            .unwrap();
+        assert_eq!(
+            probe_folder(std::path::Path::new(&format!("{free}app"))),
+            FolderStatus::DriveUnavailable
+        );
+    }
+}
+
+#[test]
+fn archived_chats_filter_and_project_actions_use_existing_commands() {
+    let mut state = GuiState::new(String::new());
+    state.apply_event(global_env(ServerEvent::SessionList {
+        sessions: vec![
+            summary("live", "/work/app", false, 20),
+            summary("done", "/work/app", true, 30),
+            summary("other", "/home/app", true, 5),
+            summary("loose", "", true, 1),
+        ],
+    }));
+    let ids = |state: &GuiState| -> Vec<String> {
+        state
+            .archived_rows()
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect()
+    };
+
+    assert_eq!(ids(&state), ["done", "other", "loose"]);
+    let filters = state.archived_project_filters();
+    let labels: Vec<&str> = filters.iter().map(|(_, label)| label.as_str()).collect();
+    assert_eq!(labels, ["app (work)", "app (home)", "No project"]);
+    state.projects_page.archive_filter = Some(filters[1].0.clone());
+    assert_eq!(ids(&state), ["other"]);
+    state.projects_page.archive_search = "nothing".to_string();
+    assert!(ids(&state).is_empty());
+    state.projects_page.archive_search.clear();
+    state.projects_page.archive_filter = Some(String::new());
+    assert_eq!(ids(&state), ["loose"]);
+
+    // A shared name stays told apart when only one of the two has archived chats.
+    state.apply_event(global_env(ServerEvent::SessionList {
+        sessions: vec![
+            summary("live", "/work/app", false, 20),
+            summary("done", "/work/app", true, 30),
+            summary("back", "/home/app", false, 5),
+        ],
+    }));
+    assert_eq!(state.archived_project_filters()[0].1, "app (work)");
+
+    // Removing a project from the sidebar archives its chats. Nothing is deleted.
+    state.request_hide_project("/work/app");
+    assert_eq!(
+        state.confirm_pending_action(),
+        [ClientCommand::ArchiveSession {
+            session_id: "live".to_string(),
+            archived: true,
+        }]
+    );
+
+    // Locating a folder moves every chat there and keeps the sidebar settings.
+    state.left_pane.toggle_pin_project("/work/app");
+    state.request_relocate_project("/work/app", "/moved/app");
+    let moved: Vec<ClientCommand> = ["live", "done"]
+        .map(|id| ClientCommand::MoveSessionWorkspace {
+            session_id: id.to_string(),
+            workspace_root: "/moved/app".to_string(),
+        })
+        .into();
+    assert_eq!(state.confirm_pending_action(), moved);
+    assert!(state.left_pane.is_project_pinned("/moved/app"));
+    assert!(!state.left_pane.is_project_pinned("/work/app"));
 }

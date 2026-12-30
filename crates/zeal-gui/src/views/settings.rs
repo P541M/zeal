@@ -1,4 +1,4 @@
-//! Full GPUI Settings overlay (`Ctrl/Cmd+,`) with 16-section left navigation rail,
+//! Full GPUI Settings overlay (`Ctrl/Cmd+,`) with 19-section left navigation rail,
 //! live Appearance controls, masked Keychain API key entry, Skills Hub (`SKILL.md`
 //! viewer/editor + New Skill wizard), Audit Log, Memory Browser, Usage export,
 //! Data & Storage cleanup, and comment-preserving raw `config.toml` editor.
@@ -8,6 +8,7 @@ mod general;
 mod git;
 mod keybindings;
 mod permissions;
+mod projects;
 
 use crate::actions::{PendingConfirmation, sanitize_single_line, sanitize_untrusted_text};
 use crate::anim::{ease_out_cubic, popup_duration};
@@ -64,6 +65,8 @@ fn section_icon(section: SettingsSection) -> Icon {
         SettingsSection::Keybindings => Icon::Keyboard,
         SettingsSection::GitWorktrees => Icon::GitBranch,
         SettingsSection::DataStorage => Icon::HardDrive,
+        SettingsSection::Projects => Icon::Folder,
+        SettingsSection::ArchivedChats => Icon::Archive,
     }
 }
 
@@ -474,6 +477,12 @@ pub(crate) fn render_settings_overlay(
             }
             SettingsSection::DataStorage => {
                 render_data_storage_section(app, tokens, cx).into_any_element()
+            }
+            SettingsSection::Projects => {
+                projects::render_projects_section(app, tokens, cx).into_any_element()
+            }
+            SettingsSection::ArchivedChats => {
+                projects::render_archived_section(app, tokens, cx).into_any_element()
             }
         }
     };

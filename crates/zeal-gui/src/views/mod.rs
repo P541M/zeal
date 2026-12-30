@@ -189,7 +189,7 @@ pub struct ZealGuiApp {
     launch_model: Option<String>,
     launch_acp_agent: Option<String>,
     launch_mode: Option<AutonomyMode>,
-    pending_mention_query: Option<(String, Instant)>,
+    pending_mention_query: Option<(Option<String>, String, Instant)>,
     pending_search_query: Option<(String, Instant)>,
     initial_list_requested: bool,
     pending_file_query: Option<(String, Instant)>,
@@ -223,6 +223,10 @@ pub struct ZealGuiApp {
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
     activity_anim: SmoothValue,
+    intro: onboarding::Intro,
+    setup_failed: bool,
+    checking_providers: bool,
+    setup_check_started: Instant,
     onboarding_anim: SmoothValue,
     onboarding_progress_val: f32,
     context_gauge_anim: SmoothValue,
@@ -244,7 +248,6 @@ pub struct ZealGuiApp {
     pub(crate) last_caret_activity: Instant,
     pub(crate) caret_visible: bool,
     pub(crate) composer_layout: Rc<RefCell<Option<TextLayout>>>,
-    pub(crate) composer_selection: Option<(usize, usize)>,
     pub(crate) composer_selecting: bool,
     browser_surface: browser::BrowserSurface,
     _poller: gpui::Task<()>,
@@ -386,6 +389,10 @@ impl ZealGuiApp {
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             activity_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            intro: Default::default(),
+            setup_failed: false,
+            checking_providers: false,
+            setup_check_started: Instant::now(),
             onboarding_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
             onboarding_progress_val: 0.0,
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
@@ -407,7 +414,6 @@ impl ZealGuiApp {
             last_caret_activity: Instant::now(),
             caret_visible: true,
             composer_layout: Rc::new(RefCell::new(None)),
-            composer_selection: None,
             composer_selecting: false,
             browser_surface: browser::BrowserSurface::default(),
             _poller: poller,
@@ -491,7 +497,9 @@ impl ZealGuiApp {
                         Instant::now(),
                         app.state.appearance.reduced_motion,
                     );
-                    if next_caret != app.caret_visible {
+                    if next_caret != app.caret_visible
+                        && !(app.state.setup.open && app.state.setup.step == SetupStep::Welcome)
+                    {
                         app.caret_visible = next_caret;
                         cx.notify();
                     }
@@ -508,6 +516,7 @@ impl ZealGuiApp {
     /// Processes events for a short time. Returns `true` if some are left. `unfinished` is
     /// what the call before returned.
     fn drain_bridge_events(&mut self, unfinished: bool, cx: &mut Context<Self>) -> bool {
+        let mut projects_listed = false;
         let started = Instant::now();
         let mut changed = unfinished;
         let left = loop {
@@ -529,9 +538,29 @@ impl ZealGuiApp {
             changed = true;
             match event {
                 BridgeEvent::Disconnected(reason) => self.state.disconnect(reason),
-                BridgeEvent::Envelope(envelope) => self.apply_envelope(*envelope),
+                BridgeEvent::Envelope(envelope) => {
+                    projects_listed |= matches!(envelope.event, ServerEvent::SessionList { .. })
+                        && self.state.settings.open
+                        && self.state.settings.section == SettingsSection::Projects;
+                    self.apply_envelope(*envelope);
+                }
             }
         };
+        if self.state.disconnected.is_none()
+            && self.setup_check_started.elapsed() >= Duration::from_secs(10)
+        {
+            if self.state.setup.resolving && !self.setup_failed {
+                self.setup_failed = true;
+                changed = true;
+            }
+            if self.checking_providers {
+                self.provider_check_failed();
+                changed = true;
+            }
+        }
+        if projects_listed {
+            self.probe_projects(cx);
+        }
         if changed || self.state.thinking_started_at.is_some() {
             cx.notify();
         }
@@ -577,6 +606,23 @@ impl ZealGuiApp {
         let is_session_list = matches!(envelope.event, ServerEvent::SessionList { .. });
         let previous_root = is_session_list.then(|| self.state.workspace_root.clone());
         let was_awaiting_initial = self.state.awaiting_initial_workspace;
+        if self.state.setup.resolving
+            && matches!(
+                envelope.event,
+                ServerEvent::CommandRejected { .. } | ServerEvent::Error { .. }
+            )
+        {
+            self.setup_failed = true;
+        }
+        if self.checking_providers {
+            match envelope.event {
+                ServerEvent::ProviderHealthUpdated { .. } => self.checking_providers = false,
+                ServerEvent::CommandRejected { .. } | ServerEvent::Error { .. } => {
+                    self.provider_check_failed();
+                }
+                _ => {}
+            }
+        }
         self.state.apply_event(envelope);
         for cmd in self.state.take_git_commands() {
             self.send(cmd);
@@ -609,7 +655,10 @@ impl ZealGuiApp {
                 });
             }
         }
-        if self.state.setup.session_confirmed && self.state.setup.awaiting_status_save.is_none() {
+        if self.state.setup.session_confirmed
+            && self.state.setup.status_save_error.is_none()
+            && self.state.setup.awaiting_status_save.is_none()
+        {
             if self.state.setup.manual_reopen {
                 self.state.setup.session_confirmed = false;
                 self.state.close_setup_preserving_session();
@@ -868,7 +917,11 @@ impl ZealGuiApp {
 
     /// Connects again without blocking the window. Starting a daemon takes seconds.
     pub(crate) fn reconnect_daemon(&mut self, cx: &mut Context<Self>) {
-        if self.no_daemon || self.state.reconnecting || self.state.disconnected.is_none() {
+        if self.no_daemon
+            || !self.state.can_reconnect
+            || self.state.reconnecting
+            || self.state.disconnected.is_none()
+        {
             return;
         }
         self.state.reconnecting = true;
@@ -895,6 +948,7 @@ impl ZealGuiApp {
                 let wake = new_bridge.wake_handle();
                 self.bridge = new_bridge;
                 self._poller = Self::spawn_event_loop(wake, cx);
+                self.setup_failed = false;
                 self.state.connection_restored();
                 self.state.right_pane.forget_terminals();
                 self.state.forget_browser();
@@ -902,17 +956,18 @@ impl ZealGuiApp {
                     diffs.mark_outdated();
                 }
                 self.send(ClientCommand::GetSettings);
-                self.send(ClientCommand::CheckProviderHealth);
+                self.check_agents();
                 self.send(ClientCommand::ListSessions);
                 if let Some(session_id) = self.state.active_session_id.clone() {
                     self.load_session(&session_id);
-                } else if self.state.has_workspace() {
+                } else if self.state.has_workspace()
+                    && !self.state.setup.open
+                    && !self.state.setup.resolving
+                {
                     // The draft belongs to the session that is created now.
-                    let draft = std::mem::take(&mut self.state.composer_text);
-                    let files = std::mem::take(&mut self.state.attached_files);
+                    let draft = self.state.take_composer_draft();
                     self.create_new_session(cx);
-                    self.state.composer_text = draft;
-                    self.state.attached_files = files;
+                    self.state.restore_composer_draft(draft);
                 }
             }
             Err(err) => {
@@ -926,17 +981,23 @@ impl ZealGuiApp {
 
     fn flush_debounced_queries(&mut self) {
         let now = Instant::now();
-        if let Some((query, due)) = self.pending_mention_query.clone()
+        if let Some((query_session_id, query, due)) = self.pending_mention_query.clone()
             && now >= due
         {
             self.pending_mention_query = None;
-            if let Some(session_id) = self.state.active_session_id.clone() {
-                self.state.mention_query_in_flight = Some(query.clone());
-                let _ = self.bridge.send(ClientCommand::ResolveMentionQuery {
-                    session_id,
-                    query,
+            if query_session_id == self.state.active_session_id
+                && !self.state.replaying
+                && !self.state.session_switch_failed
+                && let Some(session_id) = self.state.active_session_id.clone()
+            {
+                let sent = self.bridge.send(ClientCommand::ResolveMentionQuery {
+                    session_id: session_id.clone(),
+                    query: query.clone(),
                     limit: 12,
                 });
+                if sent.is_ok() {
+                    self.state.mark_mention_query_in_flight(&session_id, &query);
+                }
             }
         }
         if let Some((query, due)) = self.pending_search_query.clone()
@@ -954,11 +1015,14 @@ impl ZealGuiApp {
             if self.state.palette.is_open()
                 && let Some(session_id) = self.state.active_session_id.clone()
             {
-                let _ = self.bridge.send(ClientCommand::ResolveMentionQuery {
-                    session_id,
-                    query,
+                let sent = self.bridge.send(ClientCommand::ResolveMentionQuery {
+                    session_id: session_id.clone(),
+                    query: query.clone(),
                     limit: PALETTE_FILE_LIMIT,
                 });
+                if sent.is_ok() {
+                    self.state.note_mention_query_sent(&session_id, &query);
+                }
             }
         }
     }
@@ -966,12 +1030,16 @@ impl ZealGuiApp {
     pub(crate) fn schedule_mention_refresh(&mut self) {
         if let Some(prefix) = self.state.active_mention_prefix() {
             let owned = prefix.to_string();
-            self.pending_mention_query = Some((owned, Instant::now() + MENTION_DEBOUNCE));
+            self.pending_mention_query = Some((
+                self.state.active_session_id.clone(),
+                owned,
+                Instant::now() + MENTION_DEBOUNCE,
+            ));
         } else {
             self.pending_mention_query = None;
             self.state.mention_suggestions.clear();
             self.state.mention_selected = 0;
-            self.state.mention_query_in_flight = None;
+            self.state.clear_mention_query_in_flight();
         }
         self.state.slash_open =
             self.state.composer_text.starts_with('/') && !self.state.composer_text.contains(' ');
@@ -1005,10 +1073,15 @@ impl ZealGuiApp {
         let create_cmd = self.state.new_session_command(workspace_root.clone());
 
         self.state.workspace_root = workspace_root.clone();
+        self.composer_selecting = false;
+        self.pending_mention_query = None;
         self.state.begin_new_session();
         self.initial_list_requested = false;
         self.send(ClientCommand::GetWorkspaceInfo { workspace_root });
-        self.send(create_cmd);
+        if !self.send(create_cmd) {
+            self.state.awaiting_session_create = false;
+            self.state.mark_session_switch_failed();
+        }
         cx.notify();
     }
 
@@ -1071,6 +1144,8 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn switch_to_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        self.composer_selecting = false;
+        self.pending_mention_query = None;
         self.state.select_session(session_id.clone());
         self.load_session(&session_id);
         cx.notify();
@@ -1241,6 +1316,8 @@ impl ZealGuiApp {
 
     pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = self.state.navigate_back() {
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
             self.load_session(&sid);
             cx.notify();
         }
@@ -1248,6 +1325,8 @@ impl ZealGuiApp {
 
     pub(crate) fn navigate_forward(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = self.state.navigate_forward() {
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
             self.load_session(&sid);
             cx.notify();
         }
@@ -1256,7 +1335,9 @@ impl ZealGuiApp {
     fn load_session(&mut self, session_id: &str) {
         let (rows, cols) = self.terminal_grid();
         let commands = commands_for_session(&mut self.state, session_id, rows, cols);
-        self.send_commands(commands);
+        if !self.send_commands(commands) {
+            self.state.mark_session_switch_failed();
+        }
     }
 
     pub(crate) fn set_autonomy_mode(&mut self, mode: AutonomyMode, cx: &mut Context<Self>) {
@@ -1576,7 +1657,7 @@ impl ZealGuiApp {
 
     /// Returns the normalized non-empty selected byte range in `composer_text`.
     pub(crate) fn composer_selected_range(&self) -> Option<Range<usize>> {
-        selected_range(&self.state.composer_text, self.composer_selection)
+        selected_range(&self.state.composer_text, self.state.composer_selection)
     }
 
     /// Maps a window pixel point into a valid UTF-8 byte offset in `composer_text`.
@@ -1605,7 +1686,7 @@ impl ZealGuiApp {
         }
         insert_at_selection(
             &mut self.state.composer_text,
-            &mut self.composer_selection,
+            &mut self.state.composer_selection,
             replacement,
         );
         self.schedule_mention_refresh();
@@ -1616,32 +1697,39 @@ impl ZealGuiApp {
     fn insert_composer_text(&mut self, inserted: &str) {
         insert_at_selection(
             &mut self.state.composer_text,
-            &mut self.composer_selection,
+            &mut self.state.composer_selection,
             inserted,
         );
         self.schedule_mention_refresh();
     }
 
     fn backspace_composer(&mut self) {
-        backspace_at_selection(&mut self.state.composer_text, &mut self.composer_selection);
+        backspace_at_selection(
+            &mut self.state.composer_text,
+            &mut self.state.composer_selection,
+        );
         self.schedule_mention_refresh();
     }
 
     fn delete_composer(&mut self) {
-        delete_at_selection(&mut self.state.composer_text, &mut self.composer_selection);
+        delete_at_selection(
+            &mut self.state.composer_text,
+            &mut self.state.composer_selection,
+        );
         self.schedule_mention_refresh();
     }
 
     fn move_composer_caret(&mut self, step: CursorStep, extend: bool) {
         move_selection(
             &self.state.composer_text,
-            &mut self.composer_selection,
+            &mut self.state.composer_selection,
             step,
             extend,
         );
     }
 
     pub(crate) fn open_attach_file_picker(&mut self, cx: &mut Context<Self>) {
+        let target_session_id = self.state.active_session_id.clone();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1651,7 +1739,8 @@ impl ZealGuiApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    app.state.attach_files(paths);
+                    app.state
+                        .attach_files_for_session(target_session_id.as_deref(), paths);
                     cx.notify();
                 });
             }
@@ -1664,6 +1753,7 @@ impl ZealGuiApp {
         tab_id: u64,
         cx: &mut Context<Self>,
     ) {
+        let target_session_id = self.state.active_session_id.clone();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1673,8 +1763,10 @@ impl ZealGuiApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    app.state.attach_side_files_for_tab(tab_id, paths);
-                    cx.notify();
+                    if app.state.active_session_id == target_session_id {
+                        app.state.attach_side_files_for_tab(tab_id, paths);
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -1766,11 +1858,39 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    fn provider_check_failed(&mut self) {
+        self.checking_providers = false;
+        self.state.setup.offline_notice =
+            Some("Couldn’t refresh agents. Check again to retry.".into());
+    }
+
+    fn check_agents(&mut self) {
+        self.setup_check_started = Instant::now();
+        self.state.setup.offline_notice = None;
+        self.checking_providers = self.send(ClientCommand::CheckProviderHealth);
+        if !self.checking_providers {
+            self.provider_check_failed();
+        }
+    }
+
+    fn retry_setup(&mut self, cx: &mut Context<Self>) {
+        self.setup_check_started = Instant::now();
+        self.setup_failed = !self.send(ClientCommand::GetSettings);
+        self.send(ClientCommand::ListSessions);
+        cx.notify();
+    }
+
     pub(crate) fn onboarding_continue(&mut self, cx: &mut Context<Self>) {
         match self.state.setup.step {
             SetupStep::Welcome => {
                 self.state.set_setup_step(SetupStep::Agent);
-                self.send(ClientCommand::CheckProviderHealth);
+                if self.state.setup.agent_mode == SetupAgentMode::ApiKey {
+                    self.state
+                        .settings
+                        .begin_api_key_entry(self.state.setup.selected_provider);
+                    self.state.setup.focus = SetupFocus::ApiKey;
+                }
+                self.check_agents();
             }
             SetupStep::Agent => {
                 if !self.state.setup_continue_enabled() {
@@ -1810,8 +1930,16 @@ impl ZealGuiApp {
         let key = ks.key.as_str();
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
 
+        if self.state.disconnected.is_some() {
+            if key == "enter" {
+                self.reconnect_daemon(cx);
+            }
+            return;
+        }
         if self.state.setup.resolving {
-            if key == "escape" {
+            if key == "enter" && self.setup_failed {
+                self.retry_setup(cx);
+            } else if key == "escape" {
                 self.skip_onboarding(cx);
             }
             return;
@@ -1821,11 +1949,43 @@ impl ZealGuiApp {
         }
         match self.state.setup.step {
             SetupStep::Welcome => {
-                if key == "escape" {
-                    self.skip_onboarding(cx);
-                } else if key == "enter" && !event.is_held {
-                    self.onboarding_continue(cx);
+                if event.is_held {
+                    return;
                 }
+                let playing = matches!(self.intro, onboarding::Intro::Playing(..));
+                self.intro = onboarding::Intro::Done;
+                match key {
+                    "escape" if !playing => self.skip_onboarding(cx),
+                    "enter" | "space" if self.state.setup.focus == SetupFocus::Skip => {
+                        self.skip_onboarding(cx)
+                    }
+                    "enter" | "space" => self.onboarding_continue(cx),
+                    "tab" | "up" | "down" => {
+                        let setup = &mut self.state.setup;
+                        let i = if setup.focus == SetupFocus::Skip {
+                            2
+                        } else {
+                            usize::from(setup.agent_mode == SetupAgentMode::ApiKey)
+                        };
+                        let next = (i + if key == "up" || ks.modifiers.shift {
+                            2
+                        } else {
+                            1
+                        }) % 3;
+                        setup.focus = if next == 2 {
+                            SetupFocus::Skip
+                        } else {
+                            SetupFocus::Primary
+                        };
+                        setup.agent_mode = if next == 1 {
+                            SetupAgentMode::ApiKey
+                        } else {
+                            SetupAgentMode::Cli
+                        };
+                    }
+                    _ => {}
+                }
+                cx.notify();
             }
             SetupStep::Agent => {
                 if key == "escape" {
@@ -2122,10 +2282,10 @@ impl ZealGuiApp {
             self.open_new_project_modal(cx);
             return;
         }
-        let raw_content = self.state.composer_text.trim().to_string();
-        if raw_content.is_empty() && self.state.attached_files.is_empty() {
+        if !self.state.can_submit_composer() {
             return;
         }
+        let raw_content = self.state.composer_text.trim().to_string();
         let Some(session_id) = self.state.active_session_id.clone() else {
             return;
         };
@@ -2133,11 +2293,9 @@ impl ZealGuiApp {
             && raw_content.starts_with('/')
             && self.handle_slash_command(&raw_content, &session_id)
         {
-            self.state.composer_text.clear();
-            self.composer_selection = None;
-            self.state.mention_suggestions.clear();
-            self.state.mention_selected = 0;
-            self.state.slash_open = false;
+            self.state.clear_composer();
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
             cx.notify();
             return;
         }
@@ -2171,12 +2329,9 @@ impl ZealGuiApp {
                 cx.notify();
                 return;
             }
-            self.state.composer_text.clear();
-            self.state.attached_files.clear();
-            self.composer_selection = None;
-            self.state.mention_suggestions.clear();
-            self.state.mention_selected = 0;
-            self.state.slash_open = false;
+            self.state.clear_composer();
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
             cx.notify();
             return;
         }
@@ -2190,12 +2345,9 @@ impl ZealGuiApp {
         }
         self.state
             .track_submission(session_id, content, raw_content);
-        self.state.composer_text.clear();
-        self.state.attached_files.clear();
-        self.composer_selection = None;
-        self.state.mention_suggestions.clear();
-        self.state.mention_selected = 0;
-        self.state.slash_open = false;
+        self.state.clear_composer();
+        self.composer_selecting = false;
+        self.pending_mention_query = None;
         cx.notify();
     }
 
@@ -3358,19 +3510,50 @@ impl ZealGuiApp {
             self.reconnect_daemon(cx);
             return;
         }
+        let switches_session = matches!(
+            action,
+            PaletteAction::SwitchSession(_) | PaletteAction::NewSession
+        );
+        if switches_session {
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
+        }
         let (rows, cols) = self.terminal_grid();
         let dispatch = apply_palette_action(&mut self.state, action, rows, cols);
         if dispatch.focus_terminal {
             self.state.input_focus = InputFocus::Terminal;
         }
-        self.send_commands(dispatch.commands);
+        if !self.send_commands(dispatch.commands) && switches_session {
+            self.state.awaiting_session_create = false;
+            self.state.mark_session_switch_failed();
+        }
         cx.notify();
     }
 
     pub(crate) fn confirm_pending_action(&mut self, cx: &mut Context<Self>) {
+        // Like archiving one chat, taking a project out of the sidebar leaves its chats.
+        let next_session = match &self.state.pending_confirmation {
+            Some(PendingConfirmation::HideProject { session_ids, .. })
+                if self
+                    .state
+                    .active_session_id
+                    .as_ref()
+                    .is_some_and(|active| session_ids.contains(active)) =>
+            {
+                self.state
+                    .sessions
+                    .iter()
+                    .find(|s| !s.archived && !session_ids.contains(&s.session_id))
+                    .map(|s| s.session_id.clone())
+            }
+            _ => None,
+        };
         let commands = self.state.confirm_pending_action();
         if !self.send_commands(commands) {
             self.state.in_flight = None;
+        }
+        if let Some(next_id) = next_session {
+            self.switch_to_session(next_id, cx);
         }
         cx.notify();
     }
@@ -3516,6 +3699,8 @@ impl ZealGuiApp {
             SettingsFocus::AllowedOrigin => edit(&mut self.state.settings.allowed_origin_input),
             SettingsFocus::BlockedOrigin => edit(&mut self.state.settings.blocked_origin_input),
             SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
+            SettingsFocus::ProjectSearch => edit(&mut self.state.projects_page.search),
+            SettingsFocus::ArchiveSearch => edit(&mut self.state.projects_page.archive_search),
         }
     }
 
@@ -3619,10 +3804,16 @@ impl ZealGuiApp {
 
         match key {
             "escape" => {
-                if self.state.settings.focus == SettingsFocus::SectionSearch
-                    && !self.state.settings.section_search.is_empty()
-                {
-                    self.state.settings.section_search.clear();
+                let search = match self.state.settings.focus {
+                    SettingsFocus::SectionSearch => Some(&mut self.state.settings.section_search),
+                    SettingsFocus::ProjectSearch => Some(&mut self.state.projects_page.search),
+                    SettingsFocus::ArchiveSearch => {
+                        Some(&mut self.state.projects_page.archive_search)
+                    }
+                    _ => None,
+                };
+                if let Some(search) = search.filter(|search| !search.is_empty()) {
+                    search.clear();
                     cx.notify();
                 } else {
                     self.request_close_settings(cx);
@@ -3763,7 +3954,9 @@ impl ZealGuiApp {
             }
             return;
         }
-        if target == KeyTarget::Onboarding || self.state.setup.resolving {
+        if (target == KeyTarget::Onboarding || self.state.setup.resolving)
+            && self.state.pending_approvals.is_empty()
+        {
             self.handle_onboarding_key(event, cx);
             return;
         }
@@ -4087,7 +4280,7 @@ impl ZealGuiApp {
         if target == KeyTarget::Composer && primary_mod {
             if key.eq_ignore_ascii_case("a") {
                 let len = self.state.composer_text.len();
-                self.composer_selection = (len > 0).then_some((0, len));
+                self.state.composer_selection = (len > 0).then_some((0, len));
                 cx.notify();
                 return;
             }
@@ -4149,7 +4342,8 @@ impl ZealGuiApp {
                     && self.composer_selected_range().is_none()
                     && self.state.mention_suggestions.is_empty()
                     && !self.state.slash_open;
-                self.composer_selection = None;
+                self.state.composer_selection = None;
+                self.composer_selecting = false;
                 self.state.focus_composer();
                 self.state.mention_suggestions.clear();
                 self.state.slash_open = false;
@@ -4446,7 +4640,7 @@ impl ZealGuiApp {
                         let insert = self.state.mention_suggestions[selected].insert_text.clone();
                         if self.state.accept_mention(&insert) {
                             let len = self.state.composer_text.len();
-                            self.composer_selection = Some((len, len));
+                            self.state.composer_selection = Some((len, len));
                         }
                     }
                 }
@@ -4746,7 +4940,23 @@ impl Render for ZealGuiApp {
         }
 
         let ui_font_family = self.state.appearance.ui_font_family();
-        if self.state.setup.open || self.state.setup.resolving {
+        if !self.state.setup.resolving {
+            let welcome = self.state.setup.open
+                && self.state.setup.step == SetupStep::Welcome
+                && self.state.pending_approvals.is_empty()
+                && !self.state.setup.manual_reopen
+                && self.state.disconnected.is_none();
+            if self
+                .intro
+                .frame(now, welcome, reduced_motion, vp_w, vp_h)
+                .is_some()
+            {
+                window.request_animation_frame();
+            }
+        }
+        if (self.state.setup.open || self.state.setup.resolving)
+            && self.state.pending_approvals.is_empty()
+        {
             return div()
                 .id("zeal-root")
                 .when_some(ui_font_family, |el, family| el.font_family(family))
@@ -4758,7 +4968,24 @@ impl Render for ZealGuiApp {
                 .child(onboarding::render_onboarding(self, &tokens, cx))
                 .into_any_element();
         }
-        let body = if self.state.is_launchpad() {
+        let body = if self.state.disconnected.is_none()
+            && self.state.active_session_id.is_none()
+            && self.state.awaiting_initial_workspace
+            && !self.state.has_workspace()
+        {
+            div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .child(Loading::new(
+                    "Loading workspace…",
+                    74.,
+                    &tokens,
+                    reduced_motion,
+                ))
+                .into_any_element()
+        } else if self.state.is_launchpad() {
             launchpad::render_launchpad(self, &tokens, cx).into_any_element()
         } else {
             chat::render_chat_canvas(self, conversation_w, &tokens, cx).into_any_element()
@@ -4834,9 +5061,9 @@ impl Render for ZealGuiApp {
                 if app.composer_selecting {
                     if !ev.dragging() {
                         app.composer_selecting = false;
-                    } else if let Some((anchor, _)) = app.composer_selection {
+                    } else if let Some((anchor, _)) = app.state.composer_selection {
                         let head = app.composer_index_for_position(ev.position);
-                        app.composer_selection = Some((anchor, head));
+                        app.state.composer_selection = Some((anchor, head));
                     }
                     cx.notify();
                     return;
@@ -4974,21 +5201,25 @@ impl Render for ZealGuiApp {
                                         .text_color(ThemeTokens::color(tokens.danger))
                                         .child(sanitize_single_line(&reason).to_string()),
                                 )
-                                .when(can_reconnect, |row| {
+                                .when(reconnecting, |row| {
+                                    row.child(Loading::new(
+                                        "Reconnecting…",
+                                        18.,
+                                        &tokens,
+                                        reduced_motion,
+                                    ))
+                                })
+                                .when(can_reconnect && !reconnecting, |row| {
                                     row.child(
                                         div()
                                             .id("reconnect-btn")
-                                            .when(!reconnecting, |el| el.cursor_pointer())
+                                            .cursor_pointer()
                                             .px_2p5()
                                             .py_0p5()
                                             .rounded(px(radius::TRIGGER))
                                             .bg(ThemeTokens::color(tokens.accent))
                                             .text_color(ThemeTokens::color(tokens.surface_canvas))
-                                            .child(if reconnecting {
-                                                "Reconnecting…"
-                                            } else {
-                                                "Reconnect"
-                                            })
+                                            .child("Reconnect")
                                             .on_click(cx.listener(|app, _ev, _w, cx| {
                                                 app.reconnect_daemon(cx);
                                             })),
@@ -5383,6 +5614,65 @@ pub(crate) fn classify_model_selection(streaming: bool, reselect: bool) -> Model
         ModelSelectionOutcome::Switch
     }
 }
+#[derive(IntoElement)]
+pub(crate) struct Loading {
+    label: &'static str,
+    size: f32,
+    foreground: u32,
+    secondary: u32,
+    reduced: bool,
+    action: Option<gpui::AnyElement>,
+}
+
+impl Loading {
+    pub(crate) fn new(label: &'static str, size: f32, tokens: &ThemeTokens, reduced: bool) -> Self {
+        Self {
+            label,
+            size,
+            foreground: tokens.text_primary,
+            action: None,
+            secondary: tokens.text_secondary,
+            reduced,
+        }
+    }
+}
+
+impl RenderOnce for Loading {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        // GPUI drops this clock when the wait leaves the view.
+        let clock = window.use_keyed_state(self.label, cx, |_, cx| {
+            let delay = Duration::from_millis(180);
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = weak.update(cx, |start, cx| {
+                    *start = Some(Instant::now());
+                    cx.notify();
+                });
+            })
+            .detach();
+            None::<Instant>
+        });
+        let start = *clock.read(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(self.size > 24., |s| s.flex_col())
+            .text_size(px(crate::theme::font_size::TRIGGER))
+            .text_color(ThemeTokens::color(self.secondary))
+            .when_some(start, |el, start| {
+                el.child(
+                    crate::zeal_mark::ZealMark::breathe(start)
+                        .size_px(self.size)
+                        .color(self.foreground)
+                        .reduced_motion(self.reduced),
+                )
+                .child(self.label)
+                .children(self.action)
+            })
+    }
+}
+
 #[cfg(test)]
 mod model_picker_tests {
     use super::*;

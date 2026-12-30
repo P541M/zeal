@@ -100,7 +100,11 @@ Reuse [theme tokens](../crates/zeal-gui/src/theme.rs), [font presets](../crates/
 
 ## Zeal mark
 
-Use [the approved motion reference](../assets/brand/motion/README.md) for the desktop mark. Relay identifies active thinking, Breathe indicates loading and the monochrome v2 entrance belongs to first launch. Use the static mark with reduced motion.
+Use [the approved motion reference](../assets/brand/motion/README.md) for the desktop mark. Relay identifies active thinking, Breathe indicates loading and the monochrome v2 entrance belongs to first launch. Use the static mark with reduced motion. Thinking rows animate only while reasoning or a side answer is pending; answering, permission prompts and finished rows hold the static mark.
+
+On first launch, [the Windows welcome screen](../assets/brand/motion/windows/welcome.png) leads directly to [a coding agent](../assets/brand/motion/windows/agent.png) or [an API key](../assets/brand/motion/windows/api.png). Escape settles the [introduction](../assets/brand/motion/windows/intro.gif). Tab and the arrow keys move between choices. Opening setup again skips the introduction.
+
+For sustained waits, [show Breathe](../assets/brand/motion/windows/loading.png) after 180 ms and remove it as soon as the result arrives. Keep session replay in the transcript and reconnection in the disconnected banner when the workspace is visible. Keep the last successful content during refresh.
 
 ## Terminal
 

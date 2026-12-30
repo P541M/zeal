@@ -42,6 +42,7 @@ const MAX_SKILL_DESC_CHARS: usize = 1024;
 pub enum SettingsGroup {
     General,
     Intelligence,
+    Workspace,
     Extensions,
     Safety,
     System,
@@ -49,9 +50,10 @@ pub enum SettingsGroup {
 
 impl SettingsGroup {
     /// Ordered list of all Settings sidebar groups.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Intelligence,
+        Self::Workspace,
         Self::Extensions,
         Self::Safety,
         Self::System,
@@ -63,6 +65,7 @@ impl SettingsGroup {
         match self {
             Self::General => "General",
             Self::Intelligence => "Intelligence",
+            Self::Workspace => "Workspace",
             Self::Extensions => "Extensions",
             Self::Safety => "Safety",
             Self::System => "System",
@@ -70,7 +73,7 @@ impl SettingsGroup {
     }
 }
 
-/// All 16 sections listed in the Settings navigation rail.
+/// All 19 sections listed in the Settings navigation rail.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     #[default]
@@ -91,11 +94,13 @@ pub enum SettingsSection {
     Keybindings,
     GitWorktrees,
     DataStorage,
+    Projects,
+    ArchivedChats,
 }
 
 impl SettingsSection {
     /// Ordered list of every Settings section shown in the left navigation rail.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::Profile,
         Self::General,
         Self::Appearance,
@@ -113,6 +118,8 @@ impl SettingsSection {
         Self::Keybindings,
         Self::GitWorktrees,
         Self::DataStorage,
+        Self::Projects,
+        Self::ArchivedChats,
     ];
 
     /// Sidebar group that this section belongs to.
@@ -132,6 +139,7 @@ impl SettingsSection {
             | Self::BrowserPreview => SettingsGroup::Extensions,
             Self::Permissions => SettingsGroup::Safety,
             Self::Usage | Self::GitWorktrees | Self::DataStorage => SettingsGroup::System,
+            Self::Projects | Self::ArchivedChats => SettingsGroup::Workspace,
         }
     }
 
@@ -156,6 +164,8 @@ impl SettingsSection {
             Self::Keybindings => "Keybindings",
             Self::GitWorktrees => "Git & Worktrees",
             Self::DataStorage => "Data & Storage",
+            Self::Projects => "Projects",
+            Self::ArchivedChats => "Archived Chats",
         }
     }
 
@@ -192,6 +202,8 @@ impl SettingsSection {
                 "git worktree location folder root github account pull request branch discovery"
             }
             Self::DataStorage => "data storage disk cleanup orphan worktrees database sqlite",
+            Self::Projects => "projects workspace folders locate missing add open trust sidebar",
+            Self::ArchivedChats => "archived chats restore history conversations",
         }
     }
 
@@ -253,6 +265,8 @@ pub enum SettingsFocus {
     AuditFilter,
     AllowedOrigin,
     BlockedOrigin,
+    ProjectSearch,
+    ArchiveSearch,
 }
 
 /// One of the two address lists of `[browser]`.
@@ -1645,6 +1659,9 @@ impl SettingsViewState {
     ) -> Vec<ClientCommand> {
         let mut cmds = Vec::new();
         match self.section {
+            SettingsSection::Projects | SettingsSection::ArchivedChats => {
+                cmds.push(ClientCommand::ListSessions);
+            }
             SettingsSection::Profile => {
                 cmds.push(ClientCommand::GetProfileStats {
                     days: self.profile_days,

@@ -70,11 +70,15 @@ impl GuiBridge {
     pub fn connect_daemon(paths: ZealPaths, exe_path: PathBuf) -> Result<Self, GuiError> {
         Self::spawn_with(move || {
             let rt = build_runtime()?;
-            let client = rt.block_on(DaemonClient::connect_or_spawn(
-                &paths,
-                &exe_path,
-                ClientKind::Gui,
-            ))?;
+            // The daemon spawn deadline alone cannot bound an unresponsive Hello.
+            let client = rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    DaemonClient::connect_or_spawn(&paths, &exe_path, ClientKind::Gui),
+                )
+                .await
+                .map_err(|_| zeal_daemon::DaemonError::SpawnTimeout)?
+            })?;
             Ok((rt, BridgeTransport::Daemon(client)))
         })
     }
