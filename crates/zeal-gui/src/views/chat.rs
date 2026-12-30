@@ -244,7 +244,7 @@ pub(crate) fn render_chat_canvas(
                         idx,
                         thinking,
                         *thinking_expanded,
-                        markdown,
+                        app.state.shown_reply(idx, markdown),
                         live_thinking == Some(idx),
                         app.state.thinking_started_at,
                         &app.state.appearance,
