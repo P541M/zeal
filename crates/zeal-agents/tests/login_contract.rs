@@ -884,6 +884,13 @@ async fn a_cli_that_rejects_what_zeal_needs_is_incompatible_and_a_silent_one_is_
     assert!(probe.incompatible);
     assert_eq!(probe.version.as_deref(), Some("0.40.0"));
 
+    // Real old releases exit successfully or wait for input instead of failing.
+    let mut prompting = fake_login::codex_program("codex_old_prompt", &log, &[]);
+    prompting.extra_args.push("--".to_string());
+    let probe = probe_cli(BackendKind::Codex, &prompting, &ctx, |_, _| {}).await;
+    assert!(probe.incompatible);
+    assert_eq!(probe.version.as_deref(), Some("0.40.0"));
+
     // A broken config also ends `app-server`, but an update would not help.
     let mut broken = fake_login::codex_program("codex_bad_config", &log, &[]);
     broken.extra_args.push("--".to_string());

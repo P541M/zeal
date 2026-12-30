@@ -588,16 +588,13 @@ async fn probe_codex_cli(
     };
     let mut probe =
         run_codex_probe_protocol(BufReader::new(stdout), stdin, PROBE_TIMEOUT, on_sign_in).await;
-    // A CLI that is still running has not rejected `app-server`.
-    let exited = probe.incompatible
-        && matches!(
-            tokio::time::timeout(DRAIN_GRACE, child.wait()).await,
-            Ok(Ok(status)) if !status.success()
-        );
+    // Only a CLI that answered `initialize` reports a version.
+    let answered = probe.version.is_some();
     child.kill_tree();
     let _ = child.wait().await;
     probe.incompatible = false;
-    if exited && let Some(version) = read_codex_version(program, ctx).await {
+    // Old releases fail, exit or wait for input, so ask what they know.
+    if !answered && let Some(version) = read_codex_version(program, ctx).await {
         // A broken config ends the CLI too, but then it still knows the command.
         probe.incompatible = !knows_codex_app_server(program, ctx).await;
         probe.version = Some(version);

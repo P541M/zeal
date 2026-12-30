@@ -128,7 +128,7 @@ fn serve() {
         if args.iter().any(|a| a == "version=fail") {
             std::process::exit(1);
         }
-        if scenario == "codex_old" {
+        if scenario.starts_with("codex_old") {
             println!("codex-cli 0.40.0");
         } else if scenario == "codex_bad_config" {
             println!("codex-cli 0.180.0");
@@ -179,6 +179,11 @@ fn serve() {
     if scenario == "codex_old" {
         eprintln!("error: unrecognized subcommand 'app-server'");
         std::process::exit(2);
+    }
+    // Takes `app-server` as a prompt: general help, and no JSON-RPC answer.
+    if scenario == "codex_old_prompt" {
+        println!("Usage: codex [OPTIONS] [PROMPT]");
+        std::process::exit(0);
     }
     if scenario == "codex_bad_config" {
         if args.iter().any(|a| a == "--help") {
