@@ -18,7 +18,7 @@ use zeal_core::config::{
     BrowserViewport, LinkTarget, SearchProvider, ZealConfig, reset_tui_defaults_toml,
     set_tui_theme_toml,
 };
-use zeal_core::{ProviderId, ProviderRow, provider_rows, set_provider_enabled_toml};
+use zeal_core::{ProviderId, ProviderRow, disable_notes, provider_rows, set_provider_enabled_toml};
 use zeal_protocol::BackendAvailability;
 use zeal_protocol::{
     ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
@@ -1218,7 +1218,7 @@ impl SettingsModalState {
                 *line = line.clone().patch_style(theme.selected());
             }
         }
-        if let Some(Confirm::DisableProvider(_)) = &self.confirm {
+        if let Some(Confirm::DisableProvider(provider)) = &self.confirm {
             lines.push(Line::styled(
                 "New chats, tasks, reviews and subagents will stop using it.",
                 theme.warning(),
@@ -1227,6 +1227,18 @@ impl SettingsModalState {
                 "Queued tasks wait. Sign-in and keys are kept. No switch to a paid API.",
                 theme.warning(),
             ));
+            let config = self
+                .config
+                .as_ref()
+                .and_then(|c| ZealConfig::parse(Path::new("config.toml"), c.text.expose()).ok());
+            if let Some(config) = config {
+                let notes = disable_notes(provider, &self.provider_rows(health), &config);
+                lines.extend(
+                    notes
+                        .iter()
+                        .map(|note| Line::styled(escape_untrusted(note), theme.warning())),
+                );
+            }
         }
         lines
     }
@@ -2389,6 +2401,12 @@ mod tests {
         assert!(screen.contains("Turn off Codex?"), "{screen}");
         assert!(screen.contains("No switch to a paid API."), "{screen}");
         assert!(press(&mut state, KeyCode::Char('n')).is_empty());
+        // The default provider says what turning it off does to new chats.
+        press(&mut state, KeyCode::Up);
+        press(&mut state, KeyCode::Char(' '));
+        let screen = draw(&state, 80, 24);
+        assert!(screen.contains("Claude Code is your default."), "{screen}");
+        press(&mut state, KeyCode::Char('n'));
 
         // Every row is reachable, however many agents come before it.
         for _ in 0..20 {

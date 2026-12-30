@@ -193,6 +193,9 @@ pub struct ZealGuiApp {
     copied_code: Option<chat::LinkRef>,
     /// The Cancel button of the sign-out confirmation, focused when it opens.
     pub(crate) sign_out_cancel_focus: FocusHandle,
+    /// Enter or Space went down on a focused button. Its release clicks that button, which
+    /// must not happen for a release that follows Enter on a confirmation dialog.
+    pub(crate) button_key_down: bool,
     reconnect_paths: ZealPaths,
     reconnect_exe_path: PathBuf,
     no_daemon: bool,
@@ -374,6 +377,7 @@ impl ZealGuiApp {
             state,
             focus_handle,
             sign_out_cancel_focus,
+            button_key_down: false,
             hovered_link: None,
             pinned_link: None,
             copied_code: None,
@@ -4058,6 +4062,11 @@ impl ZealGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // A confirmation dialog owns Enter and Escape, even over the button that opened it.
+        if self.state.pending_confirmation.is_some() {
+            self.button_key_down = false;
+            return false;
+        }
         let ks = &event.keystroke;
         let settings = &self.state.settings;
         let tab_cycles = (self.state.setup.open && self.state.setup.step == SetupStep::Agent)
@@ -4083,7 +4092,7 @@ impl ZealGuiApp {
         ) {
             Some(FocusKey::Next) => window.focus_next(),
             Some(FocusKey::Previous) => window.focus_prev(),
-            Some(FocusKey::Activate) => {}
+            Some(FocusKey::Activate) => self.button_key_down = true,
             Some(FocusKey::Release) => {
                 self.focus_handle.focus(window);
                 cx.notify();
