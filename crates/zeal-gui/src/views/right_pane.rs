@@ -25,9 +25,9 @@ use crate::views::{
 };
 use crate::zeal_mark::ZealMark;
 use gpui::{
-    Animation, AnimationExt, BoxShadow, Context, CursorStyle, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, ScrollDelta, Styled, StyledText, canvas, deferred, div, point,
-    prelude::*, px, rgba, uniform_list,
+    Animation, AnimationExt, BoxShadow, Context, CursorStyle, FontWeight, IntoElement,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement, ScrollDelta, Styled,
+    StyledText, canvas, deferred, div, point, prelude::*, px, rgba, uniform_list,
 };
 use zeal_protocol::PullChecksState;
 use zeal_protocol::{
@@ -2112,6 +2112,8 @@ fn render_inline_diff(
     let mono_px = app.state.appearance.mono_px();
     let row_height = app.state.appearance.mono_row_height_px();
     let cell = app.code_cell_width;
+    let view = app.state.settings.parsed_config.files.clone();
+    let wrap = view.word_wrap;
     let lang = SyntaxLang::from_path(Some(&file.path));
     let theme_mode = app.state.theme_mode;
 
@@ -2121,14 +2123,18 @@ fn render_inline_diff(
         .map(|h| (h.old_start + h.old_lines).max(h.new_start + h.new_lines))
         .max()
         .unwrap_or(0);
-    let gutter = (last_number.to_string().len().max(3) + 1) as f32 * cell;
+    let gutter = if view.line_numbers {
+        (last_number.to_string().len().max(3) + 1) as f32 * cell
+    } else {
+        0.0
+    };
     let (shown, hidden) = take_inline_lines(file, line_budget);
     let texts: Vec<String> = file
         .hunks
         .iter()
         .flat_map(|h| &h.lines)
         .take(shown)
-        .map(|l| inline_diff_text(&l.content))
+        .map(|l| inline_diff_text(&l.content, view.tab_width))
         .collect();
     let longest = texts
         .iter()
@@ -2137,14 +2143,23 @@ fn render_inline_diff(
         .unwrap_or(0_usize);
     let width = 2.0 * gutter + (longest + 3) as f32 * cell;
 
+    // One element per source line either way, so line selection does not change.
     let line_row = || {
         div()
-            .h(px(row_height))
-            .min_w(px(width))
+            .map(|el| {
+                if wrap {
+                    el.min_h(px(row_height))
+                        .line_height(px(row_height))
+                        .items_start()
+                } else {
+                    el.h(px(row_height))
+                        .min_w(px(width))
+                        .items_center()
+                        .whitespace_nowrap()
+                }
+            })
             .flex_shrink_0()
             .flex()
-            .items_center()
-            .whitespace_nowrap()
             .font_family(mono_family)
             .text_size(px(mono_px))
     };
@@ -2202,8 +2217,9 @@ fn render_inline_diff(
                             cx.notify();
                         }
                     }))
-                    .child(number(old))
-                    .child(number(new))
+                    .when(view.line_numbers, |el| {
+                        el.child(number(old)).child(number(new))
+                    })
                     .child(
                         div()
                             .w(px(2.0 * cell))
@@ -2213,6 +2229,7 @@ fn render_inline_diff(
                     )
                     .child(
                         div()
+                            .when(wrap, |el| el.flex_1().min_w_0())
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .child(StyledText::new(text).with_highlights(highlights)),
                     )
@@ -2227,7 +2244,7 @@ fn render_inline_diff(
         .flex_shrink_0()
         .rounded(px(radius::ROW))
         .bg(ThemeTokens::color(tokens.bg_code))
-        .overflow_x_scroll()
+        .when(!wrap, |el| el.overflow_x_scroll())
         .py_1()
         .flex()
         .flex_col()
@@ -2814,8 +2831,10 @@ fn render_diffs_tab(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let view = app.state.settings.parsed_config.files.clone();
+    let wrap = view.word_wrap;
     let rows = match app.state.right_pane.diffs_mut(tab_id) {
-        Some(diffs) => diffs.rows(cols),
+        Some(diffs) => diffs.rows(cols, &view),
         None => return div().flex_1().into_any_element(),
     };
     let app = &*app;
@@ -2837,6 +2856,15 @@ fn render_diffs_tab(
 
     let tokens_copy = *tokens;
     let row_count = rows.len();
+    let longest_row = (!wrap).then(|| {
+        let len = |row: &DiffRow| match row {
+            DiffRow::Line { text, .. }
+            | DiffRow::FileHeader(text)
+            | DiffRow::Finding { text, .. }
+            | DiffRow::HunkHeader { header: text, .. } => text.len(),
+        };
+        (0..row_count).max_by_key(|idx| len(&rows[*idx]))
+    });
 
     // The actual checkout (Working tree mode). Commit and full path are in the tooltip and menu.
     let checkout_facts = checkout.as_ref().map(|co| {
@@ -3285,7 +3313,7 @@ fn render_diffs_tab(
                             .items_center()
                             .font_family(mono_family)
                             .whitespace_nowrap()
-                            .overflow_hidden()
+                            .when(wrap, |el| el.overflow_hidden())
                             .text_size(px(mono_px))
                             .bg(ThemeTokens::color(bg))
                             .text_color(ThemeTokens::color(color))
@@ -3349,6 +3377,10 @@ fn render_diffs_tab(
                 },
             ),
         )
+        .when_some(longest_row, |list, widest| {
+            list.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .with_width_from_item(widest)
+        })
         .flex_1()
         .min_h_0()
         .w_full()
@@ -3764,12 +3796,15 @@ fn render_files_tab(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let view = app.state.settings.parsed_config.files.clone();
+    let line_numbers = view.line_numbers;
+    let number_w = if line_numbers { LINE_NUMBER_WIDTH } else { 0.0 };
     let Some((explorer_open, compact_show_code, wrap_lines, has_open_file)) =
         app.state.right_pane.files(tab_id).map(|f| {
             (
                 f.explorer_open,
                 f.compact_show_code,
-                f.wrap_lines,
+                f.wraps(&view),
                 f.open_path.is_some(),
             )
         })
@@ -3807,13 +3842,13 @@ fn render_files_tab(
         pane_width.max(120.0)
     };
     let code_cols =
-        ((viewer_w - CODE_ROW_PADDING - LINE_NUMBER_WIDTH).max(0.0) / app.code_cell_width) as usize;
+        ((viewer_w - CODE_ROW_PADDING - number_w).max(0.0) / app.code_cell_width) as usize;
 
     let Some(rows) = app
         .state
         .right_pane
         .files_mut(tab_id)
-        .map(|f| f.display_rows(code_cols.max(20)))
+        .map(|f| f.display_rows(code_cols.max(20), &view))
     else {
         return div().flex_1().into_any_element();
     };
@@ -4472,7 +4507,7 @@ fn render_files_tab(
                             .child(if wrap_lines { "Wrap" } else { "Scroll" })
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 if let Some(files) = app.state.right_pane.files_mut(tab_id) {
-                                    files.toggle_wrap();
+                                    files.toggle_wrap(&app.state.settings.parsed_config.files);
                                 }
                                 cx.notify();
                             })),
@@ -4508,6 +4543,7 @@ fn render_files_tab(
                 }),
         );
 
+    let widest_row = (!wrap_lines).then(|| (0..rows.len()).max_by_key(|idx| rows[*idx].text.len()));
     let syntax_lang = SyntaxLang::from_path(open_path.as_deref());
     let theme_mode = app.state.theme_mode;
 
@@ -4531,22 +4567,30 @@ fn render_files_tab(
                         let highlights = highlight_code_line(&text, syntax_lang, theme_mode);
                         let code_el = if highlights.is_empty() {
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .map(|el| {
+                                    if wrap_lines {
+                                        el.flex_1().min_w_0().overflow_hidden()
+                                    } else {
+                                        el.flex_shrink_0()
+                                    }
+                                })
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens_copy.text_primary))
                                 .whitespace_nowrap()
-                                .overflow_hidden()
                                 .child(text)
                                 .into_any_element()
                         } else {
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .map(|el| {
+                                    if wrap_lines {
+                                        el.flex_1().min_w_0().overflow_hidden()
+                                    } else {
+                                        el.flex_shrink_0()
+                                    }
+                                })
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens_copy.text_primary))
                                 .whitespace_nowrap()
-                                .overflow_hidden()
                                 .child(StyledText::new(text).with_highlights(highlights))
                                 .into_any_element()
                         };
@@ -4575,25 +4619,31 @@ fn render_files_tab(
                                     cx.notify();
                                 }
                             }))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(LINE_NUMBER_WIDTH))
-                                    .pr_2()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens_copy.text_muted))
-                                    .child(if continued {
-                                        String::new()
-                                    } else {
-                                        format!("{line_no:>5}")
-                                    }),
-                            )
+                            .when(line_numbers, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(LINE_NUMBER_WIDTH))
+                                        .pr_2()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens_copy.text_muted))
+                                        .child(if continued {
+                                            String::new()
+                                        } else {
+                                            format!("{line_no:>5}")
+                                        }),
+                                )
+                            })
                             .child(code_el)
                             .into_any_element()
                     })
                     .collect()
             }),
         )
+        .when_some(widest_row, |list, widest| {
+            list.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .with_width_from_item(widest)
+        })
         .flex_1()
         .min_h_0()
         .w_full()
@@ -4698,7 +4748,6 @@ fn render_files_tab(
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .when(!wrap_lines, |el| el.overflow_x_scroll())
                             .flex()
                             .flex_col()
                             .child(viewer_body),

@@ -6145,6 +6145,14 @@ impl GuiState {
         Some(cmd)
     }
 
+    /// Requests the next open branch diff that nobody asked for yet, one at a time.
+    pub fn take_branch_detail(&mut self) -> Option<ClientCommand> {
+        let tab_id = self.right_pane.active_diffs_tab_id()?;
+        let branch = &self.right_pane.diffs(tab_id)?.branch;
+        let path = branch.next_unrequested_detail()?;
+        self.request_branch_changes(tab_id, Some(path))
+    }
+
     /// Requests a branch comparison summary if the active Review tab is in Branch mode.
     pub fn request_branch_refresh(&mut self) -> Option<ClientCommand> {
         let tab_id = self.right_pane.active_diffs_tab_id()?;
@@ -10363,6 +10371,9 @@ impl GuiState {
                         self.changes_expected_summary = None;
                         let diffs = self.right_pane.active_diffs_mut();
                         diffs.apply_session_changes(checkout, status);
+                        diffs
+                            .changes
+                            .open_new_files(self.settings.parsed_config.files.expand_diffs);
                         // Files that already wait keep their place, so each one gets its turn.
                         for path in diffs.changes.expanded.keys() {
                             if !self.changes_stale_details.contains(path) {
@@ -10387,6 +10398,10 @@ impl GuiState {
                     .find(|d| d.branch.awaits_generation(generation))
                 {
                     diffs.branch.apply_reply(generation, comparison, status);
+                    diffs
+                        .branch
+                        .list
+                        .open_new_files(self.settings.parsed_config.files.expand_diffs);
                 }
             }
             ServerEvent::SessionPulls {
