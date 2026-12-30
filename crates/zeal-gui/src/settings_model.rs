@@ -211,7 +211,7 @@ impl SettingsSection {
     #[must_use]
     pub const fn keywords(self) -> &'static str {
         match self {
-            Self::FilesDiffs => "viewer wrap line numbers tab diff layout preview",
+            Self::FilesDiffs => "viewer review wrap line numbers tab width expand diffs preview",
             Self::Terminal => "shell cursor scrollback font",
             Self::History => "cookies profile clear site data history retention",
             Self::GitHub => "github account review token repositories",
@@ -328,7 +328,12 @@ impl SettingsSection {
                     "Base",
                     "Accounts and plugin",
                 ],
-                Self::FilesDiffs => &["Line numbers", "Word wrap", "Diff layout", "Tab width"],
+                Self::FilesDiffs => &[
+                    "Line numbers",
+                    "Word wrap",
+                    "Tab width",
+                    "Open changed files",
+                ],
                 Self::Terminal => &[
                     "Default shell",
                     "Font size",
@@ -2363,6 +2368,30 @@ impl SettingsViewState {
                 None
             }
         }
+    }
+
+    /// Builds one `UpdateSettings` that removes every `[files]` preference.
+    pub fn build_reset_files_command(&mut self) -> Option<ClientCommand> {
+        if !self.can_save_config() {
+            return None;
+        }
+        let mut raw = self.config_toml.expose().to_string();
+        for key in ["word_wrap", "line_numbers", "tab_width", "expand_diffs"] {
+            match remove_toml_key(&raw, "files", key) {
+                Ok(updated) => raw = updated,
+                Err(TomlEditError::UnsafeToEdit(msg)) => {
+                    self.show_error(&msg);
+                    return None;
+                }
+            }
+        }
+        self.saving_config = true;
+        self.feedback_message = None;
+        self.feedback_is_error = false;
+        Some(ClientCommand::UpdateSettings {
+            raw_toml: SecretText::new(raw),
+            expected_sha256: (!self.config_sha256.is_empty()).then(|| self.config_sha256.clone()),
+        })
     }
 
     /// Builds `UpdateSettings` that turns one provider on or off for new work.
