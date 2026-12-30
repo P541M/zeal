@@ -312,6 +312,7 @@ pub(crate) fn render_right_pane(
             .tooltip(text_tooltip("All open tabs", tokens))
             .on_click(cx.listener(|app, _ev, _w, cx| {
                 cx.stop_propagation();
+                let _ = app.state.dismiss_transient_activity();
                 app.state.right_pane.toggle_tab_overflow();
                 cx.notify();
             }));
@@ -461,6 +462,7 @@ pub(crate) fn render_right_pane(
             .tooltip(text_tooltip("Split with…", tokens))
             .on_click(cx.listener(|app, _ev, _w, cx| {
                 cx.stop_propagation();
+                let _ = app.state.dismiss_transient_activity();
                 app.state.right_pane.toggle_split_menu();
                 cx.notify();
             }));

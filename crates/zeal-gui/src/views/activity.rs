@@ -16,6 +16,13 @@ use gpui::{
 };
 use zeal_protocol::{SubagentStatus, TaskStatus};
 
+/// Leading icon column width shared across rows so labels align vertically.
+const ROW_ICON_SLOT_PX: f32 = 14.0;
+/// Left indent for secondary lines so they align with primary row labels.
+const ROW_SECONDARY_INDENT_PX: f32 = ROW_ICON_SLOT_PX + space::SM;
+/// Compact vertical padding inside Activity rows.
+const ROW_PAD_Y_PX: f32 = 5.0;
+
 pub(crate) fn status_color(kind: ActivityStatusKind, tokens: &ThemeTokens) -> u32 {
     match kind {
         ActivityStatusKind::WaitingApproval | ActivityStatusKind::Interrupted => tokens.warning,
@@ -38,6 +45,15 @@ pub(crate) fn status_icon(kind: ActivityStatusKind) -> Icon {
     }
 }
 
+/// Middle-elides a checkout path to fit cleanly inside an Activity popover of
+/// `popover_width_px`, preserving the root prefix and leaf folder name.
+pub(crate) fn elide_activity_path(path: &str, popover_width_px: f32) -> String {
+    let clean = sanitize_single_line(path);
+    let avail_px = (popover_width_px - 24.0 - ROW_SECONDARY_INDENT_PX).max(80.0);
+    let max_chars = ((avail_px / 6.4).floor() as usize).clamp(16, 40);
+    middle_elide(&clean, max_chars)
+}
+
 /// Renders the raised Activity popover anchored top-right inside the conversation
 /// area. Returns `None` when completely hidden (animation progress `<= 0.005`).
 pub(crate) fn render_activity_popover(
@@ -58,6 +74,7 @@ pub(crate) fn render_activity_popover(
         return None;
     }
 
+    let is_expanded = app.state.activity.is_expanded();
     let pinned = app.state.activity.pinned;
     let panel_focused = app.state.input_focus == InputFocus::ActivityPanel;
     let rows = app.state.activity_rows();
@@ -70,21 +87,23 @@ pub(crate) fn render_activity_popover(
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(space::XS))
-        .px(px(space::MD))
-        .pb(px(space::MD));
+        .gap(px(2.0))
+        .px(px(space::XS))
+        .pt(px(2.0))
+        .pb(px(space::SM));
 
     if rows.is_empty() {
         body = body.child(
             div()
-                .py(px(space::SM))
+                .px(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
                 .text_size(px(font_size::TRIGGER))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child("No active session."),
         );
     } else {
         for (idx, row) in rows.into_iter().enumerate() {
-            body = body.child(render_activity_row(idx, row, tokens, cx));
+            body = body.child(render_activity_row(idx, row, width, tokens, cx));
         }
     }
 
@@ -93,18 +112,17 @@ pub(crate) fn render_activity_popover(
         .items_center()
         .justify_between()
         .gap(px(space::SM))
-        .px(px(space::MD))
+        .pl(px(space::MD))
+        .pr(px(space::SM))
         .pt(px(space::SM))
-        .pb(px(space::SM))
-        .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .pb(px(space::XS))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(space::SM))
                 .min_w_0()
-                .child(lucide_icon(Icon::Activity, 14.0, tokens.text_secondary))
+                .child(row_icon_slot(Icon::Activity, tokens.text_secondary))
                 .child(
                     div()
                         .text_size(px(font_size::BASE))
@@ -117,12 +135,13 @@ pub(crate) fn render_activity_popover(
             div()
                 .flex()
                 .items_center()
-                .gap(px(space::XS))
+                .gap(px(2.0))
                 .flex_shrink_0()
                 .child(
                     header_icon_btn("activity-refresh", Icon::RotateCcw, false, tokens)
                         .tooltip(text_tooltip("Refresh activity", tokens))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
+                            cx.stop_propagation();
                             app.dispatch_activity_action(ActivityAction::Refresh, cx);
                         })),
                 )
@@ -142,6 +161,7 @@ pub(crate) fn render_activity_popover(
                         tokens,
                     ))
                     .on_click(cx.listener(|app, _ev, _w, cx| {
+                        cx.stop_propagation();
                         app.toggle_activity_pin(cx);
                     })),
                 )
@@ -149,6 +169,7 @@ pub(crate) fn render_activity_popover(
                     header_icon_btn("activity-collapse", Icon::Minus, false, tokens)
                         .tooltip(text_tooltip("Collapse Activity", tokens))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
+                            cx.stop_propagation();
                             app.collapse_activity(cx);
                         })),
                 )
@@ -156,6 +177,7 @@ pub(crate) fn render_activity_popover(
                     header_icon_btn("activity-close", Icon::X, false, tokens)
                         .tooltip(text_tooltip("Close Activity (Esc)", tokens))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
+                            cx.stop_propagation();
                             app.close_activity(cx);
                         })),
                 ),
@@ -164,7 +186,16 @@ pub(crate) fn render_activity_popover(
     Some(
         div()
             .id("activity-popover")
-            .occlude()
+            .when(is_expanded, |el| {
+                el.occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        app.state.input_focus = InputFocus::ActivityPanel;
+                        cx.notify();
+                    }),
+                )
+            })
             .absolute()
             .top(px(ACTIVITY_TOP_INSET_PX + offset_y))
             .right(px(space::SM))
@@ -188,17 +219,19 @@ pub(crate) fn render_activity_popover(
             .flex()
             .flex_col()
             .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
-                    cx.stop_propagation();
-                    app.state.input_focus = InputFocus::ActivityPanel;
-                    cx.notify();
-                }),
-            )
             .child(header)
             .child(body),
     )
+}
+
+fn row_icon_slot(icon: Icon, color: u32) -> impl IntoElement {
+    div()
+        .w(px(ROW_ICON_SLOT_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(lucide_icon(icon, 13.0, color))
 }
 
 fn header_icon_btn(
@@ -215,19 +248,20 @@ fn header_icon_btn(
     div()
         .id(id)
         .cursor_pointer()
-        .size(px(24.0))
+        .size(px(22.0))
         .rounded(px(radius::CONTROL))
         .when(active, |el| el.bg(ThemeTokens::color(tokens.accent_soft)))
         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
         .flex()
         .items_center()
         .justify_center()
-        .child(lucide_icon(icon, 13.0, fg))
+        .child(lucide_icon(icon, 12.5, fg))
 }
 
 fn render_activity_row(
     idx: usize,
     row: ActivityRow,
+    popover_width: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::AnyElement {
@@ -244,7 +278,7 @@ fn render_activity_row(
                 .justify_between()
                 .gap(px(space::SM))
                 .px(px(space::SM))
-                .py(px(space::SM))
+                .py(px(6.0))
                 .rounded(px(radius::ROW))
                 .bg(ThemeTokens::color(match kind {
                     ActivityStatusKind::WaitingApproval | ActivityStatusKind::Interrupted => {
@@ -262,7 +296,7 @@ fn render_activity_row(
                         .items_center()
                         .gap(px(space::SM))
                         .min_w_0()
-                        .child(lucide_icon(status_icon(kind), 13.5, fg))
+                        .child(row_icon_slot(status_icon(kind), fg))
                         .child(
                             div()
                                 .min_w_0()
@@ -277,7 +311,7 @@ fn render_activity_row(
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(font_size::TRIGGER))
+                            .text_size(px(font_size::CAPTION))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(format_elapsed(secs)),
                     )
@@ -291,8 +325,8 @@ fn render_activity_row(
             path,
         } => {
             let full_path = sanitize_single_line(&path);
-            let elided_path = middle_elide(&full_path, 38);
-            let heading = match branch {
+            let elided_path = elide_activity_path(&full_path, popover_width);
+            let full_heading = match branch {
                 Some(ref b) if !b.is_empty() => format!(
                     "{} / {}",
                     sanitize_single_line(&project_name),
@@ -300,15 +334,21 @@ fn render_activity_row(
                 ),
                 _ => sanitize_single_line(&project_name),
             };
+            let heading = middle_elide(&full_heading, 24);
+            let checkout_tip = if heading != full_heading {
+                format!("{full_heading}\n{full_path}")
+            } else {
+                full_path
+            };
             div()
                 .id(("activity-checkout", idx))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(1.0))
                 .px(px(space::SM))
-                .py(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
                 .rounded(px(radius::ROW))
-                .tooltip(text_tooltip(full_path, tokens))
+                .tooltip(text_tooltip(checkout_tip, tokens))
                 .child(
                     div()
                         .flex()
@@ -319,13 +359,18 @@ fn render_activity_row(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(space::XS))
+                                .gap(px(space::SM))
                                 .min_w_0()
-                                .child(lucide_icon(Icon::GitBranch, 12.5, tokens.text_secondary))
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(row_icon_slot(Icon::GitBranch, tokens.text_secondary))
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .truncate()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
                                         .text_size(px(font_size::TRIGGER))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text_primary))
@@ -342,6 +387,7 @@ fn render_activity_row(
                 )
                 .child(
                     div()
+                        .pl(px(ROW_SECONDARY_INDENT_PX))
                         .text_size(px(font_size::CAPTION))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .truncate()
@@ -369,11 +415,12 @@ fn render_activity_row(
                 .justify_between()
                 .gap(px(space::SM))
                 .px(px(space::SM))
-                .py(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
                 .rounded(px(radius::ROW))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .tooltip(text_tooltip("Open Review diff", tokens))
                 .on_click(cx.listener(|app, _ev, _w, cx| {
+                    cx.stop_propagation();
                     app.dispatch_activity_action(ActivityAction::OpenReview, cx);
                 }))
                 .child(
@@ -382,7 +429,7 @@ fn render_activity_row(
                         .items_center()
                         .gap(px(space::SM))
                         .min_w_0()
-                        .child(lucide_icon(Icon::FileDiff, 13.0, tokens.text_secondary))
+                        .child(row_icon_slot(Icon::FileDiff, tokens.text_secondary))
                         .child(
                             div()
                                 .text_size(px(font_size::TRIGGER))
@@ -397,7 +444,7 @@ fn render_activity_row(
                         .items_center()
                         .gap(px(space::XS))
                         .flex_shrink_0()
-                        .text_size(px(font_size::TRIGGER))
+                        .text_size(px(font_size::CAPTION))
                         .child(
                             div()
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
@@ -421,10 +468,65 @@ fn render_activity_row(
                 )
                 .into_any_element()
         }
+        ActivityRow::Terminal { running } => {
+            let tip = if running {
+                "Focus running terminal in right pane"
+            } else {
+                "Open terminal in right pane"
+            };
+            div()
+                .id(("activity-terminal", idx))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .px(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
+                .rounded(px(radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .tooltip(text_tooltip(tip, tokens))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.dispatch_activity_action(ActivityAction::OpenTerminal, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .child(row_icon_slot(Icon::SquareTerminal, tokens.text_secondary))
+                        .child(
+                            div()
+                                .text_size(px(font_size::TRIGGER))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Terminal"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .flex_shrink_0()
+                        .when(running, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("Running"),
+                            )
+                        })
+                        .child(lucide_icon(Icon::ChevronRight, 12.0, tokens.text_secondary)),
+                )
+                .into_any_element()
+        }
         ActivityRow::PullRequest(pr) => {
             let url = pr.url.clone();
             let review_key = pr.key.clone();
-            let title = middle_elide(&sanitize_single_line(&pr.title), 28);
+            let title = middle_elide(&sanitize_single_line(&pr.title), 22);
             div()
                 .id(("activity-pr", idx))
                 .cursor_pointer()
@@ -433,11 +535,12 @@ fn render_activity_row(
                 .justify_between()
                 .gap(px(space::SM))
                 .px(px(space::SM))
-                .py(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
                 .rounded(px(radius::ROW))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .tooltip(text_tooltip(sanitize_single_line(&pr.url), tokens))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
                     app.dispatch_activity_action(ActivityAction::OpenPull(url.clone()), cx);
                 }))
                 .child(
@@ -507,11 +610,12 @@ fn render_activity_row(
             .justify_between()
             .gap(px(space::SM))
             .px(px(space::SM))
-            .py(px(space::SM))
+            .py(px(ROW_PAD_Y_PX))
             .rounded(px(radius::ROW))
             .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
             .tooltip(text_tooltip("Link a GitHub pull request", tokens))
             .on_click(cx.listener(|app, _ev, _w, cx| {
+                cx.stop_propagation();
                 app.dispatch_activity_action(ActivityAction::LinkPull, cx);
             }))
             .child(
@@ -519,7 +623,7 @@ fn render_activity_row(
                     .flex()
                     .items_center()
                     .gap(px(space::SM))
-                    .child(lucide_icon(Icon::Plus, 13.0, tokens.text_secondary))
+                    .child(row_icon_slot(Icon::Plus, tokens.text_secondary))
                     .child(
                         div()
                             .text_size(px(font_size::TRIGGER))
@@ -553,13 +657,14 @@ fn render_activity_row(
                 .cursor_pointer()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(1.0))
                 .px(px(space::SM))
-                .py(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
                 .rounded(px(radius::ROW))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .tooltip(text_tooltip("Toggle structured plan details", tokens))
                 .on_click(cx.listener(|app, _ev, _w, cx| {
+                    cx.stop_propagation();
                     app.dispatch_activity_action(ActivityAction::TogglePlan, cx);
                 }))
                 .child(
@@ -573,7 +678,7 @@ fn render_activity_row(
                                 .flex()
                                 .items_center()
                                 .gap(px(space::SM))
-                                .child(lucide_icon(Icon::FileText, 13.0, tokens.text_secondary))
+                                .child(row_icon_slot(Icon::FileText, tokens.text_secondary))
                                 .child(
                                     div()
                                         .text_size(px(font_size::TRIGGER))
@@ -601,7 +706,7 @@ fn render_activity_row(
                 .when_some(active_step, |el, step| {
                     el.child(
                         div()
-                            .pl(px(21.0))
+                            .pl(px(ROW_SECONDARY_INDENT_PX))
                             .text_size(px(font_size::CAPTION))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .truncate()
@@ -635,7 +740,7 @@ fn render_activity_row(
                 .justify_between()
                 .gap(px(space::SM))
                 .px(px(space::SM))
-                .py(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
                 .rounded(px(radius::ROW))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .tooltip(text_tooltip(
@@ -643,6 +748,7 @@ fn render_activity_row(
                     tokens,
                 ))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
                     app.dispatch_activity_action(ActivityAction::FocusAgent(target_id.clone()), cx);
                 }))
                 .child(
@@ -656,21 +762,21 @@ fn render_activity_row(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(space::XS))
+                                .gap(px(space::SM))
                                 .min_w_0()
-                                .child(lucide_icon(Icon::Bot, 13.0, fg))
+                                .child(row_icon_slot(Icon::Bot, fg))
                                 .child(
                                     div()
                                         .min_w_0()
                                         .truncate()
                                         .text_size(px(font_size::TRIGGER))
                                         .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child(middle_elide(&sanitize_single_line(&label), 28)),
+                                        .child(middle_elide(&sanitize_single_line(&label), 24)),
                                 ),
                         )
                         .child(
                             div()
-                                .pl(px(17.0))
+                                .pl(px(ROW_SECONDARY_INDENT_PX))
                                 .text_size(px(font_size::CAPTION))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(format!("{backend} · {}", subagent_status_label(status))),
@@ -743,6 +849,7 @@ fn render_activity_row(
                     el.cursor_pointer()
                         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            cx.stop_propagation();
                             app.dispatch_activity_action(
                                 ActivityAction::OpenTaskSession(sid.clone()),
                                 cx,
@@ -754,7 +861,7 @@ fn render_activity_row(
                 .justify_between()
                 .gap(px(space::SM))
                 .px(px(space::SM))
-                .py(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
                 .rounded(px(radius::ROW))
                 .child(
                     div()
@@ -767,21 +874,21 @@ fn render_activity_row(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(space::XS))
+                                .gap(px(space::SM))
                                 .min_w_0()
-                                .child(lucide_icon(icon, 12.5, fg))
+                                .child(row_icon_slot(icon, fg))
                                 .child(
                                     div()
                                         .min_w_0()
                                         .truncate()
                                         .text_size(px(font_size::TRIGGER))
                                         .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child(middle_elide(&sanitize_single_line(&label), 28)),
+                                        .child(middle_elide(&sanitize_single_line(&label), 24)),
                                 ),
                         )
                         .child(
                             div()
-                                .pl(px(16.0))
+                                .pl(px(ROW_SECONDARY_INDENT_PX))
                                 .text_size(px(font_size::CAPTION))
                                 .text_color(ThemeTokens::color(fg))
                                 .truncate()
@@ -850,16 +957,23 @@ fn render_activity_row(
                 .justify_between()
                 .gap(px(space::SM))
                 .px(px(space::SM))
-                .py(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
                 .child(
                     div()
-                        .text_size(px(font_size::TRIGGER))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("Tasks"),
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .child(row_icon_slot(Icon::Check, tokens.text_secondary))
+                        .child(
+                            div()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child("Tasks"),
+                        ),
                 )
                 .child(
                     div()
-                        .text_size(px(font_size::TRIGGER))
+                        .text_size(px(font_size::CAPTION))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(fg))
                         .child(right_text),
@@ -888,15 +1002,15 @@ fn render_activity_row(
                 .justify_between()
                 .gap(px(space::SM))
                 .px(px(space::SM))
-                .py(px(space::SM))
+                .py(px(ROW_PAD_Y_PX))
                 .tooltip(text_tooltip(sanitize_single_line(&detail), tokens))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(space::XS))
+                        .gap(px(space::SM))
                         .min_w_0()
-                        .child(lucide_icon(icon, 12.5, fg))
+                        .child(row_icon_slot(icon, fg))
                         .child(
                             div()
                                 .min_w_0()
@@ -909,7 +1023,7 @@ fn render_activity_row(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .max_w(px(140.0))
+                        .max_w(px(116.0))
                         .truncate()
                         .text_size(px(font_size::CAPTION))
                         .text_color(ThemeTokens::color(fg))
@@ -933,14 +1047,35 @@ fn render_activity_row(
                 .justify_between()
                 .gap(px(space::SM))
                 .px(px(space::SM))
-                .pt(px(space::SM))
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .pt(px(space::XS))
                 .text_size(px(font_size::CAPTION))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(left_label)
                 .when_some(estimated_cost_label, |el, cost| el.child(cost))
                 .into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ACTIVITY_PREFERRED_WIDTH_PX;
+
+    #[test]
+    fn elide_activity_path_preserves_short_paths_and_middle_elides_long_paths() {
+        let short = r"C:\dev\zeal";
+        assert_eq!(
+            elide_activity_path(short, ACTIVITY_PREFERRED_WIDTH_PX),
+            short
+        );
+
+        let long =
+            r"C:\Users\developer\workspaces\organization\zeal-worktrees\feat-activity-toggle";
+        let elided = elide_activity_path(long, ACTIVITY_PREFERRED_WIDTH_PX);
+        assert!(elided.contains('…'));
+        assert!(elided.starts_with(r"C:\Users\"));
+        assert!(elided.ends_with("activity-toggle"));
+        assert!(elided.chars().count() < long.chars().count());
     }
 }

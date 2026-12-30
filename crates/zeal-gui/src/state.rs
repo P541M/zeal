@@ -1527,7 +1527,7 @@ impl NewProjectModalState {
 }
 
 /// Preferred width (px) for the floating session Activity popover.
-pub const ACTIVITY_PREFERRED_WIDTH_PX: f32 = 320.0;
+pub const ACTIVITY_PREFERRED_WIDTH_PX: f32 = 264.0;
 /// Minimum conversation width (px) needed to display the Activity popover expanded.
 pub const ACTIVITY_MIN_WIDTH_PX: f32 = 220.0;
 /// Minimum height (px) inside the popover to fit its header plus one content row.
@@ -1959,6 +1959,9 @@ pub enum ActivityRow {
         removed_lines: u32,
         index_only_count: usize,
     },
+    Terminal {
+        running: bool,
+    },
     PullRequest(ActivityPullOverview),
     LinkPr,
     Plan {
@@ -2005,6 +2008,7 @@ pub enum ActivityRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivityAction {
     OpenReview,
+    OpenTerminal,
     OpenPull(String),
     ReviewPull(zeal_protocol::PullKey),
     LinkPull,
@@ -5908,6 +5912,45 @@ impl GuiState {
         (ActivityStatusKind::Idle, "Idle".to_string())
     }
 
+    /// Accessible label for the fixed title-bar Activity trigger, including
+    /// the current status and recorded elapsed time when active.
+    #[must_use]
+    pub fn activity_trigger_label(&self) -> String {
+        self.activity_trigger_label_at(Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::activity_trigger_label`] for tests.
+    #[must_use]
+    pub fn activity_trigger_label_at(&self, now: Instant) -> String {
+        let (_kind, status_label) = self.activity_status();
+        let status_clean = crate::actions::sanitize_single_line(&status_label);
+        match self.active_elapsed_secs(now) {
+            Some(secs) => format!("Activity · {status_clean} · {}", format_elapsed(secs)),
+            None => format!("Activity · {status_clean}"),
+        }
+    }
+
+    /// Returns `true` when `session_id` has a live (non-exited) terminal shell.
+    #[must_use]
+    pub fn has_running_terminal_for_session(&self, session_id: &str) -> bool {
+        let running_tab = self
+            .right_pane
+            .tab_entries
+            .iter()
+            .filter(|e| e.kind == RightPaneTab::Terminal)
+            .any(|e| {
+                let key = crate::right_pane::RightPaneState::terminal_key_for_entry(session_id, *e);
+                self.right_pane
+                    .terminal_for_session(&key)
+                    .is_some_and(|s| !s.is_exited())
+            });
+        running_tab
+            || self
+                .right_pane
+                .terminal_for_session(session_id)
+                .is_some_and(|s| !s.is_exited())
+    }
+
     /// Projects the active session's typed overview rows for the Activity popover.
     /// Absent or empty sections are hidden, except `LinkPr` which is always offered
     /// when a session is active.
@@ -5983,6 +6026,12 @@ impl GuiState {
                     index_only_count,
                 });
             }
+        }
+
+        if self.has_workspace() {
+            rows.push(ActivityRow::Terminal {
+                running: self.has_running_terminal_for_session(active_sid),
+            });
         }
 
         for pr in self.activity_pull_overviews() {
@@ -6190,12 +6239,14 @@ impl GuiState {
         }
     }
 
-    /// Dismisses a transient (unpinned) Activity panel and returns focus to its
-    /// trigger without cancelling a turn, eating composer drafts, or altering tabs.
+    /// Dismisses a transient (unpinned) Activity panel without cancelling a turn,
+    /// eating composer drafts, or stealing focus already moved by an outside click.
     pub fn dismiss_transient_activity(&mut self) -> bool {
         if self.activity.is_expanded() && !self.activity.pinned {
             self.activity.close();
-            self.input_focus = InputFocus::ActivityTrigger;
+            if self.input_focus == InputFocus::ActivityPanel {
+                self.input_focus = InputFocus::ActivityTrigger;
+            }
             true
         } else {
             false
@@ -6208,7 +6259,9 @@ impl GuiState {
     /// - Pinned expanded panel with focus inside it: keeps panel open and focuses trigger.
     /// - Otherwise returns `false`.
     pub fn handle_activity_escape(&mut self) -> bool {
-        if self.dismiss_transient_activity() {
+        if self.activity.is_expanded() && !self.activity.pinned {
+            self.activity.close();
+            self.input_focus = InputFocus::ActivityTrigger;
             return true;
         }
         if self.activity.is_expanded() && self.input_focus == InputFocus::ActivityPanel {
@@ -6216,6 +6269,31 @@ impl GuiState {
             return true;
         }
         false
+    }
+
+    /// Closes Activity, expands the right pane if needed, focuses an existing
+    /// terminal (or opens one), moves focus to the terminal, and emits a
+    /// `StartTerminal` command only when no shell screen exists yet for that
+    /// terminal key.
+    pub fn open_terminal_from_activity(
+        &mut self,
+        term_rows: u16,
+        term_cols: u16,
+    ) -> Option<ClientCommand> {
+        self.close_activity();
+        if self.pull_review.is_some() && !self.close_pull_review() {
+            return None;
+        }
+        if !self.has_workspace() {
+            return None;
+        }
+        self.right_pane_open = true;
+        self.saved_panes_before_focus = None;
+        self.right_pane.open_tab(RightPaneTab::Terminal);
+        self.input_focus = InputFocus::Terminal;
+        crate::actions::commands_for_right_tab(self, RightPaneTab::Terminal, term_rows, term_cols)
+            .into_iter()
+            .next()
     }
 
     /// Applies a row/header [`ActivityAction`] while preserving composer drafts and
@@ -6228,6 +6306,7 @@ impl GuiState {
                 self.right_pane.open_tab(RightPaneTab::Diffs);
                 self.request_summary_refresh()
             }
+            ActivityAction::OpenTerminal => self.open_terminal_from_activity(24, 80),
             ActivityAction::OpenPull(_url) => {
                 // External URL launch is executed by the GPUI shell in `dispatch_activity_action`.
                 None

@@ -880,6 +880,7 @@ impl ZealGuiApp {
         self.state.autonomy_menu_open = false;
         self.state.slash_open = false;
         self.state.mention_suggestions.clear();
+        let _ = self.state.dismiss_transient_activity();
         self.reasoning_dragging = false;
         self.reasoning_drag_fraction = None;
         self.reasoning_drag_preview_level = None;
@@ -2878,6 +2879,15 @@ impl ZealGuiApp {
         if let Some(cmd) = self.state.toggle_activity() {
             self.send(cmd);
         }
+        if self.state.activity.is_expanded() {
+            self.state.autonomy_menu_open = false;
+            if self.state.model_menu_open || self.side_model_menu_tab.is_some() {
+                self.dismiss_model_picker(false);
+            }
+            let _ = self.state.close_message_menu();
+            let _ = self.state.right_pane.close_split_menu();
+            let _ = self.state.right_pane.close_tab_overflow();
+        }
         if self.state.activity.is_expanded()
             && self.state.active_session_id.is_some()
             && (!self.state.pulls.is_empty() || self.state.pull_discovery_enabled)
@@ -3278,6 +3288,14 @@ impl ZealGuiApp {
             }
             _ => None,
         };
+        if matches!(action, ActivityAction::OpenTerminal) {
+            let (rows, cols) = self.terminal_grid();
+            if let Some(cmd) = self.state.open_terminal_from_activity(rows, cols) {
+                self.send(cmd);
+            }
+            cx.notify();
+            return;
+        }
         if let ActivityAction::ReviewPull(key) = action {
             if !self.state.activity.pinned {
                 self.state.activity.open = false;
