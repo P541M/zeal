@@ -65,6 +65,27 @@ impl AgentBackend for FailingBackend {
     }
 }
 
+/// Records the effort of each turn.
+struct EffortBackend(mpsc::UnboundedSender<Option<String>>);
+
+impl AgentBackend for EffortBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Claude
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        _event_tx: mpsc::Sender<BackendEvent>,
+        _on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let _ = self.0.send(req.effort);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 fn build_test_engine(
     dir: &TempDir,
     claude: CliProgram,
@@ -1151,6 +1172,9 @@ async fn claude_model_discovery_follows_the_account() {
     )
     .unwrap();
 
+    let (effort_tx, mut efforts) = mpsc::unbounded_channel();
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(EffortBackend(effort_tx)));
     let engine = build_test_engine(
         &dir,
         claude_program(
@@ -1162,7 +1186,7 @@ async fn claude_model_discovery_follows_the_account() {
             ],
         ),
         codex_program("codex_signed_out", &log, &[]),
-        BackendRegistry::new(),
+        registry,
     );
 
     let mut rx = engine.subscribe_broadcast();
@@ -1254,6 +1278,49 @@ async fn claude_model_discovery_follows_the_account() {
     };
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].id, "claude-account-b");
+
+    // Account B lists only "low", so a chat set to "xhigh" runs at the CLI's default.
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let CommandOutcome::Accepted {
+        session_id: Some(sid),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.display().to_string(),
+                title: None,
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: Some("xhigh".to_string()),
+            },
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected session created");
+    };
+    engine
+        .handle_command(
+            ClientCommand::SendPrompt {
+                session_id: sid.clone(),
+                content: "hi".to_string(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let sent = tokio::time::timeout(Duration::from_secs(20), efforts.recv())
+        .await
+        .expect("turn started");
+    assert_eq!(sent, Some(None));
+    let stored = EventStore::open(&dir.path().join("events.db"))
+        .expect("open store")
+        .get_session(&sid)
+        .expect("session");
+    assert_eq!(stored.reasoning_effort.as_deref(), Some("xhigh"));
 
     // 3) Sign out -> clears the Claude entry.
     let _ = engine

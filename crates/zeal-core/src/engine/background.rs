@@ -182,6 +182,7 @@ pub(crate) fn add_usage(usage: &mut TurnUsage, event: &BackendEvent) {
         cached_tokens,
         output_tokens,
         cost_micros,
+        ..
     } = event
     {
         usage.add(*input_tokens, *cached_tokens, *output_tokens, *cost_micros);
@@ -258,16 +259,24 @@ pub(crate) fn client_event(event: BackendEvent) -> Option<ServerEvent> {
             cached_tokens,
             output_tokens,
             cost_micros,
+            context_window_tokens,
         } => {
-            [input_tokens, cached_tokens, output_tokens, cost_micros]
-                .iter()
-                .any(Option::is_some)
-                .then_some(())?;
+            [
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                cost_micros,
+                context_window_tokens,
+            ]
+            .iter()
+            .any(Option::is_some)
+            .then_some(())?;
             ServerEvent::UsageUpdated {
                 input_tokens,
                 cached_tokens,
                 output_tokens,
                 cost_micros,
+                context_window_tokens,
             }
         }
         BackendEvent::ContextCompacted {

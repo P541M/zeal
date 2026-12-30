@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 34;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3407,6 +3407,9 @@ pub enum ServerEvent {
         cached_tokens: Option<u64>,
         output_tokens: Option<u64>,
         cost_micros: Option<u64>,
+        /// The model's context limit, when the provider reports one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window_tokens: Option<u64>,
     },
     /// Model ID reported by the executing provider for a turn.
     ModelReported {

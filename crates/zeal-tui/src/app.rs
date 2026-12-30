@@ -29,9 +29,10 @@ use zeal_protocol::{
     ApiKeySource, AttachedItem, AutonomyMode, BackendAvailability, BackendKind, CheckpointKind,
     CheckpointSummary, CliSignIn, ClientCommand, EventEnvelope, ExtensionScope, LlmProviderKind,
     McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
-    PermissionRequestDetails, PinSource, PinnedItem, PluginInfo, ProviderHealthEntry,
-    ProviderHealthStatus, ProviderKeyStatus, SecretText, ServerEvent, SessionSummary, SkillInfo,
-    SkillState, TurnFailureKind, UsageRow, WorkspaceRef, WorkspaceTrustState,
+    ModelCatalog, PermissionRequestDetails, PinSource, PinnedItem, PluginInfo, ProviderHealthEntry,
+    ProviderHealthStatus, ProviderKeyStatus, ProviderModels, SecretText, ServerEvent,
+    SessionSummary, SkillInfo, SkillState, TurnFailureKind, UsageRow, WorkspaceRef,
+    WorkspaceTrustState,
 };
 
 /// Minimum supported terminal width (columns) for the full TUI layout.
@@ -567,6 +568,8 @@ pub struct TuiApp {
     output_tokens: u64,
     rate_limit_notice: Option<String>,
     provider_health: Vec<ProviderHealthEntry>,
+    /// Models each CLI listed, from the last `ProviderModelsUpdated`.
+    provider_models: Vec<ProviderModels>,
     items: Vec<TranscriptItem>,
     streaming_assistant: bool,
     streaming_thinking: bool,
@@ -675,6 +678,7 @@ impl TuiApp {
             output_tokens: 0,
             rate_limit_notice: None,
             provider_health: Vec::new(),
+            provider_models: Vec::new(),
             items: Vec::new(),
             streaming_assistant: false,
             streaming_thinking: false,
@@ -1431,6 +1435,7 @@ impl TuiApp {
                             off: false,
                         });
                     }
+                    self.push_listed_models(&mut choices, opt, *backend, available);
                 }
                 ModelModeOption::SetAcpAgent(agent) => {
                     seen_acp.push(agent);
@@ -1489,6 +1494,65 @@ impl TuiApp {
         }
 
         choices
+    }
+
+    /// One row for each model the CLI of `backend` listed. Picking it sends no effort,
+    /// which is the model's own default.
+    fn push_listed_models(
+        &self,
+        choices: &mut Vec<ModelModeChoice>,
+        option: &ModelModeOption,
+        backend: BackendKind,
+        available: Option<bool>,
+    ) {
+        let Some(provider) = self.provider_models.iter().find(|p| p.backend == backend) else {
+            return;
+        };
+        let (models, age) = match &provider.catalog {
+            ModelCatalog::Live { models } => (models, ""),
+            ModelCatalog::Stale { models } => (models, " (may be out of date)"),
+            ModelCatalog::Empty | ModelCatalog::Unsupported | ModelCatalog::Failed => return,
+        };
+        let active = (self.active_backend == backend)
+            .then(|| zeal_protocol::explicit_model(self.model.as_deref()))
+            .flatten();
+        for model in models {
+            if Some(model.id.as_str()) == active {
+                continue;
+            }
+            choices.push(ModelModeChoice {
+                option: option.clone(),
+                label: format!(
+                    "{}: {}{age}",
+                    option.label(),
+                    escape_untrusted(&model.display_name)
+                ),
+                model: Some(model.id.clone()),
+                acp_agent: None,
+                available,
+                is_active: false,
+                off: false,
+            });
+        }
+    }
+
+    /// Replaces the model lists. An open `Ctrl+P` keeps its row selected.
+    fn set_provider_models(&mut self, providers: Vec<ProviderModels>) {
+        let ActiveModal::ModelMode { selected } = self.active_modal else {
+            self.provider_models = providers;
+            return;
+        };
+        let previous = self.model_mode_choices().into_iter().nth(selected);
+        self.provider_models = providers;
+        let choices = self.model_mode_choices();
+        let found = previous.and_then(|old| {
+            choices.iter().position(|c| {
+                c.option == old.option && c.model == old.model && c.acp_agent == old.acp_agent
+            })
+        });
+        self.active_modal = ActiveModal::ModelMode {
+            selected: found.unwrap_or_else(|| selected.min(choices.len().saturating_sub(1))),
+        };
     }
 
     /// The turned-off provider that this route would use, if any.
@@ -1841,6 +1905,12 @@ impl TuiApp {
                 c.available == Some(true)
                     && self.sign_in_problem(&c.option).is_none()
                     && !c.off
+                    // Listed CLI models would repeat their backend in this summary.
+                    && !(c.model.is_some()
+                        && matches!(
+                            c.option,
+                            ModelModeOption::SetBackend(BackendKind::Claude | BackendKind::Codex)
+                        ))
                     && !matches!(
                         c.option,
                         ModelModeOption::SetAutonomy(_)
@@ -3027,6 +3097,9 @@ impl TuiApp {
             ServerEvent::ProviderHealthUpdated { providers } => {
                 self.provider_health = providers;
             }
+            ServerEvent::ProviderModelsUpdated { providers } => {
+                self.set_provider_models(providers);
+            }
             ServerEvent::ProviderLoginUpdated { status } => {
                 self.provider_login.apply_status(status, &mut self.outbox);
             }
@@ -3254,7 +3327,6 @@ impl TuiApp {
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
-            | ServerEvent::ProviderModelsUpdated { .. }
             | ServerEvent::SessionChanges { .. }
             | ServerEvent::BranchChanges { .. }
             | ServerEvent::SessionPulls { .. }
@@ -8638,6 +8710,61 @@ mod tests {
             out.push('\n');
         }
         (out, cursor)
+    }
+
+    #[test]
+    fn model_mode_lists_the_models_the_cli_reported() {
+        let listed = |id: &str, name: &str| zeal_protocol::AdvertisedModel {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            description: String::new(),
+            is_default: false,
+            reasoning_efforts: Vec::new(),
+            default_reasoning_effort: None,
+            input_modalities: Vec::new(),
+        };
+        let catalog = |backend, catalog| {
+            direct(ServerEvent::ProviderModelsUpdated {
+                providers: vec![ProviderModels { backend, catalog }],
+            })
+        };
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.open_model_mode_modal();
+        app.apply_event(catalog(
+            BackendKind::Claude,
+            ModelCatalog::Live {
+                models: vec![listed("claude-a", "Claude \u{1b}[31mA")],
+            },
+        ));
+        let choices = app.model_mode_choices();
+        let row = choices
+            .iter()
+            .position(|c| c.model.as_deref() == Some("claude-a"))
+            .expect("listed row");
+        assert!(!choices[row].label.contains('\u{1b}'), "{choices:?}");
+        app.active_modal = ActiveModal::ModelMode { selected: row };
+
+        // A newer list moves the row, and the selection moves with it.
+        app.apply_event(catalog(
+            BackendKind::Claude,
+            ModelCatalog::Stale {
+                models: vec![listed("claude-b", "B"), listed("claude-a", "A")],
+            },
+        ));
+        let ActiveModal::ModelMode { selected } = *app.active_modal() else {
+            panic!("modal closed");
+        };
+        let choice = app.model_mode_choices()[selected].clone();
+        assert_eq!(choice.model.as_deref(), Some("claude-a"));
+        assert!(choice.label.ends_with("(may be out of date)"), "{choice:?}");
+        assert!(matches!(
+            app.apply_model_mode_choice(selected, false),
+            Some(ClientCommand::SetSessionBackend {
+                model: Some(ref model),
+                reasoning_effort: None,
+                ..
+            }) if model == "claude-a"
+        ));
     }
 
     #[test]

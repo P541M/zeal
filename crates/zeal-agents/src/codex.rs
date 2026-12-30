@@ -823,6 +823,10 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
         }
 
         "thread/tokenUsage/updated" => {
+            let context_window_tokens = params
+                .pointer("/tokenUsage/modelContextWindow")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0);
             let last = params
                 .pointer("/tokenUsage/last")
                 .or_else(|| params.get("tokenUsage"));
@@ -834,6 +838,7 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
                 cached_tokens: u.get("cachedInputTokens").and_then(Value::as_u64),
                 output_tokens: u.get("outputTokens").and_then(Value::as_u64),
                 cost_micros: None,
+                context_window_tokens,
             }]
         }
 

@@ -2198,6 +2198,7 @@ fn activity_priority_hiding_cost_label_and_session_switch_reset() {
             finished_at: None,
         },
     ]);
+    state.context_gauge.window_tokens = 200_000;
     state.apply_event(env(
         "s1",
         4,
@@ -2206,6 +2207,7 @@ fn activity_priority_hiding_cost_label_and_session_switch_reset() {
             cached_tokens: None,
             output_tokens: Some(4_000),
             cost_micros: Some(840_000),
+            context_window_tokens: None,
         },
     ));
     let rich_rows = state.activity_rows();
@@ -4077,7 +4079,7 @@ fn composer_separates_default_requested_and_reported_model() {
     state.context_gauge.window_tokens = 1_000_000;
     state.model = None;
     state.sync_context_window_for_active_model();
-    assert_eq!(state.context_gauge.window_tokens, 200_000);
+    assert_eq!(state.context_gauge.window_tokens, 0);
     state.select_session("s2".to_string());
     assert_eq!(state.model_report, None);
 }

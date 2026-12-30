@@ -693,6 +693,7 @@ pub fn reconcile_interrupted_summary(events: &[EventEnvelope]) -> Option<TurnSum
                 cached_tokens,
                 output_tokens,
                 cost_micros,
+                ..
             } => {
                 usage.add(*input_tokens, *cached_tokens, *output_tokens, *cost_micros);
             }
@@ -1636,6 +1637,7 @@ Bad zero: https://github.com/Acme/Zeal/pull/0"#;
                     cached_tokens: None,
                     output_tokens: Some(120),
                     cost_micros: Some(1500),
+                    context_window_tokens: None,
                 },
             },
         ];

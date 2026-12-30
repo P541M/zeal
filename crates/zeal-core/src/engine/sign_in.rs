@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 use zeal_agents::ChildPidCallback;
 use zeal_agents::login::{
@@ -20,9 +20,9 @@ use zeal_agents::login::{
 };
 use zeal_llm::SecretStore;
 use zeal_protocol::{
-    BackendKind, CliSignIn, EventEnvelope, ModelCatalog, ProviderHealthEntry, ProviderLoginAction,
-    ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus,
-    ProviderModels, ServerEvent,
+    AdvertisedModel, BackendKind, CliSignIn, EventEnvelope, ModelCatalog, ProviderHealthEntry,
+    ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase,
+    ProviderLoginStatus, ProviderModels, ServerEvent, explicit_model, same_model,
 };
 
 struct ActiveLogin {
@@ -292,6 +292,17 @@ impl SignInService {
     /// Overlays cached CLI sign-in states, versions and running checks onto `providers`.
     pub(super) fn apply_cached_sign_in(&self, providers: &mut [ProviderHealthEntry]) {
         apply_sign_in(&self.lock_state(), providers);
+    }
+
+    /// Drops an effort that the CLI's own model list rules out. Without a list, or for
+    /// an unlisted model, the effort passes unchanged.
+    pub(super) fn supported_effort(
+        &self,
+        backend: BackendKind,
+        model: Option<&str>,
+        effort: Option<String>,
+    ) -> Option<String> {
+        listed_effort(&self.lock_state(), backend, model, effort)
     }
 
     /// Broadcasts the current provider models snapshot.
@@ -960,6 +971,43 @@ fn global_login_event(status: ProviderLoginStatus) -> EventEnvelope {
     }
 }
 
+fn listed_effort(
+    state: &SignInState,
+    backend: BackendKind,
+    model: Option<&str>,
+    effort: Option<String>,
+) -> Option<String> {
+    let requested = effort.as_deref()?;
+    let Some((_, ModelCatalog::Live { models } | ModelCatalog::Stale { models })) =
+        state.models.get(&backend)
+    else {
+        return effort;
+    };
+    // Without a model, Zeal does not know which one the CLI picks, so any entry counts.
+    let considered: Vec<&AdvertisedModel> = match explicit_model(model) {
+        None => models.iter().collect(),
+        Some(id) => match models.iter().find(|m| m.id == id) {
+            Some(exact) => vec![exact],
+            None => models.iter().filter(|m| same_model(id, &m.id)).collect(),
+        },
+    };
+    let listed = considered.is_empty()
+        || considered.iter().any(|m| {
+            m.reasoning_efforts
+                .iter()
+                .any(|level| level.eq_ignore_ascii_case(requested))
+        });
+    if !listed {
+        debug!(
+            ?backend,
+            effort = requested,
+            "effort not listed by the CLI, using its default"
+        );
+        return None;
+    }
+    effort
+}
+
 fn models_event_from(state: &SignInState) -> EventEnvelope {
     let mut providers = Vec::new();
     for backend in [BackendKind::Claude, BackendKind::Codex] {
@@ -1038,6 +1086,44 @@ impl CoreEngine {
 mod tests {
     use super::*;
     use zeal_protocol::CliAuthMethod;
+
+    #[test]
+    fn only_a_listed_effort_reaches_the_cli() {
+        let model = |id: &str, efforts: &[&str]| AdvertisedModel {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            description: String::new(),
+            is_default: false,
+            reasoning_efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default_reasoning_effort: None,
+            input_modalities: Vec::new(),
+        };
+        let backend = BackendKind::Claude;
+        let listed = vec![model("opus", &["high", "max"]), model("haiku", &[])];
+        let with = |catalog| {
+            let mut state = SignInState::default();
+            state.models.insert(backend, (None, catalog));
+            state
+        };
+        let live = with(ModelCatalog::Live {
+            models: listed.clone(),
+        });
+        let stale = with(ModelCatalog::Stale { models: listed });
+        let failed = with(ModelCatalog::Failed);
+        for (state, model, effort, passes) in [
+            (&live, Some("opus"), "MAX", true),
+            (&live, Some("opus"), "xhigh", false),
+            (&live, Some("haiku"), "high", false),
+            (&live, Some("my-own-model"), "xhigh", true),
+            (&live, None, "max", true),
+            (&live, None, "xhigh", false),
+            (&stale, Some("opus"), "xhigh", false),
+            (&failed, Some("opus"), "xhigh", true),
+        ] {
+            let sent = listed_effort(state, backend, model, Some(effort.to_string()));
+            assert_eq!(sent.is_some(), passes, "{model:?} {effort}");
+        }
+    }
 
     #[test]
     fn late_and_unknown_probes_do_not_overwrite_newer_state() {

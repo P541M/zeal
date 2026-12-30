@@ -898,6 +898,7 @@ impl AgentBackend for FailingBackend {
                     cached_tokens: None,
                     output_tokens: Some(3),
                     cost_micros: None,
+                    context_window_tokens: None,
                 })
                 .await;
             Err(AgentError::Protocol("boom".to_string()))

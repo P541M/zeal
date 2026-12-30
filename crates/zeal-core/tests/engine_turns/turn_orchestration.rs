@@ -1097,6 +1097,7 @@ async fn turn_summary_records_execution_evidence_outcomes_and_crash_recovery() {
                                 cached_tokens: None,
                                 output_tokens: Some(25),
                                 cost_micros: Some(500),
+                                context_window_tokens: None,
                             })
                             .await;
                         Ok(())
@@ -1801,6 +1802,7 @@ async fn reported_model_is_stored_apart_from_the_selection() {
                                 cached_tokens: None,
                                 output_tokens: Some(5),
                                 cost_micros: Some(100),
+                                context_window_tokens: None,
                             })
                             .await;
                         let _ = event_tx.send(BackendEvent::TurnCompleted).await;
