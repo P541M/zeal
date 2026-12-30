@@ -759,6 +759,7 @@ impl ZealGuiApp {
                 });
                 self.state.awaiting_session_create = true;
                 self.send(ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: ws,
                     title: None,
                     backend: self.launch_backend,
@@ -1607,6 +1608,10 @@ impl ZealGuiApp {
         self.state.model = wire_model.clone();
         self.state.acp_agent = wire_acp.clone();
         self.state.reasoning_effort = wire_effort.clone();
+        if prev_backend != spec.backend {
+            // Another agent starts on its default account.
+            self.state.set_account(None);
+        }
         self.state.sync_context_window_for_active_model();
         self.dismiss_model_picker(true);
 
@@ -1620,6 +1625,7 @@ impl ZealGuiApp {
                     target_acp_agent: wire_acp,
                     target_reasoning_effort: wire_effort,
                     reason: Some("Switched via model selector".to_string()),
+                    target_account: None,
                 });
             } else {
                 self.send(ClientCommand::SetSessionBackend {
@@ -2489,6 +2495,7 @@ impl ZealGuiApp {
         let reasoning_effort = self.state.reasoning_effort.clone();
         self.state.begin_new_session();
         if self.send(ClientCommand::CreateSession {
+            account: None,
             workspace_root,
             title,
             backend,

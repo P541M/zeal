@@ -154,6 +154,7 @@ async fn core_engine_broadcasts_provider_health_updated_on_rate_limit_hit() {
     let sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: Some("Rate Limit Test".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -271,6 +272,7 @@ async fn create_session_honors_routing_default_backend_and_explicit_override() {
     let default_sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws_str.clone(),
                 title: Some("Default".to_string()),
                 backend: None,
@@ -297,6 +299,7 @@ async fn create_session_honors_routing_default_backend_and_explicit_override() {
     let explicit_sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws_str,
                 title: Some("Explicit".to_string()),
                 backend: Some(BackendKind::Native),

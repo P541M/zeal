@@ -612,6 +612,7 @@ async fn failed_login_redacts_output_and_untrusted_program_is_refused() {
     } = engine2
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.display().to_string(),
                 title: None,
                 backend: Some(BackendKind::Codex),
@@ -712,6 +713,7 @@ async fn auth_failure_sets_expired_survives_probe_cleared_by_login_and_rate_limi
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.display().to_string(),
                 title: None,
                 backend: Some(BackendKind::Codex),
@@ -814,6 +816,7 @@ async fn auth_failure_sets_expired_survives_probe_cleared_by_login_and_rate_limi
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.display().to_string(),
                 title: None,
                 backend: Some(BackendKind::Claude),
@@ -1331,6 +1334,7 @@ async fn claude_model_discovery_follows_the_account() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.display().to_string(),
                 title: None,
                 backend: Some(BackendKind::Claude),
@@ -1833,6 +1837,7 @@ async fn a_cli_is_never_replaced_during_a_turn() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.display().to_string(),
                 title: None,
                 backend: Some(BackendKind::Claude),
@@ -2027,6 +2032,7 @@ async fn create_session(engine: &CoreEngine, workspace: &std::path::Path) {
     engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: workspace.to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Echo),

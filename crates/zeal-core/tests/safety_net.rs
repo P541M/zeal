@@ -202,6 +202,7 @@ impl Harness {
         let outcome = engine
             .handle_command(
                 ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: ws.to_string_lossy().into_owned(),
                     title: None,
                     backend: Some(kind),
@@ -739,6 +740,7 @@ async fn rewind_is_refused_while_any_turn_runs_in_the_workspace() {
     // Another session in the same workspace, through a different spelling.
     let other = h
         .command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: h.ws.join(".").to_string_lossy().into_owned(),
             title: None,
             backend: Some(BackendKind::Claude),
@@ -1676,6 +1678,7 @@ async fn second_session_inherits_previous_workspace_globs_while_restricted() {
     // Start a second session on the SAME workspace while restricted.
     let created = h
         .command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: h.ws.to_string_lossy().into_owned(),
             title: Some("session-2".to_string()),
             backend: Some(BackendKind::Claude),

@@ -11,7 +11,7 @@ use crate::review::{
     MAX_REVIEW_DIFF_BYTES, build_address_findings_prompt, build_review_prompt,
     parse_review_findings, render_unified_diff_for_review, select_reviewer_backend,
 };
-use crate::sandbox::build_review_sandbox_policy;
+use crate::sandbox::{apply_account, build_review_sandbox_policy};
 use crate::store::{CrossReviewRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use crate::usage::TurnUsage;
@@ -257,6 +257,18 @@ impl CoreEngine {
                 ),
             });
         };
+        // A reviewer on the chat's own agent stays on the chat's account.
+        let account = session
+            .account
+            .clone()
+            .filter(|_| session.active_backend == chosen_kind);
+        let backend = match self
+            .backend_for_account(backend, account.clone(), &session.workspace_root)
+            .await?
+        {
+            Ok(backend) => backend,
+            Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+        };
 
         if matches!(
             chosen_kind,
@@ -299,6 +311,7 @@ impl CoreEngine {
             &self.state_dir,
             &reviewer_agent_id,
         );
+        apply_account(&mut sandbox_policy, &config.accounts, account.as_deref());
         let bridge_url = self.sandbox_network.apply_for_agent(
             &config.sandbox,
             self.bridge_url.get().cloned(),

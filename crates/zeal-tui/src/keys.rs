@@ -422,6 +422,7 @@ mod tests {
 
     fn session(id: usize) -> SessionSummary {
         SessionSummary {
+            account: None,
             session_id: format!("s{id}"),
             title: format!("Session {id}"),
             workspace_root: "/repo".to_string(),

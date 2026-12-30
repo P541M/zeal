@@ -156,6 +156,7 @@ impl Harness {
         };
         let outcome = harness
             .command(ClientCommand::CreateSession {
+                account: None,
                 workspace_root: harness.workspace.to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Claude),

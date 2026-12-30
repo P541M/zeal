@@ -695,6 +695,7 @@ pub struct BackendSnapshot {
     pub model: Option<String>,
     pub acp_agent: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub account: Option<String>,
 }
 
 /// Collapsible end-of-turn summary rendered in the conversation transcript.
@@ -2331,6 +2332,10 @@ pub struct GuiState {
     pub reasoning_effort: Option<String>,
     pub available_backends: Vec<BackendAvailability>,
     pub provider_models: Vec<zeal_protocol::ProviderModels>,
+    /// Every list the daemon sent. `provider_models` holds the ones for the chat's account.
+    all_provider_models: Vec<zeal_protocol::ProviderModels>,
+    /// CLI account folder of the chat, or `None` for the default account.
+    pub account: Option<String>,
     pub autonomy_mode: AutonomyMode,
     pub checkout_mode: CheckoutMode,
     pub active_worktree_id: Option<String>,
@@ -2550,6 +2555,8 @@ impl GuiState {
             reasoning_effort: None,
             available_backends: Vec::new(),
             provider_models: Vec::new(),
+            all_provider_models: Vec::new(),
+            account: None,
             autonomy_mode: AutonomyMode::Supervised,
             checkout_mode: CheckoutMode::Local,
             active_worktree_id: None,
@@ -3766,6 +3773,7 @@ impl GuiState {
     #[must_use]
     pub fn new_session_command(&self, workspace_root: String) -> ClientCommand {
         ClientCommand::CreateSession {
+            account: None,
             workspace_root,
             title: None,
             backend: Some(self.active_backend),
@@ -4476,7 +4484,54 @@ impl GuiState {
             model: self.model.clone(),
             acp_agent: self.acp_agent.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
+            account: self.account.clone(),
         });
+    }
+
+    /// Takes the chat's account and shows its model lists. Call after `active_backend`.
+    pub fn set_account(&mut self, account: Option<String>) {
+        if self.account != account {
+            self.account = account;
+            self.sync_provider_models();
+        }
+    }
+
+    fn sync_provider_models(&mut self) {
+        self.provider_models = self
+            .all_provider_models
+            .iter()
+            .filter(|p| {
+                let own = (p.backend == self.active_backend).then_some(self.account.as_ref());
+                p.account.as_ref() == own.flatten()
+            })
+            .cloned()
+            .collect();
+    }
+
+    /// The model lists of the default accounts, for Settings.
+    #[must_use]
+    pub fn default_provider_models(&self) -> Vec<zeal_protocol::ProviderModels> {
+        if self.account.is_none() {
+            return self.provider_models.clone();
+        }
+        self.all_provider_models
+            .iter()
+            .filter(|p| p.account.is_none())
+            .cloned()
+            .collect()
+    }
+
+    /// The chat's account as it may be drawn: its name, or its folder if it is no longer
+    /// set up. `None` for the default account.
+    #[must_use]
+    pub fn account_label(&self) -> Option<String> {
+        let dir = self.account.as_deref()?;
+        let name = self
+            .settings
+            .parsed_config
+            .accounts
+            .name_for_dir(self.active_backend, dir);
+        Some(self.shown_name(name.unwrap_or(dir)))
     }
 
     /// The command that stops the running turn and what waits behind it.
@@ -6573,11 +6628,13 @@ impl GuiState {
             self.model = summary.model;
             self.acp_agent = summary.acp_agent;
             self.reasoning_effort = summary.reasoning_effort;
+            self.set_account(summary.account);
             self.autonomy_mode = summary.autonomy_mode;
             self.workspace_root = summary.workspace_root;
         } else {
             self.session_title = "Session".to_string();
             self.reasoning_effort = None;
+            self.set_account(None);
         }
         let workspace_changed = !same_workspace(&prev_workspace, &self.workspace_root);
         if workspace_changed {
@@ -9221,6 +9278,7 @@ impl GuiState {
                 model,
                 acp_agent,
                 reasoning_effort,
+                account,
             } => {
                 self.active_session_id = Some(session_id);
                 self.autonomy_mode = autonomy_mode;
@@ -9228,6 +9286,7 @@ impl GuiState {
                 self.model = model;
                 self.acp_agent = acp_agent;
                 self.reasoning_effort = reasoning_effort;
+                self.set_account(account);
                 self.backend_before_change = None;
                 self.sync_context_window_for_active_model();
                 self.finish_streaming_assistant();
@@ -9257,7 +9316,9 @@ impl GuiState {
                     self.model = s.model.clone();
                     self.acp_agent = s.acp_agent.clone();
                     self.reasoning_effort = s.reasoning_effort.clone();
+                    let account = s.account.clone();
                     self.autonomy_mode = s.autonomy_mode;
+                    self.set_account(account);
                     self.sync_context_window_for_active_model();
                 }
                 self.sessions = sessions;
@@ -9792,6 +9853,7 @@ impl GuiState {
                     self.model = before.model;
                     self.acp_agent = before.acp_agent;
                     self.reasoning_effort = before.reasoning_effort;
+                    self.set_account(before.account);
                     self.sync_context_window_for_active_model();
                 }
                 self.clear_tool_loading_flags();
@@ -10349,12 +10411,8 @@ impl GuiState {
                 self.provider_login.apply_prompt(&login_id, url, user_code);
             }
             ServerEvent::ProviderModelsUpdated { providers } => {
-                // Step 1: ignore per-account catalogs so the default list cannot show
-                // another account's models.
-                self.provider_models = providers
-                    .into_iter()
-                    .filter(|p| p.account.is_none())
-                    .collect();
+                self.all_provider_models = providers;
+                self.sync_provider_models();
                 self.sync_context_window_for_active_model();
             }
             ServerEvent::SettingsSnapshot {

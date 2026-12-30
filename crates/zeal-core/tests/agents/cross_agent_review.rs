@@ -177,6 +177,7 @@ async fn cross_review_runs_on_different_provider_in_strict_plan_mode_and_parses_
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: repo.to_string_lossy().into_owned(),
                 title: Some("author".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -295,6 +296,7 @@ async fn address_review_findings_dispatches_prompt_to_author_session() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: repo.to_string_lossy().into_owned(),
                 title: Some("author".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -442,6 +444,7 @@ async fn pre_merge_hook_blocks_apply_worktree_hunks_on_nonzero_exit() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: repo.to_string_lossy().into_owned(),
                 title: Some("hook".to_string()),
                 backend: Some(BackendKind::Echo),
@@ -593,6 +596,7 @@ async fn reviewer_cannot_bypass_plan_mode_via_read_named_mutating_tool() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: repo.to_string_lossy().into_owned(),
                 title: Some("author".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -682,6 +686,7 @@ async fn pre_merge_review_gate_rejects_stale_review_and_mismatched_session() {
         } = engine
             .handle_command(
                 ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: repo.to_string_lossy().into_owned(),
                     title: None,
                     backend: Some(BackendKind::Claude),
@@ -898,6 +903,7 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: repo.to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Claude),
@@ -1065,6 +1071,7 @@ async fn a_turned_off_reviewer_is_never_replaced_silently() {
     let CommandOutcome::Accepted {
         session_id: Some(session_id),
     } = send(ClientCommand::CreateSession {
+        account: None,
         workspace_root: repo.to_string_lossy().into_owned(),
         title: None,
         backend: Some(BackendKind::Claude),

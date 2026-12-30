@@ -908,6 +908,7 @@ pub fn apply_palette_action(
             let workspace_root = state.workspace_root.clone();
             state.begin_new_session();
             dispatch.commands.push(ClientCommand::CreateSession {
+                account: None,
                 workspace_root,
                 title: None,
                 backend,
@@ -1022,6 +1023,7 @@ pub fn apply_palette_action(
                     target_acp_agent: None,
                     target_reasoning_effort,
                     reason: Some("Switched via Command Palette".to_string()),
+                    target_account: None,
                 });
             }
         }

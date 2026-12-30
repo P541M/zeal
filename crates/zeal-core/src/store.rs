@@ -78,7 +78,9 @@ fn expire_browser_history(
 /// Version 15 adds delegated subagent prompt, progress, outcome, and completion metadata.
 /// Version 16 adds session checkout baselines / pull discovery updates.
 /// Version 17 adds `sessions.title_custom` to preserve manual session names during auto-titling.
-const SCHEMA_VERSION: i64 = 17;
+/// Version 18 adds `sessions.account` and `agents.account`, the CLI account folder that a
+/// chat or subagent is bound to (`NULL` is the default account).
+const SCHEMA_VERSION: i64 = 18;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +106,8 @@ pub struct SessionRecord {
     pub archived: bool,
     pub last_message_at: i64,
     pub created_at: i64,
+    /// Named CLI account folder, or `None` for the default account.
+    pub account: Option<String>,
 }
 
 impl SessionRecord {
@@ -123,6 +127,7 @@ impl SessionRecord {
             archived: self.archived,
             last_message_at: self.last_message_at,
             created_at: self.created_at,
+            account: self.account.clone(),
         }
     }
 }
@@ -138,6 +143,8 @@ pub struct AgentRecord {
     pub model: Option<String>,
     /// Name of the ACP agent, for [`BackendKind::Acp`].
     pub acp_agent: Option<String>,
+    /// CLI account folder that the subagent and its follow-ups run on.
+    pub account: Option<String>,
     pub external_session_id: Option<String>,
     pub worktree_id: Option<String>,
     pub worktree_path: Option<String>,
@@ -785,6 +792,8 @@ impl EventStore {
         ensure_column(&tx, "agents", "plan_json", "TEXT NOT NULL DEFAULT '[]'")?;
         ensure_column(&tx, "agents", "activity_json", "TEXT NOT NULL DEFAULT '[]'")?;
         ensure_column(&tx, "agents", "finished_at", "INTEGER")?;
+        ensure_column(&tx, "sessions", "account", "TEXT")?;
+        ensure_column(&tx, "agents", "account", "TEXT")?;
         ensure_column(&tx, "workspaces", "canonical_key", "TEXT")?;
         ensure_column(
             &tx,
@@ -888,6 +897,30 @@ impl EventStore {
         reasoning_effort: Option<&str>,
         autonomy_mode: AutonomyMode,
     ) -> Result<SessionRecord, CoreError> {
+        self.insert_session(
+            workspace_root,
+            title,
+            active_backend,
+            model,
+            acp_agent,
+            reasoning_effort,
+            autonomy_mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_session(
+        &self,
+        workspace_root: &str,
+        title: Option<&str>,
+        active_backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+        reasoning_effort: Option<&str>,
+        autonomy_mode: AutonomyMode,
+        account: Option<&str>,
+    ) -> Result<SessionRecord, CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_unix_secs();
@@ -931,8 +964,8 @@ impl EventStore {
         tx.execute(
             "INSERT INTO sessions (
                 id, workspace_id, title, title_custom, autonomy_mode, active_backend, model,
-                acp_agent, reasoning_effort, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                acp_agent, reasoning_effort, created_at, account
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 session_id,
                 workspace_id,
@@ -943,7 +976,8 @@ impl EventStore {
                 model,
                 acp_agent,
                 reasoning_effort,
-                now
+                now,
+                account
             ],
         )?;
         tx.execute(
@@ -972,6 +1006,7 @@ impl EventStore {
             archived: false,
             last_message_at: now,
             created_at: now,
+            account: account.map(str::to_string),
         })
     }
 
@@ -992,6 +1027,7 @@ impl EventStore {
         reasoning_effort: Option<&str>,
         autonomy_mode: AutonomyMode,
         open_elsewhere: Option<&[String]>,
+        account: Option<&str>,
     ) -> Result<(SessionRecord, bool), CoreError> {
         let custom_title = title.filter(|s| !s.trim().is_empty());
         if custom_title.is_none()
@@ -1011,7 +1047,8 @@ impl EventStore {
                                 (SELECT MAX(e.created_at) FROM events e
                                  WHERE e.session_id = s.id AND e.superseded_by_checkpoint_id IS NULL),
                                 s.created_at
-                            )
+                            ),
+                            s.account
                      FROM sessions s
                      JOIN workspaces w ON w.id = s.workspace_id
                      WHERE (w.root_path = ?1 OR (?2 IS NOT NULL AND w.canonical_key = ?2))
@@ -1048,6 +1085,7 @@ impl EventStore {
                        AND NOT EXISTS (SELECT 1 FROM usage_ledger ul WHERE ul.session_id = s.id)
                        AND NOT EXISTS (SELECT 1 FROM activity_events ae WHERE ae.session_id = s.id)
                        AND s.id NOT IN (SELECT value FROM json_each(?9))
+                       AND s.account IS ?10
                      ORDER BY s.created_at DESC, s.id DESC
                      LIMIT 1",
                     params![
@@ -1060,6 +1098,7 @@ impl EventStore {
                         acp_agent,
                         reasoning_effort,
                         open_elsewhere,
+                        account,
                     ],
                     read_session_row,
                 )
@@ -1068,7 +1107,7 @@ impl EventStore {
                 return Ok((session_record_from_row(parsed)?, true));
             }
         }
-        let created = self.create_session_full(
+        let created = self.insert_session(
             workspace_root,
             custom_title,
             active_backend,
@@ -1076,6 +1115,7 @@ impl EventStore {
             acp_agent,
             reasoning_effort,
             autonomy_mode,
+            account,
         )?;
         Ok((created, false))
     }
@@ -1094,7 +1134,8 @@ impl EventStore {
                             (SELECT MAX(e.created_at) FROM events e
                              WHERE e.session_id = s.id AND e.superseded_by_checkpoint_id IS NULL),
                             s.created_at
-                        )
+                        ),
+                        s.account
                  FROM sessions s
                  JOIN workspaces w ON w.id = s.workspace_id
                  WHERE s.id = ?1 AND s.deleted_at IS NULL",
@@ -1512,7 +1553,8 @@ impl EventStore {
                         (SELECT MAX(e.created_at) FROM events e
                          WHERE e.session_id = s.id AND e.superseded_by_checkpoint_id IS NULL),
                         s.created_at
-                    )
+                    ),
+                    s.account
              FROM sessions s
              JOIN workspaces w ON w.id = s.workspace_id
              WHERE s.deleted_at IS NULL
@@ -1693,7 +1735,8 @@ impl EventStore {
                 conn.execute(
                     "UPDATE sessions
                      SET active_backend = ?1, model = ?2, acp_agent = ?3, reasoning_effort = ?4,
-                         external_session_id = NULL, handoff_seed_md = NULL
+                         external_session_id = NULL, handoff_seed_md = NULL,
+                         account = CASE WHEN active_backend = ?1 THEN account END
                      WHERE id = ?5",
                     params![
                         backend.as_str(),
@@ -1703,6 +1746,9 @@ impl EventStore {
                         session_id
                     ],
                 )?;
+                if current.active_backend != backend && current.account.is_some() {
+                    forget_checkpoint_threads(&conn, session_id)?;
+                }
             } else {
                 conn.execute(
                     "UPDATE sessions
@@ -1820,8 +1866,12 @@ impl EventStore {
         model: Option<&str>,
         acp_agent: Option<&str>,
         reasoning_effort: Option<&str>,
+        account: Option<&str>,
     ) -> Result<[EventEnvelope; 2], CoreError> {
         let session = self.get_session(&record.session_id)?;
+        let account_changed = session.account.as_deref() != account;
+        // A summary of nothing would only confuse the first turn of the other account.
+        let empty = account_changed && !self.has_user_message(&record.session_id)?;
         let reason = redact_secrets(&record.reason);
         let summary_md = redact_secrets(&record.summary_md);
         // The native agent has the whole history, and the summary would be old by the time
@@ -1830,13 +1880,14 @@ impl EventStore {
             record.to_backend,
             BackendKind::Claude | BackendKind::Codex | BackendKind::Acp
         )
-        .then_some(&summary_md);
+        .then_some(&summary_md)
+        .filter(|_| !empty);
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE sessions
              SET active_backend = ?1, model = ?2, acp_agent = ?3, reasoning_effort = ?4,
-                 external_session_id = NULL, handoff_seed_md = ?5
+                 external_session_id = NULL, handoff_seed_md = ?5, account = ?7
              WHERE id = ?6",
             params![
                 record.to_backend.as_str(),
@@ -1844,9 +1895,13 @@ impl EventStore {
                 acp_agent,
                 reasoning_effort,
                 seed,
-                record.session_id
+                record.session_id,
+                account
             ],
         )?;
+        if account_changed {
+            forget_checkpoint_threads(&tx, &record.session_id)?;
+        }
         tx.execute(
             "INSERT INTO handoffs (id, session_id, from_backend, to_backend, reason, summary_md, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1871,6 +1926,7 @@ impl EventStore {
                 model: model.map(str::to_string),
                 acp_agent: acp_agent.map(str::to_string),
                 reasoning_effort: reasoning_effort.map(str::to_string),
+                account: account.map(str::to_string),
             },
         )?;
         let created = insert_event(
@@ -2799,10 +2855,10 @@ impl EventStore {
                 id, session_id, parent_agent_id, backend_type, external_session_id,
                 worktree_id, worktree_path, branch_name, autonomy_mode, status,
                 rate_limited_until, created_at, model, acp_agent,
-                prompt, summary, error, diff_stat, plan_json, activity_json, finished_at
+                prompt, summary, error, diff_stat, plan_json, activity_json, finished_at, account
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
             )",
             params![
                 record.id,
@@ -2826,6 +2882,7 @@ impl EventStore {
                 plan_json,
                 activity_json,
                 record.finished_at,
+                record.account,
             ],
         )?;
         Ok(())
@@ -2916,7 +2973,7 @@ impl EventStore {
                     a.worktree_id, a.worktree_path, a.branch_name, a.autonomy_mode, a.status,
                     a.rate_limited_until, a.created_at, a.model, a.acp_agent,
                     a.prompt, a.summary, a.error, a.diff_stat, a.plan_json, a.activity_json,
-                    a.finished_at
+                    a.finished_at, a.account
              FROM agents a
              JOIN sessions s ON s.id = a.session_id
              WHERE a.status = 'running' AND s.deleted_at IS NULL
@@ -2964,7 +3021,7 @@ impl EventStore {
                 "SELECT id, session_id, parent_agent_id, backend_type, external_session_id,
                         worktree_id, worktree_path, branch_name, autonomy_mode, status,
                         rate_limited_until, created_at, model, acp_agent,
-                        prompt, summary, error, diff_stat, plan_json, activity_json, finished_at
+                        prompt, summary, error, diff_stat, plan_json, activity_json, finished_at, account
                  FROM agents
                  WHERE id = ?1",
                 params![agent_id],
@@ -2982,7 +3039,7 @@ impl EventStore {
                     a.worktree_id, a.worktree_path, a.branch_name, a.autonomy_mode, a.status,
                     a.rate_limited_until, a.created_at, a.model, a.acp_agent,
                     a.prompt, a.summary, a.error, a.diff_stat, a.plan_json, a.activity_json,
-                    a.finished_at
+                    a.finished_at, a.account
              FROM agents a
              JOIN sessions s ON s.id = a.session_id
              WHERE a.session_id = ?1 AND s.deleted_at IS NULL
@@ -3003,7 +3060,7 @@ impl EventStore {
                     a.worktree_id, a.worktree_path, a.branch_name, a.autonomy_mode, a.status,
                     a.rate_limited_until, a.created_at, a.model, a.acp_agent,
                     a.prompt, a.summary, a.error, a.diff_stat, a.plan_json, a.activity_json,
-                    a.finished_at
+                    a.finished_at, a.account
              FROM agents a
              JOIN sessions s ON s.id = a.session_id
              WHERE s.deleted_at IS NULL
@@ -4076,6 +4133,7 @@ struct RawSessionRow {
     pinned: bool,
     archived: bool,
     last_message_at: i64,
+    account: Option<String>,
 }
 
 fn read_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> {
@@ -4097,6 +4155,7 @@ fn read_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> 
         pinned: row.get(14)?,
         archived: row.get(15)?,
         last_message_at: row.get(16)?,
+        account: row.get(17)?,
     })
 }
 
@@ -4124,6 +4183,7 @@ fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreErro
         archived: row.archived,
         last_message_at: row.last_message_at,
         created_at: row.created_at,
+        account: row.account,
     })
 }
 
@@ -4149,6 +4209,7 @@ struct RawAgentRow {
     plan_json: String,
     activity_json: String,
     finished_at: Option<i64>,
+    account: Option<String>,
 }
 
 fn read_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAgentRow> {
@@ -4174,6 +4235,7 @@ fn read_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAgentRow> {
         plan_json: row.get(18)?,
         activity_json: row.get(19)?,
         finished_at: row.get(20)?,
+        account: row.get(21)?,
     })
 }
 
@@ -4189,6 +4251,7 @@ fn agent_record_from_row(row: RawAgentRow) -> Result<AgentRecord, CoreError> {
         backend: backend_kind_from_str(&row.backend_str)?,
         model: row.model,
         acp_agent: row.acp_agent,
+        account: row.account,
         external_session_id: row.external_session_id,
         worktree_id: row.worktree_id,
         worktree_path: row.worktree_path,
@@ -4473,6 +4536,17 @@ fn audit_log_entry_from_raw(raw: RawAuditLogEntry) -> Result<AuditLogEntry, Core
         decided_by,
         created_at,
     })
+}
+
+/// Makes the checkpoints of a chat that changes account forget their CLI thread, so that
+/// undoing a rewind cannot resume one account's thread on another.
+fn forget_checkpoint_threads(conn: &Connection, session_id: &str) -> Result<(), CoreError> {
+    conn.execute(
+        "UPDATE checkpoints SET external_session_id = NULL, rewind_seed_pending = 1
+         WHERE session_id = ?1",
+        params![session_id],
+    )?;
+    Ok(())
 }
 
 fn ensure_column(

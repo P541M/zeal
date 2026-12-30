@@ -358,6 +358,11 @@ pub trait AgentBackend: Send + Sync {
     /// Returns the [`BackendKind`] identifier for this backend.
     fn kind(&self) -> BackendKind;
 
+    /// This backend running as the CLI account in folder `dir`. `None`: it has no accounts.
+    fn for_config_dir(&self, _dir: &std::path::Path) -> Option<std::sync::Arc<dyn AgentBackend>> {
+        None
+    }
+
     /// Executes one conversational turn, streaming [`BackendEvent`]s to `event_tx`.
     fn run_turn<'a>(
         &'a self,

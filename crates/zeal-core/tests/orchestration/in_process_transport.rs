@@ -25,6 +25,7 @@ async fn in_process_client_runs_echo_session() {
 
     client
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: "/workspace/echo".to_string(),
             title: Some("Echo Session".to_string()),
             backend: None,
@@ -134,6 +135,7 @@ async fn in_process_client_replays_missed_events_without_duplicates() {
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: "/workspace/replay".to_string(),
                 title: Some("Replay".to_string()),
                 backend: None,
@@ -245,6 +247,7 @@ async fn resync_replays_from_the_start_without_duplicating_live_events() {
 
     client
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: tmp.path().to_string_lossy().into_owned(),
             title: None,
             backend: None,

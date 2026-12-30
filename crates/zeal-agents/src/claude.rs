@@ -319,6 +319,12 @@ impl AgentBackend for ClaudeCodeBackend {
         BackendKind::Claude
     }
 
+    fn for_config_dir(&self, dir: &std::path::Path) -> Option<std::sync::Arc<dyn AgentBackend>> {
+        let mut config = self.config.clone();
+        config.config_dir = Some(dir.to_path_buf());
+        Some(std::sync::Arc::new(Self::new(config)))
+    }
+
     fn run_turn<'a>(
         &'a self,
         req: BackendTurnRequest,

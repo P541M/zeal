@@ -346,7 +346,7 @@ fn migration_from_v5_backfills_session_messages_fts() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 17);
+    assert_eq!(ver, 18);
 
     assert_eq!(
         store.search_sessions("orbital", 10).expect("search user")[0].session_id,
@@ -562,6 +562,7 @@ async fn reasoning_effort_persists_and_clears_to_null() {
     let created = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws_str,
                 title: Some("Effort test".to_string()),
                 backend: Some(BackendKind::Native),

@@ -3848,6 +3848,7 @@ mod tests {
     #[test]
     fn pinned_and_unpinned_sessions_partition_and_sort_newest_first() {
         let mk = |id: &str, pinned: bool, archived: bool, ts: i64| SessionSummary {
+            account: None,
             session_id: id.to_string(),
             title: format!("Thread {id}"),
             workspace_root: "C:\\repo".to_string(),

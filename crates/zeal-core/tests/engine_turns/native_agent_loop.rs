@@ -154,6 +154,7 @@ async fn native_agent_reads_edits_file_and_completes_through_permission_broker()
     let created = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: Some("native-test".into()),
                 backend: Some(BackendKind::Native),
@@ -322,6 +323,7 @@ async fn native_agent_feeds_permission_denial_back_to_llm_without_executing_tool
     let created = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Native),
@@ -450,6 +452,7 @@ async fn native_agent_loads_skill_on_demand_and_enforces_max_steps() {
     let sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Native),
@@ -544,6 +547,7 @@ async fn native_agent_loads_skill_on_demand_and_enforces_max_steps() {
     let sid2 = match engine2
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Native),
@@ -619,6 +623,7 @@ async fn native_agent_reconstructs_conversation_history_on_second_turn() {
     let sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Native),
@@ -892,6 +897,7 @@ impl NativeSession {
         engine
             .handle_command(
                 ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: ws.to_string_lossy().into_owned(),
                     title: None,
                     backend: None,
@@ -1218,6 +1224,7 @@ async fn image_turn() -> (Vec<LlmRequest>, Vec<EventEnvelope>) {
     let created = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Native),

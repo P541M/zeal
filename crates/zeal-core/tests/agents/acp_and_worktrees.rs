@@ -70,6 +70,7 @@ async fn untrusted_project_acp_binary_is_rejected_until_trusted() {
     let created = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.clone(),
                 title: Some("ACP trust".to_string()),
                 backend: Some(BackendKind::Acp),
@@ -182,6 +183,7 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
     let sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws,
                 title: Some("WT".to_string()),
                 backend: Some(BackendKind::Echo),
@@ -419,6 +421,7 @@ async fn core_engine_worktree_create_diff_selective_apply_and_remove() {
 
 async fn new_session(engine: &CoreEngine, workspace: &Path) -> String {
     let command = ClientCommand::CreateSession {
+        account: None,
         workspace_root: workspace.to_string_lossy().into_owned(),
         title: None,
         backend: Some(BackendKind::Echo),
@@ -700,7 +703,7 @@ fn sqlite_migrates_v1_database_to_v3_adding_worktrees_and_acp_agent() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 17);
+    assert_eq!(ver, 18);
 
     let wt_table: i64 = conn
         .query_row(
@@ -837,6 +840,7 @@ async fn worktree_turns_isolate_execution_concurrent_sessions_terminal_and_reope
     let engine = make_recording_engine(&state, Arc::clone(&seen_roots));
     let ws = sub.to_string_lossy().into_owned();
     let create = |title: &str| ClientCommand::CreateSession {
+        account: None,
         workspace_root: ws.clone(),
         title: Some(title.to_string()),
         backend: Some(BackendKind::Native),

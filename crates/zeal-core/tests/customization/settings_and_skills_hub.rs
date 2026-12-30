@@ -147,6 +147,7 @@ impl Hub {
     async fn session(&self, workspace: &Path, mode: AutonomyMode) -> String {
         match self
             .send(ClientCommand::CreateSession {
+                account: None,
                 workspace_root: text(workspace),
                 title: None,
                 backend: None,

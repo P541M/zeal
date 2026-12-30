@@ -200,6 +200,7 @@ mod tests {
 
     fn bundle(events: Vec<ServerEvent>, stat: Option<&str>) -> String {
         let session = SessionRecord {
+            account: None,
             id: "s1".to_string(),
             workspace_id: "w1".to_string(),
             workspace_root: "repo".to_string(),

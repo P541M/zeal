@@ -25,6 +25,7 @@ async fn create_session(engine: &CoreEngine, workspace: &std::path::Path) -> Str
     match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: workspace.to_string_lossy().into_owned(),
                 title: Some("Phase 4B".to_string()),
                 backend: None,
@@ -508,6 +509,7 @@ async fn interactive_terminal_runs_commands_and_ends_with_everything_it_started(
 
     client
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: ws.to_string_lossy().into_owned(),
             title: Some("Term".to_string()),
             backend: None,

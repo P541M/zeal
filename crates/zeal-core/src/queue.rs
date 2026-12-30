@@ -17,7 +17,9 @@ use crate::orchestrator::Orchestrator;
 use crate::permissions::{PermissionBroker, redact_secrets};
 use crate::questions::LiveQuestions;
 use crate::routing::RateLimitTracker;
-use crate::sandbox::{SandboxNetwork, build_queue_sandbox_policy, gate_sandbox_policy};
+use crate::sandbox::{
+    SandboxNetwork, apply_account, build_queue_sandbox_policy, gate_sandbox_policy,
+};
 use crate::storage::WorktreeUses;
 use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
@@ -816,6 +818,8 @@ impl TaskQueueScheduler {
                 &self.deps.state_dir,
                 &task.id,
             );
+            // Background tasks always run on the default account.
+            apply_account(&mut sandbox_policy, &config.accounts, None);
             let bridge_url = self.deps.sandbox_network.apply_for_agent(
                 &config.sandbox,
                 self.deps.bridge_url.get().cloned(),
@@ -1072,7 +1076,7 @@ impl TaskQueueScheduler {
                                 created_at: now_unix_secs(),
                             };
                             let emitted = store_ho
-                                .switch_backend(&record, None, None, None)
+                                .switch_backend(&record, None, None, None, None)
                                 .map(Vec::from)
                                 .unwrap_or_default();
                             (summary, emitted)
