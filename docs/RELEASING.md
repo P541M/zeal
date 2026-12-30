@@ -1,10 +1,46 @@
 # Releasing Zeal
 
-Zeal releases are automated by [`.github/workflows/release.yml`](../.github/workflows/release.yml) with two distinct channels:
+Zeal releases are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml):
 
-- **Nightly (rolling prerelease):** Triggered automatically after **CI** succeeds on a push to `main`. Publishes the `nightly` prerelease (`--prerelease`, `--latest=false`) without production secrets, without `release.json`/`release.json.sig`, and never served by `zeal update`.
-- **Stable (signed release):** Triggered when `[workspace.package].version` in `Cargo.toml` (and matching `Cargo.lock`) increases on `main` and CI succeeds—or when a verified `v<version>` tag is pushed for a commit whose `main` push CI passed. Held as a **draft** until `vars.ZEAL_AUTO_PUBLISH_STABLE` is set to `'true'`.
-- **Manual dry-run (`workflow_dispatch`):** Builds artifacts only (`stable` or `nightly`). Never creates tags, never enters the `release` environment, never reads signing secrets, and never publishes.
+| Run | Started by | Result |
+| :--- | :--- | :--- |
+| **Nightly** | **CI** succeeding on a push to `main` | Rolling `nightly` prerelease (`--prerelease`, `--latest=false`). No production secrets, no `release.json`/`release.json.sig`, never served by `zeal update`. |
+| **Stable** | A maintainer: *Run workflow* with `release` checked, or pushing a `v<version>` tag | Signed **draft** release, published by hand unless `vars.ZEAL_AUTO_PUBLISH_STABLE` is `'true'`. |
+| **Dry run** | A maintainer: *Run workflow* with `release` unchecked (default) | Workflow artifacts only. No tags, no `release` environment, no signing secrets, no publishing. |
+
+Merging to `main`, including a version bump, never starts a stable release.
+
+## Versioning
+
+Zeal uses [SemVer](https://semver.org/). All crates share one version.
+
+| Change | Bump | Example |
+| :--- | :--- | :--- |
+| Bug fixes only | Patch | `0.1.0` → `0.1.1` |
+| New features, or anything breaking (config, CLI flags, `--json` output, daemon protocol, stored data that an older version cannot read) | Minor, patch reset to 0 | `0.1.1` → `0.2.0` |
+
+`1.0.0` is a deliberate decision by both maintainers, not the next number after `0.9`. It requires all of:
+
+- Config, CLI flags, `--json` output and stored data are treated as stable, and upgrades from the last `0.x` release keep user data.
+- Windows installers are Authenticode-signed and macOS builds are signed and notarized.
+- `zeal update` has been verified between two published releases.
+- No known data-loss or security defects are open.
+
+After `1.0.0`, breaking changes bump major, features bump minor and fixes bump patch.
+
+**Source of truth:** `version` under `[workspace.package]` in the root [`Cargo.toml`](../Cargo.toml). Every crate inherits it, and packaging scripts receive it from the workflow. After editing it, run `cargo update --workspace` and commit `Cargo.lock` with it: the release fails if the two differ. No other file needs a manual bump (`compat/xattr` has its own, unrelated version).
+
+A released version number is never reused. The `v<version>` tag is created when the draft is signed and is protected, so if a tagged draft is abandoned in favor of a newer commit, bump the patch version.
+
+## Release Candidates
+
+A normal draft release, tested with the checklist below, is enough by default. Cut a release candidate (`0.2.0-rc.1`, then `-rc.2`) when a bad release would be expensive to undo:
+
+- real users receive releases through `zeal update`,
+- the release migrates stored data or config in a way an older version cannot read,
+- it is the run-up to `1.0.0`.
+
+**The pipeline cannot publish a release candidate yet.** A stable run fails on a prerelease version, and nightlies are not a substitute because they are replaced on every merge. Before the first RC, add an RC path that publishes a signed prerelease which is never marked Latest or offered by `zeal update`.
 
 ## GitHub Secrets, Variables, and Environments
 
@@ -43,23 +79,31 @@ Zeal releases are automated by [`.github/workflows/release.yml`](../.github/work
 - **When it runs:** Automatically after `CI` completes with `conclusion == success` on `event == push` to `main` (never PRs, forks, or failed runs).
 - **Concurrency & recency guard:** `cancel-in-progress: false` plus `packaging/scripts/check-release.py check-nightly-recency` (checked in both `plan` and `publish-nightly`) prevents older runs from overwriting a newer nightly commit.
 - **Version string:** Nightly binaries embed build metadata via `crates/zeal-cli/build.rs` and report `zeal <version> (nightly <short-sha> <yyyy-mm-dd>)` on `zeal --version`. Stable builds report `zeal <version>`.
-- **Artifacts:** `zeal-<version>-x86_64-pc-windows-msvc.exe`, `zeal-<version>-setup.exe`, `SHA256SUMS`, `defender-scan-report.json`, and `defender-scan-report.txt`.
+- **Independent of stable:** nightly and stable runs use separate concurrency groups, so a stable run waiting for approval never holds back a nightly. Nightly needs no approval.
+- **Artifacts:** Windows, Linux and macOS builds, `SHA256SUMS`, `defender-scan-report.json`, and `defender-scan-report.txt`.
 - **Immutable releases fallback:** If the repository enables GitHub **immutable releases**, updating or replacing assets on the rolling `nightly` tag will be rejected by GitHub. In that case, switch nightly publishing to versioned prerelease tags (`nightly-<yyyy-mm-dd>-<short-sha>`) with `--prerelease --latest=false` instead of overwriting `nightly`.
 - **Installing a nightly:** Download from the `nightly` prerelease on [GitHub Releases](https://github.com/P541M/zeal/releases/tag/nightly), verify `Get-FileHash` against `SHA256SUMS`, and run the installer or standalone binary. `zeal update` ignores prereleases and never installs nightlies.
 
-### Stable Channel
+### Stable Release Playbook
 
-1. Raise `version` under `[workspace.package]` in `Cargo.toml`, run `cargo build` (or `cargo check --workspace`) so `Cargo.lock` matches every workspace crate, and merge to `main`.
-2. After **CI** passes on `main`, `release.yml` automatically:
-   - Verifies `Cargo.toml` == `Cargo.lock`, stable semver (no prerelease/build metadata), and version strictly greater than the latest published `v*` release.
-   - Builds Windows release files (`ZEAL_UPDATE_PUBLIC_KEY` embedded) and `release_tool.exe` without secrets.
-   - Runs Microsoft Defender (`packaging/windows/defender-scan.ps1`) on both executables (`-Scan -ScanType 3 -File <path> -DisableRemediation`) and writes `defender-scan-report.json` + `.txt`. Fails closed if either scan fails or detects a threat.
-   - Enters the `release` environment (`sign` job): optionally Authenticode-signs both executables (rebuilding the installer, `SHA256SUMS`, and re-running Defender on the signed binaries), verifies `SHA256SUMS`, generates and verifies `release.json` + `release.json.sig`, creates permanent tag `v<version>` at the exact verified SHA (never overwriting a conflicting tag), and creates/updates the **draft** release.
-3. **Manual dry-run (optional):** Run Actions → *Release* → *Run workflow* (`channel: stable` or `nightly`) to produce workflow artifacts without touching tags, secrets, or releases.
-4. **First-release hold & activation:**
-   - Download and verify the draft release using the checklist below.
-   - Publish the first stable release manually from GitHub Releases.
-   - Once verified (and after confirming `zeal update --check` / `zeal update` behavior), optionally set repository variable `ZEAL_AUTO_PUBLISH_STABLE` to `true` so subsequent verified version bumps auto-promote to **Latest**.
+1. **Bump the version** (see [Versioning](#versioning)) in a PR and merge it. Skip this for the first release of a version already in `Cargo.toml`. The merge publishes only a nightly.
+2. **Wait for CI** to pass on the `main` commit you want to release. The run fails without it.
+3. **Optional dry run:** Actions → *Release* → *Run workflow*, `release` unchecked.
+4. **Start the release:** Actions → *Release* → *Run workflow*, branch `main`, channel `stable`, check `release`. Or:
+   ```powershell
+   gh workflow run release.yml --ref main -f channel=stable -f release=true
+   ```
+   To release an older `main` commit, push a `v<version>` tag on it instead.
+5. The run checks that `Cargo.toml` and `Cargo.lock` agree on a version newer than the latest published release, builds without secrets, and scans the Windows executables with Microsoft Defender.
+6. **Approve signing:** `zafir-ali05` or `P541M` opens the run → *Review deployments* → `release`. Check the commit SHA first. There are two approvals: macOS signing, then signing and drafting.
+7. The `sign` job signs what it can, writes and verifies `release.json` + `release.json.sig`, creates tag `v<version>` at the verified commit and creates the **draft** release.
+8. **Test the draft** (maintainers only can see it) with the [verification checklist](#first-release-verification-checklist):
+   ```powershell
+   gh release download v<version> --dir <empty-folder>
+   ```
+9. **Publish** from GitHub Releases as **Latest**, then confirm `zeal update --check` and `zeal update` from the previous version.
+
+Once a published release has been verified this way, `ZEAL_AUTO_PUBLISH_STABLE=true` makes later runs publish themselves after one more `release` approval.
 
 ## Release Files
 
@@ -124,7 +168,7 @@ Download the draft files onto a clean Windows account or VM without Zeal:
 
 - **Pause all publishing:** Set repository variable `ZEAL_RELEASE_PAUSED` to `true`. In-progress drafts and existing published releases remain untouched.
 - **Stop auto-promotion only:** Set or delete `ZEAL_AUTO_PUBLISH_STABLE` so future stable releases stay as drafts for manual review.
-- **Resuming a failed draft:** If `sign` fails after creating tag `v<version>` or a draft release, fix the issue and re-run the workflow for the **exact same commit SHA**. `check-release.py inspect` recognizes the matching tag SHA and resumes cleanly without overwriting a different commit.
+- **Resuming a failed draft:** If `sign` fails after creating tag `v<version>` or a draft release, use *Re-run failed jobs* on that run, or start a new run on the tag (`gh workflow run release.yml --ref v<version> -f release=true`). A fix that needs a new commit needs a new version. `check-release.py inspect` recognizes the matching tag SHA and resumes cleanly without overwriting a different commit.
 - **Rolling back a bad published release:** Never overwrite a published `v<version>` tag or `release.json`. Delete or mark the bad release as prerelease (so `/releases/latest` points back to the previous verified release), or ship a fixed higher patch version (`v<x.y.(z+1)>`).
 - **Lost or stolen update key:** Installed versions accept only the embedded public key. Generate a new key pair, remove unauthorized releases, replace `ZEAL_UPDATE_SIGNING_KEY` and `ZEAL_UPDATE_PUBLIC_KEY`, release a new version, and instruct users to install manually via the installer.
 

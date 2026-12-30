@@ -1,14 +1,16 @@
-# Automates rolling nightly prereleases and gated stable releases for Zeal.
+# Automates rolling nightly prereleases and manual, gated stable releases for Zeal.
 #
 # Channels:
 # - Nightly: runs after CI succeeds on a push to `main`. Publishes rolling prerelease
 #   tag `nightly` (--prerelease, --latest=false) with NO production secrets and NO
 #   release.json / release.json.sig.
-# - Stable: detects intentional `[workspace.package].version` bumps on `main` (or
-#   verified `v*` tag pushes). Builds without secrets, scans final executables with
-#   Microsoft Defender, signs in the protected `release` environment, and holds the
-#   release as a DRAFT until `vars.ZEAL_AUTO_PUBLISH_STABLE == 'true'`.
-# - Manual (`workflow_dispatch`): dry-run builds only (never publishes or uses secrets).
+# - Stable: runs only when a maintainer asks for it (`workflow_dispatch` with `release`
+#   checked, or a `v*` tag push). A merge to `main` never starts it. Builds without
+#   secrets, scans final executables with Microsoft Defender, signs in the protected
+#   `release` environment, and holds the release as a DRAFT until
+#   `vars.ZEAL_AUTO_PUBLISH_STABLE == 'true'`.
+# - Dry run (`workflow_dispatch` with `release` unchecked): builds only (never publishes
+#   or uses secrets).
 #
 # Wave 2 integration points:
 # - #114 (Linux): `build-linux-nightly` and `build-linux-stable` (ubuntu-latest)
@@ -32,16 +34,22 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'Dry-run build channel (never publishes)'
+        description: 'Build channel'
         required: false
         default: 'stable'
         type: choice
         options:
           - stable
           - nightly
+      release:
+        description: 'Cut a signed stable release draft (unchecked: dry run)'
+        required: false
+        default: false
+        type: boolean
 
+# Separate groups: a stable run waiting for approval must not hold back nightlies.
 concurrency:
-  group: release-pipeline
+  group: release-${{ github.event_name == 'workflow_run' && 'nightly' || (github.event_name == 'push' || inputs.release) && 'stable' || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -128,6 +136,7 @@ jobs:
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
           REF_NAME: ${{ github.ref_name }}
           DISPATCH_CHANNEL: ${{ inputs.channel || 'stable' }}
+          DISPATCH_RELEASE: ${{ inputs.release || 'false' }}
           WR_CONCLUSION: ${{ github.event.workflow_run.conclusion || '' }}
           WR_EVENT: ${{ github.event.workflow_run.event || '' }}
           WR_BRANCH: ${{ github.event.workflow_run.head_branch || '' }}
@@ -172,16 +181,23 @@ jobs:
             fi
             event_mode="ci_main"
             expected_tag=""
-          elif [[ "$EVENT_NAME" == "push" ]]; then
-            # Tag pushes cannot bypass CI verification on main.
+          elif [[ "$EVENT_NAME" == "push" || "$DISPATCH_RELEASE" == "true" ]]; then
+            if [[ "$EVENT_NAME" == "workflow_dispatch" && "$DISPATCH_CHANNEL" != "stable" ]]; then
+              echo "::error::Only the stable channel can be released by hand; nightlies publish after CI on main."
+              exit 1
+            fi
+            # Neither a tag push nor a manual run can bypass CI verification on main.
             ci_ok="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&event=push&branch=main&status=completed" \
               --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
             if [[ "$ci_ok" -lt 1 ]]; then
-              echo "::error::Tag $REF_NAME commit $TARGET_SHA does not have a successful push CI run on main."
+              echo "::error::$REF_NAME commit $TARGET_SHA does not have a successful push CI run on main."
               exit 1
             fi
-            event_mode="tag_push"
-            expected_tag="$REF_NAME"
+            event_mode="release"
+            expected_tag=""
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              expected_tag="$REF_NAME"
+            fi
           else
             event_mode="manual"
             expected_tag=""

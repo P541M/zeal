@@ -55,6 +55,11 @@ fn the_workflow_triggers_are_restricted() {
         concurrency.contains("cancel-in-progress: false"),
         "{concurrency}"
     );
+    // A stable run waiting for approval must not hold back nightlies.
+    assert!(
+        concurrency.contains("'nightly'") && concurrency.contains("'stable'"),
+        "{concurrency}"
+    );
 }
 
 #[test]
