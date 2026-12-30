@@ -21,7 +21,40 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-use zeal_protocol::BackendKind;
+use zeal_protocol::{AdvertisedModel, BackendKind};
+
+/// Parses the `response` object of a Claude Code `initialize` control response
+/// into advertised models, preserving CLI order and skipping invalid or duplicate IDs.
+#[must_use]
+pub fn parse_claude_models(response: &Value) -> Option<Vec<AdvertisedModel>> {
+    let items = response.get("models")?.as_array()?;
+    let mut seen_ids = std::collections::HashSet::with_capacity(items.len());
+    let mut models = Vec::with_capacity(items.len().min(crate::MAX_MODEL_LIST_MODELS));
+    for item in items {
+        if models.len() >= crate::MAX_MODEL_LIST_MODELS {
+            break;
+        }
+        let raw_id = item.get("value").and_then(Value::as_str).unwrap_or("");
+        let Some(mut model) = crate::advertised_model(raw_id, item) else {
+            continue;
+        };
+        if !seen_ids.insert(model.id.clone()) {
+            continue;
+        }
+        model.is_default = raw_id == "default";
+        model.reasoning_efforts = item
+            .get("supportedEffortLevels")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| e.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        models.push(model);
+    }
+    Some(models)
+}
 
 /// Wait for an answer or cancellation unless the caller sets a finite timeout.
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;

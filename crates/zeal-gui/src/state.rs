@@ -3050,35 +3050,62 @@ impl GuiState {
         }
     }
 
-    /// Returns the status notice shown below the model list for Codex discovery, if any.
+    /// Returns the status notices shown below the model list for CLI model discovery,
+    /// in Claude, Codex order for visible provider groups only.
     #[must_use]
-    pub fn codex_catalog_notice(&self) -> Option<&'static str> {
-        if !self
-            .visible_model_groups()
-            .iter()
-            .any(|g| g.brand == crate::models::ProviderBrand::Codex)
-        {
-            return None;
+    pub fn catalog_notices(&self) -> Vec<&'static str> {
+        let visible = self.visible_model_groups();
+        let mut notices = Vec::new();
+        for (brand, backend) in [
+            (
+                crate::models::ProviderBrand::ClaudeCode,
+                BackendKind::Claude,
+            ),
+            (crate::models::ProviderBrand::Codex, BackendKind::Codex),
+        ] {
+            if !visible.iter().any(|g| g.brand == brand) {
+                continue;
+            }
+            let catalog = self
+                .provider_models
+                .iter()
+                .find(|p| p.backend == backend)
+                .map(|p| &p.catalog);
+            let notice = match (backend, catalog) {
+                (_, Some(zeal_protocol::ModelCatalog::Live { .. })) => None,
+                (BackendKind::Claude, Some(zeal_protocol::ModelCatalog::Stale { .. })) => {
+                    Some("Claude Code list may be out of date.")
+                }
+                (BackendKind::Claude, Some(zeal_protocol::ModelCatalog::Empty)) => {
+                    Some("Claude Code reported no models.")
+                }
+                (BackendKind::Claude, Some(zeal_protocol::ModelCatalog::Unsupported)) => Some(
+                    "Suggested Claude aliases. This CLI can't list your models. Search to enter another ID.",
+                ),
+                (BackendKind::Claude, Some(zeal_protocol::ModelCatalog::Failed)) => Some(
+                    "Suggested Claude aliases. Couldn't load your models. Search to enter another ID.",
+                ),
+                (BackendKind::Claude, None) => Some("Suggested Claude aliases. Not checked yet."),
+                (BackendKind::Codex, Some(zeal_protocol::ModelCatalog::Stale { .. })) => {
+                    Some("Codex list may be out of date.")
+                }
+                (BackendKind::Codex, Some(zeal_protocol::ModelCatalog::Empty)) => {
+                    Some("Codex reported no models.")
+                }
+                (BackendKind::Codex, Some(zeal_protocol::ModelCatalog::Unsupported)) => {
+                    Some("Suggested Codex models. This CLI can't list yours.")
+                }
+                (BackendKind::Codex, Some(zeal_protocol::ModelCatalog::Failed)) => {
+                    Some("Suggested Codex models. Couldn't load yours.")
+                }
+                (BackendKind::Codex, None) => Some("Suggested Codex models. Not checked yet."),
+                _ => None,
+            };
+            if let Some(text) = notice {
+                notices.push(text);
+            }
         }
-        match self
-            .provider_models
-            .iter()
-            .find(|p| p.backend == BackendKind::Codex)
-            .map(|p| &p.catalog)
-        {
-            Some(zeal_protocol::ModelCatalog::Live { .. }) => None,
-            Some(zeal_protocol::ModelCatalog::Stale { .. }) => {
-                Some("Codex list may be out of date.")
-            }
-            Some(zeal_protocol::ModelCatalog::Empty) => Some("Codex reported no models."),
-            Some(zeal_protocol::ModelCatalog::Unsupported) => {
-                Some("Suggested Codex models. This CLI can't list yours.")
-            }
-            Some(zeal_protocol::ModelCatalog::Failed) => {
-                Some("Suggested Codex models. Couldn't load yours.")
-            }
-            None => Some("Suggested Codex models. Not checked yet."),
-        }
+        notices
     }
 
     /// Resolves the [`ModelSpec`] for the active session's backend/model/acp_agent.
@@ -3123,8 +3150,12 @@ impl GuiState {
         let display_for = |id: &str| -> String {
             catalog
                 .iter()
-                .find(|entry| {
-                    entry.backend == self.active_backend && zeal_protocol::same_model(&entry.id, id)
+                .find(|entry| entry.backend == self.active_backend && entry.id == id)
+                .or_else(|| {
+                    catalog.iter().find(|entry| {
+                        entry.backend == self.active_backend
+                            && zeal_protocol::same_model(&entry.id, id)
+                    })
                 })
                 .map_or_else(|| id.to_string(), |entry| entry.display_name.clone())
         };

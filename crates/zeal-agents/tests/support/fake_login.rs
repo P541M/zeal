@@ -131,6 +131,7 @@ fn serve() {
     let is_claude_status = args.iter().any(|a| a == "auth") && args.iter().any(|a| a == "status");
     let is_claude_login = args.iter().any(|a| a == "auth") && args.iter().any(|a| a == "login");
     let is_claude_logout = args.iter().any(|a| a == "auth") && args.iter().any(|a| a == "logout");
+    let is_claude_models = args.iter().any(|a| a == "--input-format");
 
     let has_zeal_env = std::env::vars_os().any(|(k, _)| {
         k.to_string_lossy()
@@ -150,6 +151,8 @@ fn serve() {
                 "is_claude_status": is_claude_status,
                 "is_claude_login": is_claude_login,
                 "is_claude_logout": is_claude_logout,
+                "is_claude_models": is_claude_models,
+                "safe_mode": args.iter().any(|a| a == "--safe-mode"),
             }),
         );
     }
@@ -164,7 +167,9 @@ fn serve() {
             models_path.as_deref(),
         );
     } else if is_claude_status {
-        run_fake_claude_status(&scenario, state_path.as_deref());
+        run_fake_claude_status(&scenario, state_path.as_deref(), models_path.as_deref());
+    } else if is_claude_models {
+        run_fake_claude_models(&scenario, models_path.as_deref());
     } else if is_claude_login {
         run_fake_claude_login(
             &scenario,
@@ -191,7 +196,11 @@ fn read_state(state_path: Option<&str>, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn run_fake_claude_status(scenario: &str, state_path: Option<&str>) -> ! {
+fn run_fake_claude_status(
+    scenario: &str,
+    state_path: Option<&str>,
+    models_path: Option<&str>,
+) -> ! {
     let default_state = match scenario {
         "claude_signed_out" | "claude_fail" => "signed_out",
         "claude_api_key" => "api_key",
@@ -199,16 +208,30 @@ fn run_fake_claude_status(scenario: &str, state_path: Option<&str>) -> ! {
         _ => "signed_in",
     };
     let state = read_state(state_path, default_state);
+    let models_override = models_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     match state.as_str() {
         "signed_in" => {
-            println!(
-                "{}",
-                json!({
-                    "loggedIn": true,
-                    "authMethod": "claude.ai",
-                    "email": FAKE_EMAIL,
-                })
-            );
+            let email = models_override
+                .as_ref()
+                .and_then(|v| v.get("email"))
+                .and_then(Value::as_str)
+                .unwrap_or(FAKE_EMAIL);
+            let mut body = json!({
+                "loggedIn": true,
+                "authMethod": "claude.ai",
+                "email": email,
+            });
+            if let Some(expires) = models_override
+                .as_ref()
+                .and_then(|v| v.get("loginExpiresAt"))
+                .cloned()
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("loginExpiresAt".to_string(), expires);
+            }
+            println!("{body}");
             std::process::exit(0);
         }
         "api_key" => {
@@ -236,6 +259,47 @@ fn run_fake_claude_status(scenario: &str, state_path: Option<&str>) -> ! {
             std::process::exit(1);
         }
     }
+}
+
+fn run_fake_claude_models(scenario: &str, models_path: Option<&str>) -> ! {
+    if scenario == "claude_old" {
+        eprintln!("error: unknown option '--safe-mode'");
+        let _ = io::stderr().flush();
+        std::process::exit(1);
+    }
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line);
+    let request_id = serde_json::from_str::<Value>(&line)
+        .ok()
+        .and_then(|v| {
+            v.get("request_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "zeal-models".to_string());
+    let models = models_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.get("models").cloned())
+        .unwrap_or_else(|| json!([]));
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    write_json(
+        &mut out,
+        &json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {
+                    "models": models,
+                }
+            }
+        }),
+    );
+    std::process::exit(0);
 }
 
 fn run_fake_claude_login(

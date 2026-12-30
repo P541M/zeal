@@ -3895,14 +3895,15 @@ fn replay_preserves_renamed_titles_palette_refreshes_and_blank_reuse_keeps_draft
 }
 
 #[test]
-fn provider_models_updated_drives_codex_notice_and_clears_on_missing_entry() {
+fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() {
     use zeal_protocol::{
         AdvertisedModel, BackendAvailability, BackendKind, ModelCatalog, ProviderModels,
     };
 
     let mut state = GuiState::new("C:\\repo".to_string());
-    // Codex not visible yet -> no notice.
-    assert_eq!(state.codex_catalog_notice(), None);
+    state.active_backend = BackendKind::Native;
+    // Neither Claude nor Codex visible yet -> no notices.
+    assert!(state.catalog_notices().is_empty());
 
     state.available_backends = vec![BackendAvailability {
         backend: BackendKind::Codex,
@@ -3910,11 +3911,11 @@ fn provider_models_updated_drives_codex_notice_and_clears_on_missing_entry() {
         available: true,
     }];
     assert_eq!(
-        state.codex_catalog_notice(),
-        Some("Suggested Codex models. Not checked yet.")
+        state.catalog_notices(),
+        vec!["Suggested Codex models. Not checked yet."]
     );
 
-    let model = AdvertisedModel {
+    let codex_model = AdvertisedModel {
         id: "gpt-9-future".to_string(),
         display_name: "GPT-9 Future".to_string(),
         description: String::new(),
@@ -3924,31 +3925,31 @@ fn provider_models_updated_drives_codex_notice_and_clears_on_missing_entry() {
         input_modalities: vec!["text".to_string()],
     };
 
-    let states = [
+    let codex_states = [
         (
             ModelCatalog::Live {
-                models: vec![model.clone()],
+                models: vec![codex_model.clone()],
             },
-            None,
+            Vec::<&'static str>::new(),
         ),
         (
             ModelCatalog::Stale {
-                models: vec![model],
+                models: vec![codex_model.clone()],
             },
-            Some("Codex list may be out of date."),
+            vec!["Codex list may be out of date."],
         ),
-        (ModelCatalog::Empty, Some("Codex reported no models.")),
+        (ModelCatalog::Empty, vec!["Codex reported no models."]),
         (
             ModelCatalog::Unsupported,
-            Some("Suggested Codex models. This CLI can't list yours."),
+            vec!["Suggested Codex models. This CLI can't list yours."],
         ),
         (
             ModelCatalog::Failed,
-            Some("Suggested Codex models. Couldn't load yours."),
+            vec!["Suggested Codex models. Couldn't load yours."],
         ),
     ];
 
-    for (catalog, expected) in states {
+    for (catalog, expected) in codex_states {
         state.apply_event(env(
             "",
             0,
@@ -3959,10 +3960,118 @@ fn provider_models_updated_drives_codex_notice_and_clears_on_missing_entry() {
                 }],
             },
         ));
-        assert_eq!(state.codex_catalog_notice(), expected);
+        assert_eq!(state.catalog_notices(), expected);
     }
 
-    // A later event without Codex clears the list back to unchecked suggestions.
+    // Claude visible alone: exercises every Claude catalog state.
+    state.available_backends = vec![BackendAvailability {
+        backend: BackendKind::Claude,
+        acp_agent: None,
+        available: true,
+    }];
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::ProviderModelsUpdated {
+            providers: Vec::new(),
+        },
+    ));
+    assert_eq!(
+        state.catalog_notices(),
+        vec!["Suggested Claude aliases. Not checked yet."]
+    );
+
+    let claude_model = AdvertisedModel {
+        id: "opus".to_string(),
+        display_name: "Opus 9".to_string(),
+        description: String::new(),
+        is_default: false,
+        reasoning_efforts: vec!["high".to_string()],
+        default_reasoning_effort: None,
+        input_modalities: Vec::new(),
+    };
+    let claude_states = [
+        (
+            ModelCatalog::Live {
+                models: vec![claude_model.clone()],
+            },
+            Vec::<&'static str>::new(),
+        ),
+        (
+            ModelCatalog::Stale {
+                models: vec![claude_model],
+            },
+            vec!["Claude Code list may be out of date."],
+        ),
+        (ModelCatalog::Empty, vec!["Claude Code reported no models."]),
+        (
+            ModelCatalog::Unsupported,
+            vec![
+                "Suggested Claude aliases. This CLI can't list your models. Search to enter another ID.",
+            ],
+        ),
+        (
+            ModelCatalog::Failed,
+            vec![
+                "Suggested Claude aliases. Couldn't load your models. Search to enter another ID.",
+            ],
+        ),
+    ];
+
+    for (catalog, expected) in claude_states {
+        state.apply_event(env(
+            "",
+            0,
+            ServerEvent::ProviderModelsUpdated {
+                providers: vec![ProviderModels {
+                    backend: BackendKind::Claude,
+                    catalog,
+                }],
+            },
+        ));
+        assert_eq!(state.catalog_notices(), expected);
+    }
+
+    // Both Claude and Codex visible -> notices appear in Claude, Codex order.
+    state.available_backends = vec![
+        BackendAvailability {
+            backend: BackendKind::Claude,
+            acp_agent: None,
+            available: true,
+        },
+        BackendAvailability {
+            backend: BackendKind::Codex,
+            acp_agent: None,
+            available: true,
+        },
+    ];
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::ProviderModelsUpdated {
+            providers: vec![
+                ProviderModels {
+                    backend: BackendKind::Claude,
+                    catalog: ModelCatalog::Failed,
+                },
+                ProviderModels {
+                    backend: BackendKind::Codex,
+                    catalog: ModelCatalog::Stale {
+                        models: vec![codex_model],
+                    },
+                },
+            ],
+        },
+    ));
+    assert_eq!(
+        state.catalog_notices(),
+        vec![
+            "Suggested Claude aliases. Couldn't load your models. Search to enter another ID.",
+            "Codex list may be out of date.",
+        ]
+    );
+
+    // A later event without entries clears the list back to unchecked suggestions.
     state.apply_event(env(
         "",
         0,
@@ -3972,8 +4081,11 @@ fn provider_models_updated_drives_codex_notice_and_clears_on_missing_entry() {
     ));
     assert!(state.provider_models.is_empty());
     assert_eq!(
-        state.codex_catalog_notice(),
-        Some("Suggested Codex models. Not checked yet.")
+        state.catalog_notices(),
+        vec![
+            "Suggested Claude aliases. Not checked yet.",
+            "Suggested Codex models. Not checked yet.",
+        ]
     );
 }
 

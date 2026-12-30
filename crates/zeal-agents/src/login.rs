@@ -1,7 +1,8 @@
 //! External CLI sign-in, sign-out, and status probes for Codex and Claude Code.
 
 use crate::ChildPidCallback;
-use crate::claude::claude_child_env;
+use crate::MAX_MODEL_LIST_MODELS;
+use crate::claude::{claude_child_env, parse_claude_models};
 use crate::codex::{codex_child_env, parse_model_list_page};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -49,8 +50,10 @@ const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
 const MAX_MODEL_LIST_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum number of `model/list` pages fetched during a single probe.
 const MAX_MODEL_LIST_PAGES: usize = 20;
-/// Maximum number of unique models collected across all `model/list` pages.
-const MAX_MODEL_LIST_MODELS: usize = 500;
+/// Maximum byte length of stderr read when classifying a failed Claude model probe.
+const MAX_PROBE_STDERR_BYTES: usize = 4 * 1024;
+/// Request ID used for the Claude Code `initialize` model-discovery handshake.
+const CLAUDE_MODELS_REQUEST_ID: &str = "zeal-models";
 /// Maximum byte length of a sign-in URL accepted from a CLI.
 const MAX_URL_BYTES: usize = 8 * 1024;
 /// Maximum byte length of a device code accepted from a CLI.
@@ -71,7 +74,7 @@ pub struct CliProbe {
     pub sign_in: CliSignIn,
     /// Identifies the account within this process only. Never sent, stored or logged.
     pub account: Option<u64>,
-    /// `None` if models were not asked for (Claude Code, or signed out).
+    /// `None` if models were not asked for (e.g. signed out or unsupported backend).
     pub models: Option<Result<Vec<AdvertisedModel>, ModelListError>>,
 }
 
@@ -276,22 +279,15 @@ fn validate_user_code(raw: &str) -> Option<SecretText> {
     Some(SecretText::from(trimmed))
 }
 
-/// Parses `claude auth status --json` output into a [`CliSignIn`] value.
-///
-/// Extracts the JSON object between the first `{` and last `}`, reading only
-/// `loggedIn` and `authMethod`. `loggedIn: false` returns [`CliSignIn::SignedOut`]
-/// regardless of process exit code.
-#[must_use]
-pub fn parse_claude_auth_status(output: &str) -> CliSignIn {
-    let (Some(start), Some(end)) = (output.find('{'), output.rfind('}')) else {
-        return CliSignIn::Unknown;
-    };
+fn parse_claude_auth_status_json(output: &str) -> Option<Value> {
+    let (start, end) = (output.find('{')?, output.rfind('}')?);
     if start > end {
-        return CliSignIn::Unknown;
+        return None;
     }
-    let Ok(val) = serde_json::from_str::<Value>(&output[start..=end]) else {
-        return CliSignIn::Unknown;
-    };
+    serde_json::from_str::<Value>(&output[start..=end]).ok()
+}
+
+fn parse_claude_auth_status_value(val: &Value) -> CliSignIn {
     let Some(logged_in) = val.get("loggedIn").and_then(Value::as_bool) else {
         return CliSignIn::Unknown;
     };
@@ -304,6 +300,40 @@ pub fn parse_claude_auth_status(output: &str) -> CliSignIn {
         _ => CliAuthMethod::Other,
     };
     CliSignIn::SignedIn { method }
+}
+
+fn hash_claude_account(status: &Value) -> Option<u64> {
+    let obj = status.as_object()?;
+    // shortcut: API-key accounts and older CLIs may report no identity beyond
+    // `authMethod`, so swapping one key for another can look like the same
+    // account. A successful refresh still replaces the list; only a failed one
+    // could show the old key's list, marked stale.
+    // Never hash the whole object because `loginExpiresAt` changes between probes.
+    let fields = [
+        obj.get("authMethod").and_then(Value::as_str),
+        obj.get("apiProvider").and_then(Value::as_str),
+        obj.get("email").and_then(Value::as_str),
+        obj.get("orgId").and_then(Value::as_str),
+        obj.get("subscriptionType").and_then(Value::as_str),
+    ];
+    if fields.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    fields.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Parses `claude auth status --json` output into a [`CliSignIn`] value.
+///
+/// Extracts the JSON object between the first `{` and last `}`, reading only
+/// `loggedIn` and `authMethod`. `loggedIn: false` returns [`CliSignIn::SignedOut`]
+/// regardless of process exit code.
+#[must_use]
+pub fn parse_claude_auth_status(output: &str) -> CliSignIn {
+    parse_claude_auth_status_json(output)
+        .as_ref()
+        .map_or(CliSignIn::Unknown, parse_claude_auth_status_value)
 }
 
 /// Parses the `result` object of a Codex `account/read` JSON-RPC response.
@@ -329,9 +359,9 @@ pub fn parse_codex_account_read_result(result: &Value) -> CliSignIn {
     }
 }
 
-/// Probes the current CLI sign-in state (and Codex model catalog) for `backend`.
+/// Probes the current CLI sign-in state and model catalog for `backend`.
 ///
-/// `on_sign_in` gets the Codex sign-in state before the model list is requested.
+/// `on_sign_in` gets the sign-in state before the model list is requested.
 pub async fn probe_cli(
     backend: BackendKind,
     program: &CliProgram,
@@ -341,11 +371,7 @@ pub async fn probe_cli(
     let started = Instant::now();
     let result = match backend {
         BackendKind::Codex => probe_codex_cli(program, ctx, on_sign_in).await,
-        BackendKind::Claude => CliProbe {
-            sign_in: probe_claude_sign_in(program, ctx).await,
-            account: None,
-            models: None,
-        },
+        BackendKind::Claude => probe_claude_cli(program, ctx, on_sign_in).await,
         _ => CliProbe {
             sign_in: CliSignIn::Unknown,
             account: None,
@@ -607,7 +633,7 @@ async fn sign_out_codex(program: &CliProgram, ctx: &LoginContext) -> LoginOutcom
     outcome
 }
 
-async fn probe_claude_sign_in(program: &CliProgram, ctx: &LoginContext) -> CliSignIn {
+async fn read_claude_auth_status(program: &CliProgram, ctx: &LoginContext) -> Option<String> {
     let args = claude_args(program, &["auth", "status", "--json"]);
     let Ok((mut child, _guard)) = spawn_login_child(
         BackendKind::Claude,
@@ -618,11 +644,11 @@ async fn probe_claude_sign_in(program: &CliProgram, ctx: &LoginContext) -> CliSi
         Stdio::piped(),
         Stdio::null(),
     ) else {
-        return CliSignIn::Unknown;
+        return None;
     };
     let Some(mut stdout) = child.child_mut().stdout.take() else {
         child.kill_tree();
-        return CliSignIn::Unknown;
+        return None;
     };
     let read_fut = async {
         let mut buf = Vec::new();
@@ -632,16 +658,188 @@ async fn probe_claude_sign_in(program: &CliProgram, ctx: &LoginContext) -> CliSi
         buf
     };
     match tokio::time::timeout(PROBE_TIMEOUT, read_fut).await {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            parse_claude_auth_status(&text)
-        }
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
         Err(_) => {
             child.kill_tree();
             let _ = child.wait().await;
-            CliSignIn::Unknown
+            None
         }
     }
+}
+
+async fn probe_claude_sign_in(program: &CliProgram, ctx: &LoginContext) -> CliSignIn {
+    read_claude_auth_status(program, ctx)
+        .await
+        .map_or(CliSignIn::Unknown, |text| parse_claude_auth_status(&text))
+}
+
+async fn probe_claude_cli(
+    program: &CliProgram,
+    ctx: &LoginContext,
+    on_sign_in: impl FnOnce(CliSignIn),
+) -> CliProbe {
+    let status_json = read_claude_auth_status(program, ctx)
+        .await
+        .and_then(|text| parse_claude_auth_status_json(&text));
+    let sign_in = status_json
+        .as_ref()
+        .map_or(CliSignIn::Unknown, parse_claude_auth_status_value);
+    let account = status_json.as_ref().and_then(hash_claude_account);
+
+    match sign_in {
+        CliSignIn::SignedOut => {
+            return CliProbe {
+                sign_in,
+                account: None,
+                models: None,
+            };
+        }
+        CliSignIn::Unknown | CliSignIn::Expired => {
+            return CliProbe {
+                sign_in,
+                account: None,
+                models: Some(Err(ModelListError::Failed)),
+            };
+        }
+        CliSignIn::SignedIn { .. } => {}
+    }
+
+    on_sign_in(sign_in);
+
+    let args = claude_args(
+        program,
+        &[
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--safe-mode",
+        ],
+    );
+    let Ok((mut child, _guard)) = spawn_login_child(
+        BackendKind::Claude,
+        program,
+        &args,
+        ctx,
+        Stdio::piped(),
+        Stdio::piped(),
+        Stdio::piped(),
+    ) else {
+        return CliProbe {
+            sign_in,
+            account,
+            models: Some(Err(ModelListError::Failed)),
+        };
+    };
+    let Some(stdin) = child.child_mut().stdin.take() else {
+        child.kill_tree();
+        return CliProbe {
+            sign_in,
+            account,
+            models: Some(Err(ModelListError::Failed)),
+        };
+    };
+    let Some(stdout) = child.child_mut().stdout.take() else {
+        child.kill_tree();
+        return CliProbe {
+            sign_in,
+            account,
+            models: Some(Err(ModelListError::Failed)),
+        };
+    };
+    let stderr = child.child_mut().stderr.take();
+
+    let mut models = run_claude_models_protocol(BufReader::new(stdout), stdin, PROBE_TIMEOUT).await;
+    child.kill_tree();
+    let _ = child.wait().await;
+
+    if matches!(models, Err(ModelListError::Failed))
+        && let Some(mut stderr) = stderr
+    {
+        let mut buf = Vec::new();
+        let read_err = async {
+            let mut limited = (&mut stderr).take(MAX_PROBE_STDERR_BYTES as u64);
+            let _ = limited.read_to_end(&mut buf).await;
+        };
+        let _ = tokio::time::timeout(DRAIN_GRACE, read_err).await;
+        // Never log stderr; only check for an unrecognized flag such as `--safe-mode`.
+        if String::from_utf8_lossy(&buf)
+            .to_ascii_lowercase()
+            .contains("unknown option")
+        {
+            models = Err(ModelListError::Unsupported);
+        }
+    }
+
+    CliProbe {
+        sign_in,
+        account,
+        models: Some(models),
+    }
+}
+
+/// Asks Claude Code for its models. Sends no prompt, so no turn starts.
+pub async fn run_claude_models_protocol<R, W>(
+    mut reader: R,
+    mut writer: W,
+    timeout: Duration,
+) -> Result<Vec<AdvertisedModel>, ModelListError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let work = async {
+        let req = json!({
+            "type": "control_request",
+            "request_id": CLAUDE_MODELS_REQUEST_ID,
+            "request": {
+                "subtype": "initialize",
+            }
+        });
+        if write_jsonrpc(&mut writer, &req).await.is_err() {
+            return Err(ModelListError::Failed);
+        }
+        // Keep `writer` alive until the reply arrives so stdin stays open.
+        while let Ok(Some(msg)) = read_next_json(&mut reader, MAX_MODEL_LIST_LINE_BYTES).await {
+            if msg.get("type").and_then(Value::as_str) != Some("control_response") {
+                continue;
+            }
+            let Some(resp) = msg.get("response") else {
+                continue;
+            };
+            if resp.get("request_id").and_then(Value::as_str) != Some(CLAUDE_MODELS_REQUEST_ID) {
+                continue;
+            }
+            return match resp.get("subtype").and_then(Value::as_str) {
+                Some("success") => resp
+                    .get("response")
+                    .and_then(parse_claude_models)
+                    .ok_or(ModelListError::Unsupported),
+                Some("error") => {
+                    let is_unsupported = resp.get("error_code").and_then(Value::as_str)
+                        == Some("unsupported_request")
+                        || resp
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .is_some_and(|m| m.starts_with("Unsupported control request"));
+                    if is_unsupported {
+                        Err(ModelListError::Unsupported)
+                    } else {
+                        Err(ModelListError::Failed)
+                    }
+                }
+                _ => Err(ModelListError::Failed),
+            };
+        }
+        Err(ModelListError::Failed)
+    };
+    let result = tokio::time::timeout(timeout, work)
+        .await
+        .unwrap_or(Err(ModelListError::Failed));
+    drop(writer);
+    result
 }
 
 async fn sign_in_claude(
