@@ -2514,8 +2514,8 @@ async fn account_folder_save_rules_reject_unsafe_paths() {
     let nested_dir = a_dir.join("nested");
     std::fs::create_dir_all(&nested_dir).unwrap();
     let in_workspace = workspace.join("claude-acct");
-    let in_state = dir.path().join("state").join("claude-acct");
-    let file_path = dir.path().join("not-a-dir");
+    let in_state = real_path(&dir).join("state").join("claude-acct");
+    let file_path = real_path(&dir).join("not-a-dir");
     std::fs::write(&file_path, "x").unwrap();
 
     let codex = codex_program("codex_signed_out", &dir.path().join("codex.jsonl"), &[]);
