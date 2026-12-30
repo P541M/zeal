@@ -508,6 +508,27 @@ fn typed_text_is_an_address_or_a_search() {
         ("user:pw@a.test", open("https://user:pw@a.test")),
         ("user:pw@a.test x", open("https://user:pw@a.test x")),
         ("javascript:alert(1)", open("https://javascript:alert(1)")),
+        (
+            "\"C:\\Users\\me\\My Docs\\tax 2025.pdf\"",
+            open("C:\\Users\\me\\My Docs\\tax 2025.pdf"),
+        ),
+        (
+            "file:/C:/Users/me/my notes",
+            open("file:/C:/Users/me/my notes"),
+        ),
+        (
+            "src\\private\\my notes.txt",
+            open("src\\private\\my notes.txt"),
+        ),
+        ("%USERPROFILE%\\my notes", open("%USERPROFILE%\\my notes")),
+        ("%USERPROFILE%/my notes", open("%USERPROFILE%/my notes")),
+        ("user:pa ss@host.test", open("https://user:pa ss@host.test")),
+        ("user:p/w@host x", open("https://user:p/w@host x")),
+        ("https:/u:pw@h.test x", open("https:/u:pw@h.test x")),
+        ("localhost.:3000/a b", open("http://localhost.:3000/a b")),
+        ("server:8080/a b", open("https://server:8080/a b")),
+        // A quoted phrase is searched as it was typed.
+        ("\"exact phrase\"", search("\"exact phrase\"")),
     ] {
         assert_eq!(parse_address(typed), expected, "{typed:?}");
     }
@@ -515,13 +536,27 @@ fn typed_text_is_an_address_or_a_search() {
     let mut state = browsing();
     state.focus_address();
     state.right_pane.browser.address_type("two words");
-    assert_eq!(
-        state.navigate_command(),
-        Some(ClientCommand::SearchBrowser {
-            session_id: "s1".to_string(),
-            query: "two words".into(),
-        })
-    );
+    let search = Some(ClientCommand::SearchBrowser {
+        session_id: "s1".to_string(),
+        query: "two words".into(),
+    });
+    assert_eq!(state.navigate_command(), search);
+    // The daemon shows the search redacted; Retry searches again.
+    let redacted = "https://www.google.com/search?…";
+    let failed = status_event("s1", BrowserPhase::Failed, redacted, false);
+    apply(&mut state, "s1", failed);
+    assert_eq!(state.retry_browser_command(), search);
+    assert_eq!(state.reload_browser_command(), search);
+    // An open page is reloaded, not loaded from what the URL bar shows.
+    let ready = status_event("s1", BrowserPhase::Ready, redacted, false);
+    apply(&mut state, "s1", ready);
+    let reload = Some(ClientCommand::BrowserUserInput {
+        session_id: "s1".to_string(),
+        input: BrowserInput::Reload,
+    });
+    assert_eq!(state.reload_browser_command(), reload);
+    state.right_pane.browser.last_request = None;
+    assert_eq!(state.retry_browser_command(), reload);
 }
 
 #[test]
@@ -557,13 +592,21 @@ fn web_links_open_where_the_settings_say() {
         );
     }
     state.settings.parsed_config.browser.open_links = LinkTarget::Embedded;
+    let open = ClientCommand::BrowserNavigate {
+        session_id: "s1".to_string(),
+        url: link.into(),
+    };
     assert_eq!(
         state.web_link_action(link),
-        WebLinkAction::Embedded(ClientCommand::BrowserNavigate {
-            session_id: "s1".to_string(),
-            url: link.into(),
-        })
+        WebLinkAction::Embedded(open.clone())
     );
+    // The URL bar drops what was typed, and Retry after a failure opens the link again.
+    state.right_pane_open = true;
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    state.right_pane.browser.address_type("draft");
+    state.prepare_embedded_link(&open);
+    assert_eq!(state.right_pane.browser.address_text(), "");
+    assert_eq!(state.retry_browser_command(), Some(open));
     state.active_session_id = None;
     assert!(matches!(
         state.web_link_action(link),
@@ -589,9 +632,16 @@ fn a_change_of_the_zoom_drops_the_old_picture() {
     apply(&mut state, "s1", frame(1, &jpeg(1280, 800)));
     apply(&mut state, "", settings(100));
     assert!(state.right_pane.browser.frame.is_some());
+    let _ = state.sync_browser_watch();
     // A click on the old picture would land elsewhere.
     apply(&mut state, "", settings(150));
     assert!(state.right_pane.browser.frame.is_none());
+    // The new picture may have come before the settings, so the page is watched anew.
+    assert_eq!(
+        state.sync_browser_watch(),
+        vec![watch("s1", false), watch("s1", true), info()]
+    );
+    assert!(state.sync_browser_watch().is_empty());
 }
 
 #[test]
@@ -638,10 +688,6 @@ fn fresh_browser_open_navigates_to_google_once() {
         })
     );
     assert_eq!(DEFAULT_BROWSER_HOME_URL, "https://www.google.com/");
-    assert_eq!(
-        state.right_pane.browser.last_url.as_deref(),
-        Some(DEFAULT_BROWSER_HOME_URL)
-    );
 
     // Calling again, switching tabs, or reopening the right pane does not re-navigate.
     assert_eq!(state.fresh_browser_open_command(), None);

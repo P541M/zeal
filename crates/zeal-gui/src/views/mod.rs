@@ -3087,7 +3087,7 @@ impl ZealGuiApp {
                 self.state.saved_panes_before_focus = None;
                 // Not `select_right_tab`: the start page must not load in front of the link.
                 self.state.right_pane.open_tab(RightPaneTab::Browser);
-                self.state.right_pane.browser.home_navigated = true;
+                self.state.prepare_embedded_link(&command);
                 self.after_right_tab_activated(RightPaneTab::Browser, cx);
                 self.send(command);
             }

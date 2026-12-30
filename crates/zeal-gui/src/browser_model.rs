@@ -53,7 +53,12 @@ pub enum AddressEntry {
 /// credentials are never searched: the text would reach the search engine.
 #[must_use]
 pub fn parse_address(typed: &str) -> Option<AddressEntry> {
-    let typed = typed.trim();
+    let entered = typed.trim();
+    // A copied path often comes in quotes.
+    let typed = ['"', '\'']
+        .iter()
+        .find_map(|&quote| entered.strip_prefix(quote)?.strip_suffix(quote))
+        .map_or(entered, str::trim);
     if typed.is_empty() {
         return None;
     }
@@ -63,8 +68,19 @@ pub fn parse_address(typed: &str) -> Option<AddressEntry> {
     }
     let drive = matches!(typed.as_bytes(), [letter, b':', b'\\' | b'/', ..]
         if letter.is_ascii_alphabetic());
+    let variable = typed
+        .strip_prefix('%')
+        .is_some_and(|rest| rest.find('%').is_some_and(|end| end > 0));
+    let scheme = ["file:", "http:", "https:"].iter().any(|scheme| {
+        typed
+            .get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
     if drive
-        || ["\\", "/", "./", "../", ".\\", "..\\", "~/", "~\\"]
+        || variable
+        || scheme
+        || typed.contains('\\')
+        || ["/", "./", "../", "~/"]
             .iter()
             .any(|start| typed.starts_with(start))
     {
@@ -72,16 +88,24 @@ pub fn parse_address(typed: &str) -> Option<AddressEntry> {
     }
     let first = typed.split_whitespace().next().unwrap_or_default();
     let authority = first.split(['/', '?', '#']).next().unwrap_or_default();
-    if is_local_or_ip(authority) || (authority.contains('@') && authority.contains(':')) {
+    // `user:password@host`, also with spaces or slashes in the password.
+    let credentials = typed
+        .split_once(':')
+        .is_some_and(|(_, rest)| rest.contains('@'));
+    let port_and_path = first.len() > authority.len()
+        && authority.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        });
+    if is_local_or_ip(authority) || credentials || port_and_path {
         return open(complete_url(typed));
     }
     if typed.contains(char::is_whitespace) {
-        return Some(AddressEntry::Search(typed.into()));
+        return Some(AddressEntry::Search(entered.into()));
     }
     if typed.contains([':', '/', '@']) || authority.trim_matches('.').contains('.') {
         return open(complete_url(typed));
     }
-    Some(AddressEntry::Search(typed.into()))
+    Some(AddressEntry::Search(entered.into()))
 }
 
 /// Whether `authority` names this computer or is an IP address, with or without a port.
@@ -98,6 +122,7 @@ fn is_local_or_ip(authority: &str) -> bool {
             _ => authority,
         },
     }
+    .trim_end_matches('.')
     .to_ascii_lowercase();
     host == "localhost" || host.ends_with(".localhost") || host.parse::<std::net::IpAddr>().is_ok()
 }
@@ -155,8 +180,9 @@ pub struct BrowserView {
     pub overflow_open: bool,
     /// Whether this tab has already navigated (user, agent, restored, or default home).
     pub home_navigated: bool,
-    /// Last non-empty URL navigated to in this tab, kept for Retry / Reload.
-    pub last_url: Option<String>,
+    /// What the user last asked this tab to load, for Retry. The URL bar cannot tell: the
+    /// daemon redacts it.
+    pub last_request: Option<AddressEntry>,
     /// This window asked for control, so the page gets the keys once it has it.
     pub takeover_requested: bool,
     /// What the user typed into the URL bar. `None` shows the URL of the page.
@@ -180,7 +206,7 @@ impl Default for BrowserView {
             no_browser: false,
             overflow_open: false,
             home_navigated: false,
-            last_url: None,
+            last_request: None,
             takeover_requested: false,
             address: None,
             last_escape: None,
@@ -233,7 +259,6 @@ impl BrowserView {
                 self.url = shown_text(url.expose(), MAX_URL_CHARS);
                 if !self.url.is_empty() {
                     self.home_navigated = true;
-                    self.last_url = Some(self.url.clone());
                 }
                 if matches!(
                     phase,
@@ -572,6 +597,7 @@ pub fn complete_url(typed: &str) -> String {
         Some(rest) => rest.split(']').next().unwrap_or_default(),
         None => authority.split(':').next().unwrap_or_default(),
     }
+    .trim_end_matches('.')
     .to_ascii_lowercase();
     let local = host == "localhost"
         || host.ends_with(".localhost")

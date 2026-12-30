@@ -2875,6 +2875,7 @@ pub enum ClientCommand {
         query: SecretText,
     },
     /// Sends interactive pointer, wheel, text, or key input to `session_id`'s browser page.
+    /// All input but `Reload` needs control of the page.
     BrowserUserInput {
         session_id: String,
         input: BrowserInput,

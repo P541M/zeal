@@ -1468,7 +1468,7 @@ impl CoreEngine {
                 queued(session_id, UserCommand::Navigate(workspace, target))
             }
             ClientCommand::BrowserUserInput { session_id, input } => {
-                if !service.has_user_control(&session_id) {
+                if input != BrowserInput::Reload && !service.has_user_control(&session_id) {
                     return Ok(rejected("take control of the browser first"));
                 }
                 queued(session_id, UserCommand::Input(input))

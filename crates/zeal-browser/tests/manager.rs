@@ -705,6 +705,12 @@ async fn user_input_needs_takeover() {
         .expect_err("no takeover");
     assert!(matches!(err, BrowserError::Refused(_)), "{err}");
     assert_eq!(input_events(&f.browser()), 0);
+    // A reload is the one thing that needs no control.
+    timeout(WAIT, f.manager.user_input("s1", BrowserInput::Reload))
+        .await
+        .expect("timeout")
+        .expect("reloaded");
+    assert_eq!(f.browser().count("Page.reload"), 1);
 
     f.manager.set_takeover("s1", true).await.expect("take");
     timeout(WAIT, f.manager.user_input("s1", text()))

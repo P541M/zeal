@@ -487,10 +487,7 @@ pub(crate) fn render_browser_tab(
             )
             .when(can_reload, |button| {
                 button.on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.state.right_pane.browser.overflow_open = false;
-                    if taken_over {
-                        app.send_page_input(BrowserInput::Reload);
-                    } else if let Some(command) = app.state.retry_browser_command() {
+                    if let Some(command) = app.state.reload_browser_command() {
                         app.send(command);
                     }
                     cx.notify();
@@ -757,10 +754,7 @@ pub(crate) fn render_browser_tab(
                         tokens,
                     )
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        app.state.right_pane.browser.overflow_open = false;
-                        if taken_over {
-                            app.send_page_input(BrowserInput::Reload);
-                        } else if let Some(command) = app.state.retry_browser_command() {
+                        if let Some(command) = app.state.reload_browser_command() {
                             app.send(command);
                         }
                         cx.notify();

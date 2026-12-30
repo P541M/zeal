@@ -1188,9 +1188,11 @@ impl BrowserManager {
         self.home_of(page).map(|(_, browser)| browser)
     }
 
-    /// Passes input of the user to the page. The user must have control.
+    /// Passes input of the user to the page. The user must have control, except to reload:
+    /// that loads nothing that opening the address again would not.
     pub async fn user_input(&self, session: &str, input: BrowserInput) -> Result<(), BrowserError> {
-        if !self.taken_over(session) {
+        let reload = matches!(input, BrowserInput::Reload);
+        if !reload && !self.taken_over(session) {
             return Err(BrowserError::Refused(
                 "take control of the browser first".to_string(),
             ));
@@ -1199,9 +1201,14 @@ impl BrowserManager {
             .page(session)
             .ok_or_else(|| BrowserError::Refused("no page is open".to_string()))?;
         let browser = self.browser_of(&page).ok_or(BrowserError::Closed)?;
+        // A reload without control waits for the action of the agent.
+        let _agent = match reload && !self.taken_over(session) {
+            true => Some(page.turn.lock().await),
+            false => None,
+        };
         let _turn = page.input_turn.lock().await;
         browser.touch();
-        if !self.taken_over(session) {
+        if !reload && !self.taken_over(session) {
             return Err(BrowserError::Refused(
                 "take control of the browser first".to_string(),
             ));
@@ -1209,7 +1216,13 @@ impl BrowserManager {
         match input {
             BrowserInput::Back => self.move_in_history(&browser, &page, -1).await,
             BrowserInput::Forward => self.move_in_history(&browser, &page, 1).await,
-            BrowserInput::Reload => page.call("Page.reload", json!({})).await.map(|_| ()),
+            BrowserInput::Reload => {
+                page.update(|state| {
+                    state.blocked = None;
+                    state.navigation_by_user = true;
+                });
+                page.call("Page.reload", json!({})).await.map(|_| ())
+            }
             input => page.input(input).await,
         }
     }
