@@ -474,6 +474,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     ));
     assert!(state.right_pane.active_side().is_streaming());
@@ -818,6 +819,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
@@ -840,6 +842,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
@@ -2435,6 +2438,7 @@ fn drafts_follow_tab_ids() {
             fresh: false,
             thread_id: Some(thread_a.clone()),
             quote: None,
+            target: None,
         },
     ));
     assert!(state.right_pane.is_any_side_chat_busy());
@@ -2479,6 +2483,7 @@ fn drafts_follow_tab_ids() {
             fresh: false,
             thread_id: Some(thread_a),
             quote: None,
+            target: None,
         },
     ));
     assert_eq!(

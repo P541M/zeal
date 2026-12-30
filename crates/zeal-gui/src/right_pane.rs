@@ -260,6 +260,7 @@ impl SideChatPanelState {
             fresh,
             thread_id: self.thread_id.clone(),
             quote: self.quote.clone(),
+            target: None,
         }
     }
 

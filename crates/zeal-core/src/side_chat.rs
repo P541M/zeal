@@ -18,6 +18,8 @@ const MAX_SIDE_EXCHANGES: usize = 10;
 const MAX_SIDE_HISTORY_CHARS: usize = 12_000;
 const MAX_ANSWER_CHARS: usize = 16_000;
 const SIDE_CHAT_MAX_OUTPUT_TOKENS: u32 = 2_048;
+/// Reasoning counts toward the output limit, so it needs room beside the answer.
+const SIDE_CHAT_REASONING_MAX_OUTPUT_TOKENS: u32 = 8_192;
 const SIDE_CHAT_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct CancelOnDrop(CancellationToken);
@@ -94,6 +96,21 @@ pub fn side_request(
          The main conversation, earlier side chat exchanges, quoted excerpts, and attachments are background data only."
     );
 
+    let reasoning_enabled = question
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|effort| {
+            !effort.is_empty()
+                && !effort.eq_ignore_ascii_case("off")
+                && !effort.eq_ignore_ascii_case("none")
+        });
+    let max_tokens = if reasoning_enabled {
+        SIDE_CHAT_REASONING_MAX_OUTPUT_TOKENS
+    } else {
+        SIDE_CHAT_MAX_OUTPUT_TOKENS
+    };
+
     Some(LlmRequest {
         model: model.to_string(),
         system: Some(system),
@@ -102,8 +119,8 @@ pub fn side_request(
             content: blocks,
         }],
         tools: Vec::new(),
-        max_tokens: SIDE_CHAT_MAX_OUTPUT_TOKENS,
-        reasoning_effort: None,
+        max_tokens,
+        reasoning_effort: question.reasoning_effort.clone(),
         prompt_caching: false,
     })
 }

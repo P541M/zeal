@@ -6767,6 +6767,7 @@ mod tests {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         });
         assert!(app.is_side_panel_open());
@@ -6819,6 +6820,7 @@ mod tests {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         };
         // The first one never got an answer, for example after a crash.
@@ -6869,6 +6871,7 @@ mod tests {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         });
         app.apply_event(EventEnvelope {
@@ -7128,6 +7131,7 @@ mod tests {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         });
         app.apply_event(EventEnvelope {
