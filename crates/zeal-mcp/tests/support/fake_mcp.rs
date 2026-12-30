@@ -241,7 +241,7 @@ fn serve() {
 
     if let Some(ref gate) = gate_path {
         let gate = Path::new(gate);
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if gate.exists() {
                 break;
             }
