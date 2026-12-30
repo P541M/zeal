@@ -28,6 +28,43 @@ const CLOSE_HOVER_BG: u32 = 0xE81123FF;
 /// Pure white foreground for hovered close button.
 const CLOSE_HOVER_FG: u32 = 0xFFFFFFFF;
 
+/// Fixed icon used by the title-bar Activity trigger across all session states.
+const ACTIVITY_TRIGGER_ICON: Icon = Icon::Activity;
+/// Fixed square hit area (px) for the Activity trigger, matching `title_icon_btn`.
+const ACTIVITY_TRIGGER_SIZE_PX: f32 = 27.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActivityTriggerSpec {
+    icon: Icon,
+    size_px: f32,
+    icon_color: u32,
+}
+
+fn activity_trigger_spec(
+    status_kind: ActivityStatusKind,
+    trigger_active: bool,
+    tokens: &ThemeTokens,
+) -> ActivityTriggerSpec {
+    let icon_color = match status_kind {
+        ActivityStatusKind::WaitingApproval
+        | ActivityStatusKind::Failed
+        | ActivityStatusKind::Interrupted
+        | ActivityStatusKind::Working => activity::status_color(status_kind, tokens),
+        ActivityStatusKind::Cancelled | ActivityStatusKind::Idle => {
+            if trigger_active {
+                tokens.text_primary
+            } else {
+                tokens.text_secondary
+            }
+        }
+    };
+    ActivityTriggerSpec {
+        icon: ACTIVITY_TRIGGER_ICON,
+        size_px: ACTIVITY_TRIGGER_SIZE_PX,
+        icon_color,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TitlebarChromeLayout {
     show_window_controls: bool,
@@ -315,38 +352,13 @@ pub(crate) fn render_titlebar(
                         .window_control_area(WindowControlArea::Drag),
                 ),
         )
-        // Right cluster: Activity trigger + PanelRight toggle
+        // Right cluster: fixed-size Activity icon trigger + PanelRight toggle
         .child({
-            let (status_kind, status_label) = state.activity_status();
+            let (status_kind, _) = state.activity_status();
             let trigger_focused = state.input_focus == InputFocus::ActivityTrigger;
-            let show_badge = state.activity.open
-                || matches!(
-                    status_kind,
-                    ActivityStatusKind::WaitingApproval
-                        | ActivityStatusKind::Failed
-                        | ActivityStatusKind::Interrupted
-                        | ActivityStatusKind::Cancelled
-                        | ActivityStatusKind::Working
-                );
-            let badge_color = activity::status_color(status_kind, tokens);
-            let badge_icon = if show_badge {
-                activity::status_icon(status_kind)
-            } else {
-                Icon::Activity
-            };
-            let trigger_tooltip = match status_kind {
-                ActivityStatusKind::Idle => "Session Activity".to_string(),
-                _ => format!("Session Activity — {status_label}"),
-            };
             let trigger_active = state.activity.is_expanded() || state.activity.pinned;
-            let trigger_text = match status_kind {
-                ActivityStatusKind::WaitingApproval => Some("Approval"),
-                ActivityStatusKind::Failed => Some("Failed"),
-                ActivityStatusKind::Interrupted => Some("Interrupted"),
-                ActivityStatusKind::Cancelled => Some("Cancelled"),
-                ActivityStatusKind::Working if state.activity.collapsed => Some("Working"),
-                _ => None,
-            };
+            let trigger_spec = activity_trigger_spec(status_kind, trigger_active, tokens);
+            let trigger_tooltip = state.activity_trigger_label();
 
             div()
                 .flex()
@@ -357,8 +369,8 @@ pub(crate) fn render_titlebar(
                     div()
                         .id("toggle-activity")
                         .cursor_pointer()
-                        .h(px(26.0))
-                        .px_1p5()
+                        .size(px(trigger_spec.size_px))
+                        .flex_shrink_0()
                         .rounded(px(radius::CONTROL))
                         .border_1()
                         .border_color(ThemeTokens::color(if trigger_focused {
@@ -372,30 +384,26 @@ pub(crate) fn render_titlebar(
                         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .justify_center()
                         .tooltip(text_tooltip(trigger_tooltip, tokens))
+                        // Stop propagation on mouse-down so `zeal-root`'s outside-click
+                        // handler does not dismiss Activity before `on_click` toggles it.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
                         .on_click(cx.listener(|app, _ev, window, cx| {
+                            cx.stop_propagation();
                             app.focus_handle.focus(window);
                             app.toggle_activity(cx);
                         }))
                         .child(lucide_icon(
-                            badge_icon,
-                            14.0,
-                            if show_badge {
-                                badge_color
-                            } else {
-                                tokens.text_secondary
-                            },
-                        ))
-                        .when_some(trigger_text, |el, label| {
-                            el.child(
-                                div()
-                                    .text_size(px(font_size::CAPTION))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(badge_color))
-                                    .child(label),
-                            )
-                        }),
+                            trigger_spec.icon,
+                            15.0,
+                            trigger_spec.icon_color,
+                        )),
                 )
                 .child(
                     title_icon_btn("toggle-right", Icon::PanelRight, true, tokens)
@@ -590,5 +598,28 @@ mod tests {
         assert!(client.show_window_controls);
         assert_eq!(client.right_padding_px, 0.0);
         assert_eq!(client.top_resize_inset_px, 0.0);
+    }
+
+    #[test]
+    fn activity_trigger_keeps_fixed_icon_and_size_across_all_states() {
+        let tokens = ThemeTokens::for_mode(
+            crate::theme::ThemeMode::Dark,
+            crate::theme::SurfaceStyle::Solid,
+        );
+        let all_states = [
+            ActivityStatusKind::Idle,
+            ActivityStatusKind::Working,
+            ActivityStatusKind::WaitingApproval,
+            ActivityStatusKind::Interrupted,
+            ActivityStatusKind::Cancelled,
+            ActivityStatusKind::Failed,
+        ];
+        for kind in all_states {
+            for active in [false, true] {
+                let spec = activity_trigger_spec(kind, active, &tokens);
+                assert_eq!(spec.icon, Icon::Activity);
+                assert_eq!(spec.size_px, ACTIVITY_TRIGGER_SIZE_PX);
+            }
+        }
     }
 }
