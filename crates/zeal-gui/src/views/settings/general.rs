@@ -57,6 +57,7 @@ pub(super) fn render_general_section(
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Log level",
                     Some("Applies after restarting Zeal."),
                     level_row,
@@ -64,6 +65,7 @@ pub(super) fn render_general_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Daemon idle shutdown",
                     Some("Automatically stop the background daemon when idle."),
                     idle_row,
@@ -74,6 +76,7 @@ pub(super) fn render_general_section(
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Shadow Git checkpoints",
                     Some("Snapshot workspace changes before each agent turn."),
                     toggle_switch(("cp-enabled", 0), cp_enabled, tokens).on_click(cx.listener(
@@ -86,6 +89,7 @@ pub(super) fn render_general_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Max checkpointed file size",
                     Some("Larger files are skipped when creating shadow snapshots."),
                     stepper_pill(
@@ -123,6 +127,7 @@ pub(super) fn render_general_section(
         )
         .child(group_label("Setup", tokens))
         .child(grouped_card(tokens).child(setting_row(
+            app,
             "Run setup",
             Some("Reopen agent and project setup without changing your current chat or draft."),
             option_pill(("run-setup", 0), "Run setup", false, tokens).on_click(cx.listener(

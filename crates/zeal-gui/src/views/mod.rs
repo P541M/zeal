@@ -219,7 +219,11 @@ pub struct ZealGuiApp {
     /// Scroll position of the text editor in Settings.
     pub(crate) editor_scroll: ScrollHandle,
     pub(crate) chat_scroll: ScrollHandle,
-    pub(crate) settings_scroll: ScrollHandle,
+    settings_scroll: HashMap<Option<SettingsSection>, ScrollHandle>,
+    settings_nav: ScrollHandle,
+    settings_jump: Option<&'static str>,
+    settings_target: Option<(&'static str, gpui::ScrollAnchor)>,
+    settings_nav_position: Option<(SettingsSection, usize, bool)>,
     pub(crate) permission_scroll: ScrollHandle,
     last_applied_surface: SurfaceStyle,
     last_applied_theme_mode: ThemeMode,
@@ -399,7 +403,16 @@ impl ZealGuiApp {
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
-            settings_scroll: ScrollHandle::new(),
+            settings_scroll: SettingsSection::ALL
+                .into_iter()
+                .map(Some)
+                .chain([None])
+                .map(|page| (page, ScrollHandle::new()))
+                .collect(),
+            settings_nav: ScrollHandle::new(),
+            settings_jump: None,
+            settings_target: None,
+            settings_nav_position: None,
             permission_scroll: ScrollHandle::new(),
             last_applied_surface,
             last_applied_theme_mode,
@@ -2573,6 +2586,8 @@ impl ZealGuiApp {
     pub(crate) fn go_to_raw_config_from_hub(&mut self, cx: &mut Context<Self>) {
         self.state.connections.close();
         let section = self.state.settings.section;
+        self.side_model_menu_tab = None;
+        self.settings_jump = None;
         let cmds = self.state.open_settings(section);
         self.state.settings.open_raw_editor();
         self.send_commands(cmds);
@@ -2682,7 +2697,38 @@ impl ZealGuiApp {
         }
     }
 
+    fn page_scroll(&self) -> &ScrollHandle {
+        let settings = &self.state.settings;
+        &self.settings_scroll[&(!settings.raw_editor_open).then_some(settings.section)]
+    }
+
+    fn open_settings_raw(&mut self) {
+        self.state.settings.section_search.clear();
+        self.state.settings.search_index = 0;
+        self.state.settings.open_raw_editor();
+    }
+
+    fn navigate_settings(
+        &mut self,
+        page: SettingsSection,
+        target: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_settings_section(page, cx);
+        self.settings_jump = target;
+    }
+
+    fn dismiss_settings_menus(&mut self) -> bool {
+        let open =
+            self.theme_preset_menu_open || self.ui_font_menu_open || self.mono_font_menu_open;
+        self.theme_preset_menu_open = false;
+        self.ui_font_menu_open = false;
+        self.mono_font_menu_open = false;
+        open
+    }
+
     pub(crate) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.side_model_menu_tab = None;
         let cmds = self.state.open_settings(section);
         self.send_commands(cmds);
         cx.notify();
@@ -2693,6 +2739,8 @@ impl ZealGuiApp {
         section: SettingsSection,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_settings_menus();
+        self.settings_target = None;
         let cmds = self.state.select_settings_section(section);
         self.send_commands(cmds);
         cx.notify();
@@ -2708,6 +2756,7 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn request_close_settings(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_settings_menus();
         let _ = self.state.request_close_settings();
         cx.notify();
     }
@@ -3887,8 +3936,12 @@ impl ZealGuiApp {
             SettingsFocus::AuditFilter => edit(&mut self.state.settings.audit_filter),
             SettingsFocus::AllowedOrigin => edit(&mut self.state.settings.allowed_origin_input),
             SettingsFocus::BlockedOrigin => edit(&mut self.state.settings.blocked_origin_input),
-            SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
             SettingsFocus::NewTabUrl => edit(self.state.settings.new_tab_input_mut()),
+            SettingsFocus::SectionSearch => {
+                edit(&mut self.state.settings.section_search);
+                self.state.settings.search_index = 0;
+                self.settings_nav_position = None;
+            }
             SettingsFocus::ProjectSearch => edit(&mut self.state.projects_page.search),
             SettingsFocus::ArchiveSearch => edit(&mut self.state.projects_page.archive_search),
         }
@@ -3915,6 +3968,62 @@ impl ZealGuiApp {
         let key = ks.key.as_str();
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
 
+        if key == "escape" && self.dismiss_settings_menus() {
+            cx.notify();
+            return;
+        }
+        if !primary_mod
+            && matches!(key, "up" | "down")
+            && self.state.settings.focus == SettingsFocus::None
+            && !self.state.settings.raw_editor_open
+        {
+            self.state.settings.focus = SettingsFocus::SectionSearch;
+            self.state.settings.search_index = self.state.settings.section.index();
+        }
+        if primary_mod && !ks.modifiers.alt && key.eq_ignore_ascii_case("f") {
+            self.dismiss_settings_menus();
+            self.state.settings.focus = SettingsFocus::SectionSearch;
+            self.state.settings.search_index = if self.state.settings.section_search.is_empty() {
+                self.state.settings.section.index()
+            } else {
+                0
+            };
+            cx.notify();
+            return;
+        }
+        if self.state.settings.focus == SettingsFocus::SectionSearch
+            && matches!(key, "up" | "down" | "enter" | "escape")
+        {
+            let settings = &mut self.state.settings;
+            let hits = SettingsSection::results(&settings.section_search);
+            let count = hits.len() + usize::from(settings.raw_match());
+            match key {
+                "escape" => {
+                    if settings.section_search.is_empty() {
+                        settings.focus = if settings.raw_editor_open {
+                            SettingsFocus::RawToml
+                        } else {
+                            SettingsFocus::None
+                        };
+                    }
+                    settings.section_search.clear();
+                    settings.search_index = 0;
+                }
+                "enter" => {
+                    if let Some(&(page, row)) = hits.get(settings.search_index) {
+                        self.navigate_settings(page, row, cx);
+                    } else if settings.raw_match() {
+                        self.open_settings_raw();
+                    }
+                }
+                "up" => settings.search_index = settings.search_index.saturating_sub(1),
+                _ => {
+                    settings.search_index = (settings.search_index + 1).min(count.saturating_sub(1))
+                }
+            }
+            cx.notify();
+            return;
+        }
         if primary_mod && !ks.modifiers.alt {
             if self.state.shortcuts.action_for(key, ks.modifiers.shift)
                 == Some(ShortcutAction::Settings)
@@ -3927,7 +4036,7 @@ impl ZealGuiApp {
                 self.state
                     .movement(key, ks.modifiers.control, false, ks.modifiers.shift)
             {
-                scroll_by(&self.settings_scroll, movement);
+                scroll_by(self.page_scroll(), movement);
                 cx.notify();
                 return;
             }
@@ -3963,7 +4072,7 @@ impl ZealGuiApp {
                 self.state
                     .movement(key, modifiers.control, modifiers.alt, modifiers.shift);
             if let Some(movement) = movement {
-                scroll_by(&self.settings_scroll, movement);
+                scroll_by(self.page_scroll(), movement);
                 cx.notify();
                 return;
             }
@@ -3999,7 +4108,6 @@ impl ZealGuiApp {
                     return;
                 }
                 let search = match self.state.settings.focus {
-                    SettingsFocus::SectionSearch => Some(&mut self.state.settings.section_search),
                     SettingsFocus::ProjectSearch => Some(&mut self.state.projects_page.search),
                     SettingsFocus::ArchiveSearch => {
                         Some(&mut self.state.projects_page.archive_search)
@@ -4017,19 +4125,6 @@ impl ZealGuiApp {
                 input.pop();
             }),
             "enter" => match self.state.settings.focus {
-                SettingsFocus::SectionSearch => {
-                    let q = self.state.settings.section_search.clone();
-                    if let Some(section) = SettingsSection::ALL
-                        .into_iter()
-                        .find(|s| s.matches_query(&q))
-                    {
-                        self.select_settings_section(section, cx);
-                    } else if q.to_lowercase().contains("toml") || q.to_lowercase().contains("raw")
-                    {
-                        self.state.settings.open_raw_editor();
-                        cx.notify();
-                    }
-                }
                 SettingsFocus::ApiKey(_) => self.submit_api_key(cx),
                 SettingsFocus::AccentHex => self.apply_accent_input(cx),
                 SettingsFocus::DefaultModel => self.apply_default_model_input(cx),
@@ -4127,7 +4222,9 @@ impl ZealGuiApp {
             self.state.autonomy_menu_open = false;
             cx.notify();
         }
-        if self.state.model_menu_open || self.side_model_menu_tab.is_some() {
+        if !self.state.settings.open
+            && (self.state.model_menu_open || self.side_model_menu_tab.is_some())
+        {
             match key {
                 "escape" => {
                     self.dismiss_model_picker(true);
@@ -5362,6 +5459,95 @@ impl Render for ZealGuiApp {
                 .child(onboarding::render_onboarding(self, &tokens, cx))
                 .into_any_element();
         }
+        if self.state.settings.open {
+            let settings = &self.state.settings;
+            let searching = !settings.section_search.trim().is_empty();
+            let index = if searching || settings.focus == SettingsFocus::SectionSearch {
+                settings.search_index
+            } else {
+                settings.section.index()
+            };
+            let position = (settings.section, index, searching);
+            if self.settings_nav_position != Some(position) {
+                let headings = if searching {
+                    0
+                } else {
+                    1 + SettingsSection::ALL
+                        .windows(2)
+                        .take(index)
+                        .filter(|pair| pair[0].group() != pair[1].group())
+                        .count()
+                };
+                self.settings_nav.scroll_to_item(index + headings);
+                self.settings_nav_position = Some(position);
+            }
+            if !settings.raw_editor_open && self.page_scroll().bounds().size.height == px(0.) {
+                self.settings_jump = self.settings_jump.or(settings.section.entry_row());
+            }
+            if let Some(title) = self.settings_jump.take() {
+                let anchor = gpui::ScrollAnchor::for_handle(self.page_scroll().clone());
+                anchor.scroll_to(window, cx);
+                self.settings_target = Some((title, anchor));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1600))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app
+                            .settings_target
+                            .as_ref()
+                            .is_some_and(|(label, _)| *label == title)
+                        {
+                            app.settings_target = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            return div()
+                .id("zeal-root")
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .when_some(ui_font_family, |el, family| el.font_family(family))
+                .bg(ThemeTokens::color(tokens.surface_chrome))
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .child(titlebar::render_titlebar(self, window, 0., &tokens, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(settings::render_settings_workspace(
+                            f32::from(vp.width),
+                            self,
+                            &tokens,
+                            cx,
+                        )),
+                )
+                .when_some(
+                    palette_modal::render_new_project_modal(self, &tokens, cx),
+                    |el, modal| el.child(modal),
+                )
+                .when_some(
+                    connections::render_connections_modal(self, &tokens, cx),
+                    |el, modal| el.child(modal),
+                )
+                .when_some(
+                    permission_modal::render_permission_modal(self, &tokens, cx),
+                    |el, modal| el.child(modal),
+                )
+                .when_some(
+                    palette_modal::render_confirmation_modal(self, &tokens, cx),
+                    |el, modal| el.child(modal),
+                )
+                .into_any_element();
+        }
+        self.settings_nav_position = None;
+        self.settings_target = None;
         let body = if self.state.disconnected.is_none()
             && self.state.active_session_id.is_none()
             && self.state.awaiting_initial_workspace
@@ -5926,9 +6112,6 @@ impl Render for ZealGuiApp {
             )
             .when(self.state.palette.is_open(), |el| {
                 el.child(palette_modal::render_palette_modal(self, &tokens, cx))
-            })
-            .when(self.state.settings.open, |el| {
-                el.child(settings::render_settings_overlay(self, &tokens, cx))
             })
             .when_some(
                 palette_modal::render_new_project_modal(self, &tokens, cx),

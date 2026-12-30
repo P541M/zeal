@@ -143,6 +143,41 @@ pub(crate) fn render_titlebar(
         matches!(window.window_decorations(), Decorations::Client { .. }),
     );
 
+    if state.settings.open {
+        return div()
+            .flex()
+            .items_center()
+            .h(px(bar_height))
+            .pt(px(chrome.top_resize_inset_px))
+            .pl(px(chrome.left_padding_px.max(12.)))
+            .pr(px(chrome.right_padding_px))
+            .child(
+                div()
+                    .id("back-to-chats")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                    .text_size(px(font_size::BASE))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(lucide_icon(Icon::ArrowLeft, 14., tokens.text_secondary))
+                    .child("Back to chats")
+                    .on_click(cx.listener(|app, _, _, cx| app.request_close_settings(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .when(chrome.show_window_controls, |el| {
+                el.child(render_window_controls(is_maximized, tokens))
+            });
+    }
     let left_slot_min_w = (chat_left_offset_px - chrome.left_padding_px).max(0.0);
 
     div()
