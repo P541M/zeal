@@ -3593,13 +3593,27 @@ impl CoreEngine {
                         if let Some(change) = self.settings_change() {
                             let sign_in = Arc::clone(sign_in);
                             blocking(move || {
+                                // CLIs count as checking before an API listing can report.
+                                let probes = [BackendKind::Claude, BackendKind::Codex]
+                                    .map(|backend| (backend, sign_in.claim_probe(backend)));
                                 sign_in.refresh_api_models(&change, true);
+                                sign_in.announce_models();
+                                for (backend, generation) in probes {
+                                    if let Some(generation) = generation {
+                                        sign_in.run_probe(
+                                            backend,
+                                            generation,
+                                            Some(change.clone()),
+                                        );
+                                    }
+                                }
                                 Ok(())
                             })
                             .await?;
+                        } else {
+                            sign_in.announce_models();
+                            sign_in.spawn_probes(None);
                         }
-                        sign_in.announce_models();
-                        sign_in.spawn_probes(self.settings_change());
                     }
                     sign_in.apply_cached_sign_in(&mut providers);
                 }

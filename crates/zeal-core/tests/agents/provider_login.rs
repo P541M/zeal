@@ -1775,7 +1775,8 @@ async fn a_failed_or_empty_install_keeps_the_command_and_none_of_its_output() {
         let mut rx = engine.subscribe_broadcast();
         await_install_plan(&engine, &mut rx).await;
         let caller = engine.register_caller();
-        start_install(&engine, INSTALL_CLAUDE, caller.id()).await;
+        let outcome = start_install(&engine, INSTALL_CLAUDE, caller.id()).await;
+        assert!(matches!(outcome, CommandOutcome::Direct(_)), "{outcome:?}");
         let mut seen = Vec::new();
         assert_eq!(setup_end(&mut rx, &mut seen).await, expected, "{scenario}");
         recv_until(&mut rx, |env| {

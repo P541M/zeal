@@ -499,15 +499,25 @@ impl SignInService {
         backend: BackendKind,
         settings_change: Option<SettingsChange>,
     ) {
-        if self.shutdown.is_cancelled() {
-            return;
+        if let Some(generation) = self.claim_probe(backend) {
+            self.run_probe(backend, generation, settings_change);
         }
-        let Some(generation) = ({
-            let mut guard = self.lock_state();
-            guard.start_probe(backend)
-        }) else {
-            return;
-        };
+    }
+
+    /// Marks `backend` as being checked. The caller must pass the result to `run_probe`.
+    pub(super) fn claim_probe(&self, backend: BackendKind) -> Option<u64> {
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        self.lock_state().start_probe(backend)
+    }
+
+    pub(super) fn run_probe(
+        self: &Arc<Self>,
+        backend: BackendKind,
+        generation: u64,
+        settings_change: Option<SettingsChange>,
+    ) {
         let Some(program) = self.program_for(backend) else {
             let mut guard = self.lock_state();
             guard.finish_probe(backend, generation);
