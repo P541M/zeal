@@ -49,6 +49,132 @@ impl RightPaneTab {
     }
 }
 
+/// Canonical display and keyboard shortcut order for the compact right-pane tool chooser.
+pub const RIGHT_PANE_TOOL_ORDER: [RightPaneTab; 6] = [
+    RightPaneTab::Diffs,
+    RightPaneTab::Files,
+    RightPaneTab::Terminal,
+    RightPaneTab::Browser,
+    RightPaneTab::SideChat,
+    RightPaneTab::Checkpoints,
+];
+
+/// Trigger button that opened the compact right-pane tool chooser popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChooserAnchor {
+    TitlebarButton,
+    RightPanePlusButton,
+}
+
+/// Pure open/selection state for the compact right-pane tool chooser popover.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolChooserState {
+    pub open: bool,
+    pub anchor: Option<ToolChooserAnchor>,
+    pub selected_index: usize,
+}
+
+impl ToolChooserState {
+    /// Opens the chooser anchored to `anchor` with the first tool selected.
+    pub fn open(&mut self, anchor: ToolChooserAnchor) {
+        self.open = true;
+        self.anchor = Some(anchor);
+        self.selected_index = 0;
+    }
+
+    /// Closes the chooser if open, returning whether state changed.
+    pub fn close(&mut self) -> bool {
+        if self.open {
+            self.open = false;
+            self.anchor = None;
+            self.selected_index = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves the selection by `delta`, wrapping around `RIGHT_PANE_TOOL_ORDER`.
+    pub fn move_selection(&mut self, delta: isize) {
+        let len = RIGHT_PANE_TOOL_ORDER.len() as isize;
+        let next = (self.selected_index as isize + delta).rem_euclid(len);
+        self.selected_index = next as usize;
+    }
+
+    /// Selects the first tool in the chooser.
+    pub fn select_first(&mut self) {
+        self.selected_index = 0;
+    }
+
+    /// Selects the last tool in the chooser.
+    pub fn select_last(&mut self) {
+        self.selected_index = RIGHT_PANE_TOOL_ORDER.len().saturating_sub(1);
+    }
+
+    /// Returns the currently highlighted tool tab.
+    #[must_use]
+    pub fn selected_tab(&self) -> RightPaneTab {
+        RIGHT_PANE_TOOL_ORDER[self.selected_index.min(RIGHT_PANE_TOOL_ORDER.len() - 1)]
+    }
+
+    /// Maps shortcut digit keys `"1"`..=`"6"` to the matching tool tab.
+    #[must_use]
+    pub fn tab_for_shortcut_digit(key: &str) -> Option<RightPaneTab> {
+        match key {
+            "1" => Some(RIGHT_PANE_TOOL_ORDER[0]),
+            "2" => Some(RIGHT_PANE_TOOL_ORDER[1]),
+            "3" => Some(RIGHT_PANE_TOOL_ORDER[2]),
+            "4" => Some(RIGHT_PANE_TOOL_ORDER[3]),
+            "5" => Some(RIGHT_PANE_TOOL_ORDER[4]),
+            "6" => Some(RIGHT_PANE_TOOL_ORDER[5]),
+            _ => None,
+        }
+    }
+}
+
+/// Default width (logical px) of the compact right-pane tool chooser popover.
+pub const TOOL_CHOOSER_WIDTH_PX: f32 = 216.0;
+/// Minimum margin (logical px) between the tool chooser popover and viewport edges.
+pub const TOOL_CHOOSER_MARGIN_PX: f32 = 8.0;
+
+/// Computed position and width (logical px) for the tool chooser popover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolChooserLayout {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+}
+
+/// Computes a viewport-clamped position for the compact right-pane tool chooser.
+///
+/// `anchor_rect` is `(left, top, right, bottom)` in window pixels.
+#[must_use]
+pub fn compute_tool_chooser_layout(
+    anchor_rect: Option<(f32, f32, f32, f32)>,
+    viewport_w: f32,
+    viewport_h: f32,
+    titlebar_h: f32,
+    show_window_controls: bool,
+    compact_density: bool,
+) -> ToolChooserLayout {
+    let width = TOOL_CHOOSER_WIDTH_PX.min((viewport_w - TOOL_CHOOSER_MARGIN_PX * 2.0).max(160.0));
+    let row_h = if compact_density { 28.0 } else { 30.0 };
+    let popover_h = 12.0 + 6.0 * row_h + 5.0 * 2.0;
+    let (preferred_left, preferred_top) = if let Some((_, _, right, bottom)) = anchor_rect {
+        (right - width, bottom + 6.0)
+    } else {
+        let fallback_right_inset = if show_window_controls { 114.0 } else { 12.0 };
+        (viewport_w - fallback_right_inset - width, titlebar_h + 6.0)
+    };
+    let max_left = (viewport_w - width - TOOL_CHOOSER_MARGIN_PX).max(TOOL_CHOOSER_MARGIN_PX);
+    let max_top = (viewport_h - popover_h - TOOL_CHOOSER_MARGIN_PX).max(TOOL_CHOOSER_MARGIN_PX);
+    ToolChooserLayout {
+        left: preferred_left.clamp(TOOL_CHOOSER_MARGIN_PX, max_left),
+        top: preferred_top.clamp(TOOL_CHOOSER_MARGIN_PX, max_top),
+        width,
+    }
+}
+
 /// One open tab instance inside the Right Pane's tab strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RightPaneTabEntry {
@@ -2235,6 +2361,8 @@ pub struct RightPaneState {
     /// Whether the right pane is showing the centered tool launcher list instead
     /// of an open tab's view (e.g. on initial open or after clicking `+`).
     pub launcher_open: bool,
+    /// Compact floating tool chooser popover state.
+    pub tool_chooser: ToolChooserState,
     /// Whether the keyboard-accessible tab overflow menu is open.
     pub tab_overflow_open: bool,
     /// Highlighted row in the open tab overflow menu.
@@ -2279,6 +2407,7 @@ impl Default for RightPaneState {
             active_tab_id: None,
             next_tab_id: 1,
             launcher_open: true,
+            tool_chooser: ToolChooserState::default(),
             tab_overflow_open: false,
             tab_overflow_selected: 0,
             tab_strip_offset_px: 0.0,
@@ -2643,10 +2772,29 @@ impl RightPaneState {
             .filter(|(l, r)| l != r && has_id(*l) && has_id(*r));
     }
 
+    /// Returns `true` when at least one open tab can be restored.
+    #[must_use]
+    pub fn has_restorable_content(&self) -> bool {
+        !self.tab_entries.is_empty()
+    }
+
+    /// Opens the compact tool chooser popover, closing other right-pane menus.
+    pub fn open_tool_chooser(&mut self, anchor: ToolChooserAnchor) {
+        self.split_menu_open = false;
+        self.tab_overflow_open = false;
+        self.tool_chooser.open(anchor);
+    }
+
+    /// Closes the compact tool chooser popover if open, returning whether state changed.
+    pub fn close_tool_chooser(&mut self) -> bool {
+        self.tool_chooser.close()
+    }
+
     /// Opens `tab` in the right pane's tab strip (focusing the active or first
     /// existing instance if already open, or creating one) and switches away
     /// from the launcher.
     pub fn open_tab(&mut self, tab: RightPaneTab) {
+        let _ = self.tool_chooser.close();
         if let Some(active) = self.active_entry()
             && active.kind == tab
         {
@@ -2664,6 +2812,7 @@ impl RightPaneState {
     /// Opens a fresh tab instance for `tab` when `tab.allows_multiple()`, or
     /// focuses the existing tab for singleton kinds (`Checkpoints`, `Browser`).
     pub fn open_new_tab(&mut self, tab: RightPaneTab) -> u64 {
+        let _ = self.tool_chooser.close();
         if !tab.allows_multiple()
             && let Some(existing) = self.tab_entries.iter().find(|e| e.kind == tab).copied()
         {
@@ -2705,6 +2854,7 @@ impl RightPaneState {
         let Some(entry) = self.tab_entries.iter().find(|e| e.id == id).copied() else {
             return;
         };
+        let _ = self.tool_chooser.close();
         let prev = self.active_tab_id;
         if prev != Some(id) {
             if let Some(p) = prev {
@@ -3581,5 +3731,188 @@ mod tests {
         // Collapsing all returns to the 3 root entries.
         files.collapse_all_dirs();
         assert_eq!(files.flattened_tree().len(), 3);
+    }
+
+    #[test]
+    fn tool_chooser_order_state_and_shortcuts() {
+        assert_eq!(
+            RIGHT_PANE_TOOL_ORDER,
+            [
+                RightPaneTab::Diffs,
+                RightPaneTab::Files,
+                RightPaneTab::Terminal,
+                RightPaneTab::Browser,
+                RightPaneTab::SideChat,
+                RightPaneTab::Checkpoints,
+            ]
+        );
+
+        let mut chooser = ToolChooserState::default();
+        assert!(!chooser.open);
+        assert_eq!(chooser.anchor, None);
+        assert!(!chooser.close());
+
+        chooser.open(ToolChooserAnchor::TitlebarButton);
+        assert!(chooser.open);
+        assert_eq!(chooser.anchor, Some(ToolChooserAnchor::TitlebarButton));
+        assert_eq!(chooser.selected_index, 0);
+        assert_eq!(chooser.selected_tab(), RightPaneTab::Diffs);
+
+        // Wrap backward from 0 -> last.
+        chooser.move_selection(-1);
+        assert_eq!(chooser.selected_index, 5);
+        assert_eq!(chooser.selected_tab(), RightPaneTab::Checkpoints);
+
+        // Wrap forward from last -> 0.
+        chooser.move_selection(1);
+        assert_eq!(chooser.selected_index, 0);
+        assert_eq!(chooser.selected_tab(), RightPaneTab::Diffs);
+
+        chooser.select_last();
+        assert_eq!(chooser.selected_tab(), RightPaneTab::Checkpoints);
+        chooser.select_first();
+        assert_eq!(chooser.selected_tab(), RightPaneTab::Diffs);
+
+        // Re-opening resets selection and updates anchor.
+        chooser.move_selection(2);
+        chooser.open(ToolChooserAnchor::RightPanePlusButton);
+        assert_eq!(chooser.anchor, Some(ToolChooserAnchor::RightPanePlusButton));
+        assert_eq!(chooser.selected_index, 0);
+
+        // Closing is idempotent.
+        assert!(chooser.close());
+        assert!(!chooser.open);
+        assert_eq!(chooser.anchor, None);
+        assert_eq!(chooser.selected_index, 0);
+        assert!(!chooser.close());
+
+        assert_eq!(
+            ToolChooserState::tab_for_shortcut_digit("1"),
+            Some(RightPaneTab::Diffs)
+        );
+        assert_eq!(
+            ToolChooserState::tab_for_shortcut_digit("2"),
+            Some(RightPaneTab::Files)
+        );
+        assert_eq!(
+            ToolChooserState::tab_for_shortcut_digit("3"),
+            Some(RightPaneTab::Terminal)
+        );
+        assert_eq!(
+            ToolChooserState::tab_for_shortcut_digit("4"),
+            Some(RightPaneTab::Browser)
+        );
+        assert_eq!(
+            ToolChooserState::tab_for_shortcut_digit("5"),
+            Some(RightPaneTab::SideChat)
+        );
+        assert_eq!(
+            ToolChooserState::tab_for_shortcut_digit("6"),
+            Some(RightPaneTab::Checkpoints)
+        );
+        assert_eq!(ToolChooserState::tab_for_shortcut_digit("0"), None);
+        assert_eq!(ToolChooserState::tab_for_shortcut_digit("7"), None);
+        assert_eq!(ToolChooserState::tab_for_shortcut_digit("a"), None);
+    }
+
+    #[test]
+    fn right_pane_has_restorable_content_and_tool_chooser_closes_menus() {
+        let mut right = RightPaneState::default();
+        assert!(!right.has_restorable_content());
+
+        right.split_menu_open = true;
+        right.tab_overflow_open = true;
+        right.open_tool_chooser(ToolChooserAnchor::TitlebarButton);
+        assert!(right.tool_chooser.open);
+        assert!(!right.split_menu_open);
+        assert!(!right.tab_overflow_open);
+
+        right.open_tab(RightPaneTab::Files);
+        assert!(right.has_restorable_content());
+        assert!(!right.tool_chooser.open);
+
+        right.open_tool_chooser(ToolChooserAnchor::RightPanePlusButton);
+        let term_id = right.open_new_tab(RightPaneTab::Terminal);
+        assert!(!right.tool_chooser.open);
+
+        right.open_tool_chooser(ToolChooserAnchor::RightPanePlusButton);
+        right.activate_tab_id(term_id);
+        assert!(!right.tool_chooser.open);
+
+        right.open_tool_chooser(ToolChooserAnchor::TitlebarButton);
+        assert!(right.close_tool_chooser());
+        assert!(!right.close_tool_chooser());
+
+        right.close_tab(RightPaneTab::Terminal);
+        assert!(right.has_restorable_content());
+        right.close_tab(RightPaneTab::Files);
+        assert!(!right.has_restorable_content());
+    }
+
+    #[test]
+    fn compute_tool_chooser_layout_anchors_and_clamps() {
+        // Anchored wide window: right-aligned beneath trigger.
+        let anchored = compute_tool_chooser_layout(
+            Some((900.0, 10.0, 960.0, 36.0)),
+            1280.0,
+            800.0,
+            40.0,
+            true,
+            false,
+        );
+        assert_eq!(anchored.width, TOOL_CHOOSER_WIDTH_PX);
+        assert_eq!(anchored.left, 960.0 - TOOL_CHOOSER_WIDTH_PX);
+        assert_eq!(anchored.top, 42.0);
+
+        // Narrow viewport clamps width and keeps left within margins.
+        let narrow = compute_tool_chooser_layout(
+            Some((10.0, 10.0, 40.0, 36.0)),
+            190.0,
+            800.0,
+            40.0,
+            true,
+            false,
+        );
+        assert_eq!(narrow.width, 174.0);
+        assert_eq!(narrow.left, TOOL_CHOOSER_MARGIN_PX);
+
+        // Very narrow viewport respects 160px minimum width floor and left margin.
+        let tiny = compute_tool_chooser_layout(None, 120.0, 800.0, 40.0, true, false);
+        assert_eq!(tiny.width, 160.0);
+        assert_eq!(tiny.left, TOOL_CHOOSER_MARGIN_PX);
+
+        // Short viewport clamps bottom within margins; compact height is 12px shorter.
+        let normal_h = 12.0 + 6.0 * 30.0 + 5.0 * 2.0; // 202.0
+        let compact_h = 12.0 + 6.0 * 28.0 + 5.0 * 2.0; // 190.0
+        let short_normal = compute_tool_chooser_layout(
+            Some((800.0, 180.0, 840.0, 210.0)),
+            1280.0,
+            240.0,
+            40.0,
+            true,
+            false,
+        );
+        assert_eq!(short_normal.top, 240.0 - normal_h - TOOL_CHOOSER_MARGIN_PX);
+        let short_compact = compute_tool_chooser_layout(
+            Some((800.0, 180.0, 840.0, 210.0)),
+            1280.0,
+            240.0,
+            40.0,
+            true,
+            true,
+        );
+        assert_eq!(
+            short_compact.top,
+            240.0 - compact_h - TOOL_CHOOSER_MARGIN_PX
+        );
+        assert_eq!(short_compact.top - short_normal.top, 12.0);
+
+        // Fallback insets differ for Windows (window controls) vs macOS.
+        let win_fb = compute_tool_chooser_layout(None, 1280.0, 800.0, 38.0, true, false);
+        assert_eq!(win_fb.left, 1280.0 - 114.0 - TOOL_CHOOSER_WIDTH_PX);
+        assert_eq!(win_fb.top, 44.0);
+        let mac_fb = compute_tool_chooser_layout(None, 1280.0, 800.0, 38.0, false, false);
+        assert_eq!(mac_fb.left, 1280.0 - 12.0 - TOOL_CHOOSER_WIDTH_PX);
+        assert_eq!(mac_fb.top, 44.0);
     }
 }

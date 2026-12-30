@@ -276,14 +276,20 @@ pub(crate) fn render_right_pane(
             );
         }
 
+        let plus_chooser_open = app.state.right_pane.tool_chooser.open
+            && app.state.right_pane.tool_chooser.anchor
+                == Some(crate::right_pane::ToolChooserAnchor::RightPanePlusButton);
+        let plus_active = launcher_open || plus_chooser_open;
+        let plus_bounds = app.right_pane_plus_bounds.clone();
         let new_tab_btn = div()
             .id("right-pane-new-tab-btn")
+            .relative()
             .cursor_pointer()
             .w(px(26.0))
             .h(px(26.0))
             .flex_shrink_0()
             .rounded(px(radius::ROW))
-            .when(launcher_open, |el| {
+            .when(plus_active, |el| {
                 el.bg(ThemeTokens::color(tokens.surface_active_item))
             })
             .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
@@ -293,15 +299,36 @@ pub(crate) fn render_right_pane(
             .child(lucide_icon(
                 Icon::Plus,
                 13.5,
-                if launcher_open {
+                if plus_active {
                     tokens.text_primary
                 } else {
                     tokens.text_secondary
                 },
             ))
-            .tooltip(text_tooltip("Open tool tab", tokens))
+            .child(
+                canvas(
+                    move |bounds, _w, _cx| {
+                        *plus_bounds.borrow_mut() = Some(bounds);
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .when(!plus_chooser_open, |el| {
+                el.tooltip(text_tooltip("Open tool tab", tokens))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                }),
+            )
             .on_click(cx.listener(|app, _ev, _w, cx| {
-                app.toggle_right_launcher(cx);
+                cx.stop_propagation();
+                app.toggle_right_plus_chooser(cx);
             }));
 
         let overflow_btn = div()
@@ -795,6 +822,204 @@ fn render_tool_cell(
         RightPaneTab::Checkpoints => render_checkpoints_tab(app, tokens, cx).into_any_element(),
         RightPaneTab::Terminal => render_terminal_tab(app, tab_id, tokens, cx).into_any_element(),
         RightPaneTab::Browser => render_browser_tab(app, tokens, cx).into_any_element(),
+    }
+}
+
+/// Renders the compact floating right-pane tool chooser popover.
+/// Returns `None` when completely hidden (animation progress `<= 0.005`).
+pub(crate) fn render_right_tool_chooser(
+    app: &ZealGuiApp,
+    layout: crate::right_pane::ToolChooserLayout,
+    progress: f32,
+    show_open_badges: bool,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> Option<impl IntoElement> {
+    if progress <= 0.005 {
+        return None;
+    }
+
+    let is_open = app.state.right_pane.tool_chooser.open;
+    let selected = app.state.right_pane.tool_chooser.selected_index;
+    let compact = app.state.appearance.density.is_compact();
+    let row_h = if compact { 28.0 } else { 30.0 };
+    let clamped = progress.clamp(0.0, 1.0);
+    let offset_y = (1.0 - clamped) * -5.0;
+
+    let mut popover = div()
+        .id("right-tool-chooser")
+        .absolute()
+        .left(px(layout.left))
+        .top(px(layout.top + offset_y))
+        .w(px(layout.width))
+        .opacity(clamped)
+        .p(px(6.0))
+        .rounded(px(radius::POPOVER))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.popover_bg()))
+        .shadow(vec![BoxShadow {
+            color: rgba(0x0000_0040).into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+        }])
+        .flex()
+        .flex_col()
+        .gap(px(2.0));
+
+    if is_open {
+        popover = popover
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                }),
+            );
+    }
+
+    for (idx, opt) in RIGHT_PANE_OPTIONS.iter().enumerate() {
+        let tab = opt.tab;
+        let is_selected = idx == selected;
+        let open_count = app.state.right_pane.count_tabs_of_kind(tab);
+        let icon_color = if is_selected {
+            tokens.text_primary
+        } else {
+            tokens.text_secondary
+        };
+
+        let mut row = div()
+            .id(("right-chooser-item", idx))
+            .w_full()
+            .h(px(row_h))
+            .px_2p5()
+            .rounded(px(radius::ROW))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .when(is_selected, |el| {
+                el.bg(ThemeTokens::color(tokens.surface_active_item))
+            })
+            .when(!is_selected && is_open, |el| {
+                el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(lucide_icon(opt.icon, 14.5, icon_color)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(font_size::BASE))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .truncate()
+                            .child(opt.launcher_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(show_open_badges && open_count == 1, |el| {
+                        el.child(
+                            div()
+                                .size(px(5.0))
+                                .rounded_full()
+                                .bg(ThemeTokens::color(tokens.accent)),
+                        )
+                    })
+                    .when(show_open_badges && open_count > 1, |el| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(ThemeTokens::color(tokens.accent_soft))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.accent_text))
+                                .child(format!("{open_count}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .size(px(18.0))
+                            .rounded(px(radius::KEYCAP))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(font_size::CAPTION))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(opt.keycap),
+                    ),
+            );
+
+        if is_open {
+            row = row
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.select_tool_from_chooser(tab, cx);
+                }));
+        }
+
+        popover = popover.child(row);
+    }
+
+    if is_open {
+        Some(
+            div()
+                .id("right-tool-chooser-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        app.dismiss_tool_chooser(true, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        app.dismiss_tool_chooser(true, cx);
+                    }),
+                )
+                .child(popover)
+                .into_any_element(),
+        )
+    } else {
+        Some(popover.into_any_element())
     }
 }
 
