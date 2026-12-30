@@ -13,6 +13,14 @@ fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
     }
 }
 
+fn type_text(state: &mut GuiState, text: &str) {
+    zeal_gui::text_cursor::insert_at_selection(
+        &mut state.composer_text,
+        &mut state.composer_selection,
+        text,
+    );
+}
+
 #[test]
 fn launchpad_transitions_to_chat_and_replays_in_lockstep() {
     let stream = vec![
@@ -573,7 +581,27 @@ fn contrast_ratio_matches_known_values() {
 fn main_text_is_readable_in_the_default_theme() {
     for theme in THEMES.map(|(mode, _)| (mode, SurfaceStyle::Solid)) {
         let t = ThemeTokens::for_mode(theme.0, theme.1);
-        assert_readable("text_primary", t.text_primary, &t, theme);
+        let all_surfaces = [
+            ("surface_chrome", t.surface_chrome),
+            ("surface_canvas", t.surface_canvas),
+            ("surface_raised", t.surface_raised),
+            ("surface_composer", t.surface_composer),
+            ("surface_subtle", t.surface_subtle),
+            ("surface_active_item", t.surface_active_item),
+        ];
+        for (fg_name, fg) in [
+            ("text_primary", t.text_primary),
+            ("text_secondary", t.text_secondary),
+            ("text_muted", t.text_muted),
+        ] {
+            for (bg_name, bg) in all_surfaces {
+                let ratio = contrast_ratio(fg, bg, BACKDROP);
+                assert!(
+                    ratio >= 4.5,
+                    "{fg_name} {fg:08X} on {bg_name} {bg:08X} in {theme:?}: {ratio:.2}"
+                );
+            }
+        }
         assert_readable("accent_text", t.accent_text, &t, theme);
     }
 }
@@ -2514,6 +2542,7 @@ fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
                 pre_shell_checkpoint_ids: Vec::new(),
                 checkpoint_failed: None,
                 pull_requests: Vec::new(),
+                models: Vec::new(),
             }),
         },
     ));
@@ -2564,6 +2593,7 @@ fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
                 pre_shell_checkpoint_ids: Vec::new(),
                 checkpoint_failed: None,
                 pull_requests: Vec::new(),
+                models: Vec::new(),
             }),
         },
     ));
@@ -2601,6 +2631,7 @@ fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
                 pre_shell_checkpoint_ids: Vec::new(),
                 checkpoint_failed: None,
                 pull_requests: Vec::new(),
+                models: Vec::new(),
             }),
         },
     ));
@@ -2789,10 +2820,18 @@ fn a_prompt_survives_a_lost_connection_and_is_never_doubled() {
 #[test]
 fn a_refused_provider_change_shows_the_provider_that_still_runs() {
     let mut state = recovery_state([]);
-    let before = state.active_backend;
+    let before = (
+        state.active_backend,
+        state.model.clone(),
+        state.acp_agent.clone(),
+        state.reasoning_effort.clone(),
+    );
     state.snapshot_backend();
     state.active_backend = zeal_protocol::BackendKind::Codex;
-    assert_ne!(before, state.active_backend);
+    state.model = Some("gpt-5".to_string());
+    state.acp_agent = Some("codex-acp".to_string());
+    state.reasoning_effort = Some("high".to_string());
+    assert_ne!(before.0, state.active_backend);
     state.apply_event(env(
         "s1",
         0,
@@ -2800,7 +2839,19 @@ fn a_refused_provider_change_shows_the_provider_that_still_runs() {
             reason: "a turn is running".to_string(),
         },
     ));
-    assert_eq!(state.active_backend, before);
+    assert_eq!(
+        (
+            state.active_backend,
+            state.model.clone(),
+            state.acp_agent.clone(),
+            state.reasoning_effort.clone(),
+        ),
+        before
+    );
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Rejected: a turn is running")
+    );
 }
 
 #[test]
@@ -2835,4 +2886,659 @@ fn a_message_during_a_turn_leaves_running_tools_alone_and_stop_is_sent_once() {
         Some(ClientCommand::CancelTurn { .. })
     ));
     assert_eq!(state.stop_turn(), None);
+}
+
+#[test]
+fn session_drafts_isolate_text_cursor_selection_attachments_and_mentions() {
+    let mut state = GuiState::new("/repo".to_string());
+    let replay_done = |state: &mut GuiState, sid: &str| {
+        state.apply_event(env(
+            sid,
+            0,
+            ServerEvent::ReplayComplete {
+                session_id: sid.to_string(),
+                last_seq: 1,
+            },
+        ));
+    };
+
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+
+    let file_a = zeal_gui::state::AttachedFile::from_path("a.txt".into());
+    let file_a_late = zeal_gui::state::AttachedFile::from_path("late_a.txt".into());
+    let file_b = zeal_gui::state::AttachedFile::from_path("b.txt".into());
+
+    type_text(&mut state, "Check the blue button in the sidebar @side");
+    state.composer_selection = Some((6, 14));
+    state.attach_files(vec![file_a.path.clone()]);
+    state.mark_mention_query_in_flight("A", "side");
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::MentionSuggestions {
+            query: "side".to_string(),
+            items: vec![
+                zeal_protocol::MentionSuggestion {
+                    kind: zeal_protocol::MentionSuggestionKind::File,
+                    label: "src/sidebar.rs".to_string(),
+                    detail: String::new(),
+                    insert_text: "@src/sidebar.rs".to_string(),
+                },
+                zeal_protocol::MentionSuggestion {
+                    kind: zeal_protocol::MentionSuggestionKind::File,
+                    label: "src/side_chat.rs".to_string(),
+                    detail: String::new(),
+                    insert_text: "@src/side_chat.rs".to_string(),
+                },
+            ],
+        },
+    ));
+    state.mention_selected = 1;
+    assert_eq!(state.mention_suggestions.len(), 2);
+
+    // Switch from A to B: composer must be isolated and clean for B.
+    state.select_session("B".to_string());
+    replay_done(&mut state, "B");
+    assert!(state.composer_text.is_empty());
+    assert_eq!(state.composer_selection, None);
+    assert!(state.attached_files.is_empty());
+    assert!(state.mention_suggestions.is_empty());
+    assert_eq!(state.mention_selected, 0);
+    assert_eq!(state.mention_query_in_flight, None);
+    assert!(!state.slash_open);
+
+    // Late mention response from A must not leak into B even if B types the same @query.
+    type_text(&mut state, "Draft for B @side");
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::MentionSuggestions {
+            query: "side".to_string(),
+            items: vec![zeal_protocol::MentionSuggestion {
+                kind: zeal_protocol::MentionSuggestionKind::File,
+                label: "src/from_a.rs".to_string(),
+                detail: String::new(),
+                insert_text: "@src/from_a.rs".to_string(),
+            }],
+        },
+    ));
+    assert!(
+        state.mention_suggestions.is_empty(),
+        "stale mention reply from A must not populate B"
+    );
+
+    // Late attachment picker initiated in A must attach to A's draft, not B.
+    state.attach_files_for_session(Some("A"), vec![file_a_late.path.clone()]);
+    assert!(state.attached_files.is_empty());
+
+    // Give B its own cursor, selection, and attachment.
+    state.composer_selection = Some((0, 5));
+    state.attach_files(vec![file_b.path.clone()]);
+
+    // Navigate back to A: A's full draft (including cursor, selection, attachments, mentions) returns.
+    assert_eq!(state.navigate_back().as_deref(), Some("A"));
+    replay_done(&mut state, "A");
+    assert_eq!(
+        state.composer_text,
+        "Check the blue button in the sidebar @side"
+    );
+    assert_eq!(state.composer_selection, Some((6, 14)));
+    assert_eq!(state.attached_files, vec![file_a, file_a_late]);
+    assert_eq!(state.mention_suggestions.len(), 2);
+    assert_eq!(state.mention_selected, 1);
+
+    // Navigate forward to B: B's full draft returns without A's state.
+    assert_eq!(state.navigate_forward().as_deref(), Some("B"));
+    replay_done(&mut state, "B");
+    assert_eq!(state.composer_text, "Draft for B @side");
+    assert_eq!(state.composer_selection, Some((0, 5)));
+    assert_eq!(state.attached_files, vec![file_b]);
+    assert!(state.mention_suggestions.is_empty());
+}
+
+#[test]
+fn pending_and_failed_session_switch_blocks_send_and_preserves_old_draft() {
+    let mut state = GuiState::new("/repo".to_string());
+    let replay_done = |state: &mut GuiState, sid: &str| {
+        state.apply_event(env(
+            sid,
+            0,
+            ServerEvent::ReplayComplete {
+                session_id: sid.to_string(),
+                last_seq: 1,
+            },
+        ));
+    };
+
+    // Seed B with its own saved draft first.
+    state.select_session("B".to_string());
+    replay_done(&mut state, "B");
+    type_text(&mut state, "Draft for B");
+    state.attach_files(vec!["b.txt".into()]);
+
+    // Switch to A and compose a private draft.
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+    type_text(&mut state, "Secret for A");
+    state.attach_files(vec!["secret.txt".into()]);
+    assert!(state.can_submit_composer());
+
+    // Begin switching to B, but delay ReplayComplete (pending switch).
+    state.select_session("B".to_string());
+    assert!(state.replaying);
+    assert_eq!(state.composer_text, "Draft for B");
+    assert!(!state.can_submit_composer());
+    assert_eq!(state.composer_send_command(), None);
+
+    // Simulate failed switch (CommandRejected while replaying).
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "session not found".to_string(),
+        },
+    ));
+    assert!(!state.replaying);
+    assert!(state.session_switch_failed);
+    assert!(!state.can_submit_composer());
+    assert_eq!(state.composer_send_command(), None);
+
+    // Return to A and finish replay: A's draft is intact and sendable to A.
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+    assert!(!state.session_switch_failed);
+    assert!(state.can_submit_composer());
+    let Some(ClientCommand::SendPrompt {
+        session_id,
+        content,
+    }) = state.composer_send_command()
+    else {
+        panic!("expected SendPrompt for A");
+    };
+    assert_eq!(session_id, "A");
+    assert!(content.contains("Secret for A"));
+    assert!(content.contains("secret.txt"));
+    assert!(!content.contains("Draft for B"));
+
+    // Switch to B and finish replay: send targets B with only B's draft and attachment.
+    state.select_session("B".to_string());
+    replay_done(&mut state, "B");
+    assert!(state.can_submit_composer());
+    let Some(ClientCommand::SendPrompt {
+        session_id,
+        content,
+    }) = state.composer_send_command()
+    else {
+        panic!("expected SendPrompt for B");
+    };
+    assert_eq!(session_id, "B");
+    assert!(content.contains("Draft for B"));
+    assert!(content.contains("b.txt"));
+    assert!(!content.contains("Secret for A"));
+    assert!(!content.contains("secret.txt"));
+}
+
+#[test]
+fn new_chat_and_side_chat_preserve_session_draft_isolation() {
+    let mut state = GuiState::new("/repo".to_string());
+    let replay_done = |state: &mut GuiState, sid: &str| {
+        state.apply_event(env(
+            sid,
+            0,
+            ServerEvent::ReplayComplete {
+                session_id: sid.to_string(),
+                last_seq: 1,
+            },
+        ));
+    };
+
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+    type_text(&mut state, "Keep A draft");
+    state.composer_selection = Some((4, 4));
+    state.attach_files(vec!["a.txt".into()]);
+
+    // Opening side chat and drafting there must not affect A's main draft.
+    let side_tab = state.open_side_from_message(1, Some("quoted".to_string()));
+    state.right_pane.side_mut(side_tab).unwrap().draft = "Side question".to_string();
+    assert_eq!(state.composer_text, "Keep A draft");
+    assert_eq!(state.composer_selection, Some((4, 4)));
+    assert_eq!(state.attached_files.len(), 1);
+
+    // Starting a new chat saves A's draft, clears the composer, and blocks send until SessionCreated.
+    state.begin_new_session();
+    assert!(state.awaiting_session_create);
+    assert!(state.composer_text.is_empty());
+    assert_eq!(state.composer_selection, None);
+    assert!(state.attached_files.is_empty());
+
+    // Typing while SessionCreated is still in flight belongs to the new chat, but cannot send yet.
+    type_text(&mut state, "New chat prompt");
+    assert!(!state.can_submit_composer());
+    assert_eq!(state.composer_send_command(), None);
+
+    // Once SessionCreated arrives, the new chat adopts the in-progress draft and can send.
+    state.apply_event(env(
+        "C",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "C".to_string(),
+            title: "New chat".to_string(),
+        },
+    ));
+    assert_eq!(state.active_session_id.as_deref(), Some("C"));
+    assert_eq!(state.composer_text, "New chat prompt");
+    assert!(state.can_submit_composer());
+
+    // Switching back to A restores A's draft and cursor, and returning to C restores C's draft.
+    state.select_session("A".to_string());
+    replay_done(&mut state, "A");
+    assert_eq!(state.composer_text, "Keep A draft");
+    assert_eq!(state.composer_selection, Some((4, 4)));
+    assert_eq!(state.attached_files.len(), 1);
+
+    state.select_session("C".to_string());
+    replay_done(&mut state, "C");
+    assert_eq!(state.composer_text, "New chat prompt");
+    assert!(state.attached_files.is_empty());
+}
+
+fn mention_reply(query: &str, label: &str) -> ServerEvent {
+    ServerEvent::MentionSuggestions {
+        query: query.to_string(),
+        items: vec![zeal_protocol::MentionSuggestion {
+            kind: zeal_protocol::MentionSuggestionKind::File,
+            label: label.to_string(),
+            detail: String::new(),
+            insert_text: format!("@{label}"),
+        }],
+    }
+}
+
+#[test]
+fn late_mention_reply_leaves_the_same_query_of_the_next_session_in_flight() {
+    let mut state = GuiState::new("/repo".to_string());
+    for sid in ["A", "B"] {
+        state.select_session(sid.to_string());
+        state.apply_event(env(
+            sid,
+            0,
+            ServerEvent::ReplayComplete {
+                session_id: sid.to_string(),
+                last_seq: 1,
+            },
+        ));
+        type_text(&mut state, "@side");
+        state.mark_mention_query_in_flight(sid, "side");
+    }
+
+    state.apply_event(env("", 0, mention_reply("side", "from_a.rs")));
+    assert!(state.mention_suggestions.is_empty());
+    state.apply_event(env("", 0, mention_reply("side", "from_b.rs")));
+    assert_eq!(state.mention_suggestions[0].label, "from_b.rs");
+}
+
+#[test]
+fn text_and_files_without_a_session_survive_until_the_next_new_chat() {
+    let mut state = GuiState::new("/repo".to_string());
+    state.begin_new_session();
+    type_text(&mut state, "not yet assigned");
+    // The picker was opened before SessionCreated.
+    state.select_session("A".to_string());
+    state.attach_files_for_session(None, vec!["early.txt".into()]);
+    assert!(state.composer_text.is_empty());
+    assert!(state.attached_files.is_empty());
+
+    state.begin_new_session();
+    assert_eq!(state.composer_text, "not yet assigned");
+    assert_eq!(state.attached_files.len(), 1);
+
+    // Picked before SessionCreated, returned after it.
+    state.apply_event(env(
+        "C",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "C".to_string(),
+            title: "New chat".to_string(),
+        },
+    ));
+    state.select_session("A".to_string());
+    state.attach_files_for_session(None, vec!["late.txt".into()]);
+    assert!(state.attached_files.is_empty());
+    state.select_session("C".to_string());
+    assert_eq!(state.attached_files.len(), 2);
+}
+
+#[test]
+fn drafts_are_dropped_only_when_their_session_is_removed() {
+    let mut state = GuiState::new("/repo".to_string());
+    let listed = |ids: &[&str]| ServerEvent::SessionList {
+        sessions: ids
+            .iter()
+            .map(|id| summary(id, "/repo", false, 0))
+            .collect(),
+    };
+    state.apply_event(env("", 0, listed(&["A", "B"])));
+    state.select_session("A".to_string());
+    type_text(&mut state, "draft A");
+    state.select_session("B".to_string());
+
+    // Until the list drops the session, the delete is not confirmed.
+    state.apply_event(env("", 0, listed(&["A", "B"])));
+    state.select_session("A".to_string());
+    assert_eq!(state.composer_text, "draft A");
+
+    state.select_session("B".to_string());
+    state.apply_event(env("", 0, listed(&["B"])));
+    state.select_session("A".to_string());
+    assert!(state.composer_text.is_empty());
+
+    // Removing a project drops the drafts of its sessions.
+    type_text(&mut state, "draft in a removed project");
+    state.select_session("B".to_string());
+    state.request_confirmation(zeal_gui::actions::PendingConfirmation::DeleteProject {
+        workspace_root: "/repo".to_string(),
+        display_name: "repo".to_string(),
+        session_ids: vec!["A".to_string()],
+    });
+    let _ = state.confirm_pending_action();
+    state.select_session("A".to_string());
+    assert!(state.composer_text.is_empty());
+}
+
+#[test]
+fn thinking_blocks_start_collapsed_and_toggle_only_when_visible() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.select_session("s1".to_string());
+
+    // First assistant block has empty/whitespace thinking -> toggle must stay a no-op.
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::ThinkingDelta {
+            text: "   \n\t ".to_string(),
+        },
+    ));
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+    state.toggle_thinking(0);
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+    assert!(!state.toggle_latest_thinking());
+
+    // Real reasoning appends to the streaming block and defaults collapsed.
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::ThinkingDelta {
+            text: "Inspecting layout".to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::TokenDelta {
+            text: "Here is the answer.".to_string(),
+        },
+    ));
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+
+    // Direct toggle flips state cleanly.
+    state.toggle_thinking(0);
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: true,
+            ..
+        }
+    ));
+
+    // A later assistant block with no reasoning does not block toggle_latest_thinking
+    // from targeting the latest block that actually has visible reasoning.
+    state.apply_event(env("s1", 4, ServerEvent::TurnCompleted));
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::TokenDelta {
+            text: "Follow-up without reasoning.".to_string(),
+        },
+    ));
+    assert_eq!(state.blocks.len(), 2);
+    state.toggle_thinking(1);
+    assert!(matches!(
+        &state.blocks[1],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+    assert!(state.toggle_latest_thinking());
+    assert!(matches!(
+        &state.blocks[0],
+        ChatBlock::Assistant {
+            thinking_expanded: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn copyable_message_text_preserves_raw_markdown_and_excludes_non_messages() {
+    use zeal_gui::state::ToolActivityGroup;
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    let user_raw = "  Line 1\n- [link](https://example.com)\n```rs\nfn main() {}\n```  ";
+    let assistant_raw = "## Heading\n\n- item 1\n- item 2\n\n```rust\nlet x = 1;\n```\n";
+    state.blocks = vec![
+        ChatBlock::User(user_raw.to_string()),
+        ChatBlock::Assistant {
+            thinking: "internal reasoning".to_string(),
+            thinking_expanded: false,
+            markdown: assistant_raw.to_string(),
+            streaming: false,
+        },
+        ChatBlock::Assistant {
+            thinking: "thinking".to_string(),
+            thinking_expanded: false,
+            markdown: "partial reply".to_string(),
+            streaming: true,
+        },
+        ChatBlock::ToolGroup(ToolActivityGroup {
+            items: Vec::new(),
+            expanded: false,
+            user_expanded: None,
+            expanded_exploration_clusters: std::collections::HashSet::new(),
+        }),
+        ChatBlock::SystemNotice("notice".to_string()),
+        ChatBlock::User(String::new()),
+    ];
+    state.block_seqs = vec![1, 2, 3, 4, 5, 6];
+
+    assert_eq!(state.copyable_message_text(0), Some(user_raw));
+    assert_eq!(state.copyable_message_text(1), Some(assistant_raw));
+    assert_eq!(state.copyable_message_text(2), None);
+    assert_eq!(state.copyable_message_text(3), None);
+    assert_eq!(state.copyable_message_text(4), None);
+    assert_eq!(state.copyable_message_text(5), None);
+    assert_eq!(state.actionable_message_indices(), vec![0, 1]);
+}
+
+#[test]
+fn copied_feedback_is_turn_scoped_and_generation_guarded() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    let reply = "Same reply".to_string();
+    state.blocks = vec![
+        ChatBlock::Assistant {
+            thinking: String::new(),
+            thinking_expanded: false,
+            markdown: reply.clone(),
+            streaming: false,
+        },
+        ChatBlock::Assistant {
+            thinking: String::new(),
+            thinking_expanded: false,
+            markdown: reply,
+            streaming: false,
+        },
+    ];
+    state.block_seqs = vec![10, 20];
+
+    let g1 = state.mark_message_copied(0);
+    assert!(state.is_message_copied(0, 10));
+    assert!(!state.is_message_copied(1, 20));
+
+    let g2 = state.mark_message_copied(1);
+    assert_ne!(g1, g2);
+    assert!(!state.is_message_copied(0, 10));
+    assert!(state.is_message_copied(1, 20));
+
+    assert!(!state.clear_copied_message_if(g1));
+    assert!(state.is_message_copied(1, 20));
+    assert!(state.clear_copied_message_if(g2));
+    assert!(!state.is_message_copied(1, 20));
+}
+
+#[test]
+fn message_action_keyboard_navigation_works_in_standard_preset() {
+    use zeal_gui::actions::{InputFocus, KeyTarget};
+    use zeal_gui::state::{MessageActionFocus, MessageActionKind};
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    state.blocks = vec![
+        ChatBlock::User("first".to_string()),
+        ChatBlock::Assistant {
+            thinking: String::new(),
+            thinking_expanded: false,
+            markdown: "reply".to_string(),
+            streaming: false,
+        },
+    ];
+    state.block_seqs = vec![1, 2];
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // Shift+Tab from Composer lands on the last message's OpenInSideChat.
+    assert!(state.step_message_action_focus(true));
+    assert_eq!(state.input_focus, InputFocus::MessageAction);
+    assert_eq!(state.key_target(), KeyTarget::MessageAction);
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 1,
+            action: MessageActionKind::OpenInSideChat,
+        })
+    );
+
+    // Up/Down move between actionable messages while preserving action kind.
+    assert!(state.step_focused_message(-1));
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 0,
+            action: MessageActionKind::OpenInSideChat,
+        })
+    );
+    assert!(state.step_focused_message(1));
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 1,
+            action: MessageActionKind::OpenInSideChat,
+        })
+    );
+
+    // Stepping forward past the end restores Composer focus.
+    assert!(!state.step_message_action_focus(false));
+    assert_eq!(state.focused_message_action, None);
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // Tab from Composer lands on the first message's Copy action.
+    assert!(state.step_message_action_focus(false));
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 0,
+            action: MessageActionKind::Copy,
+        })
+    );
+
+    // Clear returns to Composer.
+    state.clear_message_action_focus();
+    assert_eq!(state.focused_message_action, None);
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+}
+
+#[test]
+fn thinking_is_live_only_while_the_model_is_thinking() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.select_session("s1".to_string());
+    let think = || ServerEvent::ThinkingDelta {
+        text: "plan".to_string(),
+    };
+
+    state.apply_event(env("s1", 1, think()));
+    assert_eq!(state.live_thinking_block(), Some(0));
+
+    // Awaiting a permission is not thinking.
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::PermissionRequested {
+            request_id: "req-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run cargo test".to_string(),
+            detail: String::new(),
+            details: None,
+        },
+    ));
+    assert_eq!(state.live_thinking_block(), None);
+    state.pending_approvals.clear();
+
+    // Nor is answering, although the block still streams.
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::TokenDelta {
+            text: "Answer".to_string(),
+        },
+    ));
+    assert_eq!(state.live_thinking_block(), None);
+
+    state.apply_event(env("s1", 4, think()));
+    assert_eq!(state.live_thinking_block(), Some(0));
+    state.apply_event(env("s1", 5, ServerEvent::TurnCancelled));
+    assert_eq!(state.live_thinking_block(), None);
+
+    // Only the newest unanswered side question waits, and only while connected.
+    let tab = state
+        .right_pane
+        .open_new_tab(zeal_gui::right_pane::RightPaneTab::SideChat);
+    let side = state.right_pane.side_mut(tab).expect("side chat tab");
+    side.push_question(10, "first".to_string(), false);
+    side.push_question(11, "second".to_string(), false);
+    let side = side.clone();
+    assert_eq!(state.side_thinking_since(&side, 10), None);
+    assert!(state.side_thinking_since(&side, 11).is_some());
+    state.disconnect("gone".to_string());
+    assert_eq!(state.side_thinking_since(&side, 11), None);
 }

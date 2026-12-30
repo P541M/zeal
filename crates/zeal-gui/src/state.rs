@@ -4,7 +4,7 @@ use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
-use crate::browser_model::{complete_url, key_to_input};
+use crate::browser_model::{DEFAULT_BROWSER_HOME_URL, complete_url, key_to_input};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
@@ -21,18 +21,21 @@ use crate::theme::{
 };
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zeal_core::AppearanceConfig;
 use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
-    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode,
-    CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage, LlmProviderKind,
-    MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
-    ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch, SessionSummary,
-    SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserPhase,
+    CheckoutMode, CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage,
+    LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
+    ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch,
+    SessionSummary, SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
+
+/// Duration of the brief subtle highlight on a revealed main-transcript message.
+pub const SOURCE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1600);
 
 /// Default context window budget assumed by the composer gauge ring before
 /// per-model metadata arrives from the daemon.
@@ -571,6 +574,29 @@ impl RecoveryBlock {
     }
 }
 
+/// In-memory unsent composer state scoped to a single session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComposerDraft {
+    pub text: String,
+    /// `(anchor, head)` in the [`crate::text_cursor`] model; `None` puts the caret at the end.
+    pub selection: Option<(usize, usize)>,
+    pub attached_files: Vec<AttachedFile>,
+    pub mention_suggestions: Vec<MentionSuggestion>,
+    pub mention_selected: usize,
+    pub slash_open: bool,
+}
+
+impl ComposerDraft {
+    /// Returns `true` when the draft holds no unsent text, attachments, mentions, or slash menu.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+            && self.attached_files.is_empty()
+            && self.mention_suggestions.is_empty()
+            && !self.slash_open
+    }
+}
+
 /// A prompt that was sent, until the session shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSubmission {
@@ -606,6 +632,7 @@ pub enum ChatBlock {
     User(String),
     Assistant {
         thinking: String,
+        thinking_expanded: bool,
         markdown: String,
         streaming: bool,
     },
@@ -788,6 +815,14 @@ impl WorkspaceInfoState {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.workspace_root.clone())
     }
+}
+
+/// Pure display model for the composer model trigger button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelTrigger {
+    pub name: String,
+    pub note: Option<String>,
+    pub tooltip: String,
 }
 
 /// Compact token usage state powering the composer `◔` context window gauge.
@@ -1187,6 +1222,27 @@ impl SetupState {
     }
 }
 
+/// Strips Windows verbatim (`\\?\`) prefixes, converting `\\?\UNC\server\share\...`
+/// back to `\\server\share\...`.
+#[must_use]
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn clamp_char_boundary(s: &str, pos: usize) -> usize {
+    let mut idx = pos.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// State for the centered New Project / Add Project modal popup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewProjectModalState {
@@ -1195,6 +1251,10 @@ pub struct NewProjectModalState {
     pub focus: NewProjectField,
     pub name: String,
     pub folder: String,
+    /// Caret byte offset within `name`; `None` means end of string.
+    pub name_cursor: Option<usize>,
+    /// Caret byte offset within `folder`; `None` means end of string.
+    pub folder_cursor: Option<usize>,
     pub init_git: bool,
     pub error: Option<String>,
 }
@@ -1214,6 +1274,8 @@ impl NewProjectModalState {
             NewProjectMode::CreateNew => NewProjectField::Name,
         };
         self.name.clear();
+        self.name_cursor = None;
+        self.folder_cursor = None;
         self.init_git = true;
         self.error = None;
         if current_workspace.trim().is_empty() {
@@ -1238,11 +1300,13 @@ impl NewProjectModalState {
     /// Updates the folder field after choosing a directory in the native picker.
     pub fn set_picked_folder(&mut self, path: &std::path::Path) {
         self.folder = path.to_string_lossy().into_owned();
+        self.folder_cursor = None;
         if self.mode == NewProjectMode::OpenExisting
             && self.name.trim().is_empty()
             && let Some(basename) = path.file_name().map(|n| n.to_string_lossy().into_owned())
         {
             self.name = basename;
+            self.name_cursor = None;
         }
         self.error = None;
     }
@@ -1264,6 +1328,119 @@ impl NewProjectModalState {
                     Some(std::path::PathBuf::from(folder).join(name))
                 }
             }
+        }
+    }
+
+    /// Returns the clamped UTF-8 byte offset of the caret for `field`.
+    #[must_use]
+    pub fn cursor_byte_offset(&self, field: NewProjectField) -> usize {
+        let (text, cursor) = match field {
+            NewProjectField::Name => (&self.name, self.name_cursor),
+            NewProjectField::Folder => (&self.folder, self.folder_cursor),
+        };
+        match cursor {
+            Some(pos) => clamp_char_boundary(text, pos),
+            None => text.len(),
+        }
+    }
+
+    /// Updates focus and clamps the newly focused field's cursor to a valid UTF-8 boundary.
+    pub fn set_focus(&mut self, field: NewProjectField) {
+        self.focus = field;
+        match field {
+            NewProjectField::Name => {
+                if let Some(pos) = self.name_cursor {
+                    let clamped = clamp_char_boundary(&self.name, pos);
+                    self.name_cursor = (clamped < self.name.len()).then_some(clamped);
+                }
+            }
+            NewProjectField::Folder => {
+                if let Some(pos) = self.folder_cursor {
+                    let clamped = clamp_char_boundary(&self.folder, pos);
+                    self.folder_cursor = (clamped < self.folder.len()).then_some(clamped);
+                }
+            }
+        }
+    }
+
+    /// Inserts `text` at the active field's caret position and advances the caret.
+    pub fn insert_str(&mut self, text: &str) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        field.insert_str(pos, text);
+        let new_pos = pos + text.len();
+        *cursor = (new_pos < field.len()).then_some(new_pos);
+        self.error = None;
+    }
+
+    /// Deletes the character immediately before the active field's caret.
+    pub fn backspace(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        if pos > 0 {
+            let prev = field[..pos]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            field.drain(prev..pos);
+            *cursor = (prev < field.len()).then_some(prev);
+        }
+        self.error = None;
+    }
+
+    /// Deletes the character immediately after the active field's caret.
+    pub fn delete(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        if pos < field.len() {
+            let next = field[pos..]
+                .chars()
+                .next()
+                .map_or(pos, |c| pos + c.len_utf8());
+            field.drain(pos..next);
+            *cursor = (pos < field.len()).then_some(pos);
+        }
+        self.error = None;
+    }
+
+    /// Moves the active field's caret one Unicode scalar value to the left.
+    pub fn move_left(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        let prev = field[..pos]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        *cursor = (prev < field.len()).then_some(prev);
+    }
+
+    /// Moves the active field's caret one Unicode scalar value to the right.
+    pub fn move_right(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        let next = field[pos..]
+            .chars()
+            .next()
+            .map_or(pos, |c| pos + c.len_utf8());
+        *cursor = (next < field.len()).then_some(next);
+    }
+
+    /// Moves the active field's caret to the start of the string.
+    pub fn move_home(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        *cursor = (!field.is_empty()).then_some(0);
+    }
+
+    /// Moves the active field's caret to the end of the string.
+    pub fn move_end(&mut self) {
+        let (_field, cursor) = self.active_field_and_cursor_mut();
+        *cursor = None;
+    }
+
+    fn active_field_and_cursor_mut(&mut self) -> (&mut String, &mut Option<usize>) {
+        match self.focus {
+            NewProjectField::Name => (&mut self.name, &mut self.name_cursor),
+            NewProjectField::Folder => (&mut self.folder, &mut self.folder_cursor),
         }
     }
 
@@ -1395,8 +1572,9 @@ impl ActivityState {
 pub enum ActivityStatusKind {
     WaitingApproval,
     Failed,
-    Cancelled,
     Working,
+    Interrupted,
+    Cancelled,
     Idle,
 }
 
@@ -1407,8 +1585,9 @@ impl ActivityStatusKind {
         match self {
             Self::WaitingApproval => "Waiting for approval",
             Self::Failed => "Failed",
-            Self::Cancelled => "Cancelled",
             Self::Working => "Working",
+            Self::Interrupted => "Interrupted",
+            Self::Cancelled => "Cancelled",
             Self::Idle => "Idle",
         }
     }
@@ -1806,6 +1985,8 @@ pub struct GuiState {
     pub forward_stack: Vec<String>,
     pub active_backend: BackendKind,
     pub model: Option<String>,
+    /// Most recent provider-reported model for this session (kept separate from `model`).
+    pub model_report: Option<zeal_protocol::ModelReport>,
     pub acp_agent: Option<String>,
     pub reasoning_effort: Option<String>,
     pub available_backends: Vec<BackendAvailability>,
@@ -1818,6 +1999,14 @@ pub struct GuiState {
     pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
     pub chat_scroll_state: ChatScrollState,
+    /// Sequence of the keyboard-focused / revealed message target in the main transcript.
+    pub focused_message_seq: Option<u64>,
+    /// Sequence awaiting scroll reveal into the main transcript viewport.
+    pub pending_source_reveal_seq: Option<u64>,
+    /// Sequence currently displaying the brief subtle post-reveal highlight.
+    pub highlighted_source_seq: Option<u64>,
+    /// Timestamp when `highlighted_source_seq` started (used for ease-out fade).
+    pub highlighted_source_at: Option<Instant>,
     pub streaming: bool,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
@@ -1838,11 +2027,18 @@ pub struct GuiState {
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
     pub composer_text: String,
+    /// Composer caret and selection as `(anchor, head)`; see [`crate::text_cursor`].
+    pub composer_selection: Option<(usize, usize)>,
     pub attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
+    mention_query_session_id: Option<String>,
+    pending_mention_queries: std::collections::VecDeque<(String, String)>,
     pub slash_open: bool,
+    session_drafts: HashMap<String, ComposerDraft>,
+    unassigned_draft: Option<ComposerDraft>,
+    unassigned_adopted_by: Option<String>,
     pub autonomy_menu_open: bool,
     pub model_menu_open: bool,
     pub model_search_query: String,
@@ -1866,6 +2062,9 @@ pub struct GuiState {
     pub input_focus: InputFocus,
     /// Open keyboard-accessible message actions menu target `(seq, display_text)`.
     pub message_menu: Option<(u64, String)>,
+    pub focused_message_action: Option<MessageActionFocus>,
+    pub copied_message: Option<CopiedMessageFeedback>,
+    copied_message_generation: u64,
     next_file_request_id: u64,
     pending_file_requests: HashMap<u64, PendingFileRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
@@ -1884,6 +2083,8 @@ pub struct GuiState {
     pub shortcuts: Shortcuts,
     pub last_seq: u64,
     pub replaying: bool,
+    /// True when the latest session switch or creation failed before confirming a destination.
+    pub session_switch_failed: bool,
     pub disconnected: Option<String>,
     /// Whether to offer the user to connect again.
     pub can_reconnect: bool,
@@ -1931,6 +2132,28 @@ pub struct GuiState {
     review_generation: u64,
 }
 
+/// Action buttons exposed on copyable transcript messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageActionKind {
+    Copy,
+    OpenInSideChat,
+}
+
+/// Which transcript message action currently holds keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageActionFocus {
+    pub block_idx: usize,
+    pub action: MessageActionKind,
+}
+
+/// Transient confirmation state shown after copying a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopiedMessageFeedback {
+    pub block_idx: usize,
+    pub seq: u64,
+    pub generation: u64,
+}
+
 impl GuiState {
     /// Initializes a fresh launchpad state for `workspace_root`.
     #[must_use]
@@ -1948,6 +2171,7 @@ impl GuiState {
             forward_stack: Vec::new(),
             active_backend: BackendKind::Claude,
             model: None,
+            model_report: None,
             acp_agent: None,
             reasoning_effort: None,
             available_backends: Vec::new(),
@@ -1960,6 +2184,10 @@ impl GuiState {
             pending_worktree_prompt: None,
             blocks: Vec::new(),
             chat_scroll_state: ChatScrollState::default(),
+            focused_message_seq: None,
+            pending_source_reveal_seq: None,
+            highlighted_source_seq: None,
+            highlighted_source_at: None,
             streaming: false,
             turn_started_at: None,
             thinking_started_at: None,
@@ -1980,11 +2208,17 @@ impl GuiState {
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
+            composer_selection: None,
             attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
             mention_selected: 0,
             mention_query_in_flight: None,
+            mention_query_session_id: None,
+            pending_mention_queries: std::collections::VecDeque::new(),
             slash_open: false,
+            session_drafts: HashMap::new(),
+            unassigned_draft: None,
+            unassigned_adopted_by: None,
             autonomy_menu_open: false,
             model_menu_open: false,
             model_search_query: String::new(),
@@ -2004,6 +2238,9 @@ impl GuiState {
             saved_panes_before_focus: None,
             input_focus: InputFocus::Composer,
             message_menu: None,
+            focused_message_action: None,
+            copied_message: None,
+            copied_message_generation: 0,
             next_file_request_id: 1,
             pending_file_requests: HashMap::new(),
             pending_confirmation: None,
@@ -2026,6 +2263,7 @@ impl GuiState {
             shortcuts: Shortcuts::default(),
             last_seq: 0,
             replaying: false,
+            session_switch_failed: false,
             disconnected: None,
             can_reconnect: true,
             reconnecting: false,
@@ -2298,15 +2536,19 @@ impl GuiState {
 
     /// Prepares UI state for a newly requested session (`+` button).
     pub fn begin_new_session(&mut self) {
+        self.save_active_composer_draft();
         if let Some(current) = self.active_session_id.take() {
             self.back_stack.push(current);
         }
         self.forward_stack.clear();
+        self.unassigned_adopted_by = None;
         self.leave_session();
         self.awaiting_session_create = true;
+        self.session_switch_failed = false;
         self.session_title = "New chat".to_string();
         self.blocks.clear();
         self.block_seqs.clear();
+        self.clear_source_reveal();
         self.reset_turn_progress();
         self.streaming = false;
         self.turn_started_at = None;
@@ -2326,13 +2568,8 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.context_gauge = ContextGauge::default();
         self.sync_context_window_for_active_model();
-        self.composer_text.clear();
-        self.attached_files.clear();
+        self.load_unassigned_composer_draft();
         self.pending_file_requests.clear();
-        self.mention_suggestions.clear();
-        self.mention_selected = 0;
-        self.mention_query_in_flight = None;
-        self.slash_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
         self.model_search_query.clear();
@@ -2344,6 +2581,9 @@ impl GuiState {
         self.replaying = false;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.model_report = None;
+        self.focused_message_action = None;
+        self.copied_message = None;
         self.invalidate_pulls();
         self.clear_active_review_for_session_switch();
     }
@@ -2354,7 +2594,7 @@ impl GuiState {
         if self.active_session_id.as_deref() == Some(session_id.as_str()) {
             return;
         }
-        if let Some(current) = self.active_session_id.take() {
+        if let Some(current) = self.active_session_id.clone() {
             self.back_stack.push(current);
         }
         self.forward_stack.clear();
@@ -2364,7 +2604,7 @@ impl GuiState {
     /// Navigates to the previous session in `back_stack`, returning its ID.
     pub fn navigate_back(&mut self) -> Option<String> {
         let prev = self.back_stack.pop()?;
-        if let Some(current) = self.active_session_id.take() {
+        if let Some(current) = self.active_session_id.clone() {
             self.forward_stack.push(current);
         }
         self.reset_for_session(prev.clone());
@@ -2374,7 +2614,7 @@ impl GuiState {
     /// Navigates to the next session in `forward_stack`, returning its ID.
     pub fn navigate_forward(&mut self) -> Option<String> {
         let next = self.forward_stack.pop()?;
-        if let Some(current) = self.active_session_id.take() {
+        if let Some(current) = self.active_session_id.clone() {
             self.back_stack.push(current);
         }
         self.reset_for_session(next.clone());
@@ -2399,6 +2639,37 @@ impl GuiState {
         self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
+        self.focused_message_action = None;
+    }
+
+    /// Effective model requested for the next turn.
+    ///
+    /// Returns the explicit session selection if non-blank; otherwise, for `Native`,
+    /// returns `[llm] default_model` once `config.toml` has loaded without errors.
+    #[must_use]
+    pub fn requested_model(&self) -> Option<&str> {
+        if let Some(m) = zeal_protocol::explicit_model(self.model.as_deref()) {
+            return Some(m);
+        }
+        if self.active_backend == BackendKind::Native
+            && self.settings.config_loaded
+            && self.settings.config_problem.is_none()
+        {
+            return zeal_protocol::explicit_model(Some(
+                &self.settings.parsed_config.llm.default_model,
+            ));
+        }
+        None
+    }
+
+    /// Truthful model identity for the active session, combining selection and report.
+    #[must_use]
+    pub fn model_identity(&self) -> zeal_protocol::ModelIdentity<'_> {
+        zeal_protocol::identify_model(
+            self.active_backend,
+            self.requested_model(),
+            self.model_report.as_ref(),
+        )
     }
 
     /// Returns the provider-grouped models visible in the composer model selector popup.
@@ -2408,7 +2679,7 @@ impl GuiState {
             &self.settings.provider_keys,
             &self.available_backends,
             self.active_backend,
-            self.model.as_deref(),
+            self.requested_model(),
             self.acp_agent.as_deref(),
         )
     }
@@ -2417,12 +2688,144 @@ impl GuiState {
     #[must_use]
     pub fn active_model_spec(&self) -> ModelSpec {
         let groups = self.visible_model_groups();
-        resolve_active_model(
+        let mut spec = resolve_active_model(
             &groups,
             self.active_backend,
-            self.model.as_deref(),
+            self.requested_model(),
             self.acp_agent.as_deref(),
-        )
+        );
+        if spec.is_provider_default()
+            && let zeal_protocol::ModelIdentity::DefaultConfirmed { model } = self.model_identity()
+        {
+            let catalog = crate::models::curated_catalog(&self.available_backends);
+            if let Some(matched) = catalog.iter().find(|entry| {
+                entry.backend == self.active_backend && zeal_protocol::same_model(&entry.id, model)
+            }) {
+                spec.supported_reasoning = matched.supported_reasoning.clone();
+                spec.unset_display_reasoning = matched.unset_display_reasoning;
+                spec.context_window_tokens = matched.context_window_tokens;
+            }
+        }
+        spec
+    }
+
+    /// Pure presentation model for the composer model trigger button.
+    #[must_use]
+    pub fn model_trigger(&self) -> ModelTrigger {
+        if self.active_backend == BackendKind::Acp {
+            let spec = self.active_model_spec();
+            return ModelTrigger {
+                name: spec.display_name,
+                note: None,
+                tooltip: "Select model & reasoning mode".to_string(),
+            };
+        }
+        let catalog = crate::models::curated_catalog(&self.available_backends);
+        let display_for = |id: &str| -> String {
+            catalog
+                .iter()
+                .find(|entry| {
+                    entry.backend == self.active_backend && zeal_protocol::same_model(&entry.id, id)
+                })
+                .map_or_else(|| id.to_string(), |entry| entry.display_name.clone())
+        };
+        let is_native_config_default = self.active_backend == BackendKind::Native
+            && zeal_protocol::explicit_model(self.model.as_deref()).is_none()
+            && self.requested_model().is_some();
+        let prefix = if is_native_config_default {
+            "Default from config.toml. "
+        } else {
+            ""
+        };
+        match self.model_identity() {
+            zeal_protocol::ModelIdentity::Default => ModelTrigger {
+                name: self.active_model_spec().display_name,
+                note: None,
+                tooltip: format!(
+                    "{prefix}Provider default. The provider has not reported a model yet."
+                ),
+            },
+            zeal_protocol::ModelIdentity::DefaultConfirmed { model } => ModelTrigger {
+                name: display_for(model),
+                note: Some("default".to_string()),
+                tooltip: format!("{prefix}Provider default. Last answered by `{model}`."),
+            },
+            zeal_protocol::ModelIdentity::Requested { model } => ModelTrigger {
+                name: display_for(model),
+                note: None,
+                tooltip: format!("{prefix}Requested `{model}`. Not confirmed yet."),
+            },
+            zeal_protocol::ModelIdentity::Confirmed { model } => ModelTrigger {
+                name: display_for(model),
+                note: None,
+                tooltip: format!("{prefix}Last answered by `{model}`."),
+            },
+            zeal_protocol::ModelIdentity::AnsweredBy { requested, model } => ModelTrigger {
+                name: display_for(requested),
+                note: Some(format!("→ {model}")),
+                tooltip: format!(
+                    "{prefix}Requested `{requested}`. Last answered by `{model}`. The next turn requests `{requested}`."
+                ),
+            },
+        }
+    }
+
+    /// Presentation model for the side-chat model trigger (selection only; side chat turns
+    /// are not confirmed by main-session reports).
+    #[must_use]
+    pub fn side_chat_model_trigger(&self) -> ModelTrigger {
+        let spec = self.active_model_spec();
+        if self.active_backend == BackendKind::Acp {
+            return ModelTrigger {
+                name: spec.display_name,
+                note: None,
+                tooltip: "Select model & reasoning mode".to_string(),
+            };
+        }
+        let is_native_config_default = self.active_backend == BackendKind::Native
+            && zeal_protocol::explicit_model(self.model.as_deref()).is_none()
+            && self.requested_model().is_some();
+        let prefix = if is_native_config_default {
+            "Default from config.toml. "
+        } else {
+            ""
+        };
+        match self.requested_model() {
+            None => ModelTrigger {
+                name: spec.display_name,
+                note: None,
+                tooltip: format!("{prefix}Provider default."),
+            },
+            Some(requested) => {
+                let catalog = crate::models::curated_catalog(&self.available_backends);
+                let name = catalog
+                    .iter()
+                    .find(|entry| {
+                        entry.backend == self.active_backend
+                            && zeal_protocol::same_model(&entry.id, requested)
+                    })
+                    .map_or_else(|| requested.to_string(), |entry| entry.display_name.clone());
+                ModelTrigger {
+                    name,
+                    note: None,
+                    tooltip: format!("{prefix}Requested `{requested}`."),
+                }
+            }
+        }
+    }
+
+    /// Builds `CreateSession` using only the current UI selection (never launch flags).
+    #[must_use]
+    pub fn new_session_command(&self, workspace_root: String) -> ClientCommand {
+        ClientCommand::CreateSession {
+            workspace_root,
+            title: None,
+            backend: Some(self.active_backend),
+            model: zeal_protocol::explicit_model(self.model.as_deref()).map(ToString::to_string),
+            autonomy_mode: Some(self.autonomy_mode),
+            acp_agent: self.acp_agent.clone(),
+            reasoning_effort: None,
+        }
     }
 
     /// Returns the effective [`ReasoningLevel`] displayed for the active model.
@@ -2437,6 +2840,8 @@ impl GuiState {
         let spec = self.active_model_spec();
         if spec.context_window_tokens > 0 {
             self.context_gauge.window_tokens = spec.context_window_tokens;
+        } else {
+            self.context_gauge.window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS;
         }
     }
 
@@ -2507,6 +2912,14 @@ impl GuiState {
             InputFocus::ActivityPanel if self.activity.is_expanded() => KeyTarget::ActivityPanel,
             InputFocus::ActivityTrigger => KeyTarget::ActivityTrigger,
             InputFocus::PullReview if self.pull_review.is_some() => KeyTarget::PullReview,
+            InputFocus::MessageAction
+                if !self.is_launchpad()
+                    && self
+                        .focused_message_action
+                        .is_some_and(|f| self.copyable_message_text(f.block_idx).is_some()) =>
+            {
+                KeyTarget::MessageAction
+            }
             _ => KeyTarget::Composer,
         }
     }
@@ -2824,6 +3237,7 @@ impl GuiState {
     pub fn apply_starter_prompt_suggestion(&mut self) -> bool {
         if self.composer_text.trim().is_empty() {
             self.composer_text = ONBOARDING_STARTER_PROMPT.to_string();
+            self.composer_selection = None;
             self.setup.show_starter_suggestion = false;
             self.input_focus = InputFocus::Composer;
             true
@@ -2968,6 +3382,7 @@ impl GuiState {
         } else if !pending.raw_input.is_empty() {
             self.composer_text = format!("{}\n\n{}", pending.raw_input, self.composer_text);
         }
+        self.composer_selection = None;
         for file in &pending.attached_files {
             if !self.attached_files.contains(file) {
                 self.attached_files.push(file.clone());
@@ -2989,6 +3404,7 @@ impl GuiState {
             && self.attached_files == pending.attached_files
         {
             self.composer_text.clear();
+            self.composer_selection = None;
             self.attached_files.clear();
         }
     }
@@ -3081,6 +3497,8 @@ impl GuiState {
         self.reconnecting = false;
         self.can_reconnect = true;
         self.daemon_stopping = None;
+        // Queries sent on the old connection will never be answered.
+        self.pending_mention_queries.clear();
         self.replaying = self.active_session_id.is_some();
         self.status_message = Some("Reconnected to the Zeal daemon".to_string());
     }
@@ -3114,6 +3532,8 @@ impl GuiState {
             self.pending_worktree_prompt = None;
         }
         self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
+        self.pending_mention_queries.clear();
         self.update_check_pending = false;
         self.invalidate_changes();
         self.invalidate_pulls_generation();
@@ -4834,6 +5254,7 @@ impl GuiState {
     }
 
     fn reset_for_session(&mut self, session_id: String) {
+        self.save_active_composer_draft();
         self.leave_session();
         let prev_workspace = self.workspace_root.clone();
         if let Some(summary) = self
@@ -4858,8 +5279,11 @@ impl GuiState {
             self.workspace_info = None;
             self.trust_banner = None;
         }
+        self.load_session_composer_draft(&session_id);
         self.active_session_id = Some(session_id);
+        self.model_report = None;
         self.awaiting_session_create = false;
+        self.session_switch_failed = false;
         self.awaiting_initial_workspace = false;
         self.checkout_mode = CheckoutMode::Local;
         self.active_worktree_id = None;
@@ -4869,6 +5293,7 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.blocks.clear();
         self.block_seqs.clear();
+        self.clear_source_reveal();
         self.reset_turn_progress();
         self.streaming = false;
         self.turn_started_at = None;
@@ -4895,9 +5320,47 @@ impl GuiState {
         self.replaying = true;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.focused_message_action = None;
+        self.copied_message = None;
         self.chat_scroll_state.pin_to_bottom();
         self.invalidate_changes();
         self.invalidate_pulls();
+    }
+
+    /// Index of the block whose reasoning is arriving now. Answering, a permission
+    /// prompt, a stop request and the end of the turn all leave no live block.
+    #[must_use]
+    pub fn live_thinking_block(&self) -> Option<usize> {
+        self.thinking_started_at?;
+        if !self.streaming || self.cancelling || !self.pending_approvals.is_empty() {
+            return None;
+        }
+        self.blocks.iter().rposition(|block| {
+            matches!(
+                block,
+                ChatBlock::Assistant {
+                    streaming: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Start of the wait for a side chat answer, while that answer can still arrive.
+    #[must_use]
+    pub fn side_thinking_since(
+        &self,
+        side: &crate::right_pane::SideChatPanelState,
+        question_seq: u64,
+    ) -> Option<Instant> {
+        let latest = side.entries.last()?;
+        if self.disconnected.is_some()
+            || latest.question_seq != question_seq
+            || latest.answer.is_some()
+        {
+            return None;
+        }
+        side.asked_at
     }
 
     /// Returns the recorded elapsed seconds for the active streaming turn.
@@ -4957,7 +5420,7 @@ impl GuiState {
     }
 
     /// Computes the highest-priority session status for the Activity trigger
-    /// and header: approvals and failures always outrank cancelled, running, and idle states.
+    /// and header: approvals and failures always outrank running, interrupted, cancelled, and idle states.
     #[must_use]
     pub fn activity_status(&self) -> (ActivityStatusKind, String) {
         if !self.pending_approvals.is_empty() {
@@ -5023,6 +5486,9 @@ impl GuiState {
             .is_some_and(|t| t.status == TaskStatus::Running);
         if self.streaming || any_running_agent || running_task {
             return (ActivityStatusKind::Working, "Working".to_string());
+        }
+        if matches!(self.turn_outcome, SessionTurnOutcome::Interrupted) {
+            return (ActivityStatusKind::Interrupted, "Interrupted".to_string());
         }
         if matches!(self.turn_outcome, SessionTurnOutcome::Cancelled)
             || self
@@ -5540,6 +6006,32 @@ impl GuiState {
         }
     }
 
+    /// Toggles the disclosure state of visible reasoning text for the assistant
+    /// block at `block_index`. No-op when reasoning text is empty or whitespace-only.
+    pub fn toggle_thinking(&mut self, block_index: usize) {
+        if let Some(ChatBlock::Assistant {
+            thinking,
+            thinking_expanded,
+            ..
+        }) = self.blocks.get_mut(block_index)
+            && !thinking.trim().is_empty()
+        {
+            *thinking_expanded = !*thinking_expanded;
+        }
+    }
+
+    /// Toggles the disclosure state of the latest assistant block that contains
+    /// visible reasoning text. Returns `true` if a block was toggled.
+    pub fn toggle_latest_thinking(&mut self) -> bool {
+        let Some(idx) = self.blocks.iter().rposition(
+            |b| matches!(b, ChatBlock::Assistant { thinking, .. } if !thinking.trim().is_empty()),
+        ) else {
+            return false;
+        };
+        self.toggle_thinking(idx);
+        true
+    }
+
     /// Toggles the disclosure state of the turn summary block at `block_index`.
     pub fn toggle_turn_summary(&mut self, block_index: usize) {
         if let Some(ChatBlock::TurnSummary(block)) = self.blocks.get_mut(block_index) {
@@ -5721,6 +6213,9 @@ impl GuiState {
                 ..
             } => {
                 self.left_pane.forget_project(workspace_root);
+                for session_id in session_ids {
+                    self.discard_session_draft(session_id);
+                }
                 if let Some(active_id) = self.active_session_id.as_deref()
                     && session_ids.iter().any(|id| id == active_id)
                 {
@@ -5847,13 +6342,74 @@ impl GuiState {
         self.input_focus = InputFocus::BrowserAddress;
     }
 
+    /// Navigates a genuinely fresh, user-opened Browser tab to the default home page once.
+    pub fn fresh_browser_open_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        let is_fresh = browser.phase == BrowserPhase::Closed
+            && browser.url.is_empty()
+            && !browser.no_browser
+            && browser.address_text().is_empty()
+            && browser.message.is_none()
+            && !browser.home_navigated;
+        if !is_fresh {
+            return None;
+        }
+        browser.home_navigated = true;
+        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    }
+
+    /// Navigates the visible Browser tab to the default home page.
+    pub fn navigate_home_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        browser.address_reset();
+        browser.overflow_open = false;
+        browser.home_navigated = true;
+        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
+        self.input_focus = InputFocus::Composer;
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    }
+
+    /// Retries the last URL (or current URL, or default home page) in the visible Browser tab.
+    pub fn retry_browser_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        let target = browser
+            .last_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .or_else(|| (!browser.url.is_empty()).then_some(browser.url.as_str()))
+            .unwrap_or(DEFAULT_BROWSER_HOME_URL)
+            .to_string();
+        browser.overflow_open = false;
+        browser.home_navigated = true;
+        browser.last_url = Some(target.clone());
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: target.into(),
+        })
+    }
+
     /// The command that opens what was typed into the URL bar.
     pub fn navigate_command(&mut self) -> Option<ClientCommand> {
         let typed = self.right_pane.browser.take_address();
         self.input_focus = InputFocus::Composer;
         let url = complete_url(typed?.expose());
         let session_id = self.visible_browser_session()?.to_string();
-        (!url.is_empty()).then(|| ClientCommand::BrowserNavigate {
+        if url.is_empty() {
+            return None;
+        }
+        self.right_pane.browser.home_navigated = true;
+        self.right_pane.browser.last_url = Some(url.clone());
+        Some(ClientCommand::BrowserNavigate {
             session_id,
             url: url.into(),
         })
@@ -5889,9 +6445,371 @@ impl GuiState {
         }
     }
 
+    /// Appends local file paths to the draft owned by `target_session_id`, even if the
+    /// user switched sessions or `SessionCreated` arrived while the file picker was open.
+    pub fn attach_files_for_session(
+        &mut self,
+        target_session_id: Option<&str>,
+        paths: Vec<std::path::PathBuf>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let resolved_target = match target_session_id {
+            Some(sid) => Some(sid.to_string()),
+            None => {
+                if self.active_session_id.is_none() {
+                    self.attach_files(paths);
+                    return;
+                }
+                self.unassigned_adopted_by.clone()
+            }
+        };
+        if let Some(sid) = resolved_target {
+            if self.active_session_id.as_deref() == Some(sid.as_str()) {
+                self.attach_files(paths);
+            } else {
+                let draft = self.session_drafts.entry(sid).or_default();
+                for path in paths {
+                    if !draft.attached_files.iter().any(|f| f.path == path) {
+                        draft.attached_files.push(AttachedFile::from_path(path));
+                    }
+                }
+            }
+        } else {
+            let draft = self
+                .unassigned_draft
+                .get_or_insert_with(ComposerDraft::default);
+            for path in paths {
+                if !draft.attached_files.iter().any(|f| f.path == path) {
+                    draft.attached_files.push(AttachedFile::from_path(path));
+                }
+            }
+        }
+    }
+
+    /// Clears the active composer text, selection, attachments, mentions, and slash state.
+    pub fn clear_composer(&mut self) {
+        self.composer_text.clear();
+        self.composer_selection = None;
+        self.attached_files.clear();
+        self.mention_suggestions.clear();
+        self.mention_selected = 0;
+        self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
+        self.slash_open = false;
+    }
+
+    /// Takes the active composer draft out of the composer, leaving it empty.
+    #[must_use]
+    pub fn take_composer_draft(&mut self) -> ComposerDraft {
+        let draft = self.snapshot_composer_draft();
+        self.clear_composer();
+        draft
+    }
+
+    /// Restores a previously taken [`ComposerDraft`] into the active composer.
+    pub fn restore_composer_draft(&mut self, draft: ComposerDraft) {
+        self.apply_composer_draft(draft);
+    }
+
+    /// Drops any saved in-memory draft for `session_id` (and clears the active composer if it matches).
+    pub fn discard_session_draft(&mut self, session_id: &str) {
+        self.session_drafts.remove(session_id);
+        if self.unassigned_adopted_by.as_deref() == Some(session_id) {
+            self.unassigned_adopted_by = None;
+        }
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.clear_composer();
+        }
+    }
+
+    /// Records an outgoing mention query so late replies from another session are ignored.
+    pub fn mark_mention_query_in_flight(&mut self, session_id: &str, query: &str) {
+        self.mention_query_session_id = Some(session_id.to_string());
+        self.mention_query_in_flight = Some(query.to_string());
+        self.note_mention_query_sent(session_id, query);
+    }
+
+    /// Records a sent `ResolveMentionQuery`. Replies carry no session ID and arrive in
+    /// send order, so this order identifies which session each reply belongs to.
+    pub fn note_mention_query_sent(&mut self, session_id: &str, query: &str) {
+        if self.pending_mention_queries.len() >= 32 {
+            self.pending_mention_queries.pop_front();
+        }
+        self.pending_mention_queries
+            .push_back((session_id.to_string(), query.to_string()));
+    }
+
+    /// Clears any tracked in-flight mention query.
+    pub fn clear_mention_query_in_flight(&mut self) {
+        self.mention_query_session_id = None;
+        self.mention_query_in_flight = None;
+    }
+
+    /// Marks the pending session switch as failed so sends stay blocked until a valid switch succeeds.
+    pub fn mark_session_switch_failed(&mut self) {
+        self.replaying = false;
+        self.session_switch_failed = true;
+    }
+
+    /// Returns `true` when the active composer has content and a confirmed destination session.
+    #[must_use]
+    pub fn can_submit_composer(&self) -> bool {
+        self.has_workspace()
+            && self.active_session_id.is_some()
+            && !self.awaiting_session_create
+            && !self.replaying
+            && !self.session_switch_failed
+            && (!self.composer_text.trim().is_empty() || !self.attached_files.is_empty())
+    }
+
+    /// Builds `ClientCommand::SendPrompt` for the active session when submission is allowed.
+    #[must_use]
+    pub fn composer_send_command(&self) -> Option<ClientCommand> {
+        if !self.can_submit_composer() {
+            return None;
+        }
+        let session_id = self.active_session_id.clone()?;
+        let raw_content = self.composer_text.trim();
+        let content =
+            format_prompt_with_attachments(raw_content, &self.attached_files, &self.workspace_root);
+        Some(ClientCommand::SendPrompt {
+            session_id,
+            content,
+        })
+    }
+
+    fn snapshot_composer_draft(&self) -> ComposerDraft {
+        let mention_selected = if self.mention_suggestions.is_empty() {
+            0
+        } else {
+            self.mention_selected
+                .min(self.mention_suggestions.len() - 1)
+        };
+        ComposerDraft {
+            text: self.composer_text.clone(),
+            selection: self.composer_selection,
+            attached_files: self.attached_files.clone(),
+            mention_suggestions: self.mention_suggestions.clone(),
+            mention_selected,
+            slash_open: self.slash_open,
+        }
+    }
+
+    fn apply_composer_draft(&mut self, draft: ComposerDraft) {
+        let mention_selected = if draft.mention_suggestions.is_empty() {
+            0
+        } else {
+            draft
+                .mention_selected
+                .min(draft.mention_suggestions.len() - 1)
+        };
+        self.composer_text = draft.text;
+        self.composer_selection = draft.selection;
+        self.attached_files = draft.attached_files;
+        self.mention_suggestions = draft.mention_suggestions;
+        self.mention_selected = mention_selected;
+        self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
+        self.slash_open = draft.slash_open;
+    }
+
+    fn save_active_composer_draft(&mut self) {
+        let draft = self.snapshot_composer_draft();
+        if let Some(sid) = self.active_session_id.clone() {
+            if draft.is_empty() {
+                self.session_drafts.remove(&sid);
+            } else {
+                self.session_drafts.insert(sid, draft);
+            }
+        } else if draft.is_empty() {
+            self.unassigned_draft = None;
+        } else {
+            self.unassigned_draft = Some(draft);
+        }
+    }
+
+    fn load_session_composer_draft(&mut self, session_id: &str) {
+        if let Some(draft) = self.session_drafts.remove(session_id) {
+            self.apply_composer_draft(draft);
+        } else {
+            self.clear_composer();
+        }
+    }
+
+    fn load_unassigned_composer_draft(&mut self) {
+        if let Some(draft) = self.unassigned_draft.take() {
+            self.apply_composer_draft(draft);
+        } else {
+            self.clear_composer();
+        }
+    }
+
     /// Closes the message actions menu if open.
     pub fn close_message_menu(&mut self) -> bool {
         self.message_menu.take().is_some()
+    }
+
+    /// Returns the exact copyable text for `block_idx`, if that block supports Copy.
+    #[must_use]
+    pub fn copyable_message_text(&self, block_idx: usize) -> Option<&str> {
+        match self.blocks.get(block_idx)? {
+            ChatBlock::User(text) if !text.is_empty() => Some(text.as_str()),
+            ChatBlock::Assistant {
+                markdown,
+                streaming: false,
+                ..
+            } if !markdown.trim().is_empty() => Some(markdown.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Indices of all transcript blocks that currently expose Copy / Open in Side Chat actions.
+    #[must_use]
+    pub fn actionable_message_indices(&self) -> Vec<usize> {
+        (0..self.blocks.len())
+            .filter(|&idx| self.copyable_message_text(idx).is_some())
+            .collect()
+    }
+
+    /// Steps keyboard focus across `(block_idx, Copy)` and `(block_idx, OpenInSideChat)`.
+    /// Returns `false` when focus leaves message actions back to the composer.
+    pub fn step_message_action_focus(&mut self, backwards: bool) -> bool {
+        let indices = self.actionable_message_indices();
+        if indices.is_empty() {
+            self.clear_message_action_focus();
+            return false;
+        }
+        let next = match self.focused_message_action {
+            None => {
+                let (block_idx, action) = if backwards {
+                    (
+                        indices[indices.len() - 1],
+                        MessageActionKind::OpenInSideChat,
+                    )
+                } else {
+                    (indices[0], MessageActionKind::Copy)
+                };
+                Some(MessageActionFocus { block_idx, action })
+            }
+            Some(cur) => {
+                let pos = indices.iter().position(|&idx| idx == cur.block_idx);
+                match pos {
+                    None => {
+                        let (block_idx, action) = if backwards {
+                            (
+                                indices[indices.len() - 1],
+                                MessageActionKind::OpenInSideChat,
+                            )
+                        } else {
+                            (indices[0], MessageActionKind::Copy)
+                        };
+                        Some(MessageActionFocus { block_idx, action })
+                    }
+                    Some(i) if backwards => match cur.action {
+                        MessageActionKind::OpenInSideChat => Some(MessageActionFocus {
+                            block_idx: cur.block_idx,
+                            action: MessageActionKind::Copy,
+                        }),
+                        MessageActionKind::Copy if i > 0 => Some(MessageActionFocus {
+                            block_idx: indices[i - 1],
+                            action: MessageActionKind::OpenInSideChat,
+                        }),
+                        MessageActionKind::Copy => None,
+                    },
+                    Some(i) => match cur.action {
+                        MessageActionKind::Copy => Some(MessageActionFocus {
+                            block_idx: cur.block_idx,
+                            action: MessageActionKind::OpenInSideChat,
+                        }),
+                        MessageActionKind::OpenInSideChat if i + 1 < indices.len() => {
+                            Some(MessageActionFocus {
+                                block_idx: indices[i + 1],
+                                action: MessageActionKind::Copy,
+                            })
+                        }
+                        MessageActionKind::OpenInSideChat => None,
+                    },
+                }
+            }
+        };
+        if let Some(target) = next {
+            self.focused_message_action = Some(target);
+            self.input_focus = InputFocus::MessageAction;
+            true
+        } else {
+            self.clear_message_action_focus();
+            false
+        }
+    }
+
+    /// Moves focus between actionable messages while preserving the focused action kind.
+    pub fn step_focused_message(&mut self, delta: isize) -> bool {
+        let Some(cur) = self.focused_message_action else {
+            return false;
+        };
+        let indices = self.actionable_message_indices();
+        if indices.is_empty() {
+            self.clear_message_action_focus();
+            return false;
+        }
+        let Some(pos) = indices.iter().position(|&idx| idx == cur.block_idx) else {
+            self.clear_message_action_focus();
+            return false;
+        };
+        let next_pos = pos.saturating_add_signed(delta).min(indices.len() - 1);
+        if next_pos == pos {
+            return false;
+        }
+        self.focused_message_action = Some(MessageActionFocus {
+            block_idx: indices[next_pos],
+            action: cur.action,
+        });
+        self.input_focus = InputFocus::MessageAction;
+        true
+    }
+
+    /// Clears focused message action and restores composer focus if it owned focus.
+    pub fn clear_message_action_focus(&mut self) {
+        self.focused_message_action = None;
+        if self.input_focus == InputFocus::MessageAction {
+            self.input_focus = InputFocus::Composer;
+        }
+    }
+
+    /// Records temporary "Copied" feedback for `block_idx` and returns its generation token.
+    pub fn mark_message_copied(&mut self, block_idx: usize) -> u64 {
+        self.copied_message_generation = self.copied_message_generation.wrapping_add(1);
+        let generation = self.copied_message_generation;
+        let seq = self.block_seqs.get(block_idx).copied().unwrap_or(0);
+        self.copied_message = Some(CopiedMessageFeedback {
+            block_idx,
+            seq,
+            generation,
+        });
+        self.message_menu = None;
+        generation
+    }
+
+    /// Clears "Copied" feedback only if it still matches `generation`.
+    pub fn clear_copied_message_if(&mut self, generation: u64) -> bool {
+        if self
+            .copied_message
+            .is_some_and(|c| c.generation == generation)
+        {
+            self.copied_message = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns whether `(block_idx, seq)` currently displays "Copied" feedback.
+    #[must_use]
+    pub fn is_message_copied(&self, block_idx: usize, seq: u64) -> bool {
+        self.copied_message
+            .is_some_and(|c| c.block_idx == block_idx && c.seq == seq)
     }
 
     /// Opens a fresh focused Side Chat tab quoting `excerpt` (or the message
@@ -5910,25 +6828,104 @@ impl GuiState {
             .map(|q| q.trim().to_string())
             .filter(|q| !q.is_empty());
         self.message_menu = None;
+        self.focused_message_action = None;
         self.right_pane_open = true;
         self.saved_panes_before_focus = None;
         let tab_id = self.right_pane.open_new_tab(RightPaneTab::SideChat);
         if let Some(side) = self.right_pane.side_mut(tab_id) {
             side.quote = quote;
             side.source_seq = Some(source_seq);
+            side.source_session_id = self.active_session_id.clone();
+            side.source_notice = None;
         }
         self.input_focus = InputFocus::SideChatInput;
         tab_id
     }
 
-    /// Returns focus to the main transcript at `source_seq` if still present.
+    /// Clears any pending or active main-transcript source reveal state.
+    pub fn clear_source_reveal(&mut self) {
+        self.focused_message_seq = None;
+        self.pending_source_reveal_seq = None;
+        self.highlighted_source_seq = None;
+        self.highlighted_source_at = None;
+    }
+
+    /// Returns the subtle highlight intensity `[0.0, 1.0]` for `seq` at `now`,
+    /// or `None` once finished. Honors reduced motion with a static `Some(1.0)`
+    /// until cleared.
+    #[must_use]
+    pub fn source_highlight_opacity(&self, seq: u64, now: Instant) -> Option<f32> {
+        if self.highlighted_source_seq != Some(seq) {
+            return None;
+        }
+        if self.appearance.reduced_motion {
+            return Some(1.0);
+        }
+        let started_at = self.highlighted_source_at?;
+        let elapsed = now.saturating_duration_since(started_at);
+        if elapsed >= SOURCE_HIGHLIGHT_DURATION {
+            return None;
+        }
+        let progress = elapsed.as_secs_f32() / SOURCE_HIGHLIGHT_DURATION.as_secs_f32();
+        Some((1.0 - progress).powi(2).clamp(0.0, 1.0))
+    }
+
+    /// Reveals and focuses the main transcript message matching `source_seq` strictly by sequence.
+    /// Returns `Some(idx)` when found; leaves focus, scroll, and reveal state untouched when missing.
     pub fn return_to_source_message(&mut self, source_seq: u64) -> Option<usize> {
+        let idx = self.block_seqs.iter().position(|&s| s == source_seq)?;
         if self.can_focus_conversation() {
             self.focus_conversation();
         } else {
             self.focus_composer();
         }
-        self.block_seqs.iter().position(|&s| s == source_seq)
+        self.focused_message_seq = Some(source_seq);
+        self.pending_source_reveal_seq = Some(source_seq);
+        self.highlighted_source_seq = Some(source_seq);
+        self.highlighted_source_at = Some(Instant::now());
+        self.chat_scroll_state.pinned_to_bottom = false;
+        Some(idx)
+    }
+
+    /// Reveals the quoted source message for Side Chat tab `tab_id`, checking
+    /// originating session identity first. Keeps draft, attachments, quote, and
+    /// source metadata intact in all outcomes. Sets a calm inline `source_notice`
+    /// instead of jumping when the source is unavailable.
+    pub fn return_side_tab_to_source(&mut self, tab_id: u64) -> Option<usize> {
+        let (source_seq, source_session_id) = {
+            let side = self.right_pane.side(tab_id)?;
+            (side.source_seq, side.source_session_id.clone())
+        };
+        let Some(seq) = source_seq else {
+            if let Some(side) = self.right_pane.side_mut(tab_id) {
+                side.source_notice = Some("Original message is no longer available.".to_string());
+            }
+            return None;
+        };
+        if let Some(orig_session) = source_session_id.as_deref()
+            && self.active_session_id.as_deref() != Some(orig_session)
+        {
+            if let Some(side) = self.right_pane.side_mut(tab_id) {
+                side.source_notice =
+                    Some("Original message belongs to another conversation.".to_string());
+            }
+            return None;
+        }
+        match self.return_to_source_message(seq) {
+            Some(idx) => {
+                if let Some(side) = self.right_pane.side_mut(tab_id) {
+                    side.source_notice = None;
+                }
+                Some(idx)
+            }
+            None => {
+                if let Some(side) = self.right_pane.side_mut(tab_id) {
+                    side.source_notice =
+                        Some("Original message is no longer in this conversation.".to_string());
+                }
+                None
+            }
+        }
     }
 
     /// Removes the attached file at `index` if present.
@@ -6306,8 +7303,12 @@ impl GuiState {
         pending: PendingWorktreePrompt,
         notice: String,
     ) {
-        if self.composer_text.is_empty() && self.attached_files.is_empty() {
+        if self.active_session_id.as_deref() == Some(pending.session_id.as_str())
+            && self.composer_text.is_empty()
+            && self.attached_files.is_empty()
+        {
             self.composer_text = pending.raw_input;
+            self.composer_selection = None;
             self.attached_files = pending.attached_files;
         }
         self.blocks.push(ChatBlock::SystemNotice(notice));
@@ -6332,9 +7333,11 @@ impl GuiState {
         updated.push_str(insert_text);
         updated.push(' ');
         self.composer_text = updated;
+        self.composer_selection = None;
         self.mention_suggestions.clear();
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
         true
     }
 
@@ -6437,11 +7440,20 @@ impl GuiState {
                     self.setup.created_project_dir = None;
                 }
                 let matches_active = self.active_session_id.as_deref() == Some(session_id.as_str());
-                let should_adopt = self.awaiting_session_create || self.active_session_id.is_none();
+                let was_unassigned = self.active_session_id.is_none();
+                let should_adopt = self.awaiting_session_create || was_unassigned;
                 if matches_active || should_adopt {
+                    if was_unassigned {
+                        self.unassigned_adopted_by = Some(session_id.clone());
+                    }
                     self.active_session_id = Some(session_id);
+                    self.model_report = None;
                     self.awaiting_session_create = false;
+                    self.session_switch_failed = false;
                     self.blocks.clear();
+                    self.focused_message_action = None;
+                    self.copied_message = None;
+                    self.clear_source_reveal();
                     self.streaming = false;
                     self.reset_turn_progress();
                     self.turn_started_at = None;
@@ -6489,6 +7501,17 @@ impl GuiState {
                 self.finish_streaming_assistant();
             }
             ServerEvent::SessionList { sessions } => {
+                let removed_ids: Vec<String> = self
+                    .sessions
+                    .iter()
+                    .filter(|old| !sessions.iter().any(|s| s.session_id == old.session_id))
+                    .map(|old| old.session_id.clone())
+                    .collect();
+                for removed_id in removed_ids {
+                    self.discard_session_draft(&removed_id);
+                }
+                self.session_drafts
+                    .retain(|sid, _| sessions.iter().any(|s| s.session_id == *sid));
                 if let Some(active) = self.active_session_id.as_deref()
                     && let Some(s) = sessions.iter().find(|s| s.session_id == active)
                 {
@@ -6515,6 +7538,7 @@ impl GuiState {
             }
             ServerEvent::ReplayComplete { last_seq, .. } => {
                 self.replaying = false;
+                self.session_switch_failed = false;
                 if last_seq > self.last_seq {
                     self.last_seq = last_seq;
                 }
@@ -6580,6 +7604,7 @@ impl GuiState {
                 } else {
                     self.blocks.push(ChatBlock::Assistant {
                         thinking: text,
+                        thinking_expanded: false,
                         markdown: String::new(),
                         streaming: true,
                     });
@@ -6599,6 +7624,7 @@ impl GuiState {
                 } else {
                     self.blocks.push(ChatBlock::Assistant {
                         thinking: String::new(),
+                        thinking_expanded: false,
                         markdown: text,
                         streaming: true,
                     });
@@ -6852,6 +7878,10 @@ impl GuiState {
                     self.context_gauge.cost_micros = v;
                 }
             }
+            ServerEvent::ModelReported { report } => {
+                self.model_report = Some(report);
+                self.sync_context_window_for_active_model();
+            }
             ServerEvent::RateLimitHit {
                 backend, message, ..
             } => {
@@ -6902,8 +7932,8 @@ impl GuiState {
                     zeal_protocol::TurnOutcome::Failed => SessionTurnOutcome::Failed {
                         message: summary.reason.clone().unwrap_or_default(),
                     },
-                    zeal_protocol::TurnOutcome::Cancelled
-                    | zeal_protocol::TurnOutcome::Interrupted => SessionTurnOutcome::Cancelled,
+                    zeal_protocol::TurnOutcome::Interrupted => SessionTurnOutcome::Interrupted,
+                    zeal_protocol::TurnOutcome::Cancelled => SessionTurnOutcome::Cancelled,
                 };
                 let expanded = summary.should_auto_expand();
                 self.blocks
@@ -6924,8 +7954,22 @@ impl GuiState {
                 ambiguous_tools,
                 affected_tools,
             } => {
+                self.streaming = false;
+                self.turn_started_at = None;
+                self.thinking_started_at = None;
                 self.cancelling = false;
                 self.recovery_sent = false;
+                self.turn_outcome = match kind {
+                    zeal_protocol::TurnFailureKind::Interrupted
+                    | zeal_protocol::TurnFailureKind::DaemonRestarted => {
+                        SessionTurnOutcome::Interrupted
+                    }
+                    zeal_protocol::TurnFailureKind::Auth
+                    | zeal_protocol::TurnFailureKind::RateLimit
+                    | zeal_protocol::TurnFailureKind::Other => SessionTurnOutcome::Failed {
+                        message: reason.clone(),
+                    },
+                };
                 // The card says the same as the error before it.
                 if let Some(idx) = self.last_turn_error.take()
                     && matches!(self.blocks.get(idx), Some(ChatBlock::SystemNotice(_)))
@@ -6966,6 +8010,11 @@ impl GuiState {
                 self.in_flight = None;
                 self.cancelling = false;
                 self.recovery_sent = false;
+                if self.replaying || self.awaiting_session_create {
+                    self.replaying = false;
+                    self.awaiting_session_create = false;
+                    self.session_switch_failed = true;
+                }
                 self.restore_submission();
                 if let Some(before) = self.backend_before_change.take() {
                     self.active_backend = before.backend;
@@ -7130,7 +8179,9 @@ impl GuiState {
                 }
             }
             ServerEvent::MentionSuggestions { query, items } => {
-                if self.palette.is_open() && self.palette.query() == query {
+                let session_matches = envelope.session_id.is_empty()
+                    || self.active_session_id.as_deref() == Some(envelope.session_id.as_str());
+                if session_matches && self.palette.is_open() && self.palette.query() == query {
                     self.palette.set_files(
                         items
                             .iter()
@@ -7138,10 +8189,38 @@ impl GuiState {
                             .map(|item| item.label.clone()),
                     );
                 }
-                if self.active_mention_prefix() == Some(query.as_str()) {
+                let queued_owner = if envelope.session_id.is_empty() {
+                    self.pending_mention_queries
+                        .iter()
+                        .position(|(_, q)| q == &query)
+                        .and_then(|pos| self.pending_mention_queries.remove(pos))
+                        .map(|(sid, _)| sid)
+                } else {
+                    None
+                };
+                let queued_owner_matches = queued_owner
+                    .as_deref()
+                    .is_none_or(|sid| self.active_session_id.as_deref() == Some(sid));
+                let query_matches_in_flight = match (
+                    self.mention_query_session_id.as_deref(),
+                    self.mention_query_in_flight.as_deref(),
+                ) {
+                    (Some(sid), Some(in_flight)) => {
+                        self.active_session_id.as_deref() == Some(sid)
+                            && in_flight == query.as_str()
+                    }
+                    (None, Some(in_flight)) => in_flight == query.as_str(),
+                    _ => false,
+                };
+                if session_matches
+                    && queued_owner_matches
+                    && !self.replaying
+                    && !self.session_switch_failed
+                    && query_matches_in_flight
+                    && self.active_mention_prefix() == Some(query.as_str())
+                {
                     self.mention_suggestions = items;
                     self.mention_selected = 0;
-                    self.mention_query_in_flight = None;
                 }
             }
             ServerEvent::WorkspaceInfo {

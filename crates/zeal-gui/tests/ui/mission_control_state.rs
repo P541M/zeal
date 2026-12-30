@@ -2845,9 +2845,125 @@ fn open_side_chat_preserves_main() {
     );
     assert_eq!(state.return_to_source_message(5), Some(0));
     assert_eq!(state.key_target(), KeyTarget::Conversation);
-    // Missing source falls back to transcript focus gracefully.
+    // Missing source leaves focus, scroll, and reveal state untouched.
     assert_eq!(state.return_to_source_message(999), None);
     assert_eq!(state.key_target(), KeyTarget::Conversation);
+}
+
+#[test]
+fn side_chat_back_to_source_uses_seq_and_handles_missing_source() {
+    use std::time::Duration;
+    use zeal_gui::state::SOURCE_HIGHLIGHT_DURATION;
+
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.apply_event(env(
+        "s1",
+        10,
+        ServerEvent::UserMessage {
+            content: "Repeated message".to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        11,
+        ServerEvent::TokenDelta {
+            text: "Repeated message".to_string(),
+        },
+    ));
+    state.apply_event(env("s1", 12, ServerEvent::TurnCompleted));
+    state.apply_event(env(
+        "s1",
+        20,
+        ServerEvent::UserMessage {
+            content: "Repeated message".to_string(),
+        },
+    ));
+
+    // Open side chat targeting the second identical user message (seq 20), not seq 10 or 11.
+    let tab_id = state.open_side_from_message(20, None);
+    {
+        let side = state.right_pane.side_mut(tab_id).unwrap();
+        side.draft = "Keep this draft".to_string();
+        side.source_notice = Some("Old notice".to_string());
+    }
+    state.chat_scroll_state.pin_to_bottom();
+    state.shortcuts = zeal_gui::shortcuts::Shortcuts::from_config(
+        zeal_gui::shortcuts::Preset::Vim,
+        &std::collections::BTreeMap::new(),
+    );
+
+    // Reveal finds exact index 2 (seq 20), unpins bottom scroll, focuses conversation,
+    // and keeps side draft + quote + source metadata intact while clearing old notice.
+    assert_eq!(state.return_side_tab_to_source(tab_id), Some(2));
+    assert_eq!(state.focused_message_seq, Some(20));
+    assert_eq!(state.pending_source_reveal_seq, Some(20));
+    assert_eq!(state.highlighted_source_seq, Some(20));
+    assert!(!state.chat_scroll_state.pinned_to_bottom);
+    assert_eq!(state.key_target(), KeyTarget::Conversation);
+    let side = state.right_pane.side(tab_id).unwrap();
+    assert_eq!(side.draft, "Keep this draft");
+    assert_eq!(side.quote.as_deref(), Some("Repeated message"));
+    assert_eq!(side.source_seq, Some(20));
+    assert_eq!(side.source_session_id.as_deref(), Some("s1"));
+    assert_eq!(side.source_notice, None);
+
+    // Highlight fades out when motion is enabled, and stays static under reduced motion.
+    let start = state.highlighted_source_at.unwrap();
+    assert_eq!(state.source_highlight_opacity(20, start), Some(1.0));
+    let mid = start + SOURCE_HIGHLIGHT_DURATION / 2;
+    let mid_alpha = state.source_highlight_opacity(20, mid).unwrap();
+    assert!(mid_alpha > 0.0 && mid_alpha < 1.0);
+    assert_eq!(
+        state.source_highlight_opacity(
+            20,
+            start + SOURCE_HIGHLIGHT_DURATION + Duration::from_millis(1)
+        ),
+        None
+    );
+    state.appearance.reduced_motion = true;
+    assert_eq!(
+        state.source_highlight_opacity(
+            20,
+            start + SOURCE_HIGHLIGHT_DURATION + Duration::from_secs(10)
+        ),
+        Some(1.0)
+    );
+    state.appearance.reduced_motion = false;
+
+    // Missing source in same session: does not steal focus from Side Chat or jump/unpin.
+    state.clear_source_reveal();
+    state.chat_scroll_state.pin_to_bottom();
+    state.input_focus = zeal_gui::actions::InputFocus::SideChatInput;
+    state.right_pane.side_mut(tab_id).unwrap().source_seq = Some(999);
+    assert_eq!(state.return_side_tab_to_source(tab_id), None);
+    assert_eq!(state.key_target(), KeyTarget::SideChat);
+    assert_eq!(state.pending_source_reveal_seq, None);
+    assert!(state.chat_scroll_state.pinned_to_bottom);
+    let side = state.right_pane.side(tab_id).unwrap();
+    assert_eq!(
+        side.source_notice.as_deref(),
+        Some("Original message is no longer in this conversation.")
+    );
+    assert_eq!(side.draft, "Keep this draft");
+    assert_eq!(side.quote.as_deref(), Some("Repeated message"));
+
+    // Originating session mismatch: explains instead of jumping to another conversation's seq.
+    state.active_session_id = Some("s2".to_string());
+    state.right_pane.side_mut(tab_id).unwrap().source_seq = Some(20);
+    state.right_pane.side_mut(tab_id).unwrap().source_session_id = Some("s1".to_string());
+    assert_eq!(state.return_side_tab_to_source(tab_id), None);
+    assert_eq!(state.key_target(), KeyTarget::SideChat);
+    assert_eq!(state.pending_source_reveal_seq, None);
+    assert_eq!(
+        state
+            .right_pane
+            .side(tab_id)
+            .unwrap()
+            .source_notice
+            .as_deref(),
+        Some("Original message belongs to another conversation.")
+    );
 }
 
 #[test]
@@ -3533,4 +3649,373 @@ fn review_ignores_old_generation() {
     assert!(state.right_pane.active_diffs().is_hunk_accepted("h1"));
     assert!(!state.right_pane.active_diffs().is_hunk_accepted("h2"));
     assert_eq!(state.composer_text, "keep my composer draft");
+}
+
+#[test]
+fn composer_separates_default_requested_and_reported_model() {
+    use zeal_protocol::{ModelIdentity, ModelReport};
+
+    let mut state = session_state();
+    state.active_backend = BackendKind::Claude;
+    state.model = None;
+
+    // 1. Default (no report)
+    assert_eq!(state.model_identity(), ModelIdentity::Default);
+    let t = state.model_trigger();
+    assert_eq!(t.name, "Claude (default)");
+    assert_eq!(t.note, None);
+    assert!(t.tooltip.contains("Provider default."));
+
+    // 2. DefaultConfirmed (provider reported a model while selection is None)
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 1,
+                backend: BackendKind::Claude,
+                requested: None,
+                model: "claude-sonnet-4-6-20260514".to_string(),
+            },
+        },
+    ));
+    assert_eq!(
+        state.model_identity(),
+        ModelIdentity::DefaultConfirmed {
+            model: "claude-sonnet-4-6-20260514"
+        }
+    );
+    let t = state.model_trigger();
+    assert_eq!(t.name, "Claude Sonnet 4.6");
+    assert_eq!(t.note.as_deref(), Some("default"));
+    assert!(t.tooltip.contains("claude-sonnet-4-6-20260514"));
+    // Provider report must never overwrite state.model.
+    assert_eq!(state.model, None);
+    // Side chat shows selection only, never the main-session report.
+    let side = state.side_chat_model_trigger();
+    assert_eq!(side.name, "Claude (default)");
+    assert_eq!(side.note, None);
+
+    // 3. Requested (user switches to an explicit model before any report for it)
+    state.apply_event(global_env(ServerEvent::SessionUpdated {
+        session_id: "s1".to_string(),
+        autonomy_mode: AutonomyMode::Supervised,
+        active_backend: BackendKind::Claude,
+        model: Some("opus".to_string()),
+        acp_agent: None,
+        reasoning_effort: None,
+    }));
+    assert_eq!(
+        state.model_identity(),
+        ModelIdentity::Requested { model: "opus" }
+    );
+    let t = state.model_trigger();
+    assert_eq!(t.name, "opus");
+    assert_eq!(t.note, None);
+    assert!(t.tooltip.contains("Not confirmed yet"));
+
+    // 4. AnsweredBy (alias resolved to concrete ID)
+    state.apply_event(env(
+        "s1",
+        4,
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 3,
+                backend: BackendKind::Claude,
+                requested: Some("opus".to_string()),
+                model: "claude-opus-4-6".to_string(),
+            },
+        },
+    ));
+    assert_eq!(
+        state.model_identity(),
+        ModelIdentity::AnsweredBy {
+            requested: "opus",
+            model: "claude-opus-4-6"
+        }
+    );
+    let t = state.model_trigger();
+    assert_eq!(t.name, "opus");
+    assert_eq!(t.note.as_deref(), Some("→ claude-opus-4-6"));
+    assert!(t.tooltip.contains("The next turn requests `opus`"));
+
+    // 5. Confirmed (exact/dated match)
+    state.apply_event(global_env(ServerEvent::SessionUpdated {
+        session_id: "s1".to_string(),
+        autonomy_mode: AutonomyMode::Supervised,
+        active_backend: BackendKind::Claude,
+        model: Some("claude-opus-4-6".to_string()),
+        acp_agent: None,
+        reasoning_effort: None,
+    }));
+    state.apply_event(env(
+        "s1",
+        6,
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 5,
+                backend: BackendKind::Claude,
+                requested: Some("claude-opus-4-6".to_string()),
+                model: "claude-opus-4-6-20260514".to_string(),
+            },
+        },
+    ));
+    assert_eq!(
+        state.model_identity(),
+        ModelIdentity::Confirmed {
+            model: "claude-opus-4-6-20260514"
+        }
+    );
+    let t = state.model_trigger();
+    assert_eq!(t.name, "Claude Opus 4.6");
+    assert_eq!(t.note, None);
+    assert!(
+        t.tooltip
+            .contains("Last answered by `claude-opus-4-6-20260514`")
+    );
+
+    // 6. Report arriving while streaming keeps the assistant block open.
+    state.apply_event(env(
+        "s1",
+        7,
+        ServerEvent::TokenDelta {
+            text: "Hel".to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        8,
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 7,
+                backend: BackendKind::Claude,
+                requested: Some("claude-opus-4-6".to_string()),
+                model: "claude-opus-4-6".to_string(),
+            },
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        9,
+        ServerEvent::TokenDelta {
+            text: "lo!".to_string(),
+        },
+    ));
+    let assistant_blocks: Vec<(&str, bool)> = state
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            zeal_gui::state::ChatBlock::Assistant {
+                markdown,
+                streaming,
+                ..
+            } => Some((markdown.as_str(), *streaming)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_blocks, vec![("Hello!", true)]);
+
+    // 7. Replay order independence: old report arrives BEFORE SessionUpdated when
+    // summary already holds the latest selection.
+    state.model = Some("claude-sonnet-4-6".to_string());
+    state.apply_event(env(
+        "s1",
+        10,
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 1,
+                backend: BackendKind::Claude,
+                requested: Some("claude-opus-4-6".to_string()),
+                model: "claude-opus-4-6".to_string(),
+            },
+        },
+    ));
+    assert_eq!(
+        state.model_identity(),
+        ModelIdentity::Requested {
+            model: "claude-sonnet-4-6"
+        }
+    );
+
+    // 8. CommandRejected restores the previous backend/model selection.
+    state.snapshot_backend();
+    state.active_backend = BackendKind::Codex;
+    state.model = Some("gpt-5.4".to_string());
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "turn active".to_string(),
+    }));
+    assert_eq!(state.active_backend, BackendKind::Claude);
+    assert_eq!(state.model.as_deref(), Some("claude-sonnet-4-6"));
+
+    // 9. new_session_command keeps None and custom IDs without using launch_model.
+    state.setup.launch_model = Some("should-not-leak".to_string());
+    state.model = None;
+    assert!(matches!(
+        state.new_session_command("C:\\repo".to_string()),
+        zeal_protocol::ClientCommand::CreateSession { model: None, .. }
+    ));
+    state.model = Some("my-org/custom-model".to_string());
+    assert!(matches!(
+        state.new_session_command("C:\\repo".to_string()),
+        zeal_protocol::ClientCommand::CreateSession {
+            model: Some(ref m),
+            ..
+        } if m == "my-org/custom-model"
+    ));
+
+    // 10. Session switch clears model_report and resets context window on unknown/default.
+    state.context_gauge.window_tokens = 1_000_000;
+    state.model = None;
+    state.sync_context_window_for_active_model();
+    assert_eq!(state.context_gauge.window_tokens, 200_000);
+    state.select_session("s2".to_string());
+    assert_eq!(state.model_report, None);
+}
+
+#[test]
+fn activity_distinguishes_interrupted_turn_from_cancellation() {
+    use zeal_gui::state::ActivityStatusKind;
+    use zeal_protocol::{
+        TurnChangesSummary, TurnFailureKind, TurnOutcome, TurnSummary, TurnUsageSummary,
+    };
+
+    let make_summary = |turn_seq, outcome, reason: Option<&str>| TurnSummary {
+        turn_seq,
+        outcome,
+        reason: reason.map(str::to_string),
+        elapsed_ms: None,
+        usage: TurnUsageSummary::default(),
+        mutating_tool_calls: 0,
+        changes: TurnChangesSummary::empty_turn_delta(),
+        checks: Vec::new(),
+        checkpoint_id: None,
+        pre_shell_checkpoint_ids: Vec::new(),
+        checkpoint_failed: None,
+        pull_requests: Vec::new(),
+        models: Vec::new(),
+    };
+    let interrupted = |turn_seq, kind, reason: &str| ServerEvent::TurnInterrupted {
+        turn_seq,
+        kind,
+        reason: reason.to_string(),
+        hint: None,
+        reset_at_unix: None,
+        has_partial_output: false,
+        had_side_effects: false,
+        ambiguous_tools: false,
+        affected_tools: Vec::new(),
+    };
+
+    let mut state = GuiState::new("C:/repo".to_string());
+    state.select_session("s1".to_string());
+
+    // 1. Replayed/live TurnSummary::Interrupted maps to Interrupted (not Cancelled).
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::TurnSummary {
+            summary: Box::new(make_summary(
+                1,
+                TurnOutcome::Interrupted,
+                Some("daemon restarted"),
+            )),
+        },
+    ));
+    assert_eq!(
+        state.activity_status(),
+        (ActivityStatusKind::Interrupted, "Interrupted".to_string())
+    );
+    assert_eq!(ActivityStatusKind::Interrupted.label(), "Interrupted");
+
+    // 2. AgentStateChanged("idle") preserves the interrupted outcome.
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::AgentStateChanged {
+            state: "idle".to_string(),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Interrupted);
+
+    // 3. Subsequent turn start -> Working, TurnCompleted -> Idle clears stale Interrupted.
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::UserMessage {
+            content: "try again".to_string(),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Working);
+    state.apply_event(env("s1", 4, ServerEvent::TurnCompleted));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Idle);
+
+    // 4. TurnInterrupted without trailing TurnSummary preserves Interrupted for
+    // Interrupted and DaemonRestarted, and clears streaming.
+    for (seq, kind) in [
+        (5, TurnFailureKind::Interrupted),
+        (7, TurnFailureKind::DaemonRestarted),
+    ] {
+        state.apply_event(env(
+            "s1",
+            seq,
+            ServerEvent::AgentStateChanged {
+                state: "streaming".to_string(),
+            },
+        ));
+        assert!(state.streaming);
+        state.apply_event(env("s1", seq + 1, interrupted(seq, kind, "cut short")));
+        assert!(!state.streaming);
+        assert_eq!(
+            state.activity_status(),
+            (ActivityStatusKind::Interrupted, "Interrupted".to_string())
+        );
+    }
+
+    // 5. TurnSummary::Completed also clears stale Interrupted to Idle.
+    state.apply_event(env(
+        "s1",
+        9,
+        ServerEvent::TurnSummary {
+            summary: Box::new(make_summary(9, TurnOutcome::Completed, None)),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Idle);
+
+    // 6. TurnInterrupted with Auth / RateLimit / Other maps to Failed.
+    for (seq, kind) in [
+        (10, TurnFailureKind::Auth),
+        (11, TurnFailureKind::RateLimit),
+        (12, TurnFailureKind::Other),
+    ] {
+        state.apply_event(env("s1", seq, interrupted(seq, kind, "provider error")));
+        assert_eq!(state.activity_status().0, ActivityStatusKind::Failed);
+    }
+
+    // 7. TurnSummary::Failed maps to Failed.
+    state.apply_event(env(
+        "s1",
+        13,
+        ServerEvent::TurnSummary {
+            summary: Box::new(make_summary(13, TurnOutcome::Failed, Some("boom"))),
+        },
+    ));
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Failed);
+
+    // 8. Deliberate cancellation stays Cancelled (both TurnCancelled and TurnSummary::Cancelled).
+    state.apply_event(env("s1", 14, ServerEvent::TurnCancelled));
+    assert_eq!(
+        state.activity_status(),
+        (ActivityStatusKind::Cancelled, "Cancelled".to_string())
+    );
+    state.apply_event(env(
+        "s1",
+        15,
+        ServerEvent::TurnSummary {
+            summary: Box::new(make_summary(15, TurnOutcome::Cancelled, None)),
+        },
+    ));
+    assert_eq!(
+        state.activity_status(),
+        (ActivityStatusKind::Cancelled, "Cancelled".to_string())
+    );
 }

@@ -32,7 +32,9 @@ use crate::anim::{
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::connections::{HubConfirmation, HubFocus, HubOrigin};
 use crate::icons::{Icon, lucide_icon};
-use crate::models::{ModelSpec, ProviderBrand, ReasoningLevel, clamp_reasoning_for_switch};
+use crate::models::{
+    ModelSpec, ProviderBrand, ProviderGroup, ReasoningLevel, filter_provider_groups,
+};
 use crate::palette::{PaletteAction, build_palette_items};
 use crate::right_pane::RightPaneTab;
 use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
@@ -42,7 +44,10 @@ use crate::state::{
     SetupStep, format_prompt_with_attachments,
 };
 use crate::terminal_model::TerminalModifiers;
-use crate::text_cursor::{CursorStep, TextCursor};
+use crate::text_cursor::{
+    CursorStep, TextCursor, backspace_at_selection, clamp_char_boundary, delete_at_selection,
+    insert_at_selection, move_selection, selected_range,
+};
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb, radius};
 use gpui::{
     Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
@@ -184,7 +189,7 @@ pub struct ZealGuiApp {
     launch_model: Option<String>,
     launch_acp_agent: Option<String>,
     launch_mode: Option<AutonomyMode>,
-    pending_mention_query: Option<(String, Instant)>,
+    pending_mention_query: Option<(Option<String>, String, Instant)>,
     pending_search_query: Option<(String, Instant)>,
     initial_list_requested: bool,
     pending_file_query: Option<(String, Instant)>,
@@ -205,6 +210,10 @@ pub struct ZealGuiApp {
     pub(crate) ui_font_menu_open: bool,
     pub(crate) mono_font_menu_open: bool,
     pub(crate) side_model_menu_open: bool,
+    pub(crate) model_picker_selected: usize,
+    pub(crate) model_picker_origin: ModelPickerOrigin,
+    pub(crate) model_picker_notice: Option<String>,
+    pub(crate) model_list_scroll: ScrollHandle,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
@@ -235,7 +244,6 @@ pub struct ZealGuiApp {
     pub(crate) last_caret_activity: Instant,
     pub(crate) caret_visible: bool,
     pub(crate) composer_layout: Rc<RefCell<Option<TextLayout>>>,
-    pub(crate) composer_selection: Option<(usize, usize)>,
     pub(crate) composer_selecting: bool,
     browser_surface: browser::BrowserSurface,
     _poller: gpui::Task<()>,
@@ -364,6 +372,10 @@ impl ZealGuiApp {
             ui_font_menu_open: false,
             mono_font_menu_open: false,
             side_model_menu_open: false,
+            model_picker_selected: 0,
+            model_picker_origin: ModelPickerOrigin::Main,
+            model_picker_notice: None,
+            model_list_scroll: ScrollHandle::new(),
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
             project_expand_anims: HashMap::new(),
@@ -394,7 +406,6 @@ impl ZealGuiApp {
             last_caret_activity: Instant::now(),
             caret_visible: true,
             composer_layout: Rc::new(RefCell::new(None)),
-            composer_selection: None,
             composer_selecting: false,
             browser_surface: browser::BrowserSurface::default(),
             _poller: poller,
@@ -443,6 +454,7 @@ impl ZealGuiApp {
                                     | KeyTarget::Confirmation
                                     | KeyTarget::ActivityTrigger
                                     | KeyTarget::ActivityPanel
+                                    | KeyTarget::MessageAction
                             )
                         {
                             CARET_BLINK_INTERVAL
@@ -783,12 +795,79 @@ impl ZealGuiApp {
 
     /// Opens the model menu. A choice of another provider hands the conversation over.
     pub(crate) fn open_provider_menu(&mut self, cx: &mut Context<Self>) {
+        self.open_model_picker(ModelPickerOrigin::Main);
+        cx.notify();
+    }
+
+    /// Opens the main or side model picker with clean highlight, search, and notice state.
+    pub(crate) fn open_model_picker(&mut self, origin: ModelPickerOrigin) {
+        self.model_picker_origin = origin;
+        self.model_picker_selected = 0;
+        self.model_picker_notice = None;
+        self.state.model_search_query.clear();
         self.model_selected_provider = Some(self.state.active_model_spec().provider);
-        self.state.model_menu_open = true;
         self.state.autonomy_menu_open = false;
         self.state.slash_open = false;
         self.state.mention_suggestions.clear();
-        cx.notify();
+        self.reasoning_dragging = false;
+        self.reasoning_drag_fraction = None;
+        self.reasoning_drag_preview_level = None;
+        self.reasoning_hover_stop = None;
+        match origin {
+            ModelPickerOrigin::Main => {
+                self.state.model_menu_open = true;
+                self.side_model_menu_open = false;
+            }
+            ModelPickerOrigin::Side => {
+                self.state.model_menu_open = false;
+                self.side_model_menu_open = true;
+            }
+        }
+        self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    /// Dismisses whichever model picker is open, clears transient picker state, and
+    /// optionally restores keyboard focus to the originating composer.
+    pub(crate) fn dismiss_model_picker(&mut self, restore_focus: bool) {
+        let effective_origin = if self.side_model_menu_open {
+            ModelPickerOrigin::Side
+        } else {
+            self.model_picker_origin
+        };
+        self.state.model_menu_open = false;
+        self.side_model_menu_open = false;
+        self.state.model_search_query.clear();
+        self.model_picker_selected = 0;
+        self.model_picker_notice = None;
+        self.model_picker_origin = ModelPickerOrigin::Main;
+        self.reasoning_dragging = false;
+        self.reasoning_drag_fraction = None;
+        self.reasoning_drag_preview_level = None;
+        self.reasoning_hover_stop = None;
+        if restore_focus {
+            match effective_origin {
+                ModelPickerOrigin::Side
+                    if self.state.right_pane_open
+                        && self.state.right_pane.is_showing_tab(RightPaneTab::SideChat) =>
+                {
+                    self.state.input_focus = InputFocus::SideChatInput;
+                }
+                _ => {
+                    self.state.focus_composer();
+                }
+            }
+        }
+    }
+
+    fn visible_model_rows(&self) -> Vec<VisibleModelRow> {
+        let all_groups = self.state.visible_model_groups();
+        let search_query = self.state.model_search_query.trim();
+        let visible_groups = if search_query.is_empty() {
+            all_groups
+        } else {
+            filter_provider_groups(&all_groups, search_query)
+        };
+        flatten_visible_models(&visible_groups)
     }
 
     /// Connects again without blocking the window. Starting a daemon takes seconds.
@@ -833,11 +912,9 @@ impl ZealGuiApp {
                     self.load_session(&session_id);
                 } else if self.state.has_workspace() {
                     // The draft belongs to the session that is created now.
-                    let draft = std::mem::take(&mut self.state.composer_text);
-                    let files = std::mem::take(&mut self.state.attached_files);
+                    let draft = self.state.take_composer_draft();
                     self.create_new_session(cx);
-                    self.state.composer_text = draft;
-                    self.state.attached_files = files;
+                    self.state.restore_composer_draft(draft);
                 }
             }
             Err(err) => {
@@ -851,17 +928,23 @@ impl ZealGuiApp {
 
     fn flush_debounced_queries(&mut self) {
         let now = Instant::now();
-        if let Some((query, due)) = self.pending_mention_query.clone()
+        if let Some((query_session_id, query, due)) = self.pending_mention_query.clone()
             && now >= due
         {
             self.pending_mention_query = None;
-            if let Some(session_id) = self.state.active_session_id.clone() {
-                self.state.mention_query_in_flight = Some(query.clone());
-                let _ = self.bridge.send(ClientCommand::ResolveMentionQuery {
-                    session_id,
-                    query,
+            if query_session_id == self.state.active_session_id
+                && !self.state.replaying
+                && !self.state.session_switch_failed
+                && let Some(session_id) = self.state.active_session_id.clone()
+            {
+                let sent = self.bridge.send(ClientCommand::ResolveMentionQuery {
+                    session_id: session_id.clone(),
+                    query: query.clone(),
                     limit: 12,
                 });
+                if sent.is_ok() {
+                    self.state.mark_mention_query_in_flight(&session_id, &query);
+                }
             }
         }
         if let Some((query, due)) = self.pending_search_query.clone()
@@ -879,11 +962,14 @@ impl ZealGuiApp {
             if self.state.palette.is_open()
                 && let Some(session_id) = self.state.active_session_id.clone()
             {
-                let _ = self.bridge.send(ClientCommand::ResolveMentionQuery {
-                    session_id,
-                    query,
+                let sent = self.bridge.send(ClientCommand::ResolveMentionQuery {
+                    session_id: session_id.clone(),
+                    query: query.clone(),
                     limit: PALETTE_FILE_LIMIT,
                 });
+                if sent.is_ok() {
+                    self.state.note_mention_query_sent(&session_id, &query);
+                }
             }
         }
     }
@@ -891,12 +977,16 @@ impl ZealGuiApp {
     pub(crate) fn schedule_mention_refresh(&mut self) {
         if let Some(prefix) = self.state.active_mention_prefix() {
             let owned = prefix.to_string();
-            self.pending_mention_query = Some((owned, Instant::now() + MENTION_DEBOUNCE));
+            self.pending_mention_query = Some((
+                self.state.active_session_id.clone(),
+                owned,
+                Instant::now() + MENTION_DEBOUNCE,
+            ));
         } else {
             self.pending_mention_query = None;
             self.state.mention_suggestions.clear();
             self.state.mention_selected = 0;
-            self.state.mention_query_in_flight = None;
+            self.state.clear_mention_query_in_flight();
         }
         self.state.slash_open =
             self.state.composer_text.starts_with('/') && !self.state.composer_text.contains(' ');
@@ -927,35 +1017,18 @@ impl ZealGuiApp {
             self.open_new_project_modal(cx);
             return;
         }
-        // Prefer the user's current active session settings, falling back to CLI launch flags.
-        let backend = Some(self.state.active_backend).or(self.launch_backend);
-        let model = self
-            .state
-            .model
-            .clone()
-            .or_else(|| self.launch_model.clone());
-        let autonomy_mode = Some(self.state.autonomy_mode).or(self.launch_mode);
-        let acp_agent = self
-            .state
-            .acp_agent
-            .clone()
-            .or_else(|| self.launch_acp_agent.clone());
+        let create_cmd = self.state.new_session_command(workspace_root.clone());
 
         self.state.workspace_root = workspace_root.clone();
+        self.composer_selecting = false;
+        self.pending_mention_query = None;
         self.state.begin_new_session();
         self.initial_list_requested = false;
-        self.send(ClientCommand::GetWorkspaceInfo {
-            workspace_root: workspace_root.clone(),
-        });
-        self.send(ClientCommand::CreateSession {
-            workspace_root,
-            title: None,
-            backend,
-            model,
-            autonomy_mode,
-            acp_agent,
-            reasoning_effort: None,
-        });
+        self.send(ClientCommand::GetWorkspaceInfo { workspace_root });
+        if !self.send(create_cmd) {
+            self.state.awaiting_session_create = false;
+            self.state.mark_session_switch_failed();
+        }
         cx.notify();
     }
 
@@ -1018,6 +1091,8 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn switch_to_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        self.composer_selecting = false;
+        self.pending_mention_query = None;
         self.state.select_session(session_id.clone());
         self.load_session(&session_id);
         cx.notify();
@@ -1188,6 +1263,8 @@ impl ZealGuiApp {
 
     pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = self.state.navigate_back() {
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
             self.load_session(&sid);
             cx.notify();
         }
@@ -1195,6 +1272,8 @@ impl ZealGuiApp {
 
     pub(crate) fn navigate_forward(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = self.state.navigate_forward() {
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
             self.load_session(&sid);
             cx.notify();
         }
@@ -1203,7 +1282,9 @@ impl ZealGuiApp {
     fn load_session(&mut self, session_id: &str) {
         let (rows, cols) = self.terminal_grid();
         let commands = commands_for_session(&mut self.state, session_id, rows, cols);
-        self.send_commands(commands);
+        if !self.send_commands(commands) {
+            self.state.mark_session_switch_failed();
+        }
     }
 
     pub(crate) fn set_autonomy_mode(&mut self, mode: AutonomyMode, cx: &mut Context<Self>) {
@@ -1225,26 +1306,31 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn select_model_spec(&mut self, spec: &ModelSpec, cx: &mut Context<Self>) {
-        if self.state.streaming {
-            return;
-        }
-        let current_spec = self.state.active_model_spec();
-        if current_spec.backend == spec.backend
-            && current_spec.id == spec.id
-            && current_spec.acp_agent == spec.acp_agent
-        {
-            self.state.model_menu_open = false;
-            self.side_model_menu_open = false;
-            self.reasoning_dragging = false;
-            self.reasoning_drag_fraction = None;
-            self.reasoning_drag_preview_level = None;
-            cx.notify();
-            return;
+        let reselect = crate::models::is_current_selection(
+            spec,
+            self.state.active_backend,
+            self.state.model.as_deref(),
+            self.state.acp_agent.as_deref(),
+            self.state.reasoning_effort.as_deref(),
+        );
+        match classify_model_selection(self.state.streaming, reselect) {
+            ModelSelectionOutcome::BlockedStreaming => {
+                self.model_picker_notice = Some(STREAMING_MODEL_SWITCH_NOTICE.to_string());
+                cx.notify();
+                return;
+            }
+            ModelSelectionOutcome::ReselectCurrent => {
+                self.dismiss_model_picker(true);
+                cx.notify();
+                return;
+            }
+            ModelSelectionOutcome::Switch => {}
         }
 
         let prev_backend = self.state.active_backend;
         self.state.snapshot_backend();
-        let clamped = clamp_reasoning_for_switch(spec, self.state.active_reasoning_level());
+        let clamped =
+            crate::models::reasoning_for_selection(spec, self.state.active_reasoning_level());
         let wire_effort = clamped.map(|lvl| lvl.as_wire_str().to_string());
         let wire_model = if spec.id.is_empty() {
             None
@@ -1259,9 +1345,7 @@ impl ZealGuiApp {
         self.state.acp_agent = wire_acp.clone();
         self.state.reasoning_effort = wire_effort.clone();
         self.state.sync_context_window_for_active_model();
-        self.reasoning_dragging = false;
-        self.reasoning_drag_fraction = None;
-        self.reasoning_drag_preview_level = None;
+        self.dismiss_model_picker(true);
 
         if let Some(session_id) = self.state.active_session_id.clone() {
             let needs_handoff = prev_backend != spec.backend && !self.state.blocks.is_empty();
@@ -1520,12 +1604,7 @@ impl ZealGuiApp {
 
     /// Returns the normalized non-empty selected byte range in `composer_text`.
     pub(crate) fn composer_selected_range(&self) -> Option<Range<usize>> {
-        let (a, b) = self.composer_selection?;
-        let len = self.state.composer_text.len();
-        let a = clamp_char_boundary(&self.state.composer_text, a.min(len));
-        let b = clamp_char_boundary(&self.state.composer_text, b.min(len));
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        (start < end).then_some(start..end)
+        selected_range(&self.state.composer_text, self.state.composer_selection)
     }
 
     /// Maps a window pixel point into a valid UTF-8 byte offset in `composer_text`.
@@ -1542,22 +1621,62 @@ impl ZealGuiApp {
                 Ok(ix) | Err(ix) => ix,
             })
             .unwrap_or(len);
-        clamp_char_boundary(&self.state.composer_text, raw.min(len))
+        clamp_char_boundary(&self.state.composer_text, raw)
     }
 
-    /// Replaces any selected range in `composer_text` with `replacement`.
+    /// Replaces any selected range in `composer_text` with `replacement`,
+    /// collapsing the caret to the end of `replacement`.
     /// Returns `true` if a non-empty selection was replaced.
     fn replace_composer_selection(&mut self, replacement: &str) -> bool {
-        let Some(range) = self.composer_selected_range() else {
+        if self.composer_selected_range().is_none() {
             return false;
-        };
-        self.state.composer_text.replace_range(range, replacement);
-        self.composer_selection = None;
+        }
+        insert_at_selection(
+            &mut self.state.composer_text,
+            &mut self.state.composer_selection,
+            replacement,
+        );
         self.schedule_mention_refresh();
         true
     }
 
+    /// Inserts text at the active composer caret or replaces the active selection.
+    fn insert_composer_text(&mut self, inserted: &str) {
+        insert_at_selection(
+            &mut self.state.composer_text,
+            &mut self.state.composer_selection,
+            inserted,
+        );
+        self.schedule_mention_refresh();
+    }
+
+    fn backspace_composer(&mut self) {
+        backspace_at_selection(
+            &mut self.state.composer_text,
+            &mut self.state.composer_selection,
+        );
+        self.schedule_mention_refresh();
+    }
+
+    fn delete_composer(&mut self) {
+        delete_at_selection(
+            &mut self.state.composer_text,
+            &mut self.state.composer_selection,
+        );
+        self.schedule_mention_refresh();
+    }
+
+    fn move_composer_caret(&mut self, step: CursorStep, extend: bool) {
+        move_selection(
+            &self.state.composer_text,
+            &mut self.state.composer_selection,
+            step,
+            extend,
+        );
+    }
+
     pub(crate) fn open_attach_file_picker(&mut self, cx: &mut Context<Self>) {
+        let target_session_id = self.state.active_session_id.clone();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1567,7 +1686,8 @@ impl ZealGuiApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    app.state.attach_files(paths);
+                    app.state
+                        .attach_files_for_session(target_session_id.as_deref(), paths);
                     cx.notify();
                 });
             }
@@ -1580,6 +1700,7 @@ impl ZealGuiApp {
         tab_id: u64,
         cx: &mut Context<Self>,
     ) {
+        let target_session_id = self.state.active_session_id.clone();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1589,8 +1710,10 @@ impl ZealGuiApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    app.state.attach_side_files_for_tab(tab_id, paths);
-                    cx.notify();
+                    if app.state.active_session_id == target_session_id {
+                        app.state.attach_side_files_for_tab(tab_id, paths);
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -1824,24 +1947,35 @@ impl ZealGuiApp {
                 } else if key == "enter" && !event.is_held {
                     self.onboarding_continue(cx);
                 } else if key == "tab" {
-                    self.state.new_project_modal.focus = match self.state.new_project_modal.focus {
+                    let next_focus = match self.state.new_project_modal.focus {
                         NewProjectField::Name => NewProjectField::Folder,
                         NewProjectField::Folder => NewProjectField::Name,
                     };
+                    self.state.new_project_modal.set_focus(next_focus);
+                    cx.notify();
+                } else if key == "left" {
+                    self.state.new_project_modal.move_left();
+                    cx.notify();
+                } else if key == "right" {
+                    self.state.new_project_modal.move_right();
+                    cx.notify();
+                } else if key == "home" {
+                    self.state.new_project_modal.move_home();
+                    cx.notify();
+                } else if key == "end" {
+                    self.state.new_project_modal.move_end();
+                    cx.notify();
+                } else if key == "delete" {
+                    self.state.new_project_modal.delete();
                     cx.notify();
                 } else if key == "backspace" {
-                    self.state.new_project_modal.active_field_mut().pop();
-                    self.state.new_project_modal.error = None;
+                    self.state.new_project_modal.backspace();
                     cx.notify();
                 } else if key.eq_ignore_ascii_case("v") && primary_mod {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let clean: String =
                             text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
-                        self.state
-                            .new_project_modal
-                            .active_field_mut()
-                            .push_str(&clean);
-                        self.state.new_project_modal.error = None;
+                        self.state.new_project_modal.insert_str(&clean);
                         cx.notify();
                     }
                 } else if !primary_mod
@@ -1850,8 +1984,7 @@ impl ZealGuiApp {
                     && !ch.is_empty()
                     && !ch.chars().all(char::is_control)
                 {
-                    self.state.new_project_modal.active_field_mut().push_str(ch);
-                    self.state.new_project_modal.error = None;
+                    self.state.new_project_modal.insert_str(ch);
                     cx.notify();
                 }
             }
@@ -1887,7 +2020,12 @@ impl ZealGuiApp {
         } else {
             match mode {
                 NewProjectMode::OpenExisting => {
-                    let path = std::path::PathBuf::from(&folder);
+                    let Some(path) = self.state.new_project_modal.target_path() else {
+                        self.state.new_project_modal.error =
+                            Some("Please select or enter a folder path.".into());
+                        cx.notify();
+                        return;
+                    };
                     if !path.is_dir() {
                         self.state.new_project_modal.error = Some(
                             "That folder does not exist. Choose an existing folder or switch to Create New."
@@ -1919,7 +2057,12 @@ impl ZealGuiApp {
                         cx.notify();
                         return;
                     }
-                    let path = std::path::PathBuf::from(&folder).join(&name);
+                    let Some(path) = self.state.new_project_modal.target_path() else {
+                        self.state.new_project_modal.error =
+                            Some("Please select or enter a folder path.".into());
+                        cx.notify();
+                        return;
+                    };
                     if let Err(reason) = zeal_core::check_default_workspace(
                         &path,
                         Some(&self.reconnect_paths.state_dir),
@@ -1951,10 +2094,7 @@ impl ZealGuiApp {
 
         let resolved = std::fs::canonicalize(&target).unwrap_or(target);
         let raw_root = resolved.to_string_lossy().into_owned();
-        let workspace_root = raw_root
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&raw_root)
-            .to_string();
+        let workspace_root = crate::state::strip_windows_verbatim_prefix(&raw_root);
 
         if in_onboarding {
             self.state.setup.created_project_dir = Some(workspace_root.clone());
@@ -2021,10 +2161,10 @@ impl ZealGuiApp {
             self.open_new_project_modal(cx);
             return;
         }
-        let raw_content = self.state.composer_text.trim().to_string();
-        if raw_content.is_empty() && self.state.attached_files.is_empty() {
+        if !self.state.can_submit_composer() {
             return;
         }
+        let raw_content = self.state.composer_text.trim().to_string();
         let Some(session_id) = self.state.active_session_id.clone() else {
             return;
         };
@@ -2032,11 +2172,9 @@ impl ZealGuiApp {
             && raw_content.starts_with('/')
             && self.handle_slash_command(&raw_content, &session_id)
         {
-            self.state.composer_text.clear();
-            self.composer_selection = None;
-            self.state.mention_suggestions.clear();
-            self.state.mention_selected = 0;
-            self.state.slash_open = false;
+            self.state.clear_composer();
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
             cx.notify();
             return;
         }
@@ -2070,12 +2208,9 @@ impl ZealGuiApp {
                 cx.notify();
                 return;
             }
-            self.state.composer_text.clear();
-            self.state.attached_files.clear();
-            self.composer_selection = None;
-            self.state.mention_suggestions.clear();
-            self.state.mention_selected = 0;
-            self.state.slash_open = false;
+            self.state.clear_composer();
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
             cx.notify();
             return;
         }
@@ -2089,12 +2224,9 @@ impl ZealGuiApp {
         }
         self.state
             .track_submission(session_id, content, raw_content);
-        self.state.composer_text.clear();
-        self.state.attached_files.clear();
-        self.composer_selection = None;
-        self.state.mention_suggestions.clear();
-        self.state.mention_selected = 0;
-        self.state.slash_open = false;
+        self.state.clear_composer();
+        self.composer_selecting = false;
+        self.pending_mention_query = None;
         cx.notify();
     }
 
@@ -2947,10 +3079,22 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn select_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
+        let had_tab = self
+            .state
+            .right_pane
+            .tab_entries
+            .iter()
+            .any(|e| e.kind == tab);
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
         self.state.right_pane.open_tab(tab);
         self.after_right_tab_activated(tab, cx);
+        if tab == RightPaneTab::Browser
+            && !had_tab
+            && let Some(cmd) = self.state.fresh_browser_open_command()
+        {
+            self.send(cmd);
+        }
     }
 
     pub(crate) fn open_changes_review(
@@ -3011,6 +3155,11 @@ impl ZealGuiApp {
         self.state.saved_panes_before_focus = None;
         self.state.right_pane.open_new_tab(tab);
         self.after_right_tab_activated(tab, cx);
+        if tab == RightPaneTab::Browser
+            && let Some(cmd) = self.state.fresh_browser_open_command()
+        {
+            self.send(cmd);
+        }
     }
 
     pub(crate) fn activate_right_tab_id(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -3210,12 +3359,23 @@ impl ZealGuiApp {
             self.reconnect_daemon(cx);
             return;
         }
+        let switches_session = matches!(
+            action,
+            PaletteAction::SwitchSession(_) | PaletteAction::NewSession
+        );
+        if switches_session {
+            self.composer_selecting = false;
+            self.pending_mention_query = None;
+        }
         let (rows, cols) = self.terminal_grid();
         let dispatch = apply_palette_action(&mut self.state, action, rows, cols);
         if dispatch.focus_terminal {
             self.state.input_focus = InputFocus::Terminal;
         }
-        self.send_commands(dispatch.commands);
+        if !self.send_commands(dispatch.commands) && switches_session {
+            self.state.awaiting_session_create = false;
+            self.state.mark_session_switch_failed();
+        }
         cx.notify();
     }
 
@@ -3342,7 +3502,12 @@ impl ZealGuiApp {
                 edit(&mut self.state.link_pr_input);
                 self.state.refresh_link_pr_preview();
             }
-            KeyTarget::ModelSearch => edit(&mut self.state.model_search_query),
+            KeyTarget::ModelSearch => {
+                edit(&mut self.state.model_search_query);
+                self.model_picker_selected = 0;
+                self.model_picker_notice = None;
+                self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+            }
             KeyTarget::Composer => {
                 edit(&mut self.state.composer_text);
                 self.schedule_mention_refresh();
@@ -3360,6 +3525,7 @@ impl ZealGuiApp {
             | KeyTarget::ActivityTrigger
             | KeyTarget::ActivityPanel
             | KeyTarget::PullReview
+            | KeyTarget::MessageAction
             | KeyTarget::Conversation => return,
         }
         cx.notify();
@@ -3554,22 +3720,78 @@ impl ZealGuiApp {
         let shift = ks.modifiers.shift;
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
         let mut target = self.state.key_target();
-        let menu_was_open = self.state.autonomy_menu_open || self.state.model_menu_open;
+        let menu_was_open = self.state.autonomy_menu_open
+            || self.state.model_menu_open
+            || self.side_model_menu_open;
         self.last_caret_activity = Instant::now();
         self.caret_visible = true;
         if self.state.autonomy_menu_open {
             self.state.autonomy_menu_open = false;
             cx.notify();
         }
-        if (self.state.model_menu_open || self.side_model_menu_open) && key == "escape" {
-            self.state.model_menu_open = false;
-            self.side_model_menu_open = false;
-            self.state.model_search_query.clear();
-            self.reasoning_dragging = false;
-            self.reasoning_drag_fraction = None;
-            self.reasoning_drag_preview_level = None;
-            cx.notify();
-            return;
+        if self.state.model_menu_open || self.side_model_menu_open {
+            match key {
+                "escape" => {
+                    self.dismiss_model_picker(true);
+                    cx.notify();
+                    return;
+                }
+                "up" | "down" => {
+                    let rows = self.visible_model_rows();
+                    let delta = if key == "up" { -1 } else { 1 };
+                    let next = move_picker_index(self.model_picker_selected, delta, rows.len());
+                    self.model_picker_selected = next;
+                    if let Some(row) = rows.get(next) {
+                        self.model_list_scroll.scroll_to_item(row.list_child_index);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if !event.is_held {
+                        let rows = self.visible_model_rows();
+                        let idx = clamp_picker_index(self.model_picker_selected, rows.len());
+                        if let Some(row) = rows.get(idx) {
+                            let spec = row.spec.clone();
+                            self.select_model_spec(&spec, cx);
+                        }
+                    }
+                    // Always consume Enter while a model picker is open so it cannot submit a draft.
+                    return;
+                }
+                "backspace" if self.side_model_menu_open && !self.state.model_menu_open => {
+                    self.state.model_search_query.pop();
+                    self.model_picker_selected = 0;
+                    self.model_picker_notice = None;
+                    self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                    return;
+                }
+                "space"
+                    if self.side_model_menu_open && !self.state.model_menu_open && !primary_mod =>
+                {
+                    self.state.model_search_query.push(' ');
+                    self.model_picker_selected = 0;
+                    self.model_picker_notice = None;
+                    self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                    return;
+                }
+                _ if self.side_model_menu_open && !self.state.model_menu_open && !primary_mod => {
+                    if let Some(text) = ks.key_char.as_deref()
+                        && !text.is_empty()
+                        && !text.chars().all(char::is_control)
+                    {
+                        self.state.model_search_query.push_str(text);
+                        self.model_picker_selected = 0;
+                        self.model_picker_notice = None;
+                        self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+                        cx.notify();
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
 
         if target == KeyTarget::Confirmation {
@@ -3592,24 +3814,35 @@ impl ZealGuiApp {
             } else if key == "enter" && !event.is_held {
                 self.submit_new_project(cx);
             } else if key == "tab" {
-                self.state.new_project_modal.focus = match self.state.new_project_modal.focus {
+                let next_focus = match self.state.new_project_modal.focus {
                     NewProjectField::Name => NewProjectField::Folder,
                     NewProjectField::Folder => NewProjectField::Name,
                 };
+                self.state.new_project_modal.set_focus(next_focus);
+                cx.notify();
+            } else if key == "left" {
+                self.state.new_project_modal.move_left();
+                cx.notify();
+            } else if key == "right" {
+                self.state.new_project_modal.move_right();
+                cx.notify();
+            } else if key == "home" {
+                self.state.new_project_modal.move_home();
+                cx.notify();
+            } else if key == "end" {
+                self.state.new_project_modal.move_end();
+                cx.notify();
+            } else if key == "delete" {
+                self.state.new_project_modal.delete();
                 cx.notify();
             } else if key == "backspace" {
-                self.state.new_project_modal.active_field_mut().pop();
-                self.state.new_project_modal.error = None;
+                self.state.new_project_modal.backspace();
                 cx.notify();
             } else if key.eq_ignore_ascii_case("v") && primary_mod {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     let clean: String =
                         text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
-                    self.state
-                        .new_project_modal
-                        .active_field_mut()
-                        .push_str(&clean);
-                    self.state.new_project_modal.error = None;
+                    self.state.new_project_modal.insert_str(&clean);
                     cx.notify();
                 }
             } else if !primary_mod
@@ -3618,8 +3851,7 @@ impl ZealGuiApp {
                 && !ch.is_empty()
                 && !ch.chars().all(char::is_control)
             {
-                self.state.new_project_modal.active_field_mut().push_str(ch);
-                self.state.new_project_modal.error = None;
+                self.state.new_project_modal.insert_str(ch);
                 cx.notify();
             }
             return;
@@ -3727,6 +3959,11 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
+        if self.state.right_pane.browser.overflow_open && key == "escape" {
+            self.state.right_pane.browser.overflow_open = false;
+            cx.notify();
+            return;
+        }
         if ks.modifiers.alt
             && matches!(key, "[" | "]")
             && self.state.right_pane_open
@@ -3798,6 +4035,73 @@ impl ZealGuiApp {
             return;
         }
 
+        if target == KeyTarget::MessageAction {
+            if let Some(focused) = self.state.focused_message_action {
+                match key {
+                    "tab" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_message_action_focus(shift);
+                        cx.notify();
+                        return;
+                    }
+                    "left" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_message_action_focus(true);
+                        cx.notify();
+                        return;
+                    }
+                    "right" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_message_action_focus(false);
+                        cx.notify();
+                        return;
+                    }
+                    "up" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_focused_message(-1);
+                        cx.notify();
+                        return;
+                    }
+                    "down" if !primary_mod && !ks.modifiers.alt => {
+                        self.state.step_focused_message(1);
+                        cx.notify();
+                        return;
+                    }
+                    "enter" | "space" if !event.is_held && !primary_mod && !ks.modifiers.alt => {
+                        match focused.action {
+                            crate::state::MessageActionKind::Copy => {
+                                self.copy_message_at(focused.block_idx, cx);
+                            }
+                            crate::state::MessageActionKind::OpenInSideChat => {
+                                let seq = self
+                                    .state
+                                    .block_seqs
+                                    .get(focused.block_idx)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let text = self
+                                    .state
+                                    .copyable_message_text(focused.block_idx)
+                                    .map(str::to_string);
+                                self.state.open_side_from_message(seq, text);
+                                self.state.clear_message_action_focus();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    k if k.eq_ignore_ascii_case("c") && !ks.modifiers.alt => {
+                        self.copy_message_at(focused.block_idx, cx);
+                        return;
+                    }
+                    "escape" => {
+                        self.state.clear_message_action_focus();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            self.state.clear_message_action_focus();
+            target = KeyTarget::Composer;
+        }
+
         if target == KeyTarget::Conversation {
             if self.handle_conversation_key(event, cx) {
                 return;
@@ -3823,7 +4127,7 @@ impl ZealGuiApp {
         if target == KeyTarget::Composer && primary_mod {
             if key.eq_ignore_ascii_case("a") {
                 let len = self.state.composer_text.len();
-                self.composer_selection = (len > 0).then_some((0, len));
+                self.state.composer_selection = (len > 0).then_some((0, len));
                 cx.notify();
                 return;
             }
@@ -3853,7 +4157,8 @@ impl ZealGuiApp {
                 } else {
                     sanitize_single_line(&text)
                 };
-                if target == KeyTarget::Composer && self.replace_composer_selection(&text) {
+                if target == KeyTarget::Composer {
+                    self.insert_composer_text(&text);
                     cx.notify();
                     return;
                 }
@@ -3864,15 +4169,28 @@ impl ZealGuiApp {
         if self.handle_target_key(target, key, shift, cx) {
             return;
         }
+        if key == "tab"
+            && target == KeyTarget::Composer
+            && !primary_mod
+            && !ks.modifiers.alt
+            && !self.state.slash_open
+            && self.state.mention_suggestions.is_empty()
+            && !self.state.is_launchpad()
+            && self.state.step_message_action_focus(shift)
+        {
+            cx.notify();
+            return;
+        }
         match key {
             "escape" => {
                 // With nothing to close, Escape leaves the composer for the conversation.
                 let nothing_open = target == KeyTarget::Composer
                     && !menu_was_open
-                    && self.composer_selection.is_none()
+                    && self.composer_selected_range().is_none()
                     && self.state.mention_suggestions.is_empty()
                     && !self.state.slash_open;
-                self.composer_selection = None;
+                self.state.composer_selection = None;
+                self.composer_selecting = false;
                 self.state.focus_composer();
                 self.state.mention_suggestions.clear();
                 self.state.slash_open = false;
@@ -3882,7 +4200,8 @@ impl ZealGuiApp {
                 cx.notify();
             }
             "backspace" => {
-                if target == KeyTarget::Composer && self.replace_composer_selection("") {
+                if target == KeyTarget::Composer {
+                    self.backspace_composer();
                     cx.notify();
                     return;
                 }
@@ -3890,9 +4209,16 @@ impl ZealGuiApp {
                     input.pop();
                 });
             }
+            "delete" => {
+                if target == KeyTarget::Composer {
+                    self.delete_composer();
+                    cx.notify();
+                }
+            }
             "enter" | "tab" => {}
             "space" if !primary_mod => {
-                if target == KeyTarget::Composer && self.replace_composer_selection(" ") {
+                if target == KeyTarget::Composer {
+                    self.insert_composer_text(" ");
                     cx.notify();
                     return;
                 }
@@ -3902,7 +4228,8 @@ impl ZealGuiApp {
                 if let Some(text) = ks.key_char.as_deref()
                     && !primary_mod
                 {
-                    if target == KeyTarget::Composer && self.replace_composer_selection(text) {
+                    if target == KeyTarget::Composer {
+                        self.insert_composer_text(text);
                         cx.notify();
                         return;
                     }
@@ -3935,6 +4262,8 @@ impl ZealGuiApp {
             _ => None,
         });
         if let Some(movement) = movement {
+            self.state.highlighted_source_seq = None;
+            self.state.highlighted_source_at = None;
             scroll_by(&self.chat_scroll, movement);
             let off = self.chat_scroll.offset();
             let max = self.chat_scroll.max_offset();
@@ -3945,24 +4274,64 @@ impl ZealGuiApp {
                     .chat_scroll_state
                     .update_from_scroll(f32::from(off.y), f32::from(max.height));
             }
+        } else if key == "t" && plain {
+            self.state.toggle_latest_thinking();
         } else if key == "space" && plain {
-            // Toggle the latest tool activity group when browsing the conversation by keyboard.
-            if let Some(idx) = self
-                .state
-                .blocks
-                .iter()
-                .rposition(|b| matches!(b, crate::state::ChatBlock::ToolGroup(_)))
-            {
-                self.state.toggle_tool_group(idx);
+            // Toggle the latest collapsible tool group or thinking row when browsing by keyboard.
+            if let Some(idx) = self.state.blocks.iter().rposition(|b| match b {
+                crate::state::ChatBlock::ToolGroup(_) => true,
+                crate::state::ChatBlock::Assistant { thinking, .. } => !thinking.trim().is_empty(),
+                _ => false,
+            }) {
+                match self.state.blocks.get(idx) {
+                    Some(crate::state::ChatBlock::ToolGroup(_)) => {
+                        self.state.toggle_tool_group(idx);
+                    }
+                    Some(crate::state::ChatBlock::Assistant { .. }) => {
+                        self.state.toggle_thinking(idx);
+                    }
+                    _ => {}
+                }
             }
-        } else if matches!(key, "escape" | "enter" | "tab") {
+        } else if key == "tab" && plain {
+            if !self.state.step_message_action_focus(modifiers.shift) {
+                self.state.focus_composer();
+            }
+        } else if matches!(key, "escape" | "enter") {
             // Only back to the composer: Enter must not send what waits there.
+            if key == "escape" {
+                self.state.clear_source_reveal();
+            }
             self.state.focus_composer();
         } else {
             return false;
         }
         cx.notify();
         true
+    }
+
+    pub(crate) fn copy_message_at(&mut self, block_idx: usize, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .state
+            .copyable_message_text(block_idx)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let generation = self.state.mark_message_copied(block_idx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.state.clear_copied_message_if(generation) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Returns `false` for keys that are not for the shell.
@@ -4090,9 +4459,22 @@ impl ZealGuiApp {
                 }
             }
             (KeyTarget::SideChat, "enter") if !shift => self.submit_side_chat(cx),
-            (KeyTarget::SideChat | KeyTarget::Composer, "enter") if shift => {
+            (KeyTarget::SideChat, "enter") if shift => {
                 self.edit_text(target, cx, |input| input.push('\n'));
             }
+            (KeyTarget::Composer, "enter") if shift => {
+                self.insert_composer_text("\n");
+            }
+            (KeyTarget::Composer, "left") => self.move_composer_caret(CursorStep::Left, shift),
+            (KeyTarget::Composer, "right") => self.move_composer_caret(CursorStep::Right, shift),
+            (KeyTarget::Composer, "up") if self.state.mention_suggestions.is_empty() => {
+                self.move_composer_caret(CursorStep::Up, shift);
+            }
+            (KeyTarget::Composer, "down") if self.state.mention_suggestions.is_empty() => {
+                self.move_composer_caret(CursorStep::Down, shift);
+            }
+            (KeyTarget::Composer, "home") => self.move_composer_caret(CursorStep::LineStart, shift),
+            (KeyTarget::Composer, "end") => self.move_composer_caret(CursorStep::LineEnd, shift),
             (KeyTarget::Composer, "down" | "up" | "tab" | "enter")
                 if !self.state.mention_suggestions.is_empty() =>
             {
@@ -4103,7 +4485,10 @@ impl ZealGuiApp {
                     "up" => self.state.mention_selected = selected.saturating_sub(1),
                     _ => {
                         let insert = self.state.mention_suggestions[selected].insert_text.clone();
-                        self.state.accept_mention(&insert);
+                        if self.state.accept_mention(&insert) {
+                            let len = self.state.composer_text.len();
+                            self.state.composer_selection = Some((len, len));
+                        }
                     }
                 }
             }
@@ -4204,6 +4589,8 @@ impl Render for ZealGuiApp {
         let any_model_menu_open = self.state.model_menu_open || self.side_model_menu_open;
         if !any_model_menu_open {
             self.state.model_search_query.clear();
+            self.model_picker_selected = 0;
+            self.model_picker_notice = None;
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
@@ -4309,6 +4696,19 @@ impl Render for ZealGuiApp {
             .set_target_at(onboarding_dialog_target, now, reduced_motion);
         self.onboarding_progress_val = self.onboarding_anim.value_at(now);
 
+        let source_highlight_animating = self.state.highlighted_source_seq.is_some()
+            && !reduced_motion
+            && self
+                .state
+                .highlighted_source_at
+                .is_some_and(|t| t.elapsed() < crate::state::SOURCE_HIGHLIGHT_DURATION);
+        if self.state.highlighted_source_seq.is_some()
+            && !reduced_motion
+            && !source_highlight_animating
+        {
+            self.state.highlighted_source_seq = None;
+            self.state.highlighted_source_at = None;
+        }
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.activity_anim.is_animating(now)
@@ -4316,7 +4716,8 @@ impl Render for ZealGuiApp {
             || self.context_gauge_anim.is_animating(now)
             || self.reasoning_thumb_anim.is_animating(now)
             || wave_active
-            || any_project_anim;
+            || any_project_anim
+            || source_highlight_animating;
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.activity_anim.settle_if_done(now);
@@ -4401,7 +4802,7 @@ impl Render for ZealGuiApp {
         let body = if self.state.is_launchpad() {
             launchpad::render_launchpad(self, &tokens, cx).into_any_element()
         } else {
-            chat::render_chat_canvas(self, &tokens, cx).into_any_element()
+            chat::render_chat_canvas(self, conversation_w, &tokens, cx).into_any_element()
         };
 
         div()
@@ -4422,15 +4823,14 @@ impl Render for ZealGuiApp {
                         changed = true;
                     }
                     if app.state.model_menu_open || app.side_model_menu_open {
-                        app.state.model_menu_open = false;
-                        app.side_model_menu_open = false;
-                        app.state.model_search_query.clear();
-                        app.reasoning_dragging = false;
-                        app.reasoning_drag_fraction = None;
-                        app.reasoning_drag_preview_level = None;
+                        app.dismiss_model_picker(false);
                         changed = true;
                     }
                     if app.state.close_message_menu() {
+                        changed = true;
+                    }
+                    if app.state.focused_message_action.is_some() {
+                        app.state.clear_message_action_focus();
                         changed = true;
                     }
                     if app.state.right_pane.close_split_menu() {
@@ -4475,9 +4875,9 @@ impl Render for ZealGuiApp {
                 if app.composer_selecting {
                     if !ev.dragging() {
                         app.composer_selecting = false;
-                    } else if let Some((anchor, _)) = app.composer_selection {
+                    } else if let Some((anchor, _)) = app.state.composer_selection {
                         let head = app.composer_index_for_position(ev.position);
-                        app.composer_selection = Some((anchor, head));
+                        app.state.composer_selection = Some((anchor, head));
                     }
                     cx.notify();
                     return;
@@ -4961,10 +5361,163 @@ impl Render for ZealGuiApp {
     }
 }
 
-fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
+pub(crate) const STREAMING_MODEL_SWITCH_NOTICE: &str =
+    "Wait for the current turn to finish before switching models.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ModelPickerOrigin {
+    #[default]
+    Main,
+    Side,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelSelectionOutcome {
+    BlockedStreaming,
+    ReselectCurrent,
+    Switch,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VisibleModelRow {
+    pub(crate) spec: ModelSpec,
+    /// Exact flex-child index within `#model-selector-list`, accounting for group headers.
+    pub(crate) list_child_index: usize,
+}
+
+pub(crate) fn flatten_visible_models(groups: &[ProviderGroup]) -> Vec<VisibleModelRow> {
+    let mut rows = Vec::new();
+    let mut child_idx = 0usize;
+    for group in groups {
+        // Skip header child for this provider group.
+        child_idx += 1;
+        for spec in &group.models {
+            rows.push(VisibleModelRow {
+                spec: spec.clone(),
+                list_child_index: child_idx,
+            });
+            child_idx += 1;
+        }
     }
-    index
+    rows
+}
+
+pub(crate) fn clamp_picker_index(idx: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { idx.min(len - 1) }
+}
+
+pub(crate) fn move_picker_index(current: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cur = current.min(len - 1) as isize;
+    let max = (len - 1) as isize;
+    (cur + delta).clamp(0, max) as usize
+}
+
+pub(crate) fn classify_model_selection(streaming: bool, reselect: bool) -> ModelSelectionOutcome {
+    if streaming {
+        ModelSelectionOutcome::BlockedStreaming
+    } else if reselect {
+        ModelSelectionOutcome::ReselectCurrent
+    } else {
+        ModelSelectionOutcome::Switch
+    }
+}
+#[cfg(test)]
+mod model_picker_tests {
+    use super::*;
+    use crate::models::{ProviderBrand, ReasoningLevel};
+    use zeal_protocol::BackendKind;
+
+    fn sample_spec(id: &str, name: &str, backend: BackendKind, brand: ProviderBrand) -> ModelSpec {
+        ModelSpec {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            description: String::new(),
+            provider: brand,
+            backend,
+            acp_agent: None,
+            supported_reasoning: vec![ReasoningLevel::Off, ReasoningLevel::Medium],
+            default_reasoning: Some(ReasoningLevel::Medium),
+            unset_display_reasoning: Some(ReasoningLevel::Medium),
+            context_window_tokens: 128_000,
+            speed: 3,
+            intelligence: 4,
+        }
+    }
+
+    #[test]
+    fn flatten_visible_models_tracks_header_offsets_for_scroll() {
+        let groups = vec![
+            ProviderGroup {
+                brand: ProviderBrand::Anthropic,
+                models: vec![
+                    sample_spec(
+                        "m1",
+                        "Model 1",
+                        BackendKind::Native,
+                        ProviderBrand::Anthropic,
+                    ),
+                    sample_spec(
+                        "m2",
+                        "Model 2",
+                        BackendKind::Native,
+                        ProviderBrand::Anthropic,
+                    ),
+                ],
+            },
+            ProviderGroup {
+                brand: ProviderBrand::OpenAi,
+                models: vec![sample_spec(
+                    "m3",
+                    "Model 3",
+                    BackendKind::Native,
+                    ProviderBrand::OpenAi,
+                )],
+            },
+        ];
+
+        let rows = flatten_visible_models(&groups);
+        assert_eq!(rows.len(), 3);
+        // Header 0 -> child 0, m1 -> 1, m2 -> 2, Header 1 -> child 3, m3 -> 4
+        assert_eq!(rows[0].spec.id, "m1");
+        assert_eq!(rows[0].list_child_index, 1);
+        assert_eq!(rows[1].spec.id, "m2");
+        assert_eq!(rows[1].list_child_index, 2);
+        assert_eq!(rows[2].spec.id, "m3");
+        assert_eq!(rows[2].list_child_index, 4);
+    }
+
+    #[test]
+    fn picker_index_moves_and_clamps_safely() {
+        assert_eq!(clamp_picker_index(5, 0), 0);
+        assert_eq!(clamp_picker_index(5, 3), 2);
+        assert_eq!(move_picker_index(0, -1, 0), 0);
+        assert_eq!(move_picker_index(0, 1, 0), 0);
+        assert_eq!(move_picker_index(0, -1, 3), 0);
+        assert_eq!(move_picker_index(0, 1, 3), 1);
+        assert_eq!(move_picker_index(1, 1, 3), 2);
+        assert_eq!(move_picker_index(2, 1, 3), 2);
+        assert_eq!(move_picker_index(2, -1, 3), 1);
+        assert_eq!(move_picker_index(99, -1, 3), 1);
+    }
+
+    #[test]
+    fn classify_model_selection_handles_streaming_reselect_and_switch() {
+        for reselect in [false, true] {
+            assert_eq!(
+                classify_model_selection(true, reselect),
+                ModelSelectionOutcome::BlockedStreaming
+            );
+        }
+        assert_eq!(
+            classify_model_selection(false, true),
+            ModelSelectionOutcome::ReselectCurrent
+        );
+        assert_eq!(
+            classify_model_selection(false, false),
+            ModelSelectionOutcome::Switch
+        );
+    }
 }

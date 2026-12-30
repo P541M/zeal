@@ -18,7 +18,7 @@ use zeal_protocol::{SubagentStatus, TaskStatus};
 
 pub(crate) fn status_color(kind: ActivityStatusKind, tokens: &ThemeTokens) -> u32 {
     match kind {
-        ActivityStatusKind::WaitingApproval => tokens.warning,
+        ActivityStatusKind::WaitingApproval | ActivityStatusKind::Interrupted => tokens.warning,
         ActivityStatusKind::Failed => tokens.danger,
         ActivityStatusKind::Cancelled => tokens.text_secondary,
         ActivityStatusKind::Working => tokens.accent_text,
@@ -29,7 +29,9 @@ pub(crate) fn status_color(kind: ActivityStatusKind, tokens: &ThemeTokens) -> u3
 pub(crate) fn status_icon(kind: ActivityStatusKind) -> Icon {
     match kind {
         ActivityStatusKind::WaitingApproval => Icon::ShieldExclamationPoint,
-        ActivityStatusKind::Failed => Icon::TriangleExclamationPoint,
+        ActivityStatusKind::Failed | ActivityStatusKind::Interrupted => {
+            Icon::TriangleExclamationPoint
+        }
         ActivityStatusKind::Cancelled => Icon::X,
         ActivityStatusKind::Working => Icon::Activity,
         ActivityStatusKind::Idle => Icon::Clock,
@@ -245,7 +247,9 @@ fn render_activity_row(
                 .py(px(space::SM))
                 .rounded(px(radius::ROW))
                 .bg(ThemeTokens::color(match kind {
-                    ActivityStatusKind::WaitingApproval => tokens.status_warning_bg,
+                    ActivityStatusKind::WaitingApproval | ActivityStatusKind::Interrupted => {
+                        tokens.status_warning_bg
+                    }
                     ActivityStatusKind::Failed => tokens.status_danger_bg,
                     ActivityStatusKind::Working => tokens.accent_soft,
                     ActivityStatusKind::Cancelled | ActivityStatusKind::Idle => {

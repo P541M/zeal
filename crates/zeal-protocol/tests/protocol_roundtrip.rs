@@ -9,12 +9,12 @@ use zeal_protocol::{
     EventEnvelope, ExtensionScope, FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage,
     KeptWorktree, LlmProviderKind, MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange,
     MemoryEntry, MemoryProvenance, MemoryScope, MentionSuggestion, MentionSuggestionKind,
-    NamedCount, PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem,
-    PluginInfo, ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus, ReviewFinding,
-    ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo,
-    SkillState, SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation, TaskStatus,
-    TaskSummary, TurnFailureKind, UsageRow, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState,
-    WorktreeStatus, WorktreeSummary, read_frame, write_frame,
+    ModelReport, NamedCount, PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource,
+    PinnedItem, PluginInfo, ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus,
+    ReviewFinding, ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch, SessionSummary,
+    SkillInfo, SkillState, SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation,
+    TaskStatus, TaskSummary, TurnFailureKind, UsageRow, WorkspaceFileEntry, WorkspaceRef,
+    WorkspaceTrustState, WorktreeStatus, WorktreeSummary, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -73,7 +73,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -546,7 +546,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -726,7 +726,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -843,7 +843,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -1013,7 +1013,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1172,7 +1172,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1367,7 +1367,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1471,7 +1471,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1657,7 +1657,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2120,8 +2120,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_23() {
-    assert_eq!(PROTOCOL_VERSION, 23);
+fn protocol_version_is_24() {
+    assert_eq!(PROTOCOL_VERSION, 24);
 }
 
 #[tokio::test]
@@ -2490,7 +2490,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2577,7 +2577,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -2719,7 +2719,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3271,7 +3271,7 @@ async fn roundtrip_tool_activity_and_output_paging() {
 async fn roundtrip_live_task_plan_and_subagent_v19() {
     use zeal_protocol::{PlanEntry, PlanEntryStatus};
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
     let cmds = [
@@ -3537,7 +3537,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         TurnUsageSummary,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 23);
+    assert_eq!(PROTOCOL_VERSION, 24);
 
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
@@ -3614,6 +3614,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         pre_shell_checkpoint_ids: vec!["cp-2".to_string()],
         checkpoint_failed: None,
         pull_requests: vec![pr],
+        models: vec!["claude-opus-4-6".to_string()],
     };
 
     assert!(coding_summary.is_meaningful_coding_turn());
@@ -3647,6 +3648,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         pre_shell_checkpoint_ids: Vec::new(),
         checkpoint_failed: None,
         pull_requests: Vec::new(),
+        models: Vec::new(),
     };
     assert!(!casual_summary.is_meaningful_coding_turn());
     assert!(!casual_summary.has_failed_checks());
@@ -3728,4 +3730,46 @@ async fn v23_recovery_and_queue_types_roundtrip_and_privilege_gating() {
             affected_tools: Vec::new(),
         }
     );
+}
+
+#[tokio::test]
+async fn v24_model_reported_and_turn_summary_models_roundtrip() {
+    let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+
+    let events = [
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 3,
+                backend: BackendKind::Claude,
+                requested: None,
+                model: "claude-sonnet-4-6".to_string(),
+            },
+        },
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 5,
+                backend: BackendKind::Codex,
+                requested: Some("gpt-5.4".to_string()),
+                model: "gpt-5.4-mini".to_string(),
+            },
+        },
+    ];
+
+    for ev in events {
+        assert!(!ev.is_privileged());
+        write_frame(&mut server, &ev).await.unwrap();
+        let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(ev));
+    }
+
+    // Legacy TurnSummary JSON without `models` must still deserialize cleanly.
+    let legacy_summary: zeal_protocol::TurnSummary = serde_json::from_str(
+        r#"{
+            "turn_seq": 1,
+            "outcome": "completed",
+            "changes": {"scope": {"type": "turn_delta"}, "files": [], "total_files": 0, "total_added": 0, "total_removed": 0, "partial": false}
+        }"#,
+    )
+    .expect("legacy TurnSummary without models");
+    assert!(legacy_summary.models.is_empty());
 }

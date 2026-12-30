@@ -19,8 +19,9 @@ use crate::terminal_model::TerminalCell;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::browser::render_browser_tab;
 use crate::views::{
-    PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, composer, text_tooltip,
+    PaneResizeSide, TERM_PADDING_PX, ZealGuiApp, caret_bar, chat, composer, text_tooltip,
 };
+use crate::zeal_mark::ZealMark;
 use gpui::{
     Animation, AnimationExt, BoxShadow, Context, CursorStyle, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, ScrollDelta, Styled, StyledText, canvas, div, point, prelude::*,
@@ -145,8 +146,7 @@ pub(crate) fn render_right_pane(
 
         let mut tabs_row = div()
             .id("right-tab-strip")
-            .w(px(strip_viewport))
-            .flex_shrink_0()
+            .flex_1()
             .min_w_0()
             .overflow_x_scroll()
             .flex()
@@ -175,11 +175,11 @@ pub(crate) fn render_right_pane(
                     .group(tab_grp.clone())
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .min_w(px(if strip_viewport < 160.0 {
-                        strip_viewport.max(64.0)
-                    } else {
-                        100.0
-                    }))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .min_w(px(strip_viewport.clamp(76.0, 100.0)))
                     .max_w(px(152.0))
                     .h(px(28.0))
                     .px_2p5()
@@ -210,7 +210,13 @@ pub(crate) fn render_right_pane(
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(lucide_icon(meta.icon, 13.0, icon_color))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(lucide_icon(meta.icon, 13.0, icon_color)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -227,10 +233,11 @@ pub(crate) fn render_right_pane(
                     )
                     .child(
                         div()
-                            .id(("right-tab-close", idx))
+                            .id(("right-tab-close", tab_id))
                             .cursor_pointer()
+                            .w(px(18.0))
+                            .h(px(18.0))
                             .flex_shrink_0()
-                            .p_0p5()
                             .rounded_full()
                             .flex()
                             .items_center()
@@ -398,7 +405,12 @@ pub(crate) fn render_right_pane(
                             div()
                                 .id(("right-overflow-close", tid))
                                 .cursor_pointer()
-                                .p_0p5()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .rounded_full()
                                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                                 .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
@@ -930,6 +942,7 @@ fn render_side_chat_tab(
     let can_send = has_side_input && !other_busy && !streaming && !quote_oversize;
     let quote_preview = side.quote.clone();
     let source_seq = side.source_seq;
+    let source_notice = side.source_notice.clone();
     let input_display = if side.draft.is_empty() {
         "Ask a side question…".to_string()
     } else {
@@ -1066,14 +1079,23 @@ fn render_side_chat_tab(
                                                     ))
                                                     .child("Quoted context (data only)"),
                                             )
-                                            .when_some(source_seq, |row, seq| {
+                                            .when_some(source_seq, |row, _seq| {
                                                 row.child(
                                                     div()
                                                         .id(("side-back-to-source", tab_id))
                                                         .cursor_pointer()
+                                                        .px_1()
+                                                        .rounded(px(radius::TRIGGER))
                                                         .text_size(px(font_size::CAPTION))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.accent_text,
+                                                        ))
+                                                        .hover(|s| {
+                                                            s.bg(ThemeTokens::color(tokens.bg_pill))
+                                                        })
+                                                        .tooltip(text_tooltip(
+                                                            "Reveal quoted message in main chat",
+                                                            tokens,
                                                         ))
                                                         .child("Back to source")
                                                         .on_click(cx.listener(
@@ -1081,7 +1103,9 @@ fn render_side_chat_tab(
                                                                 cx.stop_propagation();
                                                                 let _ = app
                                                                     .state
-                                                                    .return_to_source_message(seq);
+                                                                    .return_side_tab_to_source(
+                                                                        tab_id,
+                                                                    );
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -1103,6 +1127,7 @@ fn render_side_chat_tab(
                                                     app.state.right_pane.side_mut(tab_id)
                                                 {
                                                     side.quote = None;
+                                                    side.source_notice = None;
                                                 }
                                                 cx.notify();
                                             })),
@@ -1116,6 +1141,19 @@ fn render_side_chat_tab(
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(short),
                             )
+                            .when_some(source_notice, |card, notice| {
+                                card.child(
+                                    div()
+                                        .id(("side-source-notice", tab_id))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(lucide_icon(Icon::Info, 11.5, tokens.text_muted))
+                                        .child(notice),
+                                )
+                            })
                             .when(quote_oversize, |card| {
                                 card.child(
                                     div()
@@ -1291,21 +1329,29 @@ fn render_side_chat_tab(
                         13.0,
                         tokens.text_secondary,
                     ))
-                    .child(
+                    .child({
+                        let trigger = state.side_chat_model_trigger();
                         div()
+                            .min_w_0()
+                            .max_w(px(180.0))
+                            .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(sanitize_single_line(&active_spec.display_name)),
-                    )
+                            .child(sanitize_single_line(&trigger.name))
+                    })
                     .when_some(inline_reasoning, |btn, lvl| {
                         btn.child(
                             div()
+                                .flex_shrink_0()
                                 .pl_0p5()
                                 .text_size(px(font_size::TRIGGER))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
                                 .child(lvl.tick_label()),
                         )
                     })
-                    .tooltip(text_tooltip("Select model & reasoning mode", tokens))
+                    .tooltip(text_tooltip(
+                        sanitize_single_line(&state.side_chat_model_trigger().tooltip),
+                        tokens,
+                    ))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
@@ -1314,9 +1360,11 @@ fn render_side_chat_tab(
                     )
                     .on_click(cx.listener(|app, _ev, _w, cx| {
                         cx.stop_propagation();
-                        app.state.model_menu_open = false;
-                        app.state.autonomy_menu_open = false;
-                        app.side_model_menu_open = !app.side_model_menu_open;
+                        if app.side_model_menu_open {
+                            app.dismiss_model_picker(false);
+                        } else {
+                            app.open_model_picker(super::ModelPickerOrigin::Side);
+                        }
                         cx.notify();
                     })),
             ),
@@ -1354,6 +1402,7 @@ fn render_side_chat_tab(
 
     let mut entries_col = div()
         .w_full()
+        .min_w_0()
         .max_w(px(520.0))
         .py_3()
         .flex()
@@ -1364,6 +1413,8 @@ fn render_side_chat_tab(
         let q_seq = entry.question_seq;
         let mut card = div()
             .id(("side-entry", idx))
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_1p5()
@@ -1382,55 +1433,77 @@ fn render_side_chat_tab(
 
         match &entry.answer {
             None => {
+                let since = state.side_thinking_since(side, q_seq);
                 card = card.child(
                     div()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("Thinking…"),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            ZealMark::relay_when(since.is_some(), since)
+                                .foreground(tokens)
+                                .reduced_motion(state.appearance.reduced_motion),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child("Thinking…"),
+                        ),
                 );
             }
             Some(Ok(ans)) => {
-                card = card
+                card =
+                    card.child(div().w_full().min_w_0().child(
+                        chat::render_sanitized_markdown_content(
+                            ans,
+                            &app.state.appearance,
+                            tokens,
+                            (
+                                "side-answer-md",
+                                tab_id.saturating_mul(10_000).saturating_add(idx as u64),
+                            ),
+                        ),
+                    ))
                     .child(
                         div()
-                            .text_size(px(font_size::BASE))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(sanitize_untrusted_text(ans)),
-                    )
-                    .child(div().flex().items_center().justify_end().pt_1().child(
-                        if entry.promoted {
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.success))
-                                .child("Promoted to main")
-                                .into_any_element()
-                        } else {
-                            div()
-                                .id(("promote-side", idx))
-                                .cursor_pointer()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(radius::TRIGGER))
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.accent_text))
-                                .child("Promote to Main")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    if let Some(sid) = app.state.active_session_id.as_deref()
-                                        && let Some(cmd) = app
-                                            .state
-                                            .right_pane
-                                            .side(tab_id)
-                                            .map(|s| s.build_promote_command(sid, Some(q_seq)))
-                                    {
-                                        app.send(cmd);
-                                        cx.notify();
-                                    }
-                                }))
-                                .into_any_element()
-                        },
-                    ));
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_end()
+                            .pt_1()
+                            .child(if entry.promoted {
+                                div()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.success))
+                                    .child("Promoted to main")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id(("promote-side", idx))
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(radius::TRIGGER))
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.accent_text))
+                                    .child("Promote to Main")
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        if let Some(sid) = app.state.active_session_id.as_deref()
+                                            && let Some(cmd) =
+                                                app.state.right_pane.side(tab_id).map(|s| {
+                                                    s.build_promote_command(sid, Some(q_seq))
+                                                })
+                                        {
+                                            app.send(cmd);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .into_any_element()
+                            }),
+                    );
             }
             Some(Err(err)) => {
                 card = card.child(
@@ -2918,6 +2991,7 @@ fn render_files_tab(
                                 }
                                 app.state.composer_text.push_str(&m_main);
                                 app.state.composer_text.push(' ');
+                                app.state.composer_selection = None;
                                 app.state.focus_composer();
                                 cx.notify();
                             })),
@@ -3753,4 +3827,102 @@ fn action_pill(
             tokens.text_muted
         }))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::{InlineSpan, MarkdownBlock};
+    use crate::right_pane::RightPaneState;
+
+    #[test]
+    fn side_chat_and_main_chat_share_sanitized_markdown_parser() {
+        let raw = "\u{202e}## Summary\u{0007}\n\n- Check `foo()`\n- See [docs](https://example.com) and [bad](javascript:alert(1))\n\n```rust\nlet p = \"C:\\\\Users\\\\dev\\\\very-long-project\\\\src\\\\main.rs\";\n```";
+        let blocks = chat::parse_sanitized_markdown(raw);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(
+            blocks[0],
+            MarkdownBlock::Heading {
+                level: 2,
+                spans: vec![InlineSpan::Text("Summary".to_string())],
+            }
+        );
+        assert_eq!(
+            blocks[1],
+            MarkdownBlock::BulletItem(vec![
+                InlineSpan::Text("Check ".to_string()),
+                InlineSpan::Code("foo()".to_string()),
+            ])
+        );
+        assert_eq!(
+            blocks[2],
+            MarkdownBlock::BulletItem(vec![
+                InlineSpan::Text("See ".to_string()),
+                InlineSpan::Text("docs (https://example.com)".to_string()),
+                InlineSpan::Text(" and ".to_string()),
+                InlineSpan::Text("bad".to_string()),
+            ])
+        );
+        assert_eq!(
+            blocks[3],
+            MarkdownBlock::CodeBlock {
+                lang: Some("rust".to_string()),
+                code: "let p = \"C:\\\\Users\\\\dev\\\\very-long-project\\\\src\\\\main.rs\";"
+                    .to_string(),
+                closed: true,
+            }
+        );
+
+        // Partial/streaming answer parses cleanly without panic.
+        let streaming = "Working **now and `open\n\n```ts\nconst x = 1;";
+        let streaming_blocks = chat::parse_sanitized_markdown(streaming);
+        assert!(matches!(
+            streaming_blocks.last(),
+            Some(MarkdownBlock::CodeBlock {
+                lang: Some(lang),
+                closed: false,
+                ..
+            }) if lang == "ts"
+        ));
+    }
+
+    #[test]
+    fn promote_command_payload_unchanged_with_markdown_answers() {
+        use crate::right_pane::SideChatEntry;
+
+        let mut pane = RightPaneState::default();
+        let tab_a = pane.open_new_tab(RightPaneTab::SideChat);
+        let tab_b = pane.open_new_tab(RightPaneTab::SideChat);
+
+        if let Some(side_a) = pane.side_mut(tab_a) {
+            side_a.entries.push(SideChatEntry {
+                question_seq: 10,
+                question: "Explain error".to_string(),
+                answer: Some(Ok(
+                    "## Fix\n\n- Update `main.rs`\n- See [ref](https://example.com)".to_string(),
+                )),
+                promoted: false,
+            });
+        }
+        if let Some(side_b) = pane.side_mut(tab_b) {
+            side_b.entries.push(SideChatEntry {
+                question_seq: 20,
+                question: "Second tab".to_string(),
+                answer: Some(Ok("```rust\nfn ok() {}\n```".to_string())),
+                promoted: false,
+            });
+        }
+
+        let seq_a = pane.side(tab_a).map(|s| s.entries[0].question_seq);
+        let cmd = pane
+            .side(tab_a)
+            .map(|s| s.build_promote_command("sess-1", seq_a));
+        assert_eq!(
+            cmd,
+            Some(ClientCommand::PromoteSideChatToMain {
+                session_id: "sess-1".to_string(),
+                question_seq: seq_a,
+            })
+        );
+    }
 }

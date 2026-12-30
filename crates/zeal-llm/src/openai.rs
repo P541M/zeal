@@ -66,6 +66,7 @@ impl LlmProvider for OpenAiProvider {
             let mut tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
             let mut usage: Option<TokenUsage> = None;
             let mut saw_done = false;
+            let mut model_reported = false;
 
             while let Some(ev) = next_sse_event(&mut sse_stream, &cancel).await? {
                 let data = ev.data.trim();
@@ -80,6 +81,23 @@ impl LlmProvider for OpenAiProvider {
                 let val: Value = serde_json::from_str(data).map_err(|err| {
                     LlmError::StreamParse(format!("invalid OpenAI SSE JSON: {err}"))
                 })?;
+
+                if !model_reported
+                    && let Some(model) = val
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    if tx
+                        .send(LlmStreamEvent::ModelReported(model.to_string()))
+                        .await
+                        .is_err()
+                    {
+                        return Err(LlmError::Cancelled);
+                    }
+                    model_reported = true;
+                }
 
                 if let Some(u) = val.get("usage").filter(|v| !v.is_null()) {
                     let input_tokens = u.get("prompt_tokens").and_then(Value::as_u64);

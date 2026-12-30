@@ -100,7 +100,7 @@ Reuse [theme tokens](../crates/zeal-gui/src/theme.rs), [font presets](../crates/
 
 ## Zeal mark
 
-Use [the approved motion reference](../assets/brand/motion/README.md) for the desktop mark. Relay identifies active thinking, Breathe indicates loading and the monochrome v2 entrance belongs to first launch. Use the static mark with reduced motion.
+Use [the approved motion reference](../assets/brand/motion/README.md) for the desktop mark. Relay identifies active thinking, Breathe indicates loading and the monochrome v2 entrance belongs to first launch. Use the static mark with reduced motion. Thinking rows animate only while reasoning or a side answer is pending; answering, permission prompts and finished rows hold the static mark.
 
 ## Terminal
 
