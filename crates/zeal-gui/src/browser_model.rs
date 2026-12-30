@@ -19,7 +19,7 @@ pub const DEFAULT_BROWSER_HOME_URL: &str = zeal_core::DEFAULT_NEW_TAB_URL;
 /// Console and network entries kept for each list.
 pub const MAX_LOG_ENTRIES: usize = 200;
 /// Largest picture of a page that is decoded.
-pub const MAX_FRAME_BYTES: usize = 512 * 1024;
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Largest width or height of a picture that is decoded.
 const MAX_PICTURE_SIDE: u32 = 4096;
 /// Largest width or height of a page, in page pixels.

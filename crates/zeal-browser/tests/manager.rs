@@ -1090,14 +1090,19 @@ async fn frames_only_while_watched_and_not_faster_than_80_ms() {
 
 #[tokio::test(start_paused = true)]
 async fn a_large_frame_is_dropped_but_acknowledged() {
-    let mut f = Fixture::new();
-    f.open("s1", LOCAL).await;
-    let browser = f.browser();
-    browser.frame_bytes(600 * 1024);
-    f.manager.watch("s1", true).await;
-    browser.wait_count("Page.screencastFrameAck", 3).await;
-    while let Ok(event) = f.events.try_recv() {
-        assert!(!matches!(event, PageEvent::Frame { .. }), "{event:?}");
+    // A 2 megapixel picture full of text takes about 850 KiB.
+    for (kib, shown) in [(900, true), (1100, false)] {
+        let mut f = Fixture::new();
+        f.open("s1", LOCAL).await;
+        let browser = f.browser();
+        browser.frame_bytes(kib * 1024);
+        f.manager.watch("s1", true).await;
+        browser.wait_count("Page.screencastFrameAck", 3).await;
+        let mut frames = 0;
+        while let Ok(event) = f.events.try_recv() {
+            frames += usize::from(matches!(event, PageEvent::Frame { .. }));
+        }
+        assert_eq!(frames > 0, shown, "{kib} KiB");
     }
 }
 

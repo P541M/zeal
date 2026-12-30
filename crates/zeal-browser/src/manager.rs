@@ -41,7 +41,7 @@ const STEP_WAIT: Duration = Duration::from_secs(10);
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 const IDLE_CLOSE: Duration = Duration::from_secs(600);
 const FRAME_INTERVAL: Duration = Duration::from_millis(80);
-const MAX_FRAME_BYTES: usize = 512 * 1024;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const ATTACHED_ERRORS: usize = 20;
 const MAX_TRACKED_REQUESTS: usize = 500;
 /// Why the local gate stays closed for good, and what helps.
@@ -513,7 +513,9 @@ impl BrowserManager {
             *casting = false;
         }
         if self.watched(&page.session) {
-            *casting = start_screencast(page).await;
+            // Set first: a start that timed out or was cancelled may still take effect.
+            *casting = true;
+            start_screencast(page).await;
         }
     }
 
@@ -2012,16 +2014,12 @@ async fn stop_workers(page: &Page) -> Result<(), BrowserError> {
     Ok(())
 }
 
-async fn start_screencast(page: &Page) -> bool {
+async fn start_screencast(page: &Page) {
     let (width, height) = page.viewport().picture_limit();
     let params = json!({ "format": "jpeg", "quality": 60, "maxWidth": width,
                          "maxHeight": height, "everyNthFrame": 1 });
-    match page.call("Page.startScreencast", params).await {
-        Ok(_) => true,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not start the screencast");
-            false
-        }
+    if let Err(err) = page.call("Page.startScreencast", params).await {
+        tracing::warn!(error = %err, "could not start the screencast");
     }
 }
 
