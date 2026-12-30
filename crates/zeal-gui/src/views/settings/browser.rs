@@ -74,7 +74,9 @@ fn note(text: impl Into<String>, tokens: &ThemeTokens) -> gpui::Div {
         .child(text.into())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toggle_row(
+    app: &ZealGuiApp,
     id: &'static str,
     title: &str,
     description: &str,
@@ -84,6 +86,7 @@ fn toggle_row(
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::Div {
     setting_row(
+        app,
         title,
         Some(description),
         toggle_switch((id, 0), on, tokens).on_click(cx.listener(move |app, _ev, _w, cx| {
@@ -115,12 +118,13 @@ fn choice_group<const N: usize>(
 
 /// A setting whose control moves below the text when both do not fit side by side.
 fn wrapping_row(
+    app: &ZealGuiApp,
     title: &'static str,
     description: &'static str,
     control: impl IntoElement,
     tokens: &ThemeTokens,
 ) -> gpui::Div {
-    div()
+    super::search_row(app, title, tokens)
         .w_full()
         .px(px(14.0))
         .py(px(12.0))
@@ -235,6 +239,7 @@ fn zoom_row(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>
         }))
     };
     wrapping_row(
+        app,
         "Default zoom",
         "Applies to every page, also while an agent uses it.",
         div()
@@ -279,6 +284,7 @@ fn browsing_card(
 
     let mut card = grouped_card(tokens)
         .child(wrapping_row(
+            app,
             "Open web links in",
             "Zeal's browser has its own profile, so you may need to sign in.",
             choice_group(
@@ -299,6 +305,7 @@ fn browsing_card(
         ))
         .child(row_divider(tokens))
         .child(wrapping_row(
+            app,
             "Search engine",
             "Used when you press Enter on text that is not an address.",
             choice_group(
@@ -321,6 +328,7 @@ fn browsing_card(
         ))
         .child(row_divider(tokens))
         .child(wrapping_row(
+            app,
             "New tab page",
             "A public page keeps local pages closed in the other chats of this project.",
             tabs,
@@ -384,6 +392,7 @@ fn origin_card(
         let removed = entry.clone();
         card = card
             .child(setting_row(
+                app,
                 sanitize_single_line(entry),
                 None,
                 option_pill((remove_id, index), "Remove", false, tokens).on_click(
@@ -461,6 +470,7 @@ pub(super) fn render_browser_section(
             "Clear profile"
         };
         setting_row(
+            app,
             "Browser profile of this workspace",
             Some(&format!(
                 "{}: {size} Clearing deletes cookies, logins and site data.",
@@ -474,6 +484,7 @@ pub(super) fn render_browser_section(
 
     let general = grouped_card(tokens)
         .child(toggle_row(
+            app,
             "br-enabled",
             "Browser tools",
             "Let agents open and operate web pages, behind the permission prompts.",
@@ -483,9 +494,10 @@ pub(super) fn render_browser_section(
             cx,
         ))
         .child(row_divider(tokens))
-        .child(setting_row("Browser", Some(&chosen), selector, tokens))
+        .child(setting_row(app, "Browser", Some(&chosen), selector, tokens))
         .child(row_divider(tokens))
         .child(setting_row(
+            app,
             "Viewport",
             None,
             choice_group(
@@ -510,6 +522,7 @@ pub(super) fn render_browser_section(
         ))
         .child(row_divider(tokens))
         .child(setting_row(
+            app,
             "Browser window",
             None,
             choice_group(
@@ -526,6 +539,7 @@ pub(super) fn render_browser_section(
         ))
         .child(row_divider(tokens))
         .child(toggle_row(
+            app,
             "br-ephemeral",
             "Ephemeral profile",
             "Start with an empty profile and delete it when the browser closes.",
@@ -536,6 +550,7 @@ pub(super) fn render_browser_section(
         ))
         .child(row_divider(tokens))
         .child(toggle_row(
+            app,
             "br-errors",
             "Attach page errors",
             "Add new console errors and failed requests to the agent's browser results.",
@@ -570,10 +585,10 @@ pub(super) fn render_browser_section(
         .child(browsing_card(app, tokens, cx))
         .child(group_label("General", tokens))
         .child(general)
-        .child(group_label("Allowed origins", tokens))
+        .child(super::search_row(app,"Allowed origins",tokens).child(group_label("Allowed origins",tokens)))
         .child(origin_card(app, OriginList::Allowed, tokens, cx))
-        .child(group_label("Blocked origins", tokens))
+        .child(super::search_row(app,"Blocked origins",tokens).child(group_label("Blocked origins",tokens)))
         .child(origin_card(app, OriginList::Blocked, tokens, cx))
-        .child(group_label("Profile data", tokens))
+        .child(super::search_row(app,"Profile data",tokens).child(group_label("Profile data",tokens)))
         .child(grouped_card(tokens).child(profile))
 }

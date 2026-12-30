@@ -93,6 +93,7 @@ pub(super) fn render_general_section(
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Log level",
                     Some("Applies after restarting Zeal."),
                     level_row,
@@ -100,16 +101,18 @@ pub(super) fn render_general_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Daemon idle shutdown",
                     Some("Automatically stop the background daemon when idle."),
                     idle_row,
                     tokens,
                 )),
         )
-        .child(group_label("Updates", tokens))
+        .child(super::search_row(app, "Updates", tokens).child(group_label("Updates", tokens)))
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Check for new versions",
                     Some("Once a day with Stable. Zeal never installs by itself."),
                     channel_row,
@@ -117,6 +120,7 @@ pub(super) fn render_general_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     concat!("Version ", env!("CARGO_PKG_VERSION")),
                     update_result.as_deref(),
                     check_now,
@@ -127,6 +131,7 @@ pub(super) fn render_general_section(
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Shadow Git checkpoints",
                     Some("Snapshot workspace changes before each agent turn."),
                     toggle_switch(("cp-enabled", 0), cp_enabled, tokens).on_click(cx.listener(
@@ -139,6 +144,7 @@ pub(super) fn render_general_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Max checkpointed file size",
                     Some("Larger files are skipped when creating shadow snapshots."),
                     stepper_pill(
@@ -176,6 +182,7 @@ pub(super) fn render_general_section(
         )
         .child(group_label("Setup", tokens))
         .child(grouped_card(tokens).child(setting_row(
+            app,
             "Run setup",
             Some("Reopen agent and project setup without changing your current chat or draft."),
             option_pill(("run-setup", 0), "Run setup", false, tokens).on_click(cx.listener(

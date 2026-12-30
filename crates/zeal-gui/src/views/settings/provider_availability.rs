@@ -46,6 +46,7 @@ pub(super) fn render(
                 }))
             });
         card = card.child(setting_row(
+            app,
             sanitize_single_line(&row.id.label()),
             Some(&detail),
             control,
