@@ -76,7 +76,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -566,7 +566,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -763,7 +763,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -897,7 +897,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -1067,7 +1067,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1253,7 +1253,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1448,7 +1448,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1552,7 +1552,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1738,7 +1738,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2201,8 +2201,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_37() {
-    assert_eq!(PROTOCOL_VERSION, 37);
+fn protocol_version_is_39() {
+    assert_eq!(PROTOCOL_VERSION, 39);
 }
 
 #[tokio::test]
@@ -2292,6 +2292,17 @@ async fn phase_5_commands_and_events_round_trip() {
         },
         ClientCommand::GetBrowserInfo {
             workspace_root: Some("C:\\repo".to_string()),
+        },
+        ClientCommand::GetBrowserHistory {
+            workspace_root: "C:\\repo".to_string(),
+            query: SecretText::from("docs"),
+        },
+        ClientCommand::DeleteBrowserHistoryEntry {
+            workspace_root: "C:\\repo".to_string(),
+            entry_id: 7,
+        },
+        ClientCommand::ClearBrowserHistory {
+            workspace_root: "C:\\repo".to_string(),
         },
         ClientCommand::CheckForUpdate,
         ClientCommand::ShutdownDaemon { force: true },
@@ -2391,6 +2402,15 @@ async fn phase_5_commands_and_events_round_trip() {
             }],
             profile_bytes: Some(1_048_576),
         },
+        ServerEvent::BrowserHistory {
+            workspace_root: "C:\\repo".to_string(),
+            entries: vec![zeal_protocol::BrowserHistoryEntry {
+                id: 1,
+                origin: SecretText::from("https://example.com"),
+                title: SecretText::from("Example"),
+                visited_at: 1,
+            }],
+        },
         ServerEvent::UpdateStatus {
             current_version: "0.1.0".to_string(),
             latest_version: Some("0.2.0".to_string()),
@@ -2459,6 +2479,17 @@ fn every_phase_5_command_and_event_is_privileged() {
         ClientCommand::GetBrowserInfo {
             workspace_root: None,
         },
+        ClientCommand::GetBrowserHistory {
+            workspace_root: "C:\\repo".to_string(),
+            query: SecretText::from(""),
+        },
+        ClientCommand::DeleteBrowserHistoryEntry {
+            workspace_root: "C:\\repo".to_string(),
+            entry_id: 7,
+        },
+        ClientCommand::ClearBrowserHistory {
+            workspace_root: "C:\\repo".to_string(),
+        },
         ClientCommand::CheckForUpdate,
         ClientCommand::ShutdownDaemon { force: false },
     ];
@@ -2510,6 +2541,18 @@ fn every_phase_5_command_and_event_is_privileged() {
                     path: "msedge.exe".to_string(),
                 }],
                 profile_bytes: None,
+            },
+            true,
+        ),
+        (
+            ServerEvent::BrowserHistory {
+                workspace_root: "C:\\repo".to_string(),
+                entries: vec![zeal_protocol::BrowserHistoryEntry {
+                    id: 1,
+                    origin: SecretText::from("https://example.com"),
+                    title: SecretText::from("Example"),
+                    visited_at: 1,
+                }],
             },
             true,
         ),
@@ -2607,7 +2650,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2759,7 +2802,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -2925,7 +2968,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3477,7 +3520,7 @@ async fn roundtrip_tool_activity_and_output_paging() {
 async fn roundtrip_live_task_plan_and_subagent_v19() {
     use zeal_protocol::{PlanEntry, PlanEntryStatus};
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
     let cmds = [
@@ -3743,7 +3786,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         TurnUsageSummary,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 37);
+    assert_eq!(PROTOCOL_VERSION, 39);
 
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 

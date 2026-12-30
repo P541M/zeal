@@ -1130,6 +1130,7 @@ async fn browser_events_are_not_stored() {
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::BrowserHistory { .. }
     )));
 }
 
@@ -1209,6 +1210,96 @@ async fn tools_are_hidden_without_browser_or_network() {
             .iter()
             .any(|tool| tool.name == "browser_open");
         assert_eq!(has, offered);
+    }
+}
+
+/// The stored history of the harness workspace, once it has an entry.
+async fn history(harness: &Harness) -> Vec<(String, String)> {
+    let workspace_root = harness.dir.path().join("ws").to_string_lossy().into_owned();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let outcome = harness
+                .command(ClientCommand::GetBrowserHistory {
+                    workspace_root: workspace_root.clone(),
+                    query: SecretText::from(""),
+                })
+                .await;
+            let CommandOutcome::Direct(ServerEvent::BrowserHistory { entries, .. }) = outcome
+            else {
+                panic!("unexpected {outcome:?}");
+            };
+            if !entries.is_empty() {
+                return entries
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.origin.expose().to_string(),
+                            entry.title.expose().to_string(),
+                        )
+                    })
+                    .collect();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("history in time")
+}
+
+#[tokio::test]
+async fn visits_are_recorded_only_after_opting_in_and_never_from_a_temporary_profile() {
+    // A load reports ready twice: once to the command, and once from the page, after
+    // its visit.
+    async fn open(harness: &Harness, url: &str) {
+        let mut pages = harness.engine.subscribe_browser_events();
+        harness
+            .command(ClientCommand::BrowserNavigate {
+                session_id: harness.session_id.clone(),
+                url: SecretText::from(url),
+            })
+            .await;
+        for _ in 0..2 {
+            page_status(&mut pages, |phase, _, _| phase == BrowserPhase::Ready).await;
+        }
+    }
+    for ephemeral in [false, true] {
+        let setup = Setup {
+            browser_toml: format!("ephemeral_profile = {ephemeral}"),
+            ..Setup::default()
+        };
+        let harness = Harness::with(BackendKind::Native, AutonomyMode::Yolo, setup).await;
+        open(&harness, "http://off.test/").await;
+
+        let program = toml_path(&harness.dir.path().join("browser.exe"));
+        let toml = format!(
+            "[browser]\nexecutable = {program}\nephemeral_profile = {ephemeral}\nsave_history = true\n"
+        );
+        harness
+            .command(ClientCommand::UpdateSettings {
+                raw_toml: SecretText::new(toml),
+                expected_sha256: None,
+            })
+            .await;
+        open(&harness, "http://on.test/reset/token?q=1").await;
+        if ephemeral {
+            let outcome = harness
+                .command(ClientCommand::GetBrowserHistory {
+                    workspace_root: harness.dir.path().join("ws").to_string_lossy().into_owned(),
+                    query: SecretText::from(""),
+                })
+                .await;
+            assert!(matches!(
+                outcome,
+                CommandOutcome::Direct(ServerEvent::BrowserHistory { entries, .. })
+                    if entries.is_empty()
+            ));
+        } else {
+            let recorded = history(&harness).await;
+            assert_eq!(
+                recorded,
+                [("http://on.test".to_string(), "Fake title".to_string())]
+            );
+        }
     }
 }
 
