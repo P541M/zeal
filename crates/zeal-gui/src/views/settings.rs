@@ -2493,7 +2493,17 @@ fn render_agents_section(
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                                 .child(display_name),
-                                        ),
+                                        )
+                                        .when_some(entry.cli_version.as_deref(), |row, version| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(font_size::TRIGGER))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child(sanitize_single_line(version)),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()

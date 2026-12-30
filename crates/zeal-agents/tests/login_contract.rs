@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::login::{
     LoginContext, LoginOutcome, LoginProgress, ModelListError, parse_claude_auth_status,
-    parse_codex_account_read_result, probe_cli, run_claude_models_protocol,
+    parse_cli_version, parse_codex_account_read_result, probe_cli, run_claude_models_protocol,
     run_codex_login_protocol, run_codex_probe_protocol, sign_in, sign_out, terminal_command,
     url_host, validate_login_url,
 };
@@ -56,6 +56,10 @@ fn claude_auth_status_table_mapping() {
             CliSignIn::SignedOut,
         ),
         (r#"{"loggedIn":false}"#, CliSignIn::SignedOut),
+        (
+            include_str!("fixtures/claude_auth_status_signed_out.json"),
+            CliSignIn::SignedOut,
+        ),
         ("error: not logged in", CliSignIn::Unknown),
         ("", CliSignIn::Unknown),
         (r#"{"authMethod":"claude.ai"}"#, CliSignIn::Unknown),
@@ -67,6 +71,19 @@ fn claude_auth_status_table_mapping() {
             expected,
             "failed for input: {input}"
         );
+    }
+}
+
+#[test]
+fn cli_version_accepts_only_a_short_version() {
+    assert_eq!(parse_cli_version("2.1.358"), Some("2.1.358".to_string()));
+    assert_eq!(
+        parse_cli_version("0.40.0-alpha.1+x"),
+        Some("0.40.0-alpha.1+x".to_string())
+    );
+    let long = "1".repeat(200);
+    for bad in ["", "/home/example/bin", "v2.0", "2.0 (Claude Code)", &long] {
+        assert_eq!(parse_cli_version(bad), None, "accepted {bad:?}");
     }
 }
 
@@ -275,7 +292,7 @@ async fn codex_browser_device_failed_and_account_read_fixtures() {
             BufReader::new(client_in),
             client_out,
             Duration::from_secs(5),
-            |_| {},
+            |_, _| {},
         )
         .await;
         assert_eq!(
@@ -285,6 +302,10 @@ async fn codex_browser_device_failed_and_account_read_fixtures() {
             }
         );
         assert!(probe.account.is_some());
+        assert_eq!(probe.version.as_deref(), Some("0.180.0"));
+        let debug = format!("{probe:?}");
+        assert!(!debug.contains("/home/example"), "{debug}");
+        assert!(!debug.contains("person@example.test"), "{debug}");
         assert_eq!(probe.models, Some(Err(ModelListError::Failed)));
     }
 }
@@ -303,7 +324,7 @@ async fn codex_model_list_pagination_fixture_and_error_cases() {
             BufReader::new(client_in),
             client_out,
             Duration::from_secs(5),
-            |_| {},
+            |_, _| {},
         )
         .await;
         assert_eq!(
@@ -435,7 +456,7 @@ async fn codex_model_list_pagination_fixture_and_error_cases() {
             BufReader::new(client_in),
             client_out,
             Duration::from_secs(5),
-            |_| {},
+            |_, _| {},
         )
         .await;
         assert_eq!(probe.sign_in, *expected_sign_in, "case: {name}");
@@ -475,7 +496,7 @@ async fn slow_model_list_does_not_hold_back_the_sign_in_state() {
         BufReader::new(client_in),
         client_out,
         Duration::from_secs(5),
-        |sign_in| reported = Some((sign_in, started.elapsed())),
+        |sign_in, _| reported = Some((sign_in, started.elapsed())),
     )
     .await;
     assert_eq!(reported, Some((probe.sign_in, Duration::ZERO)));
@@ -605,8 +626,9 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
         &log,
         &[("state", state.display().to_string())],
     );
-    let signed_out_probe = probe_cli(BackendKind::Claude, &prog, &ctx, |_| {}).await;
+    let signed_out_probe = probe_cli(BackendKind::Claude, &prog, &ctx, |_, _| {}).await;
     assert_eq!(signed_out_probe.sign_in, CliSignIn::SignedOut);
+    assert_eq!(signed_out_probe.version.as_deref(), Some("2.1.358"));
     assert_eq!(signed_out_probe.models, None);
     assert!(
         !fake_login::read_log(&log)
@@ -617,7 +639,7 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
 
     // Exit 1 WITHOUT valid JSON => Unknown, models Failed.
     std::fs::write(&state, "unknown").unwrap();
-    let unknown_probe = probe_cli(BackendKind::Claude, &prog, &ctx, |_| {}).await;
+    let unknown_probe = probe_cli(BackendKind::Claude, &prog, &ctx, |_, _| {}).await;
     assert_eq!(unknown_probe.sign_in, CliSignIn::Unknown);
     assert_eq!(unknown_probe.models, Some(Err(ModelListError::Failed)));
 
@@ -644,7 +666,7 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
             ("models", models_file.display().to_string()),
         ],
     );
-    let probe_a = probe_cli(BackendKind::Claude, &signed_in_prog, &ctx, |_| {}).await;
+    let probe_a = probe_cli(BackendKind::Claude, &signed_in_prog, &ctx, |_, _| {}).await;
     assert_eq!(
         probe_a.sign_in,
         CliSignIn::SignedIn {
@@ -671,7 +693,7 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
         .to_string(),
     )
     .unwrap();
-    let probe_b = probe_cli(BackendKind::Claude, &signed_in_prog, &ctx, |_| {}).await;
+    let probe_b = probe_cli(BackendKind::Claude, &signed_in_prog, &ctx, |_, _| {}).await;
     assert_eq!(
         probe_b.account, probe_a.account,
         "changing only loginExpiresAt must not change the account hash"
@@ -683,7 +705,7 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
         &log,
         &[("state", state.display().to_string())],
     );
-    let old_probe = probe_cli(BackendKind::Claude, &old_prog, &ctx, |_| {}).await;
+    let old_probe = probe_cli(BackendKind::Claude, &old_prog, &ctx, |_, _| {}).await;
     assert_eq!(
         old_probe.sign_in,
         CliSignIn::SignedIn {

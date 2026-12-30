@@ -16,10 +16,11 @@ use zeal_agents::{
     PermissionCallback,
 };
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
-use zeal_llm::InMemorySecretStore;
+use zeal_llm::{InMemorySecretStore, SecretStore as _, SecretString};
 use zeal_protocol::{
-    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, EventEnvelope, ModelCatalog,
-    ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase, ServerEvent,
+    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, EventEnvelope, LlmProviderKind,
+    ModelCatalog, ProviderHealthEntry, ProviderHealthStatus, ProviderLoginFailure,
+    ProviderLoginMethod, ProviderLoginPhase, ServerEvent,
 };
 
 struct FailingBackend {
@@ -77,6 +78,12 @@ fn build_test_engine(
     std::fs::create_dir_all(&state_dir).unwrap();
     let store = EventStore::open(&db).expect("open store");
     let secrets = Arc::new(InMemorySecretStore::default());
+    secrets
+        .set_api_key(
+            LlmProviderKind::OpenAi,
+            &SecretString::new("fake-key".to_string()),
+        )
+        .unwrap();
     CoreEngine::with_shared_store(
         Arc::new(store),
         ZealConfig::default(),
@@ -775,7 +782,7 @@ async fn auth_failure_sets_expired_survives_probe_cleared_by_login_and_rate_limi
     let _ = engine
         .handle_command(
             ClientCommand::SendMessage {
-                session_id: claude_sid,
+                session_id: claude_sid.clone(),
                 content: "trigger rate limit".to_string(),
             },
             true,
@@ -805,8 +812,116 @@ async fn auth_failure_sets_expired_survives_probe_cleared_by_login_and_rate_limi
             method: CliAuthMethod::Subscription
         })
     );
+    // Clients replace their list with it, so it is complete.
+    assert!(providers.iter().any(|p| p.acp_agent.is_some()));
+
+    // It is not stored, and a row an older version stored is not replayed.
+    let db = dir.path().join("events.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO events (session_id, seq, event_type, payload_json, created_at)
+             VALUES (?1, 100000, 'provider_health_updated', ?2, 0)",
+            [
+                &claude_sid,
+                &serde_json::to_string(&ServerEvent::ProviderHealthUpdated {
+                    providers: Vec::new(),
+                })
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+    let replayed = EventStore::open(&db)
+        .unwrap()
+        .events_since(&claude_sid, 0)
+        .unwrap();
+    assert!(!replayed.is_empty());
+    assert!(
+        !replayed
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::ProviderHealthUpdated { .. }))
+    );
 
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn health_check_reports_when_each_cli_check_ends() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let engine = build_test_engine(
+        &dir,
+        claude_program(
+            "claude_signed_out",
+            &log,
+            &[("version", "fail".to_string())],
+        ),
+        codex_program("codex_unknown", &log, &[]),
+        BackendRegistry::new(),
+    );
+    let mut rx = engine.subscribe_broadcast();
+    let cli = |providers: &[ProviderHealthEntry], backend| {
+        providers
+            .iter()
+            .find(|p| p.backend == backend)
+            .cloned()
+            .expect("CLI entry")
+    };
+
+    for round in 0..2 {
+        let CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated { providers }) = engine
+            .handle_command(ClientCommand::CheckProviderHealth, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected health");
+        };
+        assert!(cli(&providers, BackendKind::Claude).sign_in_checking);
+        assert!(cli(&providers, BackendKind::Codex).sign_in_checking);
+
+        // Only the first check changes a sign-in state: one reload per CLI.
+        let mut reloads = 0;
+        let mut done = None;
+        while done.is_none() || (round == 0 && reloads < 2) {
+            let env = recv_until(&mut rx, |env| {
+                matches!(
+                    env.event,
+                    ServerEvent::ProviderHealthUpdated { .. }
+                        | ServerEvent::SettingsReloaded { .. }
+                )
+            })
+            .await;
+            match env.event {
+                ServerEvent::ProviderHealthUpdated { providers }
+                    if providers.iter().all(|p| !p.sign_in_checking) =>
+                {
+                    done = Some(providers);
+                }
+                ServerEvent::SettingsReloaded { .. } => reloads += 1,
+                _ => {}
+            }
+        }
+        let providers = done.unwrap();
+        // A check that changed nothing still reports the stored API keys.
+        let openai = providers
+            .iter()
+            .find(|p| p.llm_provider == Some(LlmProviderKind::OpenAi))
+            .expect("OpenAI entry");
+        assert_eq!(openai.status, ProviderHealthStatus::Ready);
+        let claude = cli(&providers, BackendKind::Claude);
+        assert_eq!(claude.sign_in, Some(CliSignIn::SignedOut));
+        assert_eq!(claude.cli_version, None);
+        let codex = cli(&providers, BackendKind::Codex);
+        assert_eq!(codex.sign_in, Some(CliSignIn::Unknown));
+        assert_eq!(codex.cli_version.as_deref(), Some("0.180.0"));
+        if round == 1 {
+            engine.shutdown().await;
+            while let Ok(env) = rx.try_recv() {
+                assert!(!matches!(env.event, ServerEvent::SettingsReloaded { .. }));
+            }
+            assert_eq!(reloads, 0);
+        }
+    }
 }
 
 #[tokio::test]

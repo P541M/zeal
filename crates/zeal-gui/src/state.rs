@@ -1,11 +1,12 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
-use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
+use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_untrusted_text};
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
 use crate::browser_model::{AddressEntry, key_to_input, parse_address};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
+use crate::markdown::{markdown_links, parse_streaming_markdown};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
     visible_provider_groups,
@@ -34,11 +35,11 @@ use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
     ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserPhase,
-    CheckoutMode, CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage,
-    LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
-    ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus, RepoPullDiscovery, ServerEvent,
-    SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus, WorkspaceTrustState,
-    WorktreeStatus, WorktreeSummary,
+    CheckoutMode, CheckpointKind, CliSignIn, ClientCommand, ConnectionKey, EventEnvelope,
+    HookStage, LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind,
+    PermissionDecision, ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus,
+    RepoPullDiscovery, ServerEvent, SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus,
+    WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -2227,6 +2228,10 @@ pub struct GuiState {
 pub enum MessageActionKind {
     Copy,
     OpenInSideChat,
+    /// Opens the nth web link of the message.
+    Link(usize),
+    /// Copies the destination of the nth web link of the message.
+    CopyLink(usize),
 }
 
 /// Which transcript message action currently holds keyboard focus.
@@ -2818,6 +2823,7 @@ impl GuiState {
             &self.available_backends,
             &self.settings.provider_keys,
             config,
+            &self.setup.provider_health,
         );
         Some(if rows.iter().any(|row| row.ready && row.enabled) {
             format!(
@@ -2856,6 +2862,7 @@ impl GuiState {
             &self.available_backends,
             &self.settings.provider_keys,
             config,
+            &self.setup.provider_health,
         );
         if !rows
             .iter()
@@ -3366,7 +3373,9 @@ impl GuiState {
                 let provider = model_provider_for_id(model);
                 self.native_provider_configured(provider)
             }
-            BackendKind::Claude | BackendKind::Codex => self.cli_backend_launchable(backend, None),
+            BackendKind::Claude | BackendKind::Codex => {
+                self.cli_backend_launchable(backend, None) && !self.cli_signed_out(backend)
+            }
             BackendKind::Acp => {
                 let agent = self
                     .setup
@@ -3377,6 +3386,16 @@ impl GuiState {
             }
             BackendKind::Echo => true,
         }
+    }
+
+    /// Returns `true` if the CLI reported that nobody is signed in. An expired or
+    /// unverified sign-in may continue: it can outlast a sign-in done in a terminal.
+    fn cli_signed_out(&self, backend: BackendKind) -> bool {
+        matches!(backend, BackendKind::Claude | BackendKind::Codex)
+            && self
+                .setup
+                .cli_health(backend, None)
+                .is_some_and(|entry| entry.sign_in == Some(CliSignIn::SignedOut))
     }
 
     /// Returns `true` if a CLI/ACP backend is locally executable/launchable
@@ -3445,10 +3464,12 @@ impl GuiState {
                     return false;
                 }
                 match self.setup.agent_mode {
-                    SetupAgentMode::Cli => self.cli_backend_launchable(
-                        self.setup.selected_backend,
-                        self.setup.selected_acp_agent.as_deref(),
-                    ),
+                    SetupAgentMode::Cli => {
+                        self.cli_backend_launchable(
+                            self.setup.selected_backend,
+                            self.setup.selected_acp_agent.as_deref(),
+                        ) && !self.cli_signed_out(self.setup.selected_backend)
+                    }
                     SetupAgentMode::ApiKey => {
                         self.native_provider_configured(self.setup.selected_provider)
                             && self.setup_model_matches_provider(self.setup.selected_provider)
@@ -7446,7 +7467,21 @@ impl GuiState {
             .collect()
     }
 
-    /// Steps keyboard focus across `(block_idx, Copy)` and `(block_idx, OpenInSideChat)`.
+    /// Destinations of the web links that an assistant message shows.
+    #[must_use]
+    pub fn message_links(&self, block_idx: usize) -> Vec<String> {
+        match (
+            self.blocks.get(block_idx),
+            self.copyable_message_text(block_idx),
+        ) {
+            (Some(ChatBlock::Assistant { .. }), Some(markdown)) => markdown_links(
+                &parse_streaming_markdown(&sanitize_untrusted_text(markdown)),
+            ),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Steps keyboard focus across each message's links, Copy and Open in Side Chat.
     /// Returns `false` when focus leaves message actions back to the composer.
     pub fn step_message_action_focus(&mut self, backwards: bool) -> bool {
         let indices = self.actionable_message_indices();
@@ -7454,59 +7489,25 @@ impl GuiState {
             self.clear_message_action_focus();
             return false;
         }
-        let next = match self.focused_message_action {
-            None => {
-                let (block_idx, action) = if backwards {
-                    (
-                        indices[indices.len() - 1],
-                        MessageActionKind::OpenInSideChat,
-                    )
-                } else {
-                    (indices[0], MessageActionKind::Copy)
-                };
-                Some(MessageActionFocus { block_idx, action })
-            }
-            Some(cur) => {
-                let pos = indices.iter().position(|&idx| idx == cur.block_idx);
-                match pos {
-                    None => {
-                        let (block_idx, action) = if backwards {
-                            (
-                                indices[indices.len() - 1],
-                                MessageActionKind::OpenInSideChat,
-                            )
-                        } else {
-                            (indices[0], MessageActionKind::Copy)
-                        };
-                        Some(MessageActionFocus { block_idx, action })
-                    }
-                    Some(i) if backwards => match cur.action {
-                        MessageActionKind::OpenInSideChat => Some(MessageActionFocus {
-                            block_idx: cur.block_idx,
-                            action: MessageActionKind::Copy,
-                        }),
-                        MessageActionKind::Copy if i > 0 => Some(MessageActionFocus {
-                            block_idx: indices[i - 1],
-                            action: MessageActionKind::OpenInSideChat,
-                        }),
-                        MessageActionKind::Copy => None,
-                    },
-                    Some(i) => match cur.action {
-                        MessageActionKind::Copy => Some(MessageActionFocus {
-                            block_idx: cur.block_idx,
-                            action: MessageActionKind::OpenInSideChat,
-                        }),
-                        MessageActionKind::OpenInSideChat if i + 1 < indices.len() => {
-                            Some(MessageActionFocus {
-                                block_idx: indices[i + 1],
-                                action: MessageActionKind::Copy,
-                            })
-                        }
-                        MessageActionKind::OpenInSideChat => None,
-                    },
-                }
-            }
-        };
+        let actions: Vec<MessageActionFocus> = indices
+            .iter()
+            .flat_map(|&block_idx| {
+                (0..self.message_links(block_idx).len())
+                    .flat_map(|n| [MessageActionKind::Link(n), MessageActionKind::CopyLink(n)])
+                    .chain([MessageActionKind::Copy, MessageActionKind::OpenInSideChat])
+                    .map(move |action| MessageActionFocus { block_idx, action })
+            })
+            .collect();
+        let current = self
+            .focused_message_action
+            .and_then(|cur| actions.iter().position(|&action| action == cur));
+        let next = match current {
+            None if backwards => actions.last(),
+            None => actions.first(),
+            Some(i) if backwards => i.checked_sub(1).and_then(|i| actions.get(i)),
+            Some(i) => actions.get(i + 1),
+        }
+        .copied();
         if let Some(target) = next {
             self.focused_message_action = Some(target);
             self.input_focus = InputFocus::MessageAction;
@@ -7535,10 +7536,16 @@ impl GuiState {
         if next_pos == pos {
             return false;
         }
-        self.focused_message_action = Some(MessageActionFocus {
-            block_idx: indices[next_pos],
-            action: cur.action,
-        });
+        let block_idx = indices[next_pos];
+        let action = match cur.action {
+            MessageActionKind::Link(n) | MessageActionKind::CopyLink(n)
+                if n >= self.message_links(block_idx).len() =>
+            {
+                MessageActionKind::Copy
+            }
+            action => action,
+        };
+        self.focused_message_action = Some(MessageActionFocus { block_idx, action });
         self.input_focus = InputFocus::MessageAction;
         true
     }

@@ -1115,6 +1115,8 @@ fn setup_health_is_evidence_based() {
             detail: "CLI executable found; authentication not verified".to_string(),
         },
         sign_in: None,
+        cli_version: None,
+        sign_in_checking: false,
         last_checked_at: 1,
     };
     let label = setup_provider_status_label(&cli_entry.status, true);
@@ -1136,10 +1138,17 @@ fn setup_health_is_evidence_based() {
                 reason: "codex not found".to_string(),
             },
             sign_in: None,
+            cli_version: None,
+            sign_in_checking: false,
             last_checked_at: 1,
         },
     ];
     // CLI with executable found is launchable even though sign-in is unverified.
+    assert!(state.setup_continue_enabled());
+    // A signed-out CLI may not continue; an expired sign-in may.
+    state.setup.provider_health[0].sign_in = Some(zeal_protocol::CliSignIn::SignedOut);
+    assert!(!state.setup_continue_enabled());
+    state.setup.provider_health[0].sign_in = Some(zeal_protocol::CliSignIn::Expired);
     assert!(state.setup_continue_enabled());
     // Missing CLI disables Continue.
     state.setup.selected_backend = BackendKind::Codex;
@@ -3496,6 +3505,34 @@ fn message_action_keyboard_navigation_works_in_standard_preset() {
     state.clear_message_action_focus();
     assert_eq!(state.focused_message_action, None);
     assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // A reply's links come before its Copy action: open, then copy.
+    if let ChatBlock::Assistant { markdown, .. } = &mut state.blocks[1] {
+        *markdown = "[a](https://example.com/?q=1) [a](https://example.com/?q=2)".to_string();
+    }
+    assert_eq!(
+        state.message_links(1),
+        ["https://example.com/?q=1", "https://example.com/?q=2"]
+    );
+    for expected in [
+        MessageActionKind::Copy,
+        MessageActionKind::OpenInSideChat,
+        MessageActionKind::Link(0),
+        MessageActionKind::CopyLink(0),
+        MessageActionKind::Link(1),
+    ] {
+        assert!(state.step_message_action_focus(false));
+        assert_eq!(
+            state.focused_message_action.map(|f| f.action),
+            Some(expected)
+        );
+    }
+    // The other message has no links, so moving there falls back to Copy.
+    assert!(state.step_focused_message(-1));
+    assert_eq!(
+        state.focused_message_action.map(|f| f.action),
+        Some(MessageActionKind::Copy)
+    );
 }
 
 #[test]
@@ -3638,6 +3675,8 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
             detail: String::new(),
         },
         sign_in,
+        cli_version: None,
+        sign_in_checking: false,
         last_checked_at: 1,
     };
     assert_eq!(

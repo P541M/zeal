@@ -1,3 +1,3 @@
-{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"fake-codex","version":"0.0.1"}}}
+{"jsonrpc":"2.0","id":1,"result":{"userAgent":"zeal/0.180.0 (Windows 10.0; x86_64) unknown (zeal; 0.1.0)","codexHome":"/home/example/.codex","platformFamily":"windows","platformOs":"windows"}}
 {"jsonrpc":"2.0","id":2,"result":{"loginId":"cli-login-browser-1","authUrl":"https://auth.example.test/login?state=invented-browser-state"}}
 {"jsonrpc":"2.0","method":"account/login/completed","params":{"loginId":"cli-login-browser-1","success":true}}
