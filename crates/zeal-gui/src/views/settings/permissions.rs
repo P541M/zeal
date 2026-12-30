@@ -27,7 +27,9 @@ pub(super) fn render_permissions_section(
 
     let (trust_label, trust_fg, trust_bg, trust_note) = match app.state.trust_banner.as_ref() {
         Some(banner) => {
-            let ws = sanitize_single_line(&banner.workspace_root);
+            let ws = app
+                .state
+                .shown_name(&sanitize_single_line(&banner.workspace_root));
             match banner.state {
                 WorkspaceTrustState::Trusted => (
                     "Trusted",
@@ -329,8 +331,8 @@ pub(super) fn render_permissions_section(
             let detail_key = format!("audit:{idx}:{}", entry.id);
             let is_expanded = settings.is_detail_expanded(&detail_key);
             let detail_key_click = detail_key.clone();
-            let rule_text = sanitize_single_line(&entry.rule_matched);
-            let args_text = sanitize_single_line(&entry.args_json);
+            let rule_text = app.state.shown(&sanitize_single_line(&entry.rule_matched));
+            let args_text = app.state.shown(&sanitize_single_line(&entry.args_json));
             let preview = format!("rule: {rule_text} · args: {args_text}");
 
             audit_card = audit_card.child(row_divider(tokens)).child(

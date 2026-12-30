@@ -279,7 +279,7 @@ pub(super) fn render_data_storage_section(
                         .child(format!(
                             "{}: {}",
                             sanitize_single_line(&wt.worktree_id),
-                            sanitize_single_line(&wt.reason)
+                            app.state.shown(&sanitize_single_line(&wt.reason))
                         )),
                 );
             }

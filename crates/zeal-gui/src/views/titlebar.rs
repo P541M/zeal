@@ -128,6 +128,12 @@ pub(crate) fn render_titlebar(
             })
     };
 
+    let project_name = if has_workspace {
+        state.shown_project(&state.workspace_root, &project_name)
+    } else {
+        project_name
+    };
+
     let bar_height = if state.appearance.density.is_compact() {
         34.0
     } else {
@@ -289,10 +295,10 @@ pub(crate) fn render_titlebar(
                                             Some(branch) => {
                                                 format!(
                                                     "{} · {branch}",
-                                                    state.execution_directory()
+                                                    state.shown_name(state.execution_directory())
                                                 )
                                             }
-                                            None => state.execution_directory().to_string(),
+                                            None => state.shown_name(state.execution_directory()),
                                         },
                                         tokens,
                                     ))

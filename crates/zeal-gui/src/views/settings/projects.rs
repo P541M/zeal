@@ -229,11 +229,12 @@ fn project_trust_status(row: &ProjectRow) -> (&'static str, bool) {
 }
 
 fn project_subtitle(
+    app: &ZealGuiApp,
     idx: usize,
     row: &ProjectRow,
     tokens: &ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
-    let full_path = sanitize_single_line(&row.root);
+    let full_path = app.state.shown_name(&sanitize_single_line(&row.root));
     let elided = elide_middle(&full_path, MAX_LOCATION_CHARS);
     let (trust_label, warns) = project_trust_status(row);
     let mut sessions = count(row.chats, "session");
@@ -426,7 +427,13 @@ pub(super) fn render_projects_section(
             if idx > 0 {
                 list = list.child(row_divider(tokens));
             }
-            let (tile_bg, tile_fg) = project_tile_colors(&row.name, tokens);
+            let name = app.state.shown_project(&row.root, &row.name);
+            let (tile_bg, tile_fg) = project_tile_colors(&name, tokens);
+            let initial = if app.state.privacy_mode() {
+                'P'
+            } else {
+                row.initial
+            };
             list = list.child(
                 list_row(tokens)
                     .child(
@@ -441,7 +448,7 @@ pub(super) fn render_projects_section(
                             .text_size(px(font_size::BASE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tile_fg))
-                            .child(row.initial.to_string()),
+                            .child(initial.to_string()),
                     )
                     .child(
                         div()
@@ -458,9 +465,9 @@ pub(super) fn render_projects_section(
                                     .text_size(px(font_size::BASE))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ThemeTokens::color(tokens.text_primary))
-                                    .child(elide_end(&row.name, MAX_TITLE_CHARS)),
+                                    .child(elide_end(&name, MAX_TITLE_CHARS)),
                             )
-                            .child(project_subtitle(idx, row, tokens)),
+                            .child(project_subtitle(app, idx, row, tokens)),
                     )
                     .child(project_actions(idx, row, tokens, cx)),
             );
@@ -514,7 +521,7 @@ pub(super) fn render_archived_section(
     let all = std::iter::once((None, "All projects".to_string()));
     let each = filters
         .iter()
-        .map(|(key, label)| (Some(key.clone()), label.clone()));
+        .map(|(key, label)| (Some(key.clone()), state.shown_project(key, label)));
     for (idx, (key, label)) in all.chain(each).enumerate() {
         let active = selected == key.as_deref();
         chips = chips.child(
@@ -587,10 +594,10 @@ pub(super) fn render_archived_section(
                 .gap_x_1()
                 .text_size(px(font_size::TRIGGER))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(project)
+                .child(app.state.shown_project(root, &project))
                 .child(format!("· {activity}"));
             if !root.is_empty() {
-                let full_path = sanitize_single_line(root);
+                let full_path = app.state.shown_name(&sanitize_single_line(root));
                 let elided = elide_middle(&full_path, MAX_LOCATION_CHARS);
                 meta = meta
                     .child(format!("· {elided}"))

@@ -103,7 +103,7 @@ pub(crate) fn render_activity_popover(
         );
     } else {
         for (idx, row) in rows.into_iter().enumerate() {
-            body = body.child(render_activity_row(idx, row, width, tokens, cx));
+            body = body.child(render_activity_row(app, idx, row, width, tokens, cx));
         }
     }
 
@@ -259,6 +259,7 @@ fn header_icon_btn(
 }
 
 fn render_activity_row(
+    app: &ZealGuiApp,
     idx: usize,
     row: ActivityRow,
     popover_width: f32,
@@ -324,7 +325,10 @@ fn render_activity_row(
             mode_label,
             path,
         } => {
-            let full_path = sanitize_single_line(&path);
+            let full_path = app.state.shown_name(&sanitize_single_line(&path));
+            let project_name = app
+                .state
+                .shown_project(&app.state.workspace_root, &project_name);
             let elided_path = elide_activity_path(&full_path, popover_width);
             let full_heading = match branch {
                 Some(ref b) if !b.is_empty() => format!(
@@ -538,7 +542,10 @@ fn render_activity_row(
                 .py(px(ROW_PAD_Y_PX))
                 .rounded(px(radius::ROW))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                .tooltip(text_tooltip(sanitize_single_line(&pr.url), tokens))
+                .tooltip(text_tooltip(
+                    app.state.shown(&sanitize_single_line(&pr.url)),
+                    tokens,
+                ))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     cx.stop_propagation();
                     app.dispatch_activity_action(ActivityAction::OpenPull(url.clone()), cx);
@@ -896,7 +903,7 @@ fn render_activity_row(
                                     Some(ref err) if status == TaskStatus::Failed => format!(
                                         "{backend} · {} — {}",
                                         task_status_label(status),
-                                        sanitize_single_line(err)
+                                        app.state.shown(&sanitize_single_line(err))
                                     ),
                                     _ => format!("{backend} · {}", task_status_label(status)),
                                 }),
@@ -1003,7 +1010,10 @@ fn render_activity_row(
                 .gap(px(space::SM))
                 .px(px(space::SM))
                 .py(px(ROW_PAD_Y_PX))
-                .tooltip(text_tooltip(sanitize_single_line(&detail), tokens))
+                .tooltip(text_tooltip(
+                    app.state.shown(&sanitize_single_line(&detail)),
+                    tokens,
+                ))
                 .child(
                     div()
                         .flex()
@@ -1027,7 +1037,7 @@ fn render_activity_row(
                         .truncate()
                         .text_size(px(font_size::CAPTION))
                         .text_color(ThemeTokens::color(fg))
-                        .child(sanitize_single_line(&detail)),
+                        .child(app.state.shown(&sanitize_single_line(&detail))),
                 )
                 .into_any_element()
         }

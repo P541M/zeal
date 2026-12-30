@@ -153,9 +153,18 @@ pub(super) fn render_plugins_section(
                 let detail_key = format!("plugin:{:?}:{}", entry.key.source, entry.key.id);
                 let is_expanded = settings.is_detail_expanded(&detail_key);
                 let detail_key_click = detail_key.clone();
-                let purpose = entry.purpose.as_deref().map(sanitize_single_line);
-                let target = entry.target.as_deref().map(sanitize_single_line);
-                let detail = entry.detail.as_deref().map(sanitize_single_line);
+                let purpose = entry
+                    .purpose
+                    .as_deref()
+                    .map(|text| app.state.shown(&sanitize_single_line(text)));
+                let target = entry
+                    .target
+                    .as_deref()
+                    .map(|text| app.state.shown(&sanitize_single_line(text)));
+                let detail = entry
+                    .detail
+                    .as_deref()
+                    .map(|text| app.state.shown(&sanitize_single_line(text)));
                 let is_error = matches!(
                     entry.health,
                     ConnectionHealth::Failed

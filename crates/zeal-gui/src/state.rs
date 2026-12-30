@@ -16,7 +16,8 @@ use crate::palette::CommandPaletteState;
 use crate::projects::ProjectsPage;
 use crate::provider_login::{ProviderLoginState, cli_sign_in_label};
 use crate::right_pane::{
-    ChangesViewState, LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts,
+    ChangesViewState, LeftPaneState, RightPaneState, RightPaneTab, normalize_workspace_key,
+    session_activity_ts,
 };
 use crate::settings_model::{GitPreferences, SettingsFocus, SettingsSection, SettingsViewState};
 use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
@@ -24,8 +25,8 @@ use crate::terminal_model::TerminalScreen;
 use crate::theme::{
     GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
 };
-use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 use unicode_segmentation::GraphemeCursor;
 use zeal_core::config::{
@@ -8348,6 +8349,60 @@ impl GuiState {
         }
         self.close_connections_hub();
         true
+    }
+
+    /// Whether identifying values are hidden in what is drawn.
+    #[must_use]
+    pub fn privacy_mode(&self) -> bool {
+        self.settings.parsed_config.privacy.mode
+    }
+
+    /// `text` as it may be drawn: without emails or folder paths in privacy mode.
+    #[must_use]
+    pub fn shown(&self, text: &str) -> String {
+        if self.privacy_mode() {
+            crate::privacy::mask_text(text)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// A value that is hidden as a whole, as it may be drawn: an account, login, or
+    /// repository name, or a folder path, whose end [`Self::shown`] would have to guess.
+    #[must_use]
+    pub fn shown_name(&self, name: &str) -> String {
+        if self.privacy_mode() && !name.is_empty() {
+            crate::privacy::HIDDEN.to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// The label `name` of the project at `root` as it may be drawn. Privacy mode
+    /// numbers the projects, so that they can still be told apart.
+    #[must_use]
+    pub fn shown_project(&self, root: &str, name: &str) -> String {
+        if !self.privacy_mode() {
+            return name.to_string();
+        }
+        // Called for every drawn project, so chats of one project are merged before the
+        // roots are normalized.
+        let roots: BTreeSet<&str> = self
+            .sessions
+            .iter()
+            .map(|session| session.workspace_root.trim())
+            .chain([self.workspace_root.trim()])
+            .collect();
+        let roots: BTreeSet<String> = roots
+            .into_iter()
+            .map(normalize_workspace_key)
+            .filter(|root| !root.is_empty())
+            .collect();
+        let key = normalize_workspace_key(root.trim());
+        match roots.iter().position(|root| *root == key) {
+            Some(index) => format!("Project {}", index + 1),
+            None => "Project".to_string(),
+        }
     }
 
     /// Opens the Settings overlay on `section` and returns commands to load its data.

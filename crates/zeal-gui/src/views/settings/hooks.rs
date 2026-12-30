@@ -58,7 +58,7 @@ pub(super) fn render_hooks_section(
         .as_ref()
     {
         Some(banner) => {
-            let ws = sanitize_single_line(&banner.workspace_root);
+            let ws = app.state.shown_name(&sanitize_single_line(&banner.workspace_root));
             match banner.state {
                 WorkspaceTrustState::Trusted => (
                     Icon::ShieldCheck,

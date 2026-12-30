@@ -109,7 +109,10 @@ pub(super) fn render_branch_picker(
         );
 
     if let Some(reason) = unavailable {
-        card = card.child(note(sanitize_single_line(&reason), tokens.text_secondary));
+        card = card.child(note(
+            app.state.shown(&sanitize_single_line(&reason)),
+            tokens.text_secondary,
+        ));
         return finish(app, card);
     }
 
@@ -159,10 +162,16 @@ pub(super) fn render_branch_picker(
     } else if let Some(reason) = list.and_then(|list| list.switch_blocked.as_ref())
         && picker.error.as_ref() != Some(reason)
     {
-        card = card.child(note(sanitize_single_line(reason), tokens.text_secondary));
+        card = card.child(note(
+            app.state.shown(&sanitize_single_line(reason)),
+            tokens.text_secondary,
+        ));
     }
     if let Some(error) = &picker.error {
-        card = card.child(note(sanitize_single_line(error), tokens.warning));
+        card = card.child(note(
+            app.state.shown(&sanitize_single_line(error)),
+            tokens.warning,
+        ));
     }
 
     let matches = picker.matches();
@@ -229,7 +238,7 @@ pub(super) fn render_branch_picker(
                         format!(
                             "{} is checked out in {}",
                             sanitize_single_line(&branch.name),
-                            sanitize_single_line(&path)
+                            app.state.shown_name(&sanitize_single_line(&path))
                         ),
                         tokens,
                     ))

@@ -92,9 +92,13 @@ fn tab_meta(tab: RightPaneTab) -> &'static RightPaneOptionMeta {
 }
 
 fn tab_titles(app: &ZealGuiApp, entry: RightPaneTabEntry) -> (String, String) {
-    app.state
-        .right_pane
-        .tab_titles(app.state.active_session_id.as_deref(), entry)
+    // Shells put the user name and folder into the title.
+    let session_id = app
+        .state
+        .active_session_id
+        .as_deref()
+        .filter(|_| !app.state.privacy_mode());
+    app.state.right_pane.tab_titles(session_id, entry)
 }
 
 pub(crate) fn render_right_pane(
@@ -2256,7 +2260,7 @@ fn render_changes_list(
                 div()
                     .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(sanitize_single_line(&reason)),
+                    .child(app.state.shown(&sanitize_single_line(&reason))),
             )
             .children(
                 app.state
@@ -2587,11 +2591,11 @@ fn render_diffs_tab(
             .base_oid
             .as_deref()
             .map(|oid| oid.chars().take(7).collect::<String>());
-        let path = sanitize_single_line(
+        let path = app.state.shown_name(&sanitize_single_line(
             co.path
                 .as_deref()
                 .unwrap_or(app.state.workspace_root.as_str()),
-        );
+        ));
         (branch, kind, commit, path)
     });
     let checkout_header =
@@ -3391,7 +3395,7 @@ fn render_diffs_tab(
                         .bg(ThemeTokens::color(tokens.accent_soft))
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(sanitize_single_line(&report)),
+                        .child(app.state.shown(&sanitize_single_line(&report))),
                 )
             })
         })
@@ -3484,9 +3488,12 @@ fn render_files_tab(
         .as_deref()
         .map(sanitize_single_line)
         .unwrap_or_else(|| {
-            app.state
-                .left_pane
-                .project_display_name(&app.state.workspace_root)
+            app.state.shown_project(
+                &app.state.workspace_root,
+                &app.state
+                    .left_pane
+                    .project_display_name(&app.state.workspace_root),
+            )
         });
     let has_parent = files.current_dir.is_some();
     let has_expanded = !files.expanded_dirs.is_empty();
@@ -4548,7 +4555,7 @@ fn render_checkpoints_tab(
                     .bg(ThemeTokens::color(tokens.accent_soft))
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(sanitize_single_line(&report)),
+                    .child(app.state.shown(&sanitize_single_line(&report))),
             )
         })
         .child(list)

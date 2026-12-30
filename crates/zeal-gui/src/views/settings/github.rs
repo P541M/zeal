@@ -65,7 +65,7 @@ pub(super) fn render_github_section(
                 let login = account
                     .read_login
                     .as_deref()
-                    .map(sanitize_single_line)
+                    .map(|login| app.state.shown_name(&sanitize_single_line(login)))
                     .unwrap_or_else(|| "unknown".to_string());
                 (
                     format!("Read: @{login}"),
@@ -91,7 +91,7 @@ pub(super) fn render_github_section(
                     let login = account
                         .write_login
                         .as_deref()
-                        .map(sanitize_single_line)
+                        .map(|login| app.state.shown_name(&sanitize_single_line(login)))
                         .unwrap_or_else(|| "unknown".to_string());
                     (
                         format!("Write: @{login}"),
@@ -120,7 +120,7 @@ pub(super) fn render_github_section(
                     account
                         .write_repos
                         .iter()
-                        .map(|r| sanitize_single_line(r))
+                        .map(|r| app.state.shown_name(&sanitize_single_line(r)))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
@@ -182,8 +182,10 @@ pub(super) fn render_github_section(
                                                             .text_color(ThemeTokens::color(
                                                                 tokens.text_primary,
                                                             ))
-                                                            .child(sanitize_single_line(
-                                                                &account.label,
+                                                            .child(app.state.shown_name(
+                                                                &sanitize_single_line(
+                                                                    &account.label,
+                                                                ),
                                                             )),
                                                     )
                                                     .child(status_badge(
@@ -234,7 +236,11 @@ pub(super) fn render_github_section(
                                                             .text_color(ThemeTokens::color(
                                                                 tokens.danger,
                                                             ))
-                                                            .child(sanitize_single_line(err)),
+                                                            .child(
+                                                                app.state.shown(
+                                                                    &sanitize_single_line(err),
+                                                                ),
+                                                            ),
                                                     )
                                                 },
                                             ),
@@ -296,7 +302,7 @@ pub(super) fn render_github_section(
                                     row.child(
                                         option_pill(
                                             ("gh-grant-origin", idx),
-                                            &format!("Grant {slug}"),
+                                            &format!("Grant {}", app.state.shown_name(&slug)),
                                             false,
                                             tokens,
                                         )
@@ -612,7 +618,7 @@ pub(super) fn render_github_section(
                     .bg(ThemeTokens::color(tokens.status_danger_bg))
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.danger))
-                    .child(sanitize_single_line(err)),
+                    .child(app.state.shown(&sanitize_single_line(err))),
             )
         })
         .child(group_label("Account status", tokens))

@@ -696,6 +696,18 @@ impl Default for NotificationConfig {
     }
 }
 
+/// What screen sharing and notification previews may show (`[privacy]`, global
+/// config only). Secrets are redacted whatever these say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// The desktop app masks emails, folder paths, and project and account names.
+    /// Also makes notification text generic.
+    pub mode: bool,
+    /// Desktop notifications carry no prompt, tool, or error text.
+    pub generic_notifications: bool,
+}
+
 /// Keyboard shortcuts of the graphical client (`[keybindings]`, global config only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1025,6 +1037,7 @@ pub struct ZealConfig {
     pub appearance: AppearanceConfig,
     pub desktop: DesktopConfig,
     pub notifications: NotificationConfig,
+    pub privacy: PrivacyConfig,
     pub keybindings: KeybindingsConfig,
     pub tui: TuiConfig,
     pub browser: BrowserSettings,

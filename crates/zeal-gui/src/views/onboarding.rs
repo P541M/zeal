@@ -120,7 +120,7 @@ pub(crate) fn render_onboarding(
             })
             .when(!app.state.reconnecting, |el| {
                 el.text_size(px(font_size::BASE))
-                    .child(sanitize_single_line(reason))
+                    .child(app.state.shown(&sanitize_single_line(reason)))
                     .when(!app.no_daemon && app.state.can_reconnect, |el| {
                         el.child(
                             div()
@@ -482,7 +482,7 @@ fn render_dialog(
                                     .text_color(ThemeTokens::color(tokens.danger))
                                     .child(format!(
                                         "Could not save setup preference: {}",
-                                        sanitize_single_line(&err)
+                                        app.state.shown(&sanitize_single_line(&err))
                                     )),
                             )
                             .child(
@@ -746,7 +746,7 @@ fn render_agent_step(
                             .min_w_0()
                             .text_size(px(font_size::TRIGGER))
                             .text_color(ThemeTokens::color(tokens.danger))
-                            .child(sanitize_single_line(&err)),
+                            .child(app.state.shown(&sanitize_single_line(&err))),
                     )
                     .child(
                         div()
@@ -1218,7 +1218,7 @@ fn render_api_key_choices(
                     .bg(ThemeTokens::color(tokens.surface_subtle))
                     .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.danger))
-                    .child(sanitize_single_line(&err)),
+                    .child(app.state.shown(&sanitize_single_line(&err))),
             )
         })
         .when(!compatible_models.is_empty(), |col| {
@@ -1318,7 +1318,7 @@ fn render_project_step(
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(format!(
                         "Folder already created at {}. Retry will open this folder without creating it again.",
-                        sanitize_single_line(&path)
+                        app.state.shown_name(&sanitize_single_line(&path))
                     )),
             )
         })
@@ -1332,7 +1332,7 @@ fn render_project_step(
                     .bg(ThemeTokens::color(tokens.surface_subtle))
                     .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.danger))
-                    .child(sanitize_single_line(&err)),
+                    .child(app.state.shown(&sanitize_single_line(&err))),
             )
         })
 }

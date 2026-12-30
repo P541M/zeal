@@ -58,9 +58,9 @@ pub use config::{
     CheckpointConfig, CodexSettings, ContextConfig, DEFAULT_NEW_TAB_URL, DaemonConfig,
     KeybindingsConfig, LinkTarget, LiveConfig, LlmConfig, LoggingConfig, LspConfig,
     LspServerConfig, McpConfig, MemoryConfig, NotificationConfig, PermissionsConfig,
-    PluginSettings, ProvidersConfig, QueueConfig, RepoMapConfig, ReviewConfig, RoutingConfig,
-    SandboxSettings, SearchProvider, SideChatConfig, UpdateChannel, UpdateSettings, WorktreeConfig,
-    ZealConfig, web_link,
+    PluginSettings, PrivacyConfig, ProvidersConfig, QueueConfig, RepoMapConfig, ReviewConfig,
+    RoutingConfig, SandboxSettings, SearchProvider, SideChatConfig, UpdateChannel, UpdateSettings,
+    WorktreeConfig, ZealConfig, web_link,
 };
 pub use engine::pull_requests::extract_created_pull;
 pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};

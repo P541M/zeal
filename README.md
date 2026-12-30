@@ -416,6 +416,10 @@ Sandboxed processes cannot trace other processes, mount, create namespaces, or l
   max_per_backend = 1
   notifications_enabled = true
 
+  [privacy]
+  mode = false                  # desktop app masks emails, folder paths, project and account names
+  generic_notifications = false # also on whenever `mode` is
+
   [review]
   # default_reviewer = "codex"
   require_pre_merge_review = false
