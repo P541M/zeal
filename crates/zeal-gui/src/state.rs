@@ -6,7 +6,7 @@ use crate::activity_model::{
 };
 use crate::browser_model::{AddressEntry, key_to_input, parse_address};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
-use crate::markdown::{markdown_links, parse_streaming_markdown};
+use crate::markdown::{MarkdownBlock, markdown_links, parse_streaming_markdown};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
     visible_provider_groups,
@@ -2232,6 +2232,8 @@ pub enum MessageActionKind {
     Link(usize),
     /// Copies the destination of the nth web link of the message.
     CopyLink(usize),
+    /// Copies the body of the nth code block of the message.
+    CopyCode(usize),
 }
 
 /// Which transcript message action currently holds keyboard focus.
@@ -7467,6 +7469,26 @@ impl GuiState {
             .collect()
     }
 
+    /// Bodies of the code blocks that an assistant message shows, as Copy code writes them.
+    #[must_use]
+    pub fn message_code_blocks(&self, block_idx: usize) -> Vec<String> {
+        match (
+            self.blocks.get(block_idx),
+            self.copyable_message_text(block_idx),
+        ) {
+            (Some(ChatBlock::Assistant { .. }), Some(markdown)) => {
+                parse_streaming_markdown(&sanitize_untrusted_text(markdown))
+                    .into_iter()
+                    .filter_map(|block| match block {
+                        MarkdownBlock::CodeBlock { code, .. } => Some(code),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Destinations of the web links that an assistant message shows.
     #[must_use]
     pub fn message_links(&self, block_idx: usize) -> Vec<String> {
@@ -7481,7 +7503,8 @@ impl GuiState {
         }
     }
 
-    /// Steps keyboard focus across each message's links, Copy and Open in Side Chat.
+    /// Steps keyboard focus across each message's links, code blocks, Copy and Open in
+    /// Side Chat.
     /// Returns `false` when focus leaves message actions back to the composer.
     pub fn step_message_action_focus(&mut self, backwards: bool) -> bool {
         let indices = self.actionable_message_indices();
@@ -7494,6 +7517,10 @@ impl GuiState {
             .flat_map(|&block_idx| {
                 (0..self.message_links(block_idx).len())
                     .flat_map(|n| [MessageActionKind::Link(n), MessageActionKind::CopyLink(n)])
+                    .chain(
+                        (0..self.message_code_blocks(block_idx).len())
+                            .map(MessageActionKind::CopyCode),
+                    )
                     .chain([MessageActionKind::Copy, MessageActionKind::OpenInSideChat])
                     .map(move |action| MessageActionFocus { block_idx, action })
             })
@@ -7541,6 +7568,9 @@ impl GuiState {
             MessageActionKind::Link(n) | MessageActionKind::CopyLink(n)
                 if n >= self.message_links(block_idx).len() =>
             {
+                MessageActionKind::Copy
+            }
+            MessageActionKind::CopyCode(n) if n >= self.message_code_blocks(block_idx).len() => {
                 MessageActionKind::Copy
             }
             action => action,

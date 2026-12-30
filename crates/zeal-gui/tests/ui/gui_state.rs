@@ -3508,7 +3508,9 @@ fn message_action_keyboard_navigation_works_in_standard_preset() {
 
     // A reply's links come before its Copy action: open, then copy.
     if let ChatBlock::Assistant { markdown, .. } = &mut state.blocks[1] {
-        *markdown = "[a](https://example.com/?q=1) [a](https://example.com/?q=2)".to_string();
+        *markdown =
+            "[a](https://example.com/?q=1) [a](https://example.com/?q=2)\n```sh\n\tls  -a\n```"
+                .to_string();
     }
     assert_eq!(
         state.message_links(1),
@@ -3520,6 +3522,9 @@ fn message_action_keyboard_navigation_works_in_standard_preset() {
         MessageActionKind::Link(0),
         MessageActionKind::CopyLink(0),
         MessageActionKind::Link(1),
+        MessageActionKind::CopyLink(1),
+        MessageActionKind::CopyCode(0),
+        MessageActionKind::Copy,
     ] {
         assert!(state.step_message_action_focus(false));
         assert_eq!(
@@ -3527,7 +3532,10 @@ fn message_action_keyboard_navigation_works_in_standard_preset() {
             Some(expected)
         );
     }
-    // The other message has no links, so moving there falls back to Copy.
+    // Copy code writes the body alone, tabs and spaces intact.
+    assert_eq!(state.message_code_blocks(1), ["\tls  -a"]);
+    // The other message has no code, so moving there from Copy code falls back to Copy.
+    assert!(state.step_message_action_focus(true));
     assert!(state.step_focused_message(-1));
     assert_eq!(
         state.focused_message_action.map(|f| f.action),
