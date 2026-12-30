@@ -52,6 +52,7 @@ pub(crate) fn user_bubble_max_width(conversation_w: f32) -> f32 {
 pub(crate) fn render_chat_canvas(
     app: &ZealGuiApp,
     conversation_w: f32,
+    conversation_h: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -394,6 +395,24 @@ pub(crate) fn render_chat_canvas(
     }
 
     let active_approval = app.state.active_pending_approval();
+    let starter_actions = if app.state.is_launchpad() {
+        super::launchpad::render_starter_actions(app, tokens, cx)
+    } else {
+        None
+    };
+
+    let composer_budget = composer::compute_composer_viewport(&composer::ComposerViewportInput {
+        conversation_w,
+        conversation_h,
+        rem_size_px: app.state.appearance.rem_size_px(),
+        compact,
+        is_launchpad: app.state.is_launchpad(),
+        has_launchpad_pills: starter_actions.is_some(),
+        has_pending_approval: active_approval.is_some(),
+        has_session_plan: !app.state.session_plan.is_empty(),
+        has_provider_off_notice: app.state.provider_off_notice().is_some(),
+        has_attachments: !app.state.attached_files.is_empty(),
+    });
     let dock_progress = app.main_composer_dock_progress.clamp(0.0, 1.0);
     let top_flex_grow = 1.0 + dock_progress;
     let bottom_flex_grow = (1.0 - dock_progress).max(0.0);
@@ -483,12 +502,6 @@ pub(crate) fn render_chat_canvas(
             });
     }
 
-    let starter_actions = if app.state.is_launchpad() {
-        super::launchpad::render_starter_actions(app, tokens, cx)
-    } else {
-        None
-    };
-
     let mut root = div()
         .size_full()
         .min_h_0()
@@ -548,7 +561,13 @@ pub(crate) fn render_chat_canvas(
                         .max_w(px(720.0))
                         .min_w_0()
                         .flex_shrink_0()
-                        .child(composer::render_composer(app, dock_progress, tokens, cx)),
+                        .child(composer::render_composer(
+                            app,
+                            composer_budget,
+                            dock_progress,
+                            tokens,
+                            cx,
+                        )),
                 ),
         );
 
