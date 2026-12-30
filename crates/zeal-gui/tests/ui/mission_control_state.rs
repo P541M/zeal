@@ -4766,6 +4766,120 @@ fn review_defaults_give_way_from_global_to_project_to_the_tab() {
 }
 
 #[test]
+fn tool_chooser_lifecycle_preserves_draft_focus_and_populated_tabs() {
+    use zeal_gui::actions::{InputFocus, KeyTarget, PendingConfirmation};
+    use zeal_gui::palette::build_palette_items;
+    use zeal_gui::right_pane::{RIGHT_PANE_TOOL_ORDER, ToolChooserAnchor};
+    use zeal_gui::settings_model::SettingsSection;
+
+    let mut state = session_state();
+    state.left_pane_open = true;
+    state.composer_text = "Keep this long draft intact while browsing tools.".to_string();
+    state.input_focus = InputFocus::ThreadFilter;
+
+    // Empty closed right pane opens the anchored chooser instead of shrinking chat.
+    state.toggle_right_pane();
+    assert!(!state.right_pane_open);
+    assert!(state.right_pane.tool_chooser.open);
+    assert_eq!(
+        state.right_pane.tool_chooser.anchor,
+        Some(ToolChooserAnchor::TitlebarButton)
+    );
+    assert_eq!(state.key_target(), KeyTarget::RightToolChooser);
+
+    // Dismissing restores prior valid focus and keeps the active composer draft.
+    assert!(state.dismiss_tool_chooser(true));
+    assert!(!state.right_pane.tool_chooser.open);
+    assert_eq!(state.input_focus, InputFocus::ThreadFilter);
+    assert_eq!(
+        state.composer_text,
+        "Keep this long draft intact while browsing tools."
+    );
+
+    // Dismissing when prior focus became invalid falls back cleanly to Composer.
+    state.toggle_right_pane();
+    state.left_pane_open = false;
+    assert!(state.dismiss_tool_chooser(true));
+    assert_eq!(state.input_focus, InputFocus::Composer);
+
+    // Selecting every tool from the chooser opens the right pane directly to it.
+    for tool in RIGHT_PANE_TOOL_ORDER {
+        state.right_pane_open = false;
+        state.right_pane.tab_entries.clear();
+        state.right_pane.open_tabs.clear();
+        state.right_pane.active_tab_id = None;
+        state.right_pane.launcher_open = true;
+        state.open_tool_chooser(ToolChooserAnchor::TitlebarButton);
+        state.select_tool_from_chooser(tool);
+        assert!(state.right_pane_open);
+        assert!(!state.right_pane.tool_chooser.open);
+        assert_eq!(state.right_pane.visible_tab(), Some(tool));
+        match tool {
+            RightPaneTab::Terminal => assert_eq!(state.input_focus, InputFocus::Terminal),
+            RightPaneTab::SideChat => assert_eq!(state.input_focus, InputFocus::SideChatInput),
+            _ => assert_eq!(state.input_focus, InputFocus::Composer),
+        }
+    }
+
+    // Focus isolation: palette, settings, and activity supersede/dismiss the chooser.
+    state.right_pane_open = false;
+    state.right_pane.tab_entries.clear();
+    state.right_pane.open_tabs.clear();
+    state.right_pane.active_tab_id = None;
+    state.open_tool_chooser(ToolChooserAnchor::TitlebarButton);
+    state.palette.open(build_palette_items(&[], &[]));
+    assert_eq!(state.key_target(), KeyTarget::Palette);
+    state.palette.close();
+    assert_eq!(state.key_target(), KeyTarget::RightToolChooser);
+    let _ = state.open_settings(SettingsSection::General);
+    assert!(!state.right_pane.tool_chooser.open);
+    state.settings.open = false;
+
+    state.open_tool_chooser(ToolChooserAnchor::TitlebarButton);
+    let _ = state.toggle_activity();
+    assert!(!state.right_pane.tool_chooser.open);
+    assert!(state.activity.is_expanded());
+    assert_eq!(state.input_focus, InputFocus::ActivityPanel);
+    state.close_activity();
+
+    // Closing a running side chat (last tab) collapses the right pane cleanly.
+    state.select_tool_from_chooser(RightPaneTab::SideChat);
+    let side_id = state.right_pane.active_tab_id.expect("side tab");
+    state.right_pane.side_mut(side_id).expect("side").draft = "side draft".to_string();
+    state.request_confirmation(PendingConfirmation::CloseRunningSideChat {
+        session_id: "s1".to_string(),
+        tab_id: side_id,
+        question_seq: 1,
+    });
+    let _ = state.confirm_pending_action();
+    assert!(!state.right_pane_open);
+    assert!(!state.right_pane.has_restorable_content());
+    assert_eq!(state.input_focus, InputFocus::Composer);
+
+    // Focus mode does not reopen an empty right pane.
+    state.left_pane_open = false;
+    state.right_pane_open = false;
+    state.saved_panes_before_focus = Some((false, true));
+    state.toggle_focus_mode();
+    assert!(state.left_pane_open);
+    assert!(!state.right_pane_open);
+
+    // Preserves populated terminal/browser/side-chat state across collapse & reopen.
+    state.select_tool_from_chooser(RightPaneTab::SideChat);
+    state.right_pane.active_side_mut().draft = "saved side draft".to_string();
+    state.toggle_right_pane();
+    assert!(!state.right_pane_open);
+    state.toggle_right_pane();
+    assert!(state.right_pane_open);
+    assert!(!state.right_pane.tool_chooser.open);
+    assert_eq!(state.right_pane.active_side().draft, "saved side draft");
+    assert_eq!(
+        state.composer_text,
+        "Keep this long draft intact while browsing tools."
+    );
+}
+
+#[test]
 fn review_files_expand_independently_and_refresh_open_diffs() {
     let entry = |path: &str| SessionChangeEntry {
         path: path.to_string(),
