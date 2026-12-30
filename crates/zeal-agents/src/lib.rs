@@ -212,6 +212,7 @@ pub struct SideQuestion {
     pub session_id: String,
     pub question_seq: u64,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub question: String,
     pub attachments: Vec<String>,
 }

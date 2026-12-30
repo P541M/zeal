@@ -1990,6 +1990,7 @@ mod tests {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             })
         );
         assert_eq!(
@@ -2000,6 +2001,7 @@ mod tests {
                 fresh: true,
                 thread_id: None,
                 quote: None,
+                target: None,
             })
         );
         assert!(matches!(
@@ -2084,6 +2086,7 @@ mod tests {
                     fresh: false,
                     thread_id: None,
                     quote: None,
+                    target: None,
                 },
             ),
             (

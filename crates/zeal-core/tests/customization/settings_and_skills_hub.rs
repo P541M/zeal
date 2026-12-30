@@ -2240,6 +2240,7 @@ async fn a_turned_off_provider_takes_no_new_chat_but_keeps_existing_ones() {
         fresh: true,
         thread_id: None,
         quote: None,
+        target: None,
     };
     assert!(hub.reject(side).await.contains("Anthropic API"));
     let stored = hub.store.events_since(&fresh, 0).expect("events");

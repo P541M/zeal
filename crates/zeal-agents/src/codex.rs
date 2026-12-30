@@ -20,7 +20,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-use zeal_protocol::BackendKind;
+use zeal_protocol::{AdvertisedModel, BackendKind};
 
 /// Wait for an answer or cancellation unless the caller sets a finite timeout.
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
@@ -30,6 +30,92 @@ pub(crate) const ALLOWED_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "AZURE_OPENAI_A
 
 pub(crate) fn codex_child_env(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
     scrubbed_child_env_allowing(vars, ALLOWED_ENV_VARS)
+}
+
+/// Parses one `model/list` page into its visible models and the next cursor.
+#[must_use]
+pub fn parse_model_list_page(result: &Value) -> Option<(Vec<AdvertisedModel>, Option<String>)> {
+    let items = result.get("data")?.as_array()?;
+    let mut models = Vec::with_capacity(items.len());
+    for item in items {
+        if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let raw_id = item
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .unwrap_or("");
+        if raw_id.is_empty() || raw_id.len() > 200 || raw_id.chars().any(char::is_control) {
+            continue;
+        }
+        let raw_display = item
+            .get("displayName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_id);
+        let display_name = {
+            let truncated = crate::truncate_single_line(raw_display, 120);
+            if truncated.is_empty() {
+                crate::truncate_single_line(raw_id, 120)
+            } else {
+                truncated
+            }
+        };
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|s| crate::truncate_single_line(s, 200))
+            .unwrap_or_default();
+        let is_default = item
+            .get("isDefault")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let reasoning_efforts = item
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| {
+                        e.get("reasoningEffort")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let default_reasoning_effort = item
+            .get("defaultReasoningEffort")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let input_modalities = item
+            .get("inputModalities")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        models.push(AdvertisedModel {
+            id: raw_id.to_string(),
+            display_name,
+            description,
+            is_default,
+            reasoning_efforts,
+            default_reasoning_effort,
+            input_modalities,
+        });
+    }
+    let next_cursor = result
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((models, next_cursor))
 }
 
 /// Configuration for [`CodexBackend`].
@@ -1151,6 +1237,21 @@ mod tests {
         let off_req = mk_req(Some("gpt-5.4"), Some("off"), Some("thr_1"));
         let off_turn = build_turn_start_request("thr_1", &off_req);
         assert!(off_turn["params"].get("effort").is_none());
+
+        let future_start_req = mk_req(Some("gpt-9-future"), Some("ultra"), None);
+        let start = build_thread_request(&future_start_req);
+        assert_eq!(start["method"], "thread/start");
+        assert_eq!(start["params"]["model"], "gpt-9-future");
+
+        let future_resume_req = mk_req(Some("gpt-9-future"), Some("ultra"), Some("thr_2"));
+        let future_resume = build_thread_request(&future_resume_req);
+        assert_eq!(future_resume["method"], "thread/resume");
+        assert_eq!(future_resume["params"]["model"], "gpt-9-future");
+
+        let future_turn = build_turn_start_request("thr_2", &future_resume_req);
+        assert_eq!(future_turn["method"], "turn/start");
+        assert_eq!(future_turn["params"]["model"], "gpt-9-future");
+        assert_eq!(future_turn["params"]["effort"], "ultra");
     }
 
     #[test]
