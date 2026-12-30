@@ -2002,6 +2002,12 @@ async fn browser_commands_are_refused_for_child_processes() {
             session_id: session_id(),
             watch: true,
         },
+        ClientCommand::ResizeBrowser {
+            session_id: session_id(),
+            width: 800,
+            height: 600,
+            scale_percent: 150,
+        },
         ClientCommand::CloseBrowser {
             session_id: session_id(),
         },

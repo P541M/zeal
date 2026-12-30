@@ -3,7 +3,7 @@
 
 use crate::actions::{InputFocus, KeyTarget};
 use crate::browser_model::{
-    BrowserDisplayState, BrowserSubTab, MAX_PASTE_CHARS, from_page_point, to_page_point,
+    BrowserDisplayState, BrowserSubTab, MAX_PASTE_CHARS, from_page_point, pane_size, to_page_point,
 };
 use crate::icons::{Icon, lucide_icon};
 use crate::theme::{ThemeTokens, font_size, radius};
@@ -11,8 +11,8 @@ use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Bounds, Context, Corners, Edges, Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point,
-    RenderImage, ScrollWheelEvent, Styled, Window, canvas, div, img, point, prelude::*, px, quad,
-    size,
+    RenderImage, ScrollWheelEvent, Styled, Task, Window, canvas, div, img, point, prelude::*, px,
+    quad, size,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,6 +22,8 @@ use zeal_protocol::{BrowserInput, BrowserLogEntry, BrowserMouseKind, BrowserPhas
 
 /// Shortest time between two pointer moves, and between two wheel steps, sent to a page.
 const POINTER_INTERVAL: Duration = Duration::from_millis(40);
+/// Wait before a measured pane size is sent to the daemon.
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 /// Pixels of a page that one line of a mouse wheel scrolls.
 const WHEEL_LINE_PX: f32 = 40.0;
 /// Size of the ring around the point that the agent clicked last.
@@ -37,6 +39,10 @@ pub(crate) struct BrowserSurface {
     session: Option<String>,
     /// Where the page was painted.
     bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Last measured logical size and display scale percent of the page area.
+    measured: Option<(u32, u32, u16)>,
+    /// Debounce timer for sending `measured` to the daemon.
+    settle: Option<Task<()>>,
     /// Page point of a pressed button.
     pressed: Option<(i32, i32)>,
     last_move: Option<(Instant, (i32, i32))>,
@@ -59,6 +65,23 @@ impl ZealGuiApp {
     pub(crate) fn close_browser_watch(&mut self) {
         let commands = self.state.close_browser_watch();
         self.send_commands(commands);
+    }
+
+    /// Schedules a resize once the measured Browser page area stays unchanged.
+    pub(crate) fn resize_browser_page(&mut self, pane: (u32, u32, u16), cx: &mut Context<Self>) {
+        if self.state.visible_browser_session().is_none()
+            || self.browser_surface.measured == Some(pane)
+        {
+            return;
+        }
+        self.browser_surface.measured = Some(pane);
+        self.browser_surface.settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESIZE_SETTLE).await;
+            let _ = this.update(cx, |app, cx| {
+                app.state.browser_pane = Some(pane);
+                cx.notify();
+            });
+        }));
     }
 
     /// Decodes the newest frame while it is visible. The picture that it replaces leaves
@@ -180,6 +203,15 @@ impl ZealGuiApp {
         )
     }
 
+    fn frame_size(&self) -> (u32, u32) {
+        self.state
+            .right_pane
+            .browser
+            .frame
+            .as_ref()
+            .map_or((0, 0), |frame| (frame.width, frame.height))
+    }
+
     fn send_page_input(&mut self, input: BrowserInput) {
         if let Some(command) = self.state.browser_input(input) {
             self.send(command);
@@ -187,11 +219,13 @@ impl ZealGuiApp {
     }
 
     fn send_mouse(&mut self, kind: BrowserMouseKind, (x, y): (i32, i32), click_count: usize) {
+        let page = self.frame_size();
         self.send_page_input(BrowserInput::Mouse {
             kind,
             x,
             y,
             click_count: u8::try_from(click_count.min(3)).unwrap_or(1),
+            page,
         });
     }
 
@@ -250,7 +284,8 @@ impl ZealGuiApp {
         if due && dy != 0 {
             self.browser_surface.last_wheel = Some(now);
             self.browser_surface.wheel = 0.0;
-            self.send_page_input(BrowserInput::Wheel { x, y, dy });
+            let page = self.frame_size();
+            self.send_page_input(BrowserInput::Wheel { x, y, dy, page });
         }
     }
 }
@@ -609,7 +644,49 @@ pub(crate) fn render_browser_tab(
 
     let mono_family = app.state.appearance.mono_font_family();
     let body = match sub_tab {
-        BrowserSubTab::Page => render_page(app, tokens, cx).into_any_element(),
+        BrowserSubTab::Page => {
+            let entity = cx.entity();
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    canvas(
+                        move |area, window, cx| {
+                            let Some(pane) = pane_size(
+                                f32::from(area.size.width),
+                                f32::from(area.size.height),
+                                window.scale_factor(),
+                            ) else {
+                                return;
+                            };
+                            let needs = {
+                                let app = entity.read(cx);
+                                app.state.visible_browser_session().is_some()
+                                    && app.browser_surface.measured != Some(pane)
+                            };
+                            if needs {
+                                let entity = entity.clone();
+                                cx.defer(move |cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.resize_browser_page(pane, cx);
+                                    });
+                                });
+                            }
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+                .child(render_page(app, tokens, cx))
+                .into_any_element()
+        }
         BrowserSubTab::Console => {
             render_log("browser-console", &view.console, mono_family, tokens).into_any_element()
         }

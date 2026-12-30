@@ -7,7 +7,7 @@ use zeal_core::LinkTarget;
 use zeal_gui::actions::{InputFocus, KeyTarget, commands_for_right_tab, commands_for_session};
 use zeal_gui::browser_model::{
     AddressEntry, BrowserDisplayState, BrowserView, DEFAULT_BROWSER_HOME_URL, MAX_FRAME_BYTES,
-    complete_url, from_page_point, key_to_input, parse_address, to_page_point,
+    complete_url, from_page_point, key_to_input, pane_size, parse_address, to_page_point,
 };
 use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::state::{GuiState, WebLinkAction};
@@ -110,6 +110,15 @@ fn watch(session: &str, on: bool) -> ClientCommand {
 fn info() -> ClientCommand {
     ClientCommand::GetBrowserInfo {
         workspace_root: None,
+    }
+}
+
+fn resize(session: &str, width: u32, height: u32, scale_percent: u16) -> ClientCommand {
+    ClientCommand::ResizeBrowser {
+        session_id: session.to_string(),
+        width,
+        height,
+        scale_percent,
     }
 }
 
@@ -264,6 +273,19 @@ fn a_click_of_the_agent_is_marked_where_the_page_shows_it() {
     }
     view.apply(&event);
     assert_eq!(view.click, Some((3, 4)));
+    // A frame of another size clears the old click mark.
+    view.apply(&frame(1, &jpeg(1280, 800)));
+    assert_eq!(view.click, Some((3, 4)));
+    view.apply(&ServerEvent::BrowserFrame {
+        session_id: "s1".to_string(),
+        frame_seq: 2,
+        width: 640,
+        height: 480,
+        data: base64::engine::general_purpose::STANDARD
+            .encode(jpeg(640, 480))
+            .into(),
+    });
+    assert_eq!(view.click, None);
     view.apply(&status_event(
         "s1",
         BrowserPhase::Loading,
@@ -271,6 +293,17 @@ fn a_click_of_the_agent_is_marked_where_the_page_shows_it() {
         false,
     ));
     assert_eq!(view.click, None);
+}
+
+#[test]
+fn pane_size_floors_and_rejects_unusable_areas() {
+    assert_eq!(pane_size(0.0, 500.0, 1.0), None);
+    assert_eq!(pane_size(500.0, 0.9, 1.0), None);
+    assert_eq!(pane_size(f32::NAN, 500.0, 1.0), None);
+    assert_eq!(pane_size(500.0, 500.0, f32::INFINITY), None);
+    assert_eq!(pane_size(500.0, 500.0, 0.0), None);
+    assert_eq!(pane_size(640.8, 480.2, 1.25), Some((640, 480, 125)));
+    assert_eq!(pane_size(800.0, 600.0, 1.5), Some((800, 600, 150)));
 }
 
 #[test]
@@ -306,10 +339,23 @@ fn keys_become_input() {
 #[test]
 fn watching_starts_and_stops_with_the_visible_tab() {
     let mut state = state();
+    state.browser_pane = Some((640, 480, 125));
+    // A hidden tab sends nothing.
     assert!(state.sync_browser_watch().is_empty());
     state.right_pane_open = true;
     state.right_pane.open_tab(RightPaneTab::Browser);
-    assert_eq!(state.sync_browser_watch(), vec![watch("s1", true), info()]);
+    assert_eq!(
+        state.sync_browser_watch(),
+        vec![resize("s1", 640, 480, 125), watch("s1", true), info()]
+    );
+    assert!(state.sync_browser_watch().is_empty());
+
+    // A new pane size sends only the resize.
+    state.browser_pane = Some((800, 600, 150));
+    assert_eq!(
+        state.sync_browser_watch(),
+        vec![resize("s1", 800, 600, 150)]
+    );
     assert!(state.sync_browser_watch().is_empty());
 
     // Another tab, the launcher and a closed pane stop it.
@@ -332,19 +378,27 @@ fn watching_starts_and_stops_with_the_visible_tab() {
     state.settings.open = false;
     let _ = state.sync_browser_watch();
 
-    // Another session.
+    // Another session gets the resize before watch.
     state.select_session("s2".to_string());
     assert_eq!(
         state.sync_browser_watch(),
-        vec![watch("s1", false), watch("s2", true), info()]
+        vec![
+            watch("s1", false),
+            resize("s2", 800, 600, 150),
+            watch("s2", true),
+            info(),
+        ]
     );
 
-    // Without a connection nothing is sent, and the page is watched again afterwards.
+    // Without a connection nothing is sent, and the page is resized and watched again afterwards.
     state.disconnect("gone".to_string());
     assert!(state.sync_browser_watch().is_empty());
     state.disconnected = None;
     state.forget_browser();
-    assert_eq!(state.sync_browser_watch(), vec![watch("s2", true), info()]);
+    assert_eq!(
+        state.sync_browser_watch(),
+        vec![resize("s2", 800, 600, 150), watch("s2", true), info()]
+    );
 
     // The window closes.
     assert_eq!(state.close_browser_watch(), vec![watch("s2", false)]);

@@ -294,6 +294,13 @@ impl BrowserView {
                 let Some(jpeg) = decode_jpeg(data.expose()) else {
                     return false;
                 };
+                if self
+                    .frame
+                    .as_ref()
+                    .is_some_and(|own| (own.width, own.height) != (*width, *height))
+                {
+                    self.click = None;
+                }
                 self.frame = Some(FrameImage {
                     seq: *frame_seq,
                     width: *width,
@@ -496,6 +503,22 @@ fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
             _ => rest = tail.get(length..)?,
         }
     }
+}
+
+/// Logical size and display scale percent of the Browser page area. `None` while the
+/// area has no usable size.
+#[must_use]
+pub fn pane_size(width: f32, height: f32, scale: f32) -> Option<(u32, u32, u16)> {
+    if !width.is_finite() || !height.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let width = width.floor();
+    let height = height.floor();
+    if width < 1.0 || height < 1.0 {
+        return None;
+    }
+    let scale_percent = (scale * 100.0).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+    Some((width as u32, height as u32, scale_percent))
 }
 
 /// The page pixel under `at`, for a page of size `frame` that is centred in `pane`

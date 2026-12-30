@@ -4354,6 +4354,7 @@ impl CoreEngine {
             | ClientCommand::BrowserUserInput { .. }
             | ClientCommand::BrowserTakeover { .. }
             | ClientCommand::WatchBrowser { .. }
+            | ClientCommand::ResizeBrowser { .. }
             | ClientCommand::CloseBrowser { .. }
             | ClientCommand::ClearBrowserProfile { .. }
             | ClientCommand::GetBrowserInfo { .. }) => self.handle_browser_command(command).await,
