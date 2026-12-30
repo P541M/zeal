@@ -3,8 +3,10 @@ use super::{
     segmented_group, setting_row, stepper_pill, toggle_switch,
 };
 use crate::actions::sanitize_single_line;
-use crate::icons::Icon;
-use crate::settings_model::{NewTabChoice, OriginList, SettingsFocus, format_bytes, next_zoom};
+use crate::icons::{Icon, lucide_icon};
+use crate::settings_model::{
+    NewTabChoice, OriginList, SettingsFocus, SettingsSection, format_bytes, next_zoom,
+};
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -53,7 +55,7 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    fn click_clear_profile(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn click_clear_profile(&mut self, cx: &mut Context<Self>) {
         let workspace = self.state.workspace_root.clone();
         let commands = self.state.settings.click_clear_profile(&workspace);
         if !self.send_commands(commands) {
@@ -438,7 +440,7 @@ pub(super) fn render_browser_section(
             || "The first installed browser that is found.".to_string(),
             sanitize_single_line,
         );
-    let mut selector = div().flex().flex_row().flex_wrap().gap_1();
+    let mut selector = div().flex().flex_row().items_center().gap_1();
     for (index, choice) in choices.into_iter().enumerate() {
         let path = choice.path;
         selector = selector.child(
@@ -454,35 +456,20 @@ pub(super) fn render_browser_section(
         );
     }
 
-    let workspace = &app.state.workspace_root;
-    let size = match &settings.browser_info {
-        None => "Checking the size…".to_string(),
-        Some((_, None)) => "No profile stored.".to_string(),
-        Some((_, Some(bytes))) => format!("{} stored.", format_bytes(*bytes)),
-    };
-    let profile = if workspace.is_empty() {
-        note("Open a workspace to clear its browser profile.", tokens)
+    let profile_summary = if app.state.workspace_root.is_empty() {
+        "Manage workspace cookies, logins, and site data.".to_string()
     } else {
-        let armed = settings.clear_profile_armed(workspace);
-        let label = if armed {
-            "Click again to delete"
-        } else {
-            "Clear profile"
-        };
-        setting_row(
-            app,
-            "Browser profile of this workspace",
-            Some(&format!(
-                "{}: {size} Clearing deletes cookies, logins and site data.",
-                sanitize_single_line(workspace)
-            )),
-            option_pill(("br-clear", 0), label, armed, tokens)
-                .on_click(cx.listener(|app, _ev, _w, cx| app.click_clear_profile(cx))),
-            tokens,
-        )
+        match &settings.browser_info {
+            None => "Checking workspace profile size…".to_string(),
+            Some((_, None)) => "No profile data stored yet for this workspace.".to_string(),
+            Some((_, Some(bytes))) => format!(
+                "{} stored for this workspace. Clear cookies and logins there.",
+                format_bytes(*bytes)
+            ),
+        }
     };
 
-    let general = grouped_card(tokens)
+    let engine_card = grouped_card(tokens)
         .child(toggle_row(
             app,
             "br-enabled",
@@ -536,8 +523,9 @@ pub(super) fn render_browser_section(
                 cx,
             ),
             tokens,
-        ))
-        .child(row_divider(tokens))
+        ));
+
+    let session_card = grouped_card(tokens)
         .child(toggle_row(
             app,
             "br-ephemeral",
@@ -558,14 +546,61 @@ pub(super) fn render_browser_section(
             browser.attach_errors,
             tokens,
             cx,
-        ));
+        ))
+        .child(row_divider(tokens))
+        .child(
+            div()
+                .id("br-open-history")
+                .tab_index(0)
+                .focus(super::super::provider_login::focus_style(tokens))
+                .cursor_pointer()
+                .w_full()
+                .px(px(11.0))
+                .min_h(px(50.0))
+                .py(px(if app.state.appearance.density.is_compact() {
+                    6.0
+                } else {
+                    10.0
+                }))
+                .rounded(px(radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("History & Site Data"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(profile_summary),
+                        ),
+                )
+                .child(lucide_icon(Icon::ChevronRight, 14.0, tokens.text_muted))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.select_settings_section(SettingsSection::History, cx);
+                })),
+        );
 
     div()
         .flex()
         .flex_col()
         .gap_3()
         .child(section_heading(
-            "Browser",
+            "Browsing",
             "The browser that agents use and that the Browser tab shows.",
             tokens,
         ))
@@ -581,14 +616,33 @@ pub(super) fn render_browser_section(
                     tokens,
                 )),
         )
-        .child(group_label("Browsing", tokens))
+        .child(group_label("Links & navigation", tokens))
         .child(browsing_card(app, tokens, cx))
-        .child(group_label("General", tokens))
-        .child(general)
-        .child(super::search_row(app,"Allowed origins",tokens).child(group_label("Allowed origins",tokens)))
+        .child(group_label("Browser engine & viewport", tokens))
+        .child(engine_card)
+        .child(group_label("Session & diagnostics", tokens))
+        .child(session_card)
+        .child(group_label("Site rules", tokens))
+        .child(
+            super::search_row(app, "Allowed origins", tokens).child(
+                div()
+                    .px(px(16.0))
+                    .text_size(px(font_size::TRIGGER))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Allowed origins"),
+            ),
+        )
         .child(origin_card(app, OriginList::Allowed, tokens, cx))
-        .child(super::search_row(app,"Blocked origins",tokens).child(group_label("Blocked origins",tokens)))
+        .child(
+            super::search_row(app, "Blocked origins", tokens).child(
+                div()
+                    .px(px(16.0))
+                    .text_size(px(font_size::TRIGGER))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Blocked origins"),
+            ),
+        )
         .child(origin_card(app, OriginList::Blocked, tokens, cx))
-        .child(super::search_row(app,"Profile data",tokens).child(group_label("Profile data",tokens)))
-        .child(grouped_card(tokens).child(profile))
 }

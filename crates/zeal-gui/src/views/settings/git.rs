@@ -3,14 +3,16 @@
 
 use super::{
     group_label, grouped_card, option_pill, row_divider, section_heading, segment_pill,
-    segmented_group, setting_row,
+    segmented_group, setting_row, status_badge,
 };
 use crate::actions::sanitize_single_line;
 use crate::right_pane::format_relative_time;
 use crate::settings_model::{GitPreferences, SettingsSection};
 use crate::theme::{ThemeTokens, font_size};
-use crate::views::{MONO_FONT, ZealGuiApp, text_tooltip};
-use gpui::{Context, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
+use crate::views::{ZealGuiApp, text_tooltip};
+use gpui::{
+    Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px,
+};
 use zeal_core::config::{ReviewComparison, ReviewDefaults};
 use zeal_protocol::{ClientCommand, GitHubAccountSummary, PullDiscoveryPolicy, RepoPullDiscovery};
 
@@ -33,8 +35,8 @@ fn elide_middle(text: &str) -> String {
 
 fn note(text: impl Into<SharedString>, color: u32) -> gpui::Div {
     div()
-        .px(px(14.0))
-        .py(px(8.0))
+        .px(px(12.0))
+        .py(px(9.0))
         .text_size(px(font_size::TRIGGER))
         .text_color(ThemeTokens::color(color))
         .child(text.into())
@@ -42,15 +44,17 @@ fn note(text: impl Into<SharedString>, color: u32) -> gpui::Div {
 
 /// A title above a full path, so that a long one never pushes a control out of the card.
 fn path_block(
+    app: &ZealGuiApp,
     id: (&'static str, usize),
     title: String,
     path: &str,
     tokens: &ThemeTokens,
 ) -> gpui::Div {
     let full = sanitize_single_line(path);
+    let mono_family = app.state.appearance.mono_font_family();
     div()
         .w_full()
-        .px(px(14.0))
+        .px(px(12.0))
         .py(px(10.0))
         .flex()
         .flex_col()
@@ -58,6 +62,7 @@ fn path_block(
         .child(
             div()
                 .text_size(px(font_size::BASE))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(ThemeTokens::color(tokens.text_primary))
                 .child(title),
         )
@@ -65,7 +70,7 @@ fn path_block(
             div()
                 .id(id)
                 .w_full()
-                .font_family(MONO_FONT)
+                .font_family(mono_family)
                 .text_size(px(font_size::TRIGGER))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(elide_middle(&full))
@@ -82,7 +87,7 @@ pub(super) fn render_git_section(
     div()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .child(section_heading(
             "Git & Worktrees",
             "Where new worktrees go, what Review compares, and what Zeal may ask GitHub.",
@@ -90,9 +95,9 @@ pub(super) fn render_git_section(
         ))
         .child(group_label("Worktrees", tokens))
         .child(worktree_card(app, preferences, tokens, cx))
-        .child(group_label("Review", tokens))
+        .child(group_label("Review defaults", tokens))
         .child(review_card(app, tokens, cx))
-        .child(group_label("GitHub", tokens))
+        .child(group_label("GitHub connection", tokens))
         .child(accounts_card(app, tokens, cx))
         .child(group_label("Pull request discovery", tokens))
         .child(discovery_card(app, preferences, tokens, cx))
@@ -117,6 +122,7 @@ fn worktree_card(
     let mut card = grouped_card(tokens);
     card = match &path {
         Some(path) => card.child(path_block(
+            app,
             ("worktree-dir", 0),
             format!("New worktrees · {kind}"),
             path,
@@ -132,7 +138,7 @@ fn worktree_card(
         )),
     };
     if let Some(problem) = location.and_then(|l| l.problem.as_deref()) {
-        card = card.child(note(
+        card = card.child(row_divider(tokens)).child(note(
             format!("Cannot be used: {}", sanitize_single_line(problem)),
             tokens.warning,
         ));
@@ -150,7 +156,7 @@ fn worktree_card(
             )),
         );
     }
-    card = card.child(setting_row(
+    card = card.child(row_divider(tokens)).child(setting_row(
         app,
         "Location",
         Some("Applies to new worktrees in all projects. Existing worktrees stay where they are."),
@@ -159,6 +165,7 @@ fn worktree_card(
     ));
     if let Some(current) = app.state.active_worktree_path.as_deref() {
         card = card.child(row_divider(tokens)).child(path_block(
+            app,
             ("worktree-current", 0),
             "Worktree of this chat".to_string(),
             current,
@@ -227,13 +234,13 @@ fn review_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiA
         sanitize_single_line(name.unwrap_or(base))
     };
     if let Some(base) = &global.base {
-        card = card.child(note(
+        card = card.child(row_divider(tokens)).child(note(
             format!("Base for all projects, from config.toml: {}", short(base)),
             tokens.text_secondary,
         ));
     }
     if !app.state.has_workspace() {
-        return card.child(note(
+        return card.child(row_divider(tokens)).child(note(
             "Open a project to set its own comparison and base.",
             tokens.text_muted,
         ));
@@ -289,7 +296,8 @@ fn review_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiA
             )),
         );
     }
-    card.child(setting_row(app, "Base", Some(&help), control, tokens))
+    card.child(row_divider(tokens))
+        .child(setting_row(app, "Base", Some(&help), control, tokens))
 }
 
 fn account_lines(account: &GitHubAccountSummary, now: i64) -> (String, String) {
@@ -328,41 +336,82 @@ fn accounts_card(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |age| i64::try_from(age.as_secs()).unwrap_or(i64::MAX));
     let mut card = grouped_card(tokens);
+    let mut has_content = false;
+
     if let Some(error) = &settings.github_error {
         card = card.child(note(sanitize_single_line(error), tokens.danger));
+        has_content = true;
     }
+
     if settings.github_accounts.is_empty() {
+        if has_content {
+            card = card.child(row_divider(tokens));
+        }
         card = card.child(note("No GitHub accounts saved.", tokens.text_secondary));
-    }
-    for account in &settings.github_accounts {
-        let (read, write) = account_lines(account, now);
-        card = card.child(note(
-            sanitize_single_line(&format!("{}: {read} · {write}", account.label)),
-            tokens.text_primary,
-        ));
-        if let Some(error) = &account.last_error {
-            card = card.child(note(sanitize_single_line(error), tokens.warning));
+    } else {
+        for account in &settings.github_accounts {
+            if has_content {
+                card = card.child(row_divider(tokens));
+            }
+            let (read, write) = account_lines(account, now);
+            let badge = if account.write_configured && !account.identity_matched {
+                status_badge("Mismatch", tokens.warning, tokens.status_warning_bg)
+            } else if account.read_configured {
+                status_badge(
+                    "Connected",
+                    tokens.status_ready_text,
+                    tokens.status_ready_bg,
+                )
+            } else {
+                status_badge("No token", tokens.text_secondary, tokens.surface_subtle)
+            };
+            card = card.child(setting_row(
+                app,
+                sanitize_single_line(&account.label),
+                Some(&sanitize_single_line(&format!("{read} · {write}"))),
+                badge,
+                tokens,
+            ));
+            if let Some(error) = &account.last_error {
+                card = card.child(note(sanitize_single_line(error), tokens.warning));
+            }
+            has_content = true;
         }
     }
+
     let plugin_on = settings
         .parsed_config
         .plugins
         .get("github")
         .is_some_and(|plugin| plugin.enabled);
     let help = if plugin_on {
-        "The GitHub plugin is on."
+        "The GitHub plugin is enabled. Manage tokens and accounts in GitHub settings."
     } else {
-        "The GitHub plugin is off. Pull request discovery needs it."
+        "The GitHub plugin is off. Pull request discovery requires it."
     };
-    card.child(setting_row(
+    let controls = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .when(!plugin_on, |el| {
+            el.child(status_badge(
+                "Plugin off",
+                tokens.warning,
+                tokens.status_warning_bg,
+            ))
+        })
+        .child(
+            option_pill(("git-manage-accounts", 0), "Open GitHub", false, tokens).on_click(
+                cx.listener(|app, _ev, _w, cx| {
+                    app.select_settings_section(SettingsSection::GitHub, cx);
+                }),
+            ),
+        );
+    card.child(row_divider(tokens)).child(setting_row(
         app,
-        "Accounts and plugin",
+        "GitHub settings",
         Some(help),
-        option_pill(("git-manage-accounts", 0), "Manage accounts", false, tokens).on_click(
-            cx.listener(|app, _ev, _w, cx| {
-                app.select_settings_section(SettingsSection::Plugins, cx);
-            }),
-        ),
+        controls,
         tokens,
     ))
 }
@@ -410,11 +459,13 @@ fn discovery_card(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::Div {
-    let mut card = grouped_card(tokens).child(note(
-        "When on, Zeal sends the repository name and the current branch name to GitHub to find \
-         matching pull requests, in every chat of this repository. Read-only.",
-        tokens.text_secondary,
-    ));
+    let mut card = grouped_card(tokens)
+        .child(note(
+            "When on, Zeal sends the repository name and the current branch name to GitHub to find \
+             matching pull requests, in every chat of this repository. Read-only.",
+            tokens.text_secondary,
+        ))
+        .child(row_divider(tokens));
     let Some(preferences) = preferences else {
         return card.child(note(
             if app.state.has_workspace() {
