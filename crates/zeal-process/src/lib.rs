@@ -1113,6 +1113,11 @@ mod stop_cli_only_tests {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
             return false;
         };
+        // A killed child stays signalable as a zombie until it is reaped.
+        // SAFETY: a null status pointer is allowed.
+        if unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == pid {
+            return false;
+        }
         // SAFETY: signal 0 checks existence without sending a signal.
         unsafe { libc::kill(pid, 0) == 0 }
     }

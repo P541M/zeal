@@ -120,6 +120,9 @@ fn serve() {
         std::process::exit(0);
     }
     let log_path = log_path.unwrap_or_default();
+    // With one test thread (as in CI) libtest prints `test <name> ... ` without
+    // a newline, which would otherwise prefix the first reply.
+    println!();
 
     let is_codex = args.iter().any(|a| a == "app-server");
     let is_claude_status = args.iter().any(|a| a == "auth") && args.iter().any(|a| a == "status");
