@@ -589,6 +589,29 @@ pub fn reveal_hidden_characters(line: &str) -> String {
     out
 }
 
+/// [`reveal_hidden_characters`] for the Files viewer and Review, where a tab
+/// advances to the next multiple of `tab_width` columns.
+#[must_use]
+pub fn reveal_with_tabs(line: &str, tab_width: u8) -> String {
+    let width = usize::from(tab_width.max(1));
+    let mut out = String::with_capacity(line.len());
+    let mut column = 0;
+    for (idx, part) in line.split('\t').enumerate() {
+        if idx > 0 {
+            let spaces = width - column % width;
+            out.extend(std::iter::repeat_n(' ', spaces));
+            column += spaces;
+        }
+        let shown = reveal_hidden_characters(part);
+        column += shown
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum::<usize>();
+        out.push_str(&shown);
+    }
+    out
+}
+
 /// Splits `line` so that every part fits into `cols` columns of a monospace font. Counts
 /// characters outside ASCII as wide.
 #[must_use]
