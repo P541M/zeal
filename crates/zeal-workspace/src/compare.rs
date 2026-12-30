@@ -351,6 +351,7 @@ fn collect_branch_entries(
         "--ignore-submodules=all",
         merge_base,
         tip,
+        "--",
     ]
     .into_iter()
     .map(OsString::from)
@@ -370,6 +371,7 @@ fn collect_branch_entries(
                     "--ignore-submodules=all",
                     merge_base,
                     tip,
+                    "--",
                 ]
                 .into_iter()
                 .map(OsString::from)

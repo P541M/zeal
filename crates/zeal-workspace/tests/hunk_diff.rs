@@ -683,6 +683,8 @@ fn branch_comparison_uses_the_merge_base_and_changes_nothing() {
     std::fs::write(root.join("edit.txt"), "completely-new-commit\n").expect("write");
     run_git(root, &["add", "edit.txt"]);
     run_git(root, &["commit", "-m", "second feature commit"]);
+    // A file named like the commit must not make the revision ambiguous for git.
+    std::fs::write(root.join(&revs.merge_base), "x\n").expect("write");
     let (old_detail, _) =
         compare_detail(&git, root, &revs, &protected, "edit.txt").expect("old detail");
     let all_lines: String = old_detail
