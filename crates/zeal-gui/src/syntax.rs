@@ -20,6 +20,26 @@ pub(crate) enum SyntaxLang {
 }
 
 impl SyntaxLang {
+    /// Infers a syntax language from the name after a Markdown code fence.
+    #[must_use]
+    pub(crate) fn from_fence(name: Option<&str>) -> Self {
+        let Some(name) = name.and_then(|n| n.split([',', '{']).next()) else {
+            return Self::Plain;
+        };
+        let name = name.to_ascii_lowercase();
+        let ext = match name.as_str() {
+            "rust" => "rs",
+            "javascript" => "js",
+            "typescript" => "ts",
+            "python" => "py",
+            "shell" | "shellscript" | "powershell" | "pwsh" => "sh",
+            "golang" | "csharp" | "c#" | "c++" | "kotlin" => "c",
+            "markdown" => "md",
+            other => other,
+        };
+        Self::from_path(Some(&format!("fence.{ext}")))
+    }
+
     /// Infers a syntax language from a file path's extension.
     #[must_use]
     pub(crate) fn from_path(path: Option<&str>) -> Self {
@@ -45,6 +65,26 @@ impl SyntaxLang {
             _ => Self::Plain,
         }
     }
+}
+
+/// [`highlight_code_line`] over every line, with ranges into the whole `code`.
+#[must_use]
+pub(crate) fn highlight_code_block(
+    code: &str,
+    lang: SyntaxLang,
+    mode: ThemeMode,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut start = 0;
+    let mut spans = Vec::new();
+    for line in code.split('\n') {
+        spans.extend(
+            highlight_code_line(line, lang, mode)
+                .into_iter()
+                .map(|(range, style)| (start + range.start..start + range.end, style)),
+        );
+        start += line.len() + 1;
+    }
+    spans
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -555,6 +595,18 @@ mod tests {
         // Check `pub` and `fn` are highlighted and trailing comment reaches end of line.
         assert_eq!(spans[0].0, 0..3);
         assert_eq!(spans.last().map(|s| s.0.end), Some(line.len()));
+    }
+
+    #[test]
+    fn fenced_blocks_use_the_file_viewer_colors() {
+        let lang = SyntaxLang::from_fence(Some("Rust,ignore"));
+        assert_eq!(lang, SyntaxLang::from_path(Some("a.rs")));
+        assert_eq!(SyntaxLang::from_fence(Some("brainfuck")), SyntaxLang::Plain);
+        let first = "// é";
+        let block = highlight_code_block(&format!("{first}\nfn"), lang, ThemeMode::Dark);
+        let line = highlight_code_line("fn", lang, ThemeMode::Dark);
+        assert_eq!(block[1].0, first.len() + 1..first.len() + 3);
+        assert_eq!(block[1].1, line[0].1);
     }
 
     #[test]
