@@ -1060,6 +1060,7 @@ async fn worktree_merge_and_rewind_stop_the_server_first() {
     let created = run(ClientCommand::CreateWorktree {
         session_id,
         label: None,
+        base: None,
     })
     .await;
     let ServerEvent::WorktreeStatusChanged { worktree } = created else {

@@ -194,6 +194,7 @@ async fn cross_review_runs_on_different_provider_in_strict_plan_mode_and_parses_
             ClientCommand::CreateWorktree {
                 session_id: session_id.clone(),
                 label: Some("rev".to_string()),
+                base: None,
             },
             true,
         )
@@ -311,6 +312,7 @@ async fn address_review_findings_dispatches_prompt_to_author_session() {
             ClientCommand::CreateWorktree {
                 session_id: session_id.clone(),
                 label: Some("addr".to_string()),
+                base: None,
             },
             true,
         )
@@ -457,6 +459,7 @@ async fn pre_merge_hook_blocks_apply_worktree_hunks_on_nonzero_exit() {
             ClientCommand::CreateWorktree {
                 session_id,
                 label: Some("gate".to_string()),
+                base: None,
             },
             true,
         )
@@ -606,6 +609,7 @@ async fn reviewer_cannot_bypass_plan_mode_via_read_named_mutating_tool() {
             ClientCommand::CreateWorktree {
                 session_id: session_id.clone(),
                 label: Some("bypass".to_string()),
+                base: None,
             },
             true,
         )
@@ -699,6 +703,7 @@ async fn pre_merge_review_gate_rejects_stale_review_and_mismatched_session() {
             ClientCommand::CreateWorktree {
                 session_id: sid1.clone(),
                 label: Some("stale".to_string()),
+                base: None,
             },
             true,
         )
@@ -909,6 +914,7 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
             ClientCommand::CreateWorktree {
                 session_id: session_id.clone(),
                 label: Some("addr-wt".to_string()),
+                base: None,
             },
             true,
         )
@@ -1072,6 +1078,7 @@ async fn a_turned_off_reviewer_is_never_replaced_silently() {
         send(ClientCommand::CreateWorktree {
             session_id: session_id.clone(),
             label: None,
+            base: None,
         })
         .await
         .expect("create worktree")

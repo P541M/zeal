@@ -416,6 +416,7 @@ async fn every_policy_gets_the_network_plan() {
         .command(ClientCommand::CreateWorktree {
             session_id: harness.session_id.clone(),
             label: Some("rev".to_string()),
+            base: None,
         })
         .await
     else {

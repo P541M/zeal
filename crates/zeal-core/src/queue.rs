@@ -667,7 +667,7 @@ impl TaskQueueScheduler {
                     let git = find_git(git_bin.as_deref(), &root)
                         .map_err(|e| CoreError::Internal(e.to_string()))?;
                     let (info, mgr) = locations
-                        .create(git, &root, &s_short, &wt_id)
+                        .create(git, &root, &s_short, &wt_id, None)
                         .map_err(CoreError::Internal)?;
                     let work_dir =
                         resolve_worktree_execution_dir(&root, mgr.repo_root(), &info.path);

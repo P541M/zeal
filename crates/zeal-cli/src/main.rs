@@ -1421,8 +1421,12 @@ async fn run_worktree_cmd(
     match action {
         WorktreeAction::Create { label } => {
             let session_id = session.context("`zeal worktree create` requires --session <ID>")?;
-            conn.send_command(ClientCommand::CreateWorktree { session_id, label })
-                .await?;
+            conn.send_command(ClientCommand::CreateWorktree {
+                session_id,
+                label,
+                base: None,
+            })
+            .await?;
             loop {
                 match conn.recv_event().await? {
                     Some(env) => match env.event {

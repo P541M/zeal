@@ -97,6 +97,7 @@ impl WorktreeLocations {
         workspace_root: &Path,
         session_short: &str,
         id: &str,
+        from: Option<&str>,
     ) -> Result<(WorktreeInfo, WorktreeManager), String> {
         let manager = WorktreeManager::new(git, workspace_root.to_path_buf())
             .map_err(|err| err.to_string())?;
@@ -119,7 +120,7 @@ impl WorktreeLocations {
             }
         };
         let info = manager
-            .create(session_short, id)
+            .create_from(session_short, id, from)
             .map_err(|err| err.to_string())?;
         Ok((info, manager))
     }

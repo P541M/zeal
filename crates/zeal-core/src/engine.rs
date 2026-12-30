@@ -1,4 +1,5 @@
 pub(crate) mod background;
+mod branches;
 mod bridge_dispatch;
 mod browser;
 mod changes;
@@ -2853,7 +2854,19 @@ impl CoreEngine {
                 })
             }
 
-            ClientCommand::CreateWorktree { session_id, label } => {
+            ClientCommand::ListCheckoutBranches { session_id } => {
+                branches::handle_list(self, session_id).await
+            }
+
+            ClientCommand::SwitchCheckoutBranch { session_id, branch } => {
+                branches::handle_switch(self, session_id, branch).await
+            }
+
+            ClientCommand::CreateWorktree {
+                session_id,
+                label,
+                base,
+            } => {
                 self.checkout_states
                     .lock()
                     .await
@@ -2897,10 +2910,11 @@ impl CoreEngine {
                         ),
                         _ => format!("wt-{}", &Uuid::new_v4().simple().to_string()[..8]),
                     };
-                    let info = match locations.create(git, &root, &session_short, &id) {
-                        Ok((info, _)) => info,
-                        Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
-                    };
+                    let info =
+                        match locations.create(git, &root, &session_short, &id, base.as_deref()) {
+                            Ok((info, _)) => info,
+                            Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                        };
                     let record = WorktreeRecord {
                         id: info.id,
                         session_id,

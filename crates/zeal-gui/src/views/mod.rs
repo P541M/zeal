@@ -1,6 +1,7 @@
 //! GPUI views composing the 3-Pane Mission Control desktop shell.
 
 mod activity;
+mod branch_picker;
 mod browser;
 mod chat;
 mod composer;
@@ -238,6 +239,7 @@ pub struct ZealGuiApp {
     pub(crate) model_picker_notice: Option<String>,
     pub(crate) model_list_scroll: ScrollHandle,
     pub(crate) branch_menu_scroll: ScrollHandle,
+    pub(crate) branch_picker_scroll: ScrollHandle,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
@@ -429,6 +431,7 @@ impl ZealGuiApp {
             model_picker_notice: None,
             model_list_scroll: ScrollHandle::new(),
             branch_menu_scroll: ScrollHandle::new(),
+            branch_picker_scroll: ScrollHandle::new(),
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
             project_expand_anims: HashMap::new(),
@@ -933,6 +936,36 @@ impl ZealGuiApp {
     }
 
     /// Opens the main or side model picker with clean highlight, search, and notice state.
+    /// The checkout button. Without a chat there is no checkout to list yet, so it only
+    /// chooses where the first prompt runs.
+    pub(crate) fn toggle_branch_picker(&mut self, cx: &mut Context<Self>) {
+        if self.state.branch_picker.take().is_none() {
+            if self.state.active_session_id.is_none() {
+                let next = match self.state.checkout_mode {
+                    CheckoutMode::Local => CheckoutMode::Worktree,
+                    CheckoutMode::Worktree => CheckoutMode::Local,
+                };
+                self.state.set_checkout_mode(next);
+            } else if let Some(command) = self.state.open_branch_picker() {
+                self.side_model_menu_tab = None;
+                self.branch_picker_scroll
+                    .set_offset(point(px(0.0), px(0.0)));
+                self.send(command);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn activate_branch_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(command) = self.state.activate_branch_row(index)
+            && !self.send(command)
+        {
+            self.state.worktree_pending = false;
+            self.state.branch_picker = None;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_model_picker(&mut self, origin: ModelPickerOrigin) {
         let _ = self.state.dismiss_tool_chooser(false);
         self.model_picker_origin = origin;
@@ -1774,6 +1807,7 @@ impl ZealGuiApp {
                     self.send(ClientCommand::CreateWorktree {
                         session_id: session_id.to_string(),
                         label: None,
+                        base: None,
                     });
                 } else {
                     self.state.status_message = Some("Worktree mode already active".to_string());
@@ -2472,6 +2506,7 @@ impl ZealGuiApp {
             if !self.send(ClientCommand::CreateWorktree {
                 session_id,
                 label: None,
+                base: None,
             }) {
                 self.state.worktree_pending = false;
                 self.state.pending_worktree_prompt = None;
@@ -3964,6 +3999,15 @@ impl ZealGuiApp {
                 edit(&mut self.state.link_pr_input);
                 self.state.refresh_link_pr_preview();
             }
+            KeyTarget::BranchPicker => {
+                if let Some(mut query) = self.state.branch_picker.as_ref().map(|p| p.query.clone())
+                {
+                    edit(&mut query);
+                    self.state.set_branch_query(&query);
+                    self.branch_picker_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                }
+            }
             KeyTarget::ModelSearch => {
                 edit(&mut self.state.model_search_query);
                 self.model_picker_selected = 0;
@@ -4551,6 +4595,29 @@ impl ZealGuiApp {
             return;
         }
         if target == KeyTarget::Terminal {
+            return;
+        }
+        if target == KeyTarget::BranchPicker && matches!(key, "escape" | "up" | "down" | "enter") {
+            match key {
+                "escape" => self.state.escape_branch_picker(),
+                "enter" => {
+                    if let Some(selected) = self.state.branch_picker.as_ref().map(|p| p.selected)
+                        && !event.is_held
+                    {
+                        self.activate_branch_row(selected, cx);
+                    }
+                }
+                _ => {
+                    if let Some(picker) = self.state.branch_picker.as_mut() {
+                        picker.move_selection(if key == "up" { -1 } else { 1 });
+                        // The pinned action is outside the list.
+                        if picker.selected < picker.matches().len() {
+                            self.branch_picker_scroll.scroll_to_item(picker.selected);
+                        }
+                    }
+                }
+            }
+            cx.notify();
             return;
         }
         if target == KeyTarget::RightToolChooser {
@@ -5798,6 +5865,7 @@ impl Render for ZealGuiApp {
                         app.dismiss_model_picker(false);
                         changed = true;
                     }
+                    changed |= app.state.branch_picker.take().is_some();
                     if app.state.close_message_menu() {
                         changed = true;
                     }
