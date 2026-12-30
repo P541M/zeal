@@ -5730,7 +5730,7 @@ impl Render for ZealGuiApp {
                     |el, modal| el.child(modal),
                 )
                 .when_some(
-                    connections::render_connections_modal(self, &tokens, cx),
+                    connections::render_connections_modal(self, f32::from(vp.height), &tokens, cx),
                     |el, modal| el.child(modal),
                 )
                 .when_some(
@@ -6335,7 +6335,7 @@ impl Render for ZealGuiApp {
                 |el, modal| el.child(modal),
             )
             .when_some(
-                connections::render_connections_modal(self, &tokens, cx),
+                connections::render_connections_modal(self, f32::from(vp.height), &tokens, cx),
                 |el, modal| el.child(modal),
             )
             .when_some(
