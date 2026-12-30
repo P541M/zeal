@@ -89,7 +89,7 @@ fn v2_database_keeps_its_rows() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 15);
+    assert_eq!(ver, 16);
 
     for table in [
         "memories",
@@ -144,7 +144,7 @@ fn reopening_changes_nothing() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(ver, 15);
+    assert_eq!(ver, 16);
 }
 
 #[test]
@@ -181,4 +181,46 @@ fn scope_and_workspace_key_must_agree() {
         [],
     )
     .expect("valid global row");
+}
+
+#[test]
+fn repository_consent_counts_with_the_choice_of_the_chat() {
+    use zeal_protocol::PullDiscoveryPolicy::{Off, On, PerChat};
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("store");
+    let session = |name: &str| {
+        store
+            .create_session("/repo", Some(name))
+            .expect("session")
+            .id
+    };
+    let (none, on, off) = (session("none"), session("on"), session("off"));
+    store.set_session_pull_discovery(&on, true).expect("on");
+    store.set_session_pull_discovery(&off, false).expect("off");
+    let origin = ("Acme".to_string(), "Zeal".to_string());
+    // Stored under another spelling of the same repository.
+    for (policy, expected) in [
+        (PerChat, [false, true, false]),
+        (On, [true, true, false]),
+        (Off, [false, false, false]),
+    ] {
+        store
+            .set_repo_pull_discovery("acme", "ZEAL", policy)
+            .expect("choice");
+        let effective = [&none, &on, &off].map(|id| {
+            store
+                .effective_pull_discovery(id, Some(&origin))
+                .expect("effective")
+        });
+        assert_eq!(effective, expected, "{policy:?}");
+        // Without a repository only the chat counts, as after a change of the remote.
+        let other = ("Acme".to_string(), "Other".to_string());
+        for repo in [None, Some(&other)] {
+            assert!(
+                !store
+                    .effective_pull_discovery(&none, repo)
+                    .expect("effective")
+            );
+        }
+    }
 }

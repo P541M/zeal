@@ -22,6 +22,7 @@ use crate::settings;
 use crate::storage::{clean_up_worktrees, disk_usage};
 use crate::store::EventStore;
 use crate::trust::WorkspaceTrust;
+use crate::worktree_location::WorktreeLocations;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,6 +109,7 @@ struct SettingsChange {
     extensions: Option<Arc<Extensions>>,
     browser: Option<Arc<BrowserService>>,
     sandbox_network: Arc<SandboxNetwork>,
+    worktree_locations: Arc<WorktreeLocations>,
 }
 
 struct SettingsState {
@@ -304,6 +306,13 @@ impl SettingsChange {
 
     fn update(&self, raw: &str, expected: Option<&str>) -> Result<(), String> {
         let mut applied = self.source.lock();
+        // Only a changed folder is checked. An unplugged drive must not block other settings.
+        if let Ok(new) = ZealConfig::parse(&self.path(), raw)
+            && new.worktrees.root != self.live.current().worktrees.root
+            && let Some(root) = &new.worktrees.root
+        {
+            self.worktree_locations.check_writable_root(root)?;
+        }
         let config = settings::save(&self.path(), raw, expected)?;
         self.apply(config);
         *applied = sha256_hex(raw.as_bytes());
@@ -395,6 +404,7 @@ impl CoreEngine {
             extensions: self.extensions.clone(),
             browser: self.browser.clone(),
             sandbox_network: Arc::clone(&self.sandbox_network),
+            worktree_locations: Arc::clone(&self.worktree_locations),
         })
     }
 

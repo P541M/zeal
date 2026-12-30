@@ -23,6 +23,7 @@ use crate::store::{EventStore, TaskRecord, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use crate::turn_text::RedactedEvents;
 use crate::usage::TurnUsage;
+use crate::worktree_location::WorktreeLocations;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ use zeal_protocol::{
     ActivityKind, AutonomyMode, BackendKind, EventEnvelope, HookStage, ServerEvent, TaskIsolation,
     TaskStatus, TaskSummary, WorkspaceTrustState, WorktreeStatus,
 };
-use zeal_workspace::{WorktreeManager, find_git, resolve_worktree_execution_dir};
+use zeal_workspace::{find_git, resolve_worktree_execution_dir};
 
 /// Abstract desktop notification sink (suppressible in tests and headless CI).
 pub trait Notifier: Send + Sync {
@@ -137,6 +138,7 @@ pub(crate) struct QueueDeps {
     pub(crate) state_dir: PathBuf,
     pub(crate) config: LiveConfig,
     pub(crate) worktree_uses: Arc<WorktreeUses>,
+    pub(crate) worktree_locations: Arc<WorktreeLocations>,
     pub(crate) default_backend: BackendKind,
 }
 
@@ -660,14 +662,13 @@ impl TaskQueueScheduler {
                 let wt_id = format!("q-{}", &Uuid::new_v4().simple().to_string()[..8]);
                 // Held until the task ends.
                 _worktree_use = self.deps.worktree_uses.acquire(&wt_id);
+                let locations = Arc::clone(&self.deps.worktree_locations);
                 let (info, work_dir) = tokio::task::spawn_blocking(move || {
                     let git = find_git(git_bin.as_deref(), &root)
                         .map_err(|e| CoreError::Internal(e.to_string()))?;
-                    let mgr = WorktreeManager::new(git, root.clone())
-                        .map_err(|e| CoreError::Internal(e.to_string()))?;
-                    let info = mgr
-                        .create(&s_short, &wt_id)
-                        .map_err(|e| CoreError::Internal(e.to_string()))?;
+                    let (info, mgr) = locations
+                        .create(git, &root, &s_short, &wt_id)
+                        .map_err(CoreError::Internal)?;
                     let work_dir =
                         resolve_worktree_execution_dir(&root, mgr.repo_root(), &info.path);
                     Ok::<_, CoreError>((info, work_dir))

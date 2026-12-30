@@ -60,6 +60,7 @@ use crate::turn_summary::{TurnRecorder, reconcile_interrupted_summary};
 use crate::turn_text::RedactedEvents;
 use crate::updates::{UpdateCheck, Updates, publish};
 use crate::usage::{LedgerEntry, TurnUsage};
+use crate::worktree_location::{WorktreeLocations, verify_worktree_path};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -93,7 +94,7 @@ use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
 use zeal_workspace::{
     RestoreTarget, Snapshot, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
     WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
-    diff_stat, find_git, resolve_worktree_execution_dir, workspace_git_info,
+    diff_stat, find_git, leads_through_link, resolve_worktree_execution_dir, workspace_git_info,
 };
 
 /// How long deleting a session waits for its work to stop, and how often it looks.
@@ -1314,6 +1315,7 @@ pub struct CoreEngine {
     config_dir: Option<PathBuf>,
     settings: Option<SettingsSource>,
     worktree_uses: Arc<WorktreeUses>,
+    worktree_locations: Arc<WorktreeLocations>,
     checkout_states: Arc<Mutex<HashMap<String, WorktreeCreationState>>>,
     create_worktree_hook: Arc<std::sync::Mutex<Option<CreateWorktreeHook>>>,
     side_chats: SideChats,
@@ -1443,6 +1445,8 @@ impl CoreEngine {
         let write_lock = Arc::new(Mutex::new(()));
         let bridge_url = Arc::new(tokio::sync::OnceCell::new());
         let worktree_uses = Arc::new(WorktreeUses::default());
+        let worktree_locations =
+            Arc::new(WorktreeLocations::new(config.clone(), state_dir.clone()));
         let child_pid_hook = Arc::new(std::sync::Mutex::new(None));
         let child_pid_exit_hook = Arc::new(std::sync::Mutex::new(None));
         let sandbox_network = SandboxNetwork::new(state_dir.clone());
@@ -1459,6 +1463,7 @@ impl CoreEngine {
             .with_live_config(config.clone())
             .with_write_lock(Arc::clone(&write_lock))
             .with_worktree_uses(Arc::clone(&worktree_uses))
+            .with_worktree_locations(Arc::clone(&worktree_locations))
             .with_sandbox_network(Arc::clone(&sandbox_network))
             .with_broker(Arc::clone(&broker))
             .with_pid_hooks(
@@ -1486,6 +1491,7 @@ impl CoreEngine {
                 state_dir: state_dir.clone(),
                 config: config.clone(),
                 worktree_uses: Arc::clone(&worktree_uses),
+                worktree_locations: Arc::clone(&worktree_locations),
                 default_backend,
             },
             Arc::new(NoopNotifier),
@@ -1528,6 +1534,7 @@ impl CoreEngine {
             tx,
             config,
             state_dir,
+            worktree_locations,
             checkpoints: None,
             hooks_dir: None,
             lsp: None,
@@ -1796,6 +1803,7 @@ impl CoreEngine {
             }));
         }
         self.settings = Some(SettingsSource::new(config_dir.clone(), secrets, config));
+        self.worktree_locations.set_config_dir(config_dir.clone());
         self.config_dir = Some(config_dir);
         self
     }
@@ -2078,6 +2086,9 @@ impl CoreEngine {
                     "active worktree directory no longer exists; refusing to fall back to the original checkout"
                         .to_string(),
                 ));
+            }
+            if let Err(reason) = verify_worktree_path(&wt_path, &session_root) {
+                return Ok(Err(reason));
             }
             let effective_dir = find_git(git_bin.as_deref(), &session_root)
                 .and_then(|git| WorktreeManager::new(git, session_root.clone()))
@@ -2738,19 +2749,12 @@ impl CoreEngine {
                 let store = Arc::clone(&self.store);
                 let git_bin = self.config().checkpoints.git_binary.clone();
                 let sid_done = session_id.clone();
+                let locations = Arc::clone(&self.worktree_locations);
                 let res = blocking(move || {
                     let session = store.get_session(&session_id)?;
                     let root = PathBuf::from(&session.workspace_root);
                     let git = match find_git(git_bin.as_deref(), &root) {
                         Ok(g) => g,
-                        Err(err) => {
-                            return Ok(CommandOutcome::Rejected {
-                                reason: err.to_string(),
-                            });
-                        }
-                    };
-                    let mgr = match WorktreeManager::new(git, root) {
-                        Ok(m) => m,
                         Err(err) => {
                             return Ok(CommandOutcome::Rejected {
                                 reason: err.to_string(),
@@ -2766,13 +2770,9 @@ impl CoreEngine {
                         ),
                         _ => format!("wt-{}", &Uuid::new_v4().simple().to_string()[..8]),
                     };
-                    let info = match mgr.create(&session_short, &id) {
-                        Ok(info) => info,
-                        Err(err) => {
-                            return Ok(CommandOutcome::Rejected {
-                                reason: err.to_string(),
-                            });
-                        }
+                    let info = match locations.create(git, &root, &session_short, &id) {
+                        Ok((info, _)) => info,
+                        Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
                     };
                     let record = WorktreeRecord {
                         id: info.id,
@@ -2843,6 +2843,16 @@ impl CoreEngine {
             ClientCommand::GetGitHubAccounts => {
                 pull_requests::handle_get_github_accounts(self).await
             }
+
+            ClientCommand::GetGitPreferences { workspace_root } => {
+                pull_requests::handle_get_git_preferences(self, workspace_root).await
+            }
+
+            ClientCommand::SetRepoPullDiscovery {
+                owner,
+                repo,
+                policy,
+            } => pull_requests::handle_set_repo_pull_discovery(self, owner, repo, policy).await,
 
             ClientCommand::ConfigureGitHubAccount {
                 account_id,
@@ -3039,7 +3049,11 @@ impl CoreEngine {
                     for rec in records {
                         let changed = if rec.status == WorktreeStatus::Active {
                             let wt_path = Path::new(&rec.path);
-                            if wt_path.is_dir() {
+                            let trusted =
+                                store.worktree_workspace_root(&rec.id).is_ok_and(|root| {
+                                    verify_worktree_path(wt_path, Path::new(&root)).is_ok()
+                                });
+                            if wt_path.is_dir() && trusted {
                                 find_git(git_bin.as_deref(), wt_path)
                                     .and_then(|git| {
                                         compute_worktree_diff(&git, wt_path, &rec.base_oid)
@@ -3073,6 +3087,10 @@ impl CoreEngine {
                         }
                     };
                     let wt_path = Path::new(&rec.path);
+                    let root = store.worktree_workspace_root(&rec.id)?;
+                    if let Err(reason) = verify_worktree_path(wt_path, Path::new(&root)) {
+                        return Ok(CommandOutcome::Rejected { reason });
+                    }
                     let git = match find_git(git_bin.as_deref(), wt_path) {
                         Ok(g) => g,
                         Err(err) => {
@@ -3159,6 +3177,11 @@ impl CoreEngine {
                         });
                     }
                     let wt_path = Path::new(&rec.path);
+                    if let Err(reason) =
+                        verify_worktree_path(wt_path, Path::new(&session.workspace_root))
+                    {
+                        return Ok(CommandOutcome::Rejected { reason });
+                    }
                     let git = match find_git(git_bin.as_deref(), wt_path) {
                         Ok(g) => g,
                         Err(err) => {
@@ -3262,7 +3285,7 @@ impl CoreEngine {
                             });
                         }
                     };
-                    if let Err(err) = mgr.remove(&rec.id, force) {
+                    if let Err(err) = mgr.remove(&rec.id, Path::new(&rec.path), force) {
                         return Ok(CommandOutcome::Rejected {
                             reason: err.to_string(),
                         });
@@ -5175,6 +5198,38 @@ async fn run_compaction(
         .await;
 }
 
+/// Whether `dir`, inside a worktree of `session`, is still the folder the turn was queued for.
+fn check_queued_worktree(
+    store: &EventStore,
+    session: &SessionRecord,
+    dir: &Path,
+) -> Result<(), CoreError> {
+    let worktree = store
+        .list_worktrees(&session.id)?
+        .into_iter()
+        .find(|worktree| dir.starts_with(&worktree.path))
+        .filter(|_| dir.is_dir())
+        .ok_or_else(|| {
+            CoreError::InvalidData(
+                "active worktree directory no longer exists; refusing to fall back to the \
+                 original checkout"
+                    .to_string(),
+            )
+        })?;
+    verify_worktree_path(
+        Path::new(&worktree.path),
+        Path::new(&session.workspace_root),
+    )
+    .map_err(CoreError::InvalidData)?;
+    if leads_through_link(dir) {
+        return Err(CoreError::InvalidData(format!(
+            "{} leads through a link; refusing to use it",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 async fn run_single_turn(
     shared: &EngineShared,
     sid_task: &str,
@@ -5185,11 +5240,18 @@ async fn run_single_turn(
     let sid = sid_task.to_string();
     let hooks_dir = shared.hooks_dir.clone();
     let backend_kind = queued.backend.kind();
+    let work_dir = queued.work_dir_override.clone();
     let loaded = blocking(move || {
         let session = match store.get_session(&sid) {
             Ok(session) => session,
             Err(err) => return Ok(Err((None, err))),
         };
+        // Checked again, because it may have changed while the turn waited.
+        if let Some(dir) = &work_dir
+            && let Err(err) = check_queued_worktree(&store, &session, dir)
+        {
+            return Ok(Err((Some(session), err)));
+        }
         let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
         let latest_globs = match store.latest_workspace_protected_globs(&session.workspace_root) {
             Ok(globs) => globs,

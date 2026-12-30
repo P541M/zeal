@@ -267,7 +267,8 @@ fn hunks_can_be_merged_one_after_another_but_never_twice() {
         assert!(apply(id).is_err(), "{id} was applied twice");
         assert_eq!(merged(), edited);
     }
-    mgr.remove("wt-twice", true).expect("remove worktree");
+    mgr.remove("wt-twice", &info.path, true)
+        .expect("remove worktree");
 }
 
 #[test]

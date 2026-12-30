@@ -3107,6 +3107,15 @@ impl TuiApp {
             }
             ServerEvent::ProfileStatsReport { stats } => self.settings.set_stats(stats),
             ServerEvent::DiskUsageReportEvent { report } => self.settings.set_storage(report),
+            ServerEvent::GitPreferences {
+                worktrees,
+                origin,
+                repos,
+                ..
+            } => self.settings.set_git_preferences(worktrees, origin, repos),
+            ServerEvent::RepoPullDiscoveryUpdated { repos } => {
+                self.settings.set_repo_pull_discovery(repos);
+            }
             ServerEvent::OrphanWorktreesCleaned { removed, kept } => {
                 self.settings.set_cleaned(removed, kept);
             }

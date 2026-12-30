@@ -15,6 +15,7 @@ use crate::sandbox::build_review_sandbox_policy;
 use crate::store::{CrossReviewRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use crate::usage::TurnUsage;
+use crate::worktree_location::verify_worktree_path;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,8 @@ impl CoreEngine {
             let (reviews, current_diff_hash) = blocking(move || {
                 let wt = store.get_worktree(&wt_id)?;
                 let wt_path = Path::new(&wt.path);
+                let root = store.worktree_workspace_root(&wt.id)?;
+                verify_worktree_path(wt_path, Path::new(&root)).map_err(CoreError::InvalidData)?;
                 let git = find_git(git_bin.as_deref(), wt_path)
                     .map_err(|err| CoreError::Internal(err.to_string()))?;
                 let diffs = compute_worktree_diff(&git, wt_path, &wt.base_oid)
@@ -200,6 +203,8 @@ impl CoreEngine {
             }
             let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
             let wt_path = Path::new(&wt.path);
+            let root = store.worktree_workspace_root(&wt.id)?;
+            verify_worktree_path(wt_path, Path::new(&root)).map_err(CoreError::InvalidData)?;
             let git = find_git(git_bin.as_deref(), wt_path)
                 .map_err(|err| CoreError::Internal(err.to_string()))?;
             let diffs = compute_worktree_diff(&git, wt_path, &wt.base_oid)
@@ -442,12 +447,23 @@ impl CoreEngine {
                 )));
             }
             // Taken first, so that the worktree cannot go away after the check.
-            let worktree = uses.acquire(&rec.worktree_id).and_then(|worktree_use| {
-                let wt = store.get_worktree(&rec.worktree_id).ok()?;
-                let usable = wt.status == WorktreeStatus::Active && Path::new(&wt.path).is_dir();
-                usable.then(|| (PathBuf::from(wt.path), worktree_use))
-            });
-            Ok((rec, worktree))
+            // The findings are about this worktree, so they are never addressed elsewhere.
+            let refused = |reason: &str| {
+                CoreError::InvalidData(format!(
+                    "{reason}; refusing to fall back to the original checkout"
+                ))
+            };
+            let worktree_use = uses
+                .acquire(&rec.worktree_id)
+                .ok_or_else(|| refused("the reviewed worktree is being removed"))?;
+            let wt = store.get_worktree(&rec.worktree_id)?;
+            let wt_path = PathBuf::from(&wt.path);
+            if wt.status != WorktreeStatus::Active || !wt_path.is_dir() {
+                return Err(refused("the reviewed worktree is no longer in use"));
+            }
+            let root = store.worktree_workspace_root(&wt.id)?;
+            verify_worktree_path(&wt_path, Path::new(&root)).map_err(CoreError::InvalidData)?;
+            Ok((rec, (wt_path, worktree_use)))
         })
         .await
         {
@@ -460,7 +476,13 @@ impl CoreEngine {
         };
         let prompt = build_address_findings_prompt(&record.to_summary());
         // The command gate requires privilege for review follow-ups.
-        self.enqueue_user_turn(session_id, TurnPrompt::New(prompt), false, true, worktree)
-            .await
+        self.enqueue_user_turn(
+            session_id,
+            TurnPrompt::New(prompt),
+            false,
+            true,
+            Some(worktree),
+        )
+        .await
     }
 }
