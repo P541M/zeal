@@ -1114,10 +1114,11 @@ fn setup_health_is_evidence_based() {
         status: ProviderHealthStatus::ExecutableFound {
             detail: "CLI executable found; authentication not verified".to_string(),
         },
+        sign_in: None,
         last_checked_at: 1,
     };
     let label = setup_provider_status_label(&cli_entry.status, true);
-    assert_eq!(label, "Sign-in unverified");
+    assert_eq!(label, "Sign-in not verified");
 
     let mut state = GuiState::new_without_workspace();
     state.setup.open = true;
@@ -1134,6 +1135,7 @@ fn setup_health_is_evidence_based() {
             status: ProviderHealthStatus::Unavailable {
                 reason: "codex not found".to_string(),
             },
+            sign_in: None,
             last_checked_at: 1,
         },
     ];
@@ -3493,6 +3495,224 @@ fn message_action_keyboard_navigation_works_in_standard_preset() {
     state.clear_message_action_focus();
     assert_eq!(state.focused_message_action, None);
     assert_eq!(state.key_target(), KeyTarget::Composer);
+}
+
+#[test]
+fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_sign_out() {
+    use zeal_gui::provider_login::{ProviderLoginState, cli_sign_in_label};
+    use zeal_protocol::{
+        BackendKind, CliAuthMethod, CliSignIn, ProviderHealthEntry, ProviderHealthStatus,
+        ProviderLoginAction, ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus,
+        SecretText,
+    };
+
+    // 1) Owner window starts browser login -> fetches prompt once and queues open URL once.
+    let mut owner = ProviderLoginState::default();
+    owner.start_login(BackendKind::Codex, ProviderLoginMethod::Browser, None);
+    let cmds = owner.take_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        ClientCommand::StartProviderLogin {
+            backend: BackendKind::Codex,
+            method: ProviderLoginMethod::Browser,
+            ..
+        }
+    ));
+
+    let waiting = ProviderLoginStatus {
+        login_id: "login-1".to_string(),
+        backend: BackendKind::Codex,
+        action: ProviderLoginAction::SignIn,
+        method: ProviderLoginMethod::Browser,
+        phase: ProviderLoginPhase::WaitingForBrowser { prompt_ready: true },
+        terminal_command: "codex login".to_string(),
+    };
+    owner.apply_status(waiting.clone());
+    assert_eq!(
+        owner.take_commands(),
+        vec![ClientCommand::GetProviderLoginPrompt {
+            login_id: "login-1".to_string()
+        }]
+    );
+    // Duplicate waiting event must NOT fetch or open a second time.
+    owner.apply_status(waiting.clone());
+    assert!(owner.take_commands().is_empty());
+
+    owner.apply_prompt(
+        "login-1",
+        SecretText::from("https://auth.example.test/oauth?secret=abc"),
+        None,
+    );
+    let opened = owner.take_open_url().expect("queued open url");
+    assert_eq!(
+        opened.expose(),
+        "https://auth.example.test/oauth?secret=abc"
+    );
+    assert!(owner.take_open_url().is_none());
+
+    // A finished login releases ownership, so a later login started elsewhere
+    // is not fetched or opened here.
+    let finished = ProviderLoginStatus {
+        phase: ProviderLoginPhase::Cancelled,
+        ..waiting.clone()
+    };
+    owner.apply_status(finished);
+    owner.apply_status(ProviderLoginStatus {
+        login_id: "login-2".to_string(),
+        ..waiting.clone()
+    });
+    assert!(owner.take_commands().is_empty());
+
+    // 2) Another window that did NOT start the login never requests or opens the URL.
+    let mut observer = ProviderLoginState::default();
+    observer.apply_status(waiting);
+    assert!(observer.take_commands().is_empty());
+    assert!(observer.take_open_url().is_none());
+
+    // 3) Device code login fetches code without auto-opening browser and clears code on finish.
+    let mut dev = ProviderLoginState::default();
+    dev.start_login(BackendKind::Codex, ProviderLoginMethod::DeviceCode, None);
+    let _ = dev.take_commands();
+    dev.apply_status(ProviderLoginStatus {
+        login_id: "login-dev".to_string(),
+        backend: BackendKind::Codex,
+        action: ProviderLoginAction::SignIn,
+        method: ProviderLoginMethod::DeviceCode,
+        phase: ProviderLoginPhase::WaitingForDeviceCode,
+        terminal_command: "codex login --device-auth".to_string(),
+    });
+    assert_eq!(
+        dev.take_commands(),
+        vec![ClientCommand::GetProviderLoginPrompt {
+            login_id: "login-dev".to_string()
+        }]
+    );
+    dev.apply_prompt(
+        "login-dev",
+        SecretText::from("https://auth.example.test/device"),
+        Some(SecretText::from("FAKE-1234")),
+    );
+    assert!(dev.take_open_url().is_none());
+    assert_eq!(
+        dev.codex.user_code.as_ref().map(|c| c.expose()),
+        Some("FAKE-1234")
+    );
+    assert_eq!(dev.codex.host.as_deref(), Some("auth.example.test"));
+
+    dev.apply_status(ProviderLoginStatus {
+        login_id: "login-dev".to_string(),
+        backend: BackendKind::Codex,
+        action: ProviderLoginAction::SignIn,
+        method: ProviderLoginMethod::DeviceCode,
+        phase: ProviderLoginPhase::Succeeded,
+        terminal_command: "codex login --device-auth".to_string(),
+    });
+    assert!(dev.codex.user_code.is_none());
+
+    // 4) Sign-out requires explicit confirmation; confirm without opening does nothing.
+    dev.confirm_sign_out(BackendKind::Codex, None);
+    assert!(dev.take_commands().is_empty());
+    dev.request_sign_out_confirm(BackendKind::Codex);
+    assert!(dev.codex.confirm_sign_out);
+    assert!(dev.dismiss_sign_out_confirmation());
+    assert!(!dev.codex.confirm_sign_out);
+    dev.request_sign_out_confirm(BackendKind::Codex);
+    dev.confirm_sign_out(BackendKind::Codex, None);
+    assert_eq!(
+        dev.take_commands(),
+        vec![ClientCommand::SignOutProvider {
+            backend: BackendKind::Codex,
+            session_id: None
+        }]
+    );
+
+    // 5) Row labels reflect sign-in states accurately.
+    let make_entry = |sign_in| ProviderHealthEntry {
+        backend: BackendKind::Codex,
+        acp_agent: None,
+        llm_provider: None,
+        detail: None,
+        status: ProviderHealthStatus::ExecutableFound {
+            detail: String::new(),
+        },
+        sign_in,
+        last_checked_at: 1,
+    };
+    assert_eq!(
+        cli_sign_in_label(&make_entry(Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription
+        }))),
+        "Signed in with subscription"
+    );
+    assert_eq!(
+        cli_sign_in_label(&make_entry(Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::ApiKey
+        }))),
+        "Uses an API key"
+    );
+    assert_eq!(
+        cli_sign_in_label(&make_entry(Some(CliSignIn::SignedOut))),
+        "Signed out"
+    );
+    assert_eq!(
+        cli_sign_in_label(&make_entry(Some(CliSignIn::Expired))),
+        "Sign-in needed again"
+    );
+    assert_eq!(cli_sign_in_label(&make_entry(None)), "Sign-in not verified");
+}
+
+#[test]
+fn provider_login_keyboard_focus_stale_end_and_disconnect() {
+    use zeal_gui::provider_login::{FocusKey, focus_key};
+    use zeal_protocol::{
+        BackendKind, ProviderLoginAction, ProviderLoginMethod, ProviderLoginPhase,
+        ProviderLoginStatus,
+    };
+
+    assert_eq!(
+        focus_key("tab", false, false, true, false),
+        Some(FocusKey::Next)
+    );
+    assert_eq!(
+        focus_key("tab", true, false, true, true),
+        Some(FocusKey::Previous)
+    );
+    // Enter and Escape belong to a focused button before they belong to the view.
+    assert_eq!(
+        focus_key("enter", false, false, true, true),
+        Some(FocusKey::Activate)
+    );
+    assert_eq!(
+        focus_key("escape", false, false, true, true),
+        Some(FocusKey::Release)
+    );
+    assert_eq!(focus_key("enter", false, false, true, false), None);
+
+    let status = |login_id: &str, phase| ProviderLoginStatus {
+        login_id: login_id.to_string(),
+        backend: BackendKind::Codex,
+        action: ProviderLoginAction::SignIn,
+        method: ProviderLoginMethod::Browser,
+        phase,
+        terminal_command: String::new(),
+    };
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state
+        .provider_login
+        .start_login(BackendKind::Codex, ProviderLoginMethod::Browser, None);
+    state
+        .provider_login
+        .apply_status(status("new", ProviderLoginPhase::Starting));
+    state
+        .provider_login
+        .apply_status(status("old", ProviderLoginPhase::Cancelled));
+    assert!(state.provider_login.codex.is_active());
+
+    state.disconnect("gone".to_string());
+    assert!(state.provider_login.codex.status.is_none());
+    assert!(!state.provider_login.codex.started_here);
+    assert!(state.provider_login.take_commands().is_empty());
 }
 
 #[test]

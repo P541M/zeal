@@ -1,0 +1,810 @@
+use crate::fake_login::{
+    FAKE_CLAUDE_AUTH_URL, FAKE_CODEX_AUTH_URL, FAKE_CODEX_DEVICE_URL, FAKE_CODEX_USER_CODE,
+    FAKE_EMAIL, claude_program, codex_program,
+};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use zeal_agents::login::CliProgram;
+use zeal_agents::{
+    AgentBackend, AgentError, BackendEvent, BackendTurnRequest, ChildPidCallback,
+    PermissionCallback,
+};
+use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
+use zeal_llm::InMemorySecretStore;
+use zeal_protocol::{
+    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, EventEnvelope, ProviderLoginFailure,
+    ProviderLoginMethod, ProviderLoginPhase, ServerEvent,
+};
+
+struct FailingBackend {
+    kind: BackendKind,
+    mode: FailMode,
+}
+
+#[derive(Clone, Copy)]
+enum FailMode {
+    Auth,
+    RateLimit,
+}
+
+impl AgentBackend for FailingBackend {
+    fn kind(&self) -> BackendKind {
+        self.kind
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        _req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        _on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let mode = self.mode;
+        Box::pin(async move {
+            match mode {
+                FailMode::Auth => Err(AgentError::Protocol("HTTP 401 unauthorized".to_string())),
+                FailMode::RateLimit => {
+                    let _ = event_tx
+                        .send(BackendEvent::RateLimitHit {
+                            reset_at_unix: Some(1_900_000_000),
+                            message: "HTTP 429 rate limit".to_string(),
+                        })
+                        .await;
+                    Err(AgentError::Protocol("HTTP 429 rate limit".to_string()))
+                }
+            }
+        })
+    }
+}
+
+fn build_test_engine(
+    dir: &TempDir,
+    claude: CliProgram,
+    codex: CliProgram,
+    registry: BackendRegistry,
+) -> CoreEngine {
+    let db = dir.path().join("events.db");
+    let config_dir = dir.path().join("config");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let store = EventStore::open(&db).expect("open store");
+    let secrets = Arc::new(InMemorySecretStore::default());
+    CoreEngine::with_shared_store(
+        Arc::new(store),
+        ZealConfig::default(),
+        state_dir,
+        registry,
+        BackendKind::Codex,
+    )
+    .with_extensions(config_dir.clone(), secrets)
+    .with_cli_sign_in_programs(claude, codex, config_dir)
+}
+
+async fn recv_until<F>(rx: &mut broadcast::Receiver<EventEnvelope>, mut pred: F) -> EventEnvelope
+where
+    F: FnMut(&EventEnvelope) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(env) => {
+                    if pred(&env) {
+                        return env;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => panic!("broadcast closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for event")
+}
+
+#[tokio::test]
+async fn login_success_phases_health_settings_and_no_secret_leaks() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let codex_state = dir.path().join("codex.state");
+    let claude_state = dir.path().join("claude.state");
+    std::fs::write(&codex_state, "signed_out").unwrap();
+    std::fs::write(&claude_state, "signed_out").unwrap();
+
+    let engine = build_test_engine(
+        &dir,
+        claude_program(
+            "claude_ok",
+            &log,
+            &[("state", claude_state.display().to_string())],
+        ),
+        codex_program(
+            "codex_device_ok",
+            &log,
+            &[("state", codex_state.display().to_string())],
+        ),
+        BackendRegistry::new(),
+    );
+
+    let mut rx = engine.subscribe_broadcast();
+    let caller = engine.register_caller();
+
+    // 1) Codex device-code login succeeds, emits phases + health + settings.
+    let outcome = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::DeviceCode,
+                session_id: None,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("start codex login");
+    let CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status }) = outcome else {
+        panic!("expected ProviderLoginUpdated, got {outcome:?}");
+    };
+    assert_eq!(status.phase, ProviderLoginPhase::Starting);
+
+    let mut observed_broadcasts = Vec::new();
+    let mut codex_phases = Vec::new();
+    let mut saw_codex_health = false;
+    let mut saw_settings_reloaded = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !(codex_phases.contains(&ProviderLoginPhase::Succeeded)
+            && saw_codex_health
+            && saw_settings_reloaded)
+        {
+            let env = rx.recv().await.expect("recv");
+            observed_broadcasts.push(serde_json::to_string(&env).unwrap());
+            match &env.event {
+                ServerEvent::ProviderLoginUpdated { status }
+                    if status.backend == BackendKind::Codex =>
+                {
+                    codex_phases.push(status.phase);
+                }
+                ServerEvent::ProviderHealthUpdated { providers }
+                    if providers.iter().any(|p| {
+                        p.backend == BackendKind::Codex
+                            && p.sign_in
+                                == Some(CliSignIn::SignedIn {
+                                    method: CliAuthMethod::Subscription,
+                                })
+                    }) =>
+                {
+                    saw_codex_health = true;
+                }
+                ServerEvent::SettingsReloaded { .. } => {
+                    saw_settings_reloaded = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("codex login should succeed");
+
+    assert!(codex_phases.contains(&ProviderLoginPhase::WaitingForDeviceCode));
+    assert_eq!(codex_phases.last(), Some(&ProviderLoginPhase::Succeeded));
+
+    // 2) Claude browser login succeeds with Starting -> Waiting -> Checking -> Succeeded.
+    let outcome = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Claude,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("start claude login");
+    assert!(matches!(
+        outcome,
+        CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { .. })
+    ));
+
+    let mut claude_phases = Vec::new();
+    let mut saw_claude_health = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !(claude_phases.contains(&ProviderLoginPhase::Succeeded) && saw_claude_health) {
+            let env = rx.recv().await.expect("recv");
+            observed_broadcasts.push(serde_json::to_string(&env).unwrap());
+            match &env.event {
+                ServerEvent::ProviderLoginUpdated { status }
+                    if status.backend == BackendKind::Claude =>
+                {
+                    claude_phases.push(status.phase);
+                }
+                ServerEvent::ProviderHealthUpdated { providers }
+                    if providers.iter().any(|p| {
+                        p.backend == BackendKind::Claude
+                            && p.sign_in
+                                == Some(CliSignIn::SignedIn {
+                                    method: CliAuthMethod::Subscription,
+                                })
+                    }) =>
+                {
+                    saw_claude_health = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("claude login should succeed");
+
+    assert!(
+        claude_phases.contains(&ProviderLoginPhase::WaitingForBrowser {
+            prompt_ready: false
+        })
+    );
+    assert!(claude_phases.contains(&ProviderLoginPhase::Checking));
+    assert_eq!(claude_phases.last(), Some(&ProviderLoginPhase::Succeeded));
+
+    let outcome = engine
+        .handle_command_from_caller(
+            ClientCommand::SignOutProvider {
+                backend: BackendKind::Codex,
+                session_id: None,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("start codex sign-out");
+    let CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status }) = outcome else {
+        panic!("expected ProviderLoginUpdated, got {outcome:?}");
+    };
+    assert_eq!(status.terminal_command, "codex logout");
+
+    // 3) Verify no URL, device code, or fake email leaked into any broadcast or SQLite DB.
+    let all_broadcasts = observed_broadcasts.join("\n");
+    for secret in [
+        FAKE_CODEX_AUTH_URL,
+        FAKE_CODEX_DEVICE_URL,
+        FAKE_CODEX_USER_CODE,
+        FAKE_CLAUDE_AUTH_URL,
+        FAKE_EMAIL,
+    ] {
+        assert!(
+            !all_broadcasts.contains(secret),
+            "secret `{secret}` leaked into broadcast!"
+        );
+    }
+
+    let db_bytes = std::fs::read(dir.path().join("events.db")).unwrap();
+    let db_lossy = String::from_utf8_lossy(&db_bytes);
+    for secret in [
+        FAKE_CODEX_AUTH_URL,
+        FAKE_CODEX_DEVICE_URL,
+        FAKE_CODEX_USER_CODE,
+        FAKE_CLAUDE_AUTH_URL,
+        FAKE_EMAIL,
+    ] {
+        assert!(
+            !db_lossy.contains(secret),
+            "secret `{secret}` leaked into SQLite database!"
+        );
+    }
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_prompt_owner_only_dedup_cancel_and_disconnect() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let gate = dir.path().join("gate.txt");
+    let ready = dir.path().join("ready.txt");
+
+    let engine = build_test_engine(
+        &dir,
+        claude_program("claude_ok", &log, &[]),
+        codex_program(
+            "codex_wait_cancel",
+            &log,
+            &[
+                ("gate", gate.display().to_string()),
+                ("ready", ready.display().to_string()),
+            ],
+        ),
+        BackendRegistry::new(),
+    );
+
+    let mut rx = engine.subscribe_broadcast();
+    let owner = engine.register_caller();
+    let other = engine.register_caller();
+
+    let CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status: first }) = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+            owner.id(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected ProviderLoginUpdated");
+    };
+
+    // Wait until prompt is ready.
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if status.login_id == first.login_id
+                    && status.phase == ProviderLoginPhase::WaitingForBrowser { prompt_ready: true }
+        )
+    })
+    .await;
+
+    // Second start returns the exact same login_id without starting another process.
+    let CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status: second }) = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+            other.id(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected ProviderLoginUpdated");
+    };
+    assert_eq!(second.login_id, first.login_id);
+
+    // Another caller asking for the prompt is rejected.
+    let other_prompt = engine
+        .handle_command_from_caller(
+            ClientCommand::GetProviderLoginPrompt {
+                login_id: first.login_id.clone(),
+            },
+            true,
+            other.id(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(other_prompt, CommandOutcome::Rejected { .. }));
+
+    // Owner gets the prompt.
+    let owner_prompt = engine
+        .handle_command_from_caller(
+            ClientCommand::GetProviderLoginPrompt {
+                login_id: first.login_id.clone(),
+            },
+            true,
+            owner.id(),
+        )
+        .await
+        .unwrap();
+    match owner_prompt {
+        CommandOutcome::Direct(ServerEvent::ProviderLoginPrompt { url, .. }) => {
+            assert_eq!(url.expose(), FAKE_CODEX_AUTH_URL);
+        }
+        other => panic!("expected ProviderLoginPrompt, got {other:?}"),
+    }
+
+    // Cancel while waiting succeeds, emits Cancelled, and allows a second start.
+    let cancel_res = engine
+        .handle_command_from_caller(
+            ClientCommand::CancelProviderLogin {
+                login_id: first.login_id.clone(),
+            },
+            true,
+            other.id(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        cancel_res,
+        CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
+            status: zeal_protocol::ProviderLoginStatus {
+                phase: ProviderLoginPhase::Cancelled,
+                ..
+            }
+        })
+    ));
+
+    // Second login starts fresh; dropping its owner disconnects and cancels it.
+    let owner2 = engine.register_caller();
+    let CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status: third }) = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+            owner2.id(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected ProviderLoginUpdated");
+    };
+    // The cancelled login is still ending, and must not come back.
+    assert_ne!(third.login_id, first.login_id);
+
+    // Late requests about it report its end instead of a rejection.
+    for command in [
+        ClientCommand::GetProviderLoginPrompt {
+            login_id: first.login_id.clone(),
+        },
+        ClientCommand::CancelProviderLogin {
+            login_id: first.login_id.clone(),
+        },
+    ] {
+        let outcome = engine
+            .handle_command_from_caller(command, true, owner.id())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status })
+                    if status.login_id == first.login_id
+                        && status.phase == ProviderLoginPhase::Cancelled
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if status.login_id == third.login_id
+                    && status.phase == ProviderLoginPhase::WaitingForBrowser { prompt_ready: true }
+        )
+    })
+    .await;
+
+    drop(owner2);
+
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if status.login_id == third.login_id
+                    && status.phase == ProviderLoginPhase::Cancelled
+        )
+    })
+    .await;
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_login_redacts_output_and_untrusted_program_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1) Failed Codex login reports CliFailed with no CLI error text in event.
+    let engine = build_test_engine(
+        &dir,
+        claude_program("claude_fail", &log, &[]),
+        codex_program("codex_fail", &log, &[]),
+        BackendRegistry::new(),
+    );
+    let mut rx = engine.subscribe_broadcast();
+    let _ = engine
+        .handle_command(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    let failed = recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if matches!(
+                    status.phase,
+                    ProviderLoginPhase::Failed {
+                        reason: ProviderLoginFailure::CliFailed
+                    }
+                )
+        )
+    })
+    .await;
+    let serialized = serde_json::to_string(&failed).unwrap();
+    assert!(!serialized.contains("secret cli error text"));
+    engine.shutdown().await;
+
+    // 2) Relative program path and program inside workspace are never started.
+    // A runnable copy, so that the log would show it if it ever started.
+    let in_ws = ws.join("fake_codex.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &in_ws).unwrap();
+    let repo_log = dir.path().join("repo.jsonl");
+    let engine2 = build_test_engine(
+        &dir,
+        CliProgram {
+            binary: PathBuf::from("relative/claude"),
+            extra_args: Vec::new(),
+        },
+        CliProgram {
+            binary: in_ws,
+            ..codex_program("codex_browser_ok", &repo_log, &[])
+        },
+        BackendRegistry::new(),
+    );
+    let mut rx2 = engine2.subscribe_broadcast();
+    let CommandOutcome::Accepted {
+        session_id: Some(sid),
+    } = engine2
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.display().to_string(),
+                title: None,
+                backend: Some(BackendKind::Codex),
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected session created");
+    };
+
+    for backend in [BackendKind::Claude, BackendKind::Codex] {
+        let _ = engine2
+            .handle_command(
+                ClientCommand::StartProviderLogin {
+                    backend,
+                    method: ProviderLoginMethod::Browser,
+                    session_id: Some(sid.clone()),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        recv_until(&mut rx2, |env| {
+            matches!(
+                &env.event,
+                ServerEvent::ProviderLoginUpdated { status }
+                    if status.backend == backend
+                        && matches!(
+                            status.phase,
+                            ProviderLoginPhase::Failed {
+                                reason: ProviderLoginFailure::CliFailed
+                            }
+                        )
+            )
+        })
+        .await;
+    }
+    // Without a session, the known workspaces are still excluded.
+    let _ = engine2
+        .handle_command(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    recv_until(&mut rx2, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if matches!(status.phase, ProviderLoginPhase::Failed { .. })
+        )
+    })
+    .await;
+    assert!(!repo_log.exists(), "the repository's program was started");
+    engine2.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_failure_sets_expired_survives_probe_cleared_by_login_and_rate_limit_keeps_sign_in() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(FailingBackend {
+        kind: BackendKind::Codex,
+        mode: FailMode::Auth,
+    }));
+    registry.register(Arc::new(FailingBackend {
+        kind: BackendKind::Claude,
+        mode: FailMode::RateLimit,
+    }));
+
+    let engine = build_test_engine(
+        &dir,
+        claude_program("claude_ok", &log, &[]),
+        codex_program("codex_browser_ok", &log, &[]),
+        registry,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    // Create a Codex session and trigger an Auth turn failure -> Expired.
+    let CommandOutcome::Accepted {
+        session_id: Some(codex_sid),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.display().to_string(),
+                title: None,
+                backend: Some(BackendKind::Codex),
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected session");
+    };
+
+    let _ = engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: codex_sid,
+                content: "hello".to_string(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderHealthUpdated { providers }
+                if providers.iter().any(|p| p.backend == BackendKind::Codex
+                    && p.sign_in == Some(CliSignIn::Expired))
+        )
+    })
+    .await;
+
+    // A CheckProviderHealth probe reports SignedIn from fake codex, but must NOT clear Expired.
+    let _ = engine
+        .handle_command(ClientCommand::CheckProviderHealth, true)
+        .await
+        .unwrap();
+
+    // Wait for Claude's probe (which runs alongside Codex's) to finish and populate SignedIn.
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderHealthUpdated { providers }
+                if providers.iter().any(|p| p.backend == BackendKind::Claude
+                    && p.sign_in
+                        == Some(CliSignIn::SignedIn {
+                            method: CliAuthMethod::Subscription
+                        }))
+        )
+    })
+    .await;
+
+    let CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated { providers }) = engine
+        .handle_command(ClientCommand::CheckProviderHealth, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected health");
+    };
+    let codex_entry = providers
+        .iter()
+        .find(|p| p.backend == BackendKind::Codex)
+        .unwrap();
+    assert_eq!(codex_entry.sign_in, Some(CliSignIn::Expired));
+
+    // A successful Codex login clears Expired.
+    let _ = engine
+        .handle_command(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderHealthUpdated { providers }
+                if providers.iter().any(|p| p.backend == BackendKind::Codex
+                    && p.sign_in
+                        == Some(CliSignIn::SignedIn {
+                            method: CliAuthMethod::Subscription
+                        }))
+        )
+    })
+    .await;
+
+    // A rate limit on Claude preserves its cached `sign_in`.
+    let CommandOutcome::Accepted {
+        session_id: Some(claude_sid),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.display().to_string(),
+                title: None,
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected claude session");
+    };
+    let _ = engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: claude_sid,
+                content: "trigger rate limit".to_string(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    let rl_health = recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderHealthUpdated { providers }
+                if providers.iter().any(|p| p.backend == BackendKind::Claude
+                    && matches!(p.status, zeal_protocol::ProviderHealthStatus::RateLimited { .. }))
+        )
+    })
+    .await;
+    let ServerEvent::ProviderHealthUpdated { providers } = rl_health.event else {
+        unreachable!();
+    };
+    let claude = providers
+        .iter()
+        .find(|p| p.backend == BackendKind::Claude)
+        .unwrap();
+    assert_eq!(
+        claude.sign_in,
+        Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription
+        })
+    );
+
+    engine.shutdown().await;
+}

@@ -2398,68 +2398,153 @@ fn render_agents_section(
                         lucide_icon(Icon::Bot, 15.0, tokens.text_secondary).into_any_element()
                     }
                 });
-            let (status_text, status_bg, status_fg) = match &entry.status {
-                ProviderHealthStatus::Ready => (
-                    match entry.detail.as_deref() {
-                        Some(detail) if entry.llm_provider.is_some() => {
-                            format!("Ready ({})", sanitize_single_line(detail))
-                        }
-                        _ => "Ready".to_string(),
-                    },
-                    tokens.status_ready_bg,
-                    tokens.status_ready_text,
-                ),
-                ProviderHealthStatus::ExecutableFound { .. } => (
-                    "CLI Found (auth unverified)".to_string(),
-                    tokens.status_warning_bg,
-                    tokens.warning,
-                ),
-                ProviderHealthStatus::RateLimited { .. } => (
-                    "Rate Limited".to_string(),
-                    tokens.status_warning_bg,
-                    tokens.warning,
-                ),
-                ProviderHealthStatus::Unavailable { reason } => (
-                    format!("Unavailable: {}", sanitize_single_line(reason)),
-                    tokens.status_danger_bg,
-                    tokens.danger,
-                ),
-            };
-            health_card = health_card.child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2p5()
-                            .child(provider_tile)
-                            .child(
-                                div()
-                                    .text_size(px(font_size::BASE))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.text_primary))
-                                    .child(display_name),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(ThemeTokens::color(status_bg))
-                            .text_size(px(font_size::TRIGGER))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(status_fg))
-                            .truncate()
-                            .child(status_text),
+            let is_cli_login_backend = entry.acp_agent.is_none()
+                && matches!(entry.backend, BackendKind::Claude | BackendKind::Codex);
+            let (status_text, status_bg, status_fg) = if is_cli_login_backend {
+                match &entry.status {
+                    ProviderHealthStatus::RateLimited { .. } => (
+                        format!(
+                            "Rate limited · {}",
+                            crate::provider_login::cli_sign_in_label(entry)
+                        ),
+                        tokens.status_warning_bg,
+                        tokens.warning,
                     ),
-            );
+                    ProviderHealthStatus::Unavailable { reason } => (
+                        format!("Unavailable: {}", sanitize_single_line(reason)),
+                        tokens.status_danger_bg,
+                        tokens.danger,
+                    ),
+                    _ => {
+                        let label = crate::provider_login::cli_sign_in_label(entry);
+                        let (bg, fg) = match entry.sign_in {
+                            Some(zeal_protocol::CliSignIn::SignedIn { .. }) => {
+                                (tokens.status_ready_bg, tokens.status_ready_text)
+                            }
+                            Some(zeal_protocol::CliSignIn::Expired) => {
+                                (tokens.status_danger_bg, tokens.danger)
+                            }
+                            _ => (tokens.status_warning_bg, tokens.warning),
+                        };
+                        (label.to_string(), bg, fg)
+                    }
+                }
+            } else {
+                match &entry.status {
+                    ProviderHealthStatus::Ready => (
+                        match entry.detail.as_deref() {
+                            Some(detail) if entry.llm_provider.is_some() => {
+                                format!("Ready ({})", sanitize_single_line(detail))
+                            }
+                            _ => "Ready".to_string(),
+                        },
+                        tokens.status_ready_bg,
+                        tokens.status_ready_text,
+                    ),
+                    ProviderHealthStatus::ExecutableFound { .. } => (
+                        "Sign-in not verified".to_string(),
+                        tokens.status_warning_bg,
+                        tokens.warning,
+                    ),
+                    ProviderHealthStatus::RateLimited { .. } => (
+                        "Rate Limited".to_string(),
+                        tokens.status_warning_bg,
+                        tokens.warning,
+                    ),
+                    ProviderHealthStatus::Unavailable { reason } => (
+                        format!("Unavailable: {}", sanitize_single_line(reason)),
+                        tokens.status_danger_bg,
+                        tokens.danger,
+                    ),
+                }
+            };
+            let entry_backend = entry.backend;
+            let entry_sign_in = entry.sign_in;
+            let can_expand_login = is_cli_login_backend
+                && !matches!(entry.status, ProviderHealthStatus::Unavailable { .. });
+            let is_expanded = can_expand_login
+                && app
+                    .state
+                    .provider_login
+                    .slot(entry_backend)
+                    .is_some_and(|s| s.expanded || s.is_active() || s.confirm_sign_out);
+            health_card =
+                health_card.child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(provider_tile)
+                                        .child(
+                                            div()
+                                                .text_size(px(font_size::BASE))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                                .child(display_name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(ThemeTokens::color(status_bg))
+                                                .text_size(px(font_size::TRIGGER))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(status_fg))
+                                                .truncate()
+                                                .child(status_text),
+                                        )
+                                        .when(can_expand_login, |row| {
+                                            row.child(
+                                                option_pill(
+                                                    ("agents-sign-in-toggle", idx),
+                                                    if is_expanded { "Hide" } else { "Account" },
+                                                    is_expanded,
+                                                    tokens,
+                                                )
+                                                .tab_index(0)
+                                                .border_1()
+                                                .border_color(gpui::transparent_black())
+                                                .focus(super::provider_login::focus_style(tokens))
+                                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                    app.state
+                                                        .provider_login
+                                                        .toggle_expanded(entry_backend);
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .when(is_expanded, |col| {
+                            col.child(crate::views::provider_login::render_provider_login_panel(
+                                app,
+                                entry_backend,
+                                entry_sign_in,
+                                200 + idx,
+                                tokens,
+                                cx,
+                            ))
+                        }),
+                );
         }
     }
 

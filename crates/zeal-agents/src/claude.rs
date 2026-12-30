@@ -29,7 +29,7 @@ pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
 /// Provider credentials intentionally inherited by the Claude Code CLI.
 pub(crate) const ALLOWED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
-fn claude_child_env(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+pub(crate) fn claude_child_env(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
     scrubbed_child_env_allowing(vars, ALLOWED_ENV_VARS)
 }
 

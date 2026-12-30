@@ -1,8 +1,8 @@
 //! Commands for the settings file, API keys, skills, and local storage.
 
 use super::{
-    BackendRegistry, BrowserService, CommandOutcome, CoreEngine, blocking, lsp_idle_stop,
-    now_unix_secs,
+    BackendRegistry, BrowserService, CommandOutcome, CoreEngine, SignInService, blocking,
+    lsp_idle_stop, now_unix_secs,
 };
 use crate::CoreError;
 use crate::config::{LiveConfig, ZealConfig};
@@ -89,14 +89,15 @@ impl SettingsSource {
         Arc::clone(&self.secrets)
     }
 
-    fn lock(&self) -> MutexGuard<'_, String> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, String> {
         self.applied.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// A change of the settings, with everything that has to follow it. All of its work blocks.
-struct SettingsChange {
-    source: SettingsSource,
+#[derive(Clone)]
+pub(super) struct SettingsChange {
+    pub(super) source: SettingsSource,
     live: LiveConfig,
     store: Arc<EventStore>,
     rate_limits: Arc<RateLimitTracker>,
@@ -108,11 +109,12 @@ struct SettingsChange {
     lsp: Option<Arc<LspManager>>,
     extensions: Option<Arc<Extensions>>,
     browser: Option<Arc<BrowserService>>,
+    sign_in: Option<Arc<SignInService>>,
     sandbox_network: Arc<SandboxNetwork>,
     worktree_locations: Arc<WorktreeLocations>,
 }
 
-struct SettingsState {
+pub(super) struct SettingsState {
     raw_toml: SecretText,
     sha256: String,
     provider_keys: Vec<ProviderKeyStatus>,
@@ -209,7 +211,7 @@ impl SettingsChange {
     ///
     /// The user can also edit the file directly. Such a change takes effect here, and every
     /// client hears of it.
-    fn sync(&self, applied: &mut String) -> Result<SettingsState, CoreError> {
+    pub(super) fn sync(&self, applied: &mut String) -> Result<SettingsState, CoreError> {
         let (mut raw, mut sha256) = settings::read(&self.path())?;
         if raw.is_empty() && sha256 != *applied {
             // Some editors empty or remove the file before they write it. Without its
@@ -257,7 +259,7 @@ impl SettingsChange {
             .routing
             .default_backend
             .unwrap_or(self.default_backend);
-        let provider_health = evaluate_provider_health(
+        let mut provider_health = evaluate_provider_health(
             &current_cfg,
             default_backend,
             Some(self.source.secrets.as_ref()),
@@ -265,6 +267,9 @@ impl SettingsChange {
             &self.source.config_dir,
             now_unix_secs(),
         );
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.apply_cached_sign_in(&mut provider_health);
+        }
         let has_prior_sessions = self.store.has_any_sessions().unwrap_or_else(|err| {
             warn!(error = %err, "could not check for existing sessions");
             false
@@ -299,7 +304,7 @@ impl SettingsChange {
     }
 
     /// Tells every client.
-    fn announce(&self, state: SettingsState) {
+    pub(super) fn announce(&self, state: SettingsState) {
         self.source.changed.store(true, Ordering::Release);
         let _ = self.tx.send(state.reloaded());
     }
@@ -389,7 +394,7 @@ fn unavailable() -> CommandOutcome {
 }
 
 impl CoreEngine {
-    fn settings_change(&self) -> Option<SettingsChange> {
+    pub(super) fn settings_change(&self) -> Option<SettingsChange> {
         Some(SettingsChange {
             source: self.settings.clone()?,
             live: self.config.clone(),
@@ -403,6 +408,7 @@ impl CoreEngine {
             lsp: self.lsp.clone(),
             extensions: self.extensions.clone(),
             browser: self.browser.clone(),
+            sign_in: self.sign_in.clone(),
             sandbox_network: Arc::clone(&self.sandbox_network),
             worktree_locations: Arc::clone(&self.worktree_locations),
         })

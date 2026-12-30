@@ -1,0 +1,478 @@
+//! Fake Codex / Claude login CLI for integration tests.
+//!
+//! Invoked by spawning the current test executable with `--exact fake_login::serve --nocapture`.
+
+use serde_json::{Value, json};
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use zeal_agents::login::CliProgram;
+
+#[allow(dead_code)]
+pub const FAKE_CODEX_AUTH_URL: &str = "https://auth.example.test/oauth?token=fake-codex-secret";
+#[allow(dead_code)]
+pub const FAKE_CODEX_DEVICE_URL: &str = "https://auth.example.test/device";
+#[allow(dead_code)]
+pub const FAKE_CODEX_USER_CODE: &str = "FAKE-7742";
+#[allow(dead_code)]
+pub const FAKE_CLAUDE_AUTH_URL: &str =
+    "https://claude.example.test/oauth?secret=fake-claude-secret";
+#[allow(dead_code)]
+pub const FAKE_EMAIL: &str = "tester@example.test";
+
+#[allow(dead_code)]
+pub fn codex_program(scenario: &str, log: &Path, extra: &[(&str, String)]) -> CliProgram {
+    let exe = std::env::current_exe().expect("current test executable");
+    let mut extra_args = vec![
+        "--exact".to_string(),
+        "fake_login::serve".to_string(),
+        "--nocapture".to_string(),
+        format!("scenario={scenario}"),
+        format!("log={}", log.display()),
+    ];
+    for (k, v) in extra {
+        extra_args.push(format!("{k}={v}"));
+    }
+    CliProgram {
+        binary: exe,
+        extra_args,
+    }
+}
+
+#[allow(dead_code)]
+pub fn claude_program(scenario: &str, log: &Path, extra: &[(&str, String)]) -> CliProgram {
+    let exe = std::env::current_exe().expect("current test executable");
+    let mut extra_args = vec![
+        "--exact".to_string(),
+        "fake_login::serve".to_string(),
+        "--nocapture".to_string(),
+        format!("scenario={scenario}"),
+        format!("log={}", log.display()),
+    ];
+    for (k, v) in extra {
+        extra_args.push(format!("{k}={v}"));
+    }
+    // Stop libtest option parsing before Claude's `--claudeai` / `--json` flags.
+    extra_args.push("--".to_string());
+    CliProgram {
+        binary: exe,
+        extra_args,
+    }
+}
+
+#[allow(dead_code)]
+pub fn read_log(log: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
+}
+
+fn append_log(log_path: &str, entry: &Value) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(file, "{entry}");
+    }
+}
+
+fn write_json(stdout: &mut io::StdoutLock<'_>, msg: &Value) {
+    let _ = writeln!(stdout, "{msg}");
+    let _ = stdout.flush();
+}
+
+#[test]
+fn serve() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut scenario: Option<String> = None;
+    let mut log_path: Option<String> = None;
+    let mut state_path: Option<String> = None;
+    let mut gate_path: Option<String> = None;
+    let mut ready_path: Option<String> = None;
+
+    for arg in &args {
+        if let Some(v) = arg.strip_prefix("scenario=") {
+            scenario = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("log=") {
+            log_path = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("state=") {
+            state_path = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("gate=") {
+            gate_path = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("ready=") {
+            ready_path = Some(v.to_string());
+        }
+    }
+
+    let Some(scenario) = scenario else {
+        return;
+    };
+    // Stands in for a browser that keeps the CLI's output pipes open.
+    if scenario == "hold_output" {
+        let release = gate_path.expect("release file");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) && Path::new(&release).exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::process::exit(0);
+    }
+    let log_path = log_path.unwrap_or_default();
+    // With one test thread (as in CI) libtest prints `test <name> ... ` without
+    // a newline, which would otherwise prefix the first reply.
+    println!();
+
+    let is_codex = args.iter().any(|a| a == "app-server");
+    let is_claude_status = args.iter().any(|a| a == "auth") && args.iter().any(|a| a == "status");
+    let is_claude_login = args.iter().any(|a| a == "auth") && args.iter().any(|a| a == "login");
+    let is_claude_logout = args.iter().any(|a| a == "auth") && args.iter().any(|a| a == "logout");
+
+    let has_zeal_env = std::env::vars_os().any(|(k, _)| {
+        k.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("ZEAL_")
+    });
+
+    if !log_path.is_empty() {
+        append_log(
+            &log_path,
+            &json!({
+                "event": "started",
+                "scenario": scenario,
+                "pid": std::process::id(),
+                "has_zeal_env": has_zeal_env,
+                "is_codex": is_codex,
+                "is_claude_status": is_claude_status,
+                "is_claude_login": is_claude_login,
+                "is_claude_logout": is_claude_logout,
+            }),
+        );
+    }
+
+    if is_codex {
+        run_fake_codex(
+            &scenario,
+            &log_path,
+            state_path.as_deref(),
+            gate_path.as_deref(),
+            ready_path.as_deref(),
+        );
+    } else if is_claude_status {
+        run_fake_claude_status(&scenario, state_path.as_deref());
+    } else if is_claude_login {
+        run_fake_claude_login(
+            &scenario,
+            &log_path,
+            state_path.as_deref(),
+            gate_path.as_deref(),
+            ready_path.as_deref(),
+        );
+    } else if is_claude_logout {
+        if let Some(sp) = state_path.as_deref() {
+            let _ = std::fs::write(sp, "signed_out");
+        }
+        std::process::exit(0);
+    } else {
+        std::process::exit(2);
+    }
+}
+
+fn read_state(state_path: Option<&str>, default: &str) -> String {
+    state_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn run_fake_claude_status(scenario: &str, state_path: Option<&str>) -> ! {
+    let default_state = match scenario {
+        "claude_signed_out" | "claude_fail" => "signed_out",
+        "claude_api_key" => "api_key",
+        "claude_unconfirmed" => "unknown",
+        _ => "signed_in",
+    };
+    let state = read_state(state_path, default_state);
+    match state.as_str() {
+        "signed_in" => {
+            println!(
+                "{}",
+                json!({
+                    "loggedIn": true,
+                    "authMethod": "claude.ai",
+                    "email": FAKE_EMAIL,
+                })
+            );
+            std::process::exit(0);
+        }
+        "api_key" => {
+            println!(
+                "{}",
+                json!({
+                    "loggedIn": true,
+                    "authMethod": "api_key",
+                })
+            );
+            std::process::exit(0);
+        }
+        "signed_out" => {
+            println!(
+                "{}",
+                json!({
+                    "loggedIn": false,
+                    "authMethod": "none",
+                })
+            );
+            std::process::exit(1);
+        }
+        _ => {
+            println!("not valid json");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_fake_claude_login(
+    scenario: &str,
+    log_path: &str,
+    state_path: Option<&str>,
+    gate_path: Option<&str>,
+    ready_path: Option<&str>,
+) -> ! {
+    // Emit sensitive-looking text to stdout and stderr to prove Zeal drains it safely.
+    println!("Open this URL to continue: {FAKE_CLAUDE_AUTH_URL} ({FAKE_EMAIL})");
+    eprintln!("stderr secret: {FAKE_CLAUDE_AUTH_URL}");
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+
+    if scenario == "claude_holds_output" {
+        let release = std::env::args()
+            .find_map(|a| a.strip_prefix("release=").map(str::to_string))
+            .expect("release file");
+        // It outlives this process on purpose.
+        #[allow(clippy::zombie_processes)]
+        let _holder =
+            std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["--exact", "fake_login::serve", "--nocapture"])
+                .args(["scenario=hold_output", &format!("gate={release}")])
+                .spawn()
+                .expect("start output holder");
+    }
+
+    if let Some(rp) = ready_path {
+        let _ = std::fs::write(rp, std::process::id().to_string());
+    }
+    if let Some(gp) = gate_path {
+        let gate = Path::new(gp);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) && !gate.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if !log_path.is_empty() {
+        append_log(log_path, &json!({ "event": "claude_login_finishing" }));
+    }
+    match scenario {
+        "claude_fail" => std::process::exit(1),
+        "claude_unconfirmed" => {
+            if let Some(sp) = state_path {
+                let _ = std::fs::write(sp, "unknown");
+            }
+            std::process::exit(0);
+        }
+        "claude_api_key" => {
+            if let Some(sp) = state_path {
+                let _ = std::fs::write(sp, "api_key");
+            }
+            std::process::exit(0);
+        }
+        _ => {
+            if let Some(sp) = state_path {
+                let _ = std::fs::write(sp, "signed_in");
+            }
+            std::process::exit(0);
+        }
+    }
+}
+
+fn run_fake_codex(
+    scenario: &str,
+    log_path: &str,
+    state_path: Option<&str>,
+    gate_path: Option<&str>,
+    ready_path: Option<&str>,
+) -> ! {
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let reader = BufReader::new(stdin.lock());
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    while let Ok(line) = rx.recv() {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = msg.get("id").cloned();
+
+        match method {
+            "initialize" => {
+                if let Some(id) = id {
+                    write_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "serverInfo": { "name": "fake-codex", "version": "0.1" } }
+                        }),
+                    );
+                }
+            }
+            "initialized" => {}
+            "account/read" => {
+                let default_state = match scenario {
+                    "codex_signed_out" | "codex_fail" => "signed_out",
+                    "codex_api_key" => "api_key",
+                    "codex_unknown" => "unknown",
+                    _ => "signed_in",
+                };
+                let state = read_state(state_path, default_state);
+                let result = match state.as_str() {
+                    "signed_in" => json!({
+                        "account": { "type": "chatgpt", "email": FAKE_EMAIL },
+                        "requiresOpenaiAuth": true
+                    }),
+                    "api_key" => json!({
+                        "account": { "type": "apiKey" },
+                        "requiresOpenaiAuth": true
+                    }),
+                    "signed_out" => json!({
+                        "account": null,
+                        "requiresOpenaiAuth": true
+                    }),
+                    _ => json!({
+                        "account": null,
+                        "requiresOpenaiAuth": false
+                    }),
+                };
+                if let Some(id) = id {
+                    write_json(
+                        &mut out,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    );
+                }
+            }
+            "account/logout" => {
+                if let Some(sp) = state_path {
+                    let _ = std::fs::write(sp, "signed_out");
+                }
+                if let Some(id) = id {
+                    write_json(
+                        &mut out,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    );
+                }
+            }
+            "account/login/start" => {
+                if scenario == "codex_unsupported" {
+                    if let Some(id) = id {
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "method not found" }
+                            }),
+                        );
+                    }
+                    std::process::exit(0);
+                }
+
+                let login_type = msg
+                    .get("params")
+                    .and_then(|p| p.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("chatgpt");
+                let cli_login_id = "fake-cli-login-id-99";
+                let result = if login_type == "chatgptDeviceCode" {
+                    json!({
+                        "loginId": cli_login_id,
+                        "verificationUrl": FAKE_CODEX_DEVICE_URL,
+                        "userCode": FAKE_CODEX_USER_CODE
+                    })
+                } else {
+                    json!({
+                        "loginId": cli_login_id,
+                        "authUrl": FAKE_CODEX_AUTH_URL
+                    })
+                };
+                if let Some(id) = id {
+                    write_json(
+                        &mut out,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    );
+                }
+
+                if let Some(rp) = ready_path {
+                    let _ = std::fs::write(rp, std::process::id().to_string());
+                }
+
+                if let Some(gp) = gate_path {
+                    let gate = Path::new(gp);
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_secs(15) {
+                        if gate.exists() {
+                            break;
+                        }
+                        if let Ok(next_line) = rx.recv_timeout(Duration::from_millis(20))
+                            && let Ok(next_msg) = serde_json::from_str::<Value>(&next_line)
+                            && next_msg.get("method").and_then(Value::as_str)
+                                == Some("account/login/cancel")
+                        {
+                            if !log_path.is_empty() {
+                                append_log(log_path, &json!({ "event": "codex_cancelled" }));
+                            }
+                            if let Some(cid) = next_msg.get("id") {
+                                write_json(
+                                    &mut out,
+                                    &json!({ "jsonrpc": "2.0", "id": cid, "result": {} }),
+                                );
+                            }
+                            std::process::exit(0);
+                        }
+                    }
+                }
+
+                let success = scenario != "codex_fail";
+                if success && let Some(sp) = state_path {
+                    let _ = std::fs::write(sp, "signed_in");
+                }
+                write_json(
+                    &mut out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "account/login/completed",
+                        "params": {
+                            "loginId": cli_login_id,
+                            "success": success,
+                            "error": if success { Value::Null } else { json!("secret cli error text") }
+                        }
+                    }),
+                );
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+    std::process::exit(0);
+}

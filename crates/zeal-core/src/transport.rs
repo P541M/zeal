@@ -271,11 +271,17 @@ async fn run_transport_loop(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Settings are not in the store, so a lost change is sent again.
+                        // Settings and provider login statuses are not in the store, so lost
+                        // updates are sent again.
                         if let Some(envelope) = engine.missed_settings().await
                             && event_tx.send(envelope).await.is_err()
                         {
                             return;
+                        }
+                        for envelope in engine.missed_provider_logins() {
+                            if event_tx.send(envelope).await.is_err() {
+                                return;
+                            }
                         }
                         let session_ids: Vec<(String, u64)> = subscriptions
                             .iter()

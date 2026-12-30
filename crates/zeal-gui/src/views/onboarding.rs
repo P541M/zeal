@@ -5,10 +5,10 @@ use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::{ProviderBrand, curated_catalog};
 use crate::state::{
     GuiState, NewProjectField, NewProjectMode, SetupAgentMode, SetupFocus, SetupStep,
-    setup_provider_status_label,
+    setup_provider_entry_status_label,
 };
 use crate::theme::{ThemeTokens, font_size, radius};
-use crate::views::{ZealGuiApp, caret_bar, palette_modal};
+use crate::views::{ZealGuiApp, caret_bar, palette_modal, provider_login};
 use crate::zeal_mark::{
     LAUNCH_FINAL_SIZE_PX, LAUNCH_TOTAL_DURATION, ZealMark, sample_launch_content,
 };
@@ -50,10 +50,10 @@ fn cli_display_name(backend: BackendKind, acp_agent: Option<&str>) -> String {
 fn cli_install_hint(backend: BackendKind) -> &'static str {
     match backend {
         BackendKind::Claude => {
-            "Install Claude Code CLI and run `claude` once to sign in, then click Check again."
+            "Install Claude Code CLI and run `claude auth login`, or sign in here after installing, then click Check again."
         }
         BackendKind::Codex => {
-            "Install Codex CLI and run `codex` once to sign in, then click Check again."
+            "Install Codex CLI and sign in here after installing, then click Check again."
         }
         BackendKind::Acp => {
             "Install the configured ACP executable or update its path in config.toml, then click Check again."
@@ -780,14 +780,14 @@ fn render_cli_choices(
         let name = cli_display_name(backend, acp.as_deref());
         let (label, launchable) = if let Some(entry) = app.state.setup.cli_health(backend, None) {
             (
-                setup_provider_status_label(&entry.status, true),
+                setup_provider_entry_status_label(entry, true),
                 !matches!(entry.status, ProviderHealthStatus::Unavailable { .. }),
             )
         } else {
             let avail = app.state.cli_backend_launchable(backend, None);
             (
                 if avail {
-                    "Sign-in unverified"
+                    "Sign-in not verified"
                 } else {
                     "Not installed"
                 },
@@ -803,13 +803,13 @@ fn render_cli_choices(
             let (label, launchable) =
                 if let Some(entry) = app.state.setup.cli_health(BackendKind::Acp, Some(&agent)) {
                     (
-                        setup_provider_status_label(&entry.status, true),
+                        setup_provider_entry_status_label(entry, true),
                         !matches!(entry.status, ProviderHealthStatus::Unavailable { .. }),
                     )
                 } else {
                     (
                         if avail.available {
-                            "Sign-in unverified"
+                            "Sign-in not verified"
                         } else {
                             "Not installed"
                         },
@@ -963,13 +963,33 @@ fn render_cli_choices(
                     .child(hint),
             )
         })
+        .when(
+            selected_launchable
+                && selected_acp.is_none()
+                && matches!(selected_backend, BackendKind::Claude | BackendKind::Codex),
+            |col| {
+                let sign_in = app
+                    .state
+                    .setup
+                    .cli_health(selected_backend, None)
+                    .and_then(|entry| entry.sign_in);
+                col.child(provider_login::render_provider_login_panel(
+                    app,
+                    selected_backend,
+                    sign_in,
+                    100 + usize::from(selected_backend == BackendKind::Codex),
+                    tokens,
+                    cx,
+                ))
+            },
+        )
         .when(selected_launchable, |col| {
             col.child(
                 div()
                     .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(
-                        "Local checks do not make paid API calls. Authentication is verified on your first request.",
+                        "Local checks do not make paid API calls. Sign in above or verify status with Check again.",
                     ),
             )
         })

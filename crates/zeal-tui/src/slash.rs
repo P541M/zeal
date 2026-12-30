@@ -1,7 +1,7 @@
 //! Slash-command parser for the Zeal TUI composer.
 
 use crate::settings_view::SettingsTab;
-use zeal_protocol::{BackendKind, ClientCommand, MemoryScope, PinSource};
+use zeal_protocol::{BackendKind, ClientCommand, MemoryScope, PinSource, ProviderLoginMethod};
 
 /// Which section of [`zeal_protocol::ServerEvent::ExtensionList`] the user asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,14 @@ pub(crate) enum SlashInput {
         backend: BackendKind,
         acp_agent: Option<String>,
         set_default: bool,
+    },
+    ProviderLogin {
+        backend: BackendKind,
+        method: ProviderLoginMethod,
+    },
+    ProviderLoginCancel,
+    ProviderLogout {
+        backend: BackendKind,
     },
     Usage(&'static str),
     NotACommand,
@@ -348,7 +356,54 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
             }
         }
         "/backend" => parse_backend(rest),
+        "/login" => parse_login(rest),
+        "/logout" => parse_logout(rest),
         _ => SlashInput::NotACommand,
+    }
+}
+
+fn parse_login(rest: &str) -> SlashInput {
+    const USAGE: &str = "usage: /login <claude|codex> [device] | /login cancel";
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [single] if single.eq_ignore_ascii_case("cancel") => SlashInput::ProviderLoginCancel,
+        [provider] => match parse_login_backend(provider) {
+            Some(backend) => SlashInput::ProviderLogin {
+                backend,
+                method: ProviderLoginMethod::Browser,
+            },
+            None => SlashInput::Usage(USAGE),
+        },
+        [provider, mode] if mode.eq_ignore_ascii_case("device") => {
+            match parse_login_backend(provider) {
+                Some(backend) => SlashInput::ProviderLogin {
+                    backend,
+                    method: ProviderLoginMethod::DeviceCode,
+                },
+                None => SlashInput::Usage(USAGE),
+            }
+        }
+        _ => SlashInput::Usage(USAGE),
+    }
+}
+
+fn parse_logout(rest: &str) -> SlashInput {
+    const USAGE: &str = "usage: /logout <claude|codex>";
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [provider] => match parse_login_backend(provider) {
+            Some(backend) => SlashInput::ProviderLogout { backend },
+            None => SlashInput::Usage(USAGE),
+        },
+        _ => SlashInput::Usage(USAGE),
+    }
+}
+
+fn parse_login_backend(name: &str) -> Option<BackendKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "claude" => Some(BackendKind::Claude),
+        "codex" => Some(BackendKind::Codex),
+        _ => None,
     }
 }
 

@@ -120,11 +120,11 @@ Choose one primary setup below:
 
 - **Option B — Claude Code (default backend):**
 
-  Install and sign in to `claude` so it is on `PATH`. Because `claude` is Zeal's default backend, you can omit `--backend` or pass `--backend claude`.
+  Install `claude` so it is on `PATH`. You can sign in directly from Zeal (during desktop onboarding, in **Settings → Agents**, or with `/login claude` in the TUI) or run `claude auth login` in a terminal. Because `claude` is Zeal's default backend, you can omit `--backend` or pass `--backend claude`.
 
 - **Option C — Codex CLI:**
 
-  Install and sign in to `codex` so it is on `PATH`, then launch Zeal with `--backend codex`.
+  Install `codex` so it is on `PATH`. You can sign in from Zeal (browser or device code in desktop onboarding / **Settings → Agents**, or `/login codex [device]` in the TUI) without restarting Zeal, then launch Zeal with `--backend codex`. Use `/login cancel` to cancel an in-progress login or `/logout <claude|codex>` to sign out (which signs out the CLI account on this machine). See [docs/PROVIDER_SIGN_IN.md](docs/PROVIDER_SIGN_IN.md) for details, security invariants, and the manual smoke check.
 
 - **Option D — ACP Agents (Antigravity, experimental Gemini CLI / OpenCode):**
 

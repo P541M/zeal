@@ -13,6 +13,7 @@ pub mod markdown;
 pub mod models;
 pub mod palette;
 pub mod projects;
+pub mod provider_login;
 pub mod right_pane;
 pub mod sandbox_settings;
 pub mod settings_model;

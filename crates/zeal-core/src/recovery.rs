@@ -178,7 +178,7 @@ pub(crate) fn classify_turn_failure(
                 "Check or update your API key in Settings > Models & Providers, or hand off to another provider."
             }
             BackendKind::Claude | BackendKind::Codex | BackendKind::Acp => {
-                "Sign in with the provider CLI (for example `claude login` or `codex login`), or hand off to another provider."
+                "Sign in with the provider CLI (for example `claude auth login` or `codex login`), or hand off to another provider."
             }
             BackendKind::Echo => "Check the backend configuration or hand off to another provider.",
         };

@@ -1217,6 +1217,15 @@ impl EventStore {
         Ok(exists != 0)
     }
 
+    /// Returns every workspace and worktree directory that any session has used.
+    pub fn workspace_and_worktree_paths(&self) -> Result<Vec<String>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt =
+            conn.prepare("SELECT root_path FROM workspaces UNION SELECT path FROM worktrees")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     /// Whether the conversation holds a message of the user. Messages that a rewind
     /// removed do not count: clients no longer show them, so a fully rewound chat is
     /// empty again for everyone.
@@ -4328,6 +4337,8 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::WorktreeMerged { .. } => "worktree_merged",
         ServerEvent::HandoffCreated { .. } => "handoff_created",
         ServerEvent::ProviderHealthUpdated { .. } => "provider_health_updated",
+        ServerEvent::ProviderLoginUpdated { .. } => "provider_login_updated",
+        ServerEvent::ProviderLoginPrompt { .. } => "provider_login_prompt",
         ServerEvent::ContextCompacted { .. } => "context_compacted",
         ServerEvent::ContextCompactionFailed { .. } => "context_compaction_failed",
         ServerEvent::ContextTainted { .. } => "context_tainted",

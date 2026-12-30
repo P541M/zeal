@@ -4,6 +4,7 @@ use crate::approval_view;
 use crate::composer;
 use crate::diff_view::DiffReviewState;
 use crate::keys::{Movement, Preset, TuiShortcutAction, TuiShortcuts, movement_for};
+use crate::login_view::ProviderLoginModalState;
 use crate::markdown::render_markdown_lines_with_theme;
 use crate::queue_view::QueueDrawerState;
 use crate::settings_view::{SettingsContext, SettingsModalState, SettingsTab};
@@ -98,6 +99,8 @@ pub enum ActiveModal {
         selected: usize,
         detail_scroll: usize,
     },
+    /// Guided provider CLI sign-in / sign-out modal.
+    ProviderLogin,
 }
 
 /// Target option shown in the `Ctrl+H` backend handoff modal.
@@ -579,6 +582,7 @@ pub struct TuiApp {
     preset: Preset,
     shortcuts: TuiShortcuts,
     settings: SettingsModalState,
+    provider_login: ProviderLoginModalState,
     active_modal: ActiveModal,
     /// Why there is no connection to the daemon.
     disconnected: Option<String>,
@@ -685,6 +689,7 @@ impl TuiApp {
             preset: Preset::default(),
             shortcuts: TuiShortcuts::default(),
             settings: SettingsModalState::default(),
+            provider_login: ProviderLoginModalState::default(),
             active_modal: ActiveModal::None,
             disconnected: None,
             reconnecting: false,
@@ -1881,6 +1886,75 @@ impl TuiApp {
         };
     }
 
+    /// Starts a guided provider sign-in flow and opens the login modal.
+    pub fn start_provider_login(
+        &mut self,
+        backend: BackendKind,
+        method: zeal_protocol::ProviderLoginMethod,
+    ) -> ClientCommand {
+        let cmd = self
+            .provider_login
+            .begin_login(backend, method, self.session_id.clone());
+        self.active_modal = ActiveModal::ProviderLogin;
+        cmd
+    }
+
+    /// Opens the sign-out confirmation in the provider login modal.
+    pub fn open_provider_logout_confirm(&mut self, backend: BackendKind) {
+        // The confirmation would open hidden and wait for a stray `y`.
+        if !self.pending_approvals.is_empty() {
+            self.show_notice("Answer the permission request first, then run /logout again.");
+            return;
+        }
+        self.provider_login.begin_sign_out_confirm(backend);
+        self.active_modal = ActiveModal::ProviderLogin;
+    }
+
+    /// Confirms an open sign-out prompt and returns the `SignOutProvider` command.
+    pub fn confirm_provider_logout(&mut self) -> Option<ClientCommand> {
+        self.provider_login
+            .confirm_sign_out(self.session_id.clone())
+    }
+
+    /// Cancels an open sign-out prompt and closes the modal.
+    pub fn cancel_provider_logout_confirm(&mut self) {
+        self.provider_login.cancel_sign_out_confirm();
+        if matches!(self.active_modal, ActiveModal::ProviderLogin) {
+            self.active_modal = ActiveModal::None;
+        }
+    }
+
+    /// Returns `true` when the provider login modal is currently asking to confirm sign-out.
+    #[must_use]
+    pub fn is_confirming_provider_logout(&self) -> bool {
+        self.provider_login.confirm_sign_out.is_some()
+    }
+
+    /// Requests the login URL again so the user can open it in a browser.
+    pub fn request_provider_login_open(&mut self) -> Option<ClientCommand> {
+        self.provider_login.request_open()
+    }
+
+    /// Cancels any active provider login.
+    pub fn cancel_provider_login(&mut self) -> Option<ClientCommand> {
+        self.provider_login.request_cancel()
+    }
+
+    /// Retries a finished provider login with the same backend and method.
+    pub fn retry_provider_login(&mut self) -> Option<ClientCommand> {
+        self.provider_login.request_retry(self.session_id.clone())
+    }
+
+    /// Takes a pending URL to open in the OS browser, dropping it from state.
+    pub fn take_pending_open_url(&mut self) -> Option<SecretText> {
+        self.provider_login.take_pending_open_url()
+    }
+
+    /// Records that launching the OS browser failed so the modal shows the fallback command.
+    pub fn note_provider_login_open_failed(&mut self) {
+        self.provider_login.open_failed = true;
+    }
+
     /// Scrolls the detail output pane inside `ActiveModal::ToolInspector`.
     pub fn tool_inspector_scroll_detail(&mut self, delta: isize) {
         if let ActiveModal::ToolInspector { detail_scroll, .. } = &mut self.active_modal {
@@ -1989,6 +2063,7 @@ impl TuiApp {
             self.approval_max_scroll.set(0);
         }
         self.settings.close();
+        self.provider_login.cancel_sign_out_confirm();
         self.active_modal = ActiveModal::None;
     }
 
@@ -2240,7 +2315,7 @@ impl TuiApp {
             }
             ActiveModal::DiffReview => self.diff_review.move_up(),
             ActiveModal::Queue => self.queue_drawer.move_up(),
-            ActiveModal::ConfirmRetry | ActiveModal::Settings => {}
+            ActiveModal::ConfirmRetry | ActiveModal::Settings | ActiveModal::ProviderLogin => {}
         }
     }
 
@@ -2295,7 +2370,7 @@ impl TuiApp {
             }
             ActiveModal::DiffReview => self.diff_review.move_down(),
             ActiveModal::Queue => self.queue_drawer.move_down(),
-            ActiveModal::ConfirmRetry | ActiveModal::Settings => {}
+            ActiveModal::ConfirmRetry | ActiveModal::Settings | ActiveModal::ProviderLogin => {}
         }
     }
 
@@ -2338,6 +2413,8 @@ impl TuiApp {
                 | ServerEvent::SessionCreated { .. }
                 | ServerEvent::CommandRejected { .. }
                 | ServerEvent::ProviderHealthUpdated { .. }
+                | ServerEvent::ProviderLoginUpdated { .. }
+                | ServerEvent::ProviderLoginPrompt { .. }
                 | ServerEvent::TaskQueueUpdated { .. }
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::SubagentList { .. }
@@ -2610,6 +2687,13 @@ impl TuiApp {
                 details,
                 ..
             } => {
+                // The approval card hides the sign-out question, so withdraw it.
+                if self.is_confirming_provider_logout() {
+                    self.provider_login.cancel_sign_out_confirm();
+                    if self.active_modal == ActiveModal::ProviderLogin {
+                        self.active_modal = ActiveModal::None;
+                    }
+                }
                 if let Some(idx) = self
                     .pending_approvals
                     .iter()
@@ -2923,6 +3007,16 @@ impl TuiApp {
             }
             ServerEvent::ProviderHealthUpdated { providers } => {
                 self.provider_health = providers;
+            }
+            ServerEvent::ProviderLoginUpdated { status } => {
+                self.provider_login.apply_status(status, &mut self.outbox);
+            }
+            ServerEvent::ProviderLoginPrompt {
+                login_id,
+                url,
+                user_code,
+            } => {
+                self.provider_login.apply_prompt(&login_id, url, user_code);
             }
             ServerEvent::ContextCompacted {
                 tokens_before,
@@ -3767,6 +3861,13 @@ impl TuiApp {
             } => {
                 self.render_tool_inspector_modal(frame, modal_bounds, selected, detail_scroll);
             }
+            ActiveModal::ProviderLogin => {
+                // Pending permission prompts keep priority over the login modal.
+                if self.pending_approvals.is_empty() {
+                    let area = modal_rect(80, 60, modal_bounds);
+                    self.provider_login.render(frame, area, self.theme);
+                }
+            }
         }
     }
 
@@ -3878,7 +3979,12 @@ impl TuiApp {
         let help_key = self.shortcuts.label(TuiShortcutAction::Help);
         let sessions_key = self.shortcuts.label(TuiShortcutAction::Sessions);
         let settings_key = self.shortcuts.label(TuiShortcutAction::Settings);
-        let text: String = match self.active_modal {
+        // A pending approval hides the sign-in modal and takes the keys.
+        let modal = match self.active_modal {
+            ActiveModal::ProviderLogin if !self.pending_approvals.is_empty() => ActiveModal::None,
+            other => other,
+        };
+        let text: String = match modal {
             ActiveModal::None if self.is_disconnected() => {
                 if self.reconnecting {
                     "Reconnecting… | Ctrl+C: quit".to_string()
@@ -4005,6 +4111,15 @@ impl TuiApp {
                         .to_string()
                 } else {
                     "c:continue r:retry Esc:close".to_string()
+                }
+            }
+            ActiveModal::ProviderLogin => {
+                if self.provider_login.confirm_sign_out.is_some() {
+                    "y: sign out | n/Esc: cancel | Ctrl+C: detach".to_string()
+                } else if width >= 60 {
+                    "o: open | c: cancel login | r: retry | Esc: hide | Ctrl+C: detach".to_string()
+                } else {
+                    "o/c/r | Esc:hide".to_string()
                 }
             }
             ActiveModal::Queue => {
@@ -4274,6 +4389,13 @@ impl TuiApp {
         }
         if actionable {
             let mut actions = Vec::new();
+            if failed.kind == zeal_protocol::TurnFailureKind::Auth {
+                match self.active_backend {
+                    BackendKind::Claude => actions.push("/login claude: sign in again"),
+                    BackendKind::Codex => actions.push("/login codex: sign in again"),
+                    _ => {}
+                }
+            }
             if failed.can_continue() {
                 actions.push("/continue: go on from here");
             }
@@ -5111,6 +5233,18 @@ impl TuiApp {
             entry(
                 "/reconnect".to_string(),
                 "Restore a lost connection".to_string(),
+            ),
+            entry(
+                "/login <claude|codex> [device]".to_string(),
+                "Sign in to Claude Code or Codex CLI".to_string(),
+            ),
+            entry(
+                "/login cancel".to_string(),
+                "Cancel an in-progress CLI sign-in".to_string(),
+            ),
+            entry(
+                "/logout <claude|codex>".to_string(),
+                "Sign out of Claude Code or Codex CLI".to_string(),
             ),
             entry(
                 "/settings".to_string(),
@@ -6406,6 +6540,7 @@ mod tests {
                     status: zeal_protocol::ProviderHealthStatus::RateLimited {
                         reset_at_unix: Some(now + 250),
                     },
+                    sign_in: None,
                     last_checked_at: now,
                 }],
             },

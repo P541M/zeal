@@ -1,21 +1,23 @@
 use tokio::io::AsyncWriteExt;
 use zeal_protocol::{
     ActivityKind, ApiKeySource, AttachedItem, AuditLogEntry, AutonomyMode, BackendAvailability,
-    BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand, ClientKind,
-    ConnectionAccessHint, ConnectionAction, ConnectionEntry, ConnectionHealth, ConnectionKey,
-    ConnectionMembership, ConnectionMutation, ConnectionPrerequisiteCheck, ConnectionRequirement,
-    ConnectionRequirementKind, ConnectionRequirementStatus, ConnectionSourceKind,
-    CrossReviewSummary, DailyActivityBucket, DiffHunk, DiffLine, DiffLineKind, DiskUsageReport,
-    EventEnvelope, ExtensionScope, FileDiff, FileDiffStatus, Hello, HelloResponse, HookStage,
-    KeptWorktree, LlmProviderKind, MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange,
-    MemoryEntry, MemoryProvenance, MemoryScope, MentionSuggestion, MentionSuggestionKind,
-    ModelReport, NamedCount, PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource,
-    PinnedItem, PluginInfo, ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus,
-    PullDiscoveryPolicy, RepoPullDiscovery, ReviewFinding, ReviewSeverity, SecretText, ServerEvent,
-    SessionSearchMatch, SessionSummary, SkillInfo, SkillState, SubagentActivityStep,
-    SubagentStatus, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, TurnFailureKind,
-    UsageRow, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeLocation,
-    WorktreeStatus, WorktreeSummary, read_frame, write_frame,
+    BackendKind, CheckoutMode, CheckpointKind, CheckpointSummary, CliAuthMethod, CliSignIn,
+    ClientCommand, ClientKind, ConnectionAccessHint, ConnectionAction, ConnectionEntry,
+    ConnectionHealth, ConnectionKey, ConnectionMembership, ConnectionMutation,
+    ConnectionPrerequisiteCheck, ConnectionRequirement, ConnectionRequirementKind,
+    ConnectionRequirementStatus, ConnectionSourceKind, CrossReviewSummary, DailyActivityBucket,
+    DiffHunk, DiffLine, DiffLineKind, DiskUsageReport, EventEnvelope, ExtensionScope, FileDiff,
+    FileDiffStatus, Hello, HelloResponse, HookStage, KeptWorktree, LlmProviderKind,
+    MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance,
+    MemoryScope, MentionSuggestion, MentionSuggestionKind, ModelReport, NamedCount,
+    PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem, PluginInfo,
+    ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus, ProviderLoginAction,
+    ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus, PullDiscoveryPolicy,
+    RepoPullDiscovery, ReviewFinding, ReviewSeverity, SecretText, ServerEvent, SessionSearchMatch,
+    SessionSummary, SkillInfo, SkillState, SubagentActivityStep, SubagentStatus, SubagentSummary,
+    TaskIsolation, TaskStatus, TaskSummary, TurnFailureKind, UsageRow, WorkspaceFileEntry,
+    WorkspaceRef, WorkspaceTrustState, WorktreeLocation, WorktreeStatus, WorktreeSummary,
+    read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -74,7 +76,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -357,6 +359,21 @@ fn privileged_command_classification() {
             session_id: "sess-1".to_string(),
             server: "docs".to_string(),
         },
+        ClientCommand::StartProviderLogin {
+            backend: BackendKind::Codex,
+            method: ProviderLoginMethod::Browser,
+            session_id: None,
+        },
+        ClientCommand::GetProviderLoginPrompt {
+            login_id: "login-1".to_string(),
+        },
+        ClientCommand::CancelProviderLogin {
+            login_id: "login-1".to_string(),
+        },
+        ClientCommand::SignOutProvider {
+            backend: BackendKind::Claude,
+            session_id: None,
+        },
     ];
 
     for cmd in privileged {
@@ -547,7 +564,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -727,7 +744,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -747,6 +764,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             llm_provider: Some(LlmProviderKind::OpenAi),
             detail: Some("env:OPENAI_API_KEY".to_string()),
             status: ProviderHealthStatus::Ready,
+            sign_in: None,
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
@@ -757,6 +775,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             status: ProviderHealthStatus::ExecutableFound {
                 detail: "CLI executable found; authentication not verified".to_string(),
             },
+            sign_in: None,
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
@@ -767,6 +786,9 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             status: ProviderHealthStatus::RateLimited {
                 reset_at_unix: Some(1_760_000_500),
             },
+            sign_in: Some(CliSignIn::SignedIn {
+                method: CliAuthMethod::Subscription,
+            }),
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
@@ -777,6 +799,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             status: ProviderHealthStatus::Unavailable {
                 reason: "not installed".to_string(),
             },
+            sign_in: None,
             last_checked_at: 1_760_000_000,
         },
     ];
@@ -788,6 +811,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
     .expect("legacy ProviderHealthEntry");
     assert_eq!(legacy.llm_provider, None);
     assert_eq!(legacy.detail, None);
+    assert_eq!(legacy.sign_in, None);
     assert_eq!(legacy.status, ProviderHealthStatus::Ready);
 
     // ExecutableFound serializes with snake_case type tag.
@@ -844,7 +868,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -1014,7 +1038,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1173,7 +1197,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1368,7 +1392,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1472,7 +1496,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1658,7 +1682,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2121,8 +2145,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_27() {
-    assert_eq!(PROTOCOL_VERSION, 27);
+fn protocol_version_is_28() {
+    assert_eq!(PROTOCOL_VERSION, 28);
 }
 
 #[tokio::test]
@@ -2511,7 +2535,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2598,7 +2622,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -2764,7 +2788,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3316,7 +3340,7 @@ async fn roundtrip_tool_activity_and_output_paging() {
 async fn roundtrip_live_task_plan_and_subagent_v19() {
     use zeal_protocol::{PlanEntry, PlanEntryStatus};
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
     let cmds = [
@@ -3582,7 +3606,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         TurnUsageSummary,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 27);
+    assert_eq!(PROTOCOL_VERSION, 28);
 
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
@@ -3817,4 +3841,61 @@ async fn v24_model_reported_and_turn_summary_models_roundtrip() {
     )
     .expect("legacy TurnSummary without models");
     assert!(legacy_summary.models.is_empty());
+}
+
+#[tokio::test]
+async fn provider_login_roundtrip_and_redaction() {
+    let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+
+    let commands = [
+        ClientCommand::StartProviderLogin {
+            backend: BackendKind::Codex,
+            method: ProviderLoginMethod::DeviceCode,
+            session_id: Some("sess-1".to_string()),
+        },
+        ClientCommand::GetProviderLoginPrompt {
+            login_id: "login-1".to_string(),
+        },
+        ClientCommand::CancelProviderLogin {
+            login_id: "login-1".to_string(),
+        },
+        ClientCommand::SignOutProvider {
+            backend: BackendKind::Claude,
+            session_id: None,
+        },
+    ];
+    for cmd in commands {
+        assert!(cmd.is_privileged());
+        write_frame(&mut client, &cmd).await.unwrap();
+        let decoded: Option<ClientCommand> = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded, Some(cmd));
+    }
+
+    let status_event = ServerEvent::ProviderLoginUpdated {
+        status: ProviderLoginStatus {
+            login_id: "login-1".to_string(),
+            backend: BackendKind::Codex,
+            action: ProviderLoginAction::SignIn,
+            method: ProviderLoginMethod::Browser,
+            phase: ProviderLoginPhase::WaitingForBrowser { prompt_ready: true },
+            terminal_command: "codex login".to_string(),
+        },
+    };
+    let prompt_event = ServerEvent::ProviderLoginPrompt {
+        login_id: "login-1".to_string(),
+        url: SecretText::from("https://auth.example.test/oauth?token=secret-url-value"),
+        user_code: Some(SecretText::from("ABCD-1234")),
+    };
+
+    let debug_str = format!("{prompt_event:?}");
+    assert!(!debug_str.contains("secret-url-value"));
+    assert!(!debug_str.contains("auth.example.test"));
+    assert!(!debug_str.contains("ABCD-1234"));
+
+    for ev in [status_event, prompt_event] {
+        assert!(ev.is_privileged());
+        write_frame(&mut server, &ev).await.unwrap();
+        let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(ev));
+    }
 }

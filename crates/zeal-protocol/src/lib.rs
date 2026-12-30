@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1788,6 +1788,83 @@ pub enum ProviderHealthStatus {
     },
 }
 
+/// Authentication method reported by an external CLI provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliAuthMethod {
+    Subscription,
+    ApiKey,
+    Other,
+}
+
+/// Sign-in state for an external CLI provider (`claude` or `codex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CliSignIn {
+    SignedIn { method: CliAuthMethod },
+    SignedOut,
+    Expired,
+    Unknown,
+}
+
+/// Interactive login flow method for an external CLI provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderLoginMethod {
+    Browser,
+    DeviceCode,
+}
+
+/// Action being executed by a provider login task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderLoginAction {
+    SignIn,
+    SignOut,
+}
+
+/// Coarse failure classification for a provider login flow.
+/// Never carries raw CLI output, OAuth URLs, or device codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderLoginFailure {
+    NotInstalled,
+    Unsupported,
+    TimedOut,
+    CliFailed,
+}
+
+/// Lifecycle phase of an external CLI provider sign-in or sign-out flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum ProviderLoginPhase {
+    Starting,
+    /// `prompt_ready`: the initiating client can fetch a URL. False for Claude, which opens the browser itself.
+    WaitingForBrowser {
+        prompt_ready: bool,
+    },
+    WaitingForDeviceCode,
+    Checking,
+    Succeeded,
+    /// The CLI finished but its status could not be confirmed.
+    Unconfirmed,
+    Cancelled,
+    Failed {
+        reason: ProviderLoginFailure,
+    },
+}
+
+/// Public, non-sensitive status snapshot of a provider sign-in or sign-out flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLoginStatus {
+    pub login_id: String,
+    pub backend: BackendKind,
+    pub action: ProviderLoginAction,
+    pub method: ProviderLoginMethod,
+    pub phase: ProviderLoginPhase,
+    pub terminal_command: String,
+}
+
 /// Health snapshot for one agent backend (or ACP preset).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderHealthEntry {
@@ -1800,6 +1877,8 @@ pub struct ProviderHealthEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub status: ProviderHealthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<CliSignIn>,
     pub last_checked_at: i64,
 }
 
@@ -2952,6 +3031,27 @@ pub enum ClientCommand {
     },
     /// Triggers an on-demand signed release check.
     CheckForUpdate,
+    /// Starts an interactive sign-in flow for an external CLI provider (`claude` or `codex`).
+    StartProviderLogin {
+        backend: BackendKind,
+        method: ProviderLoginMethod,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    /// Fetches the private sign-in URL and optional device code for a login started by this client.
+    GetProviderLoginPrompt {
+        login_id: String,
+    },
+    /// Cancels an active provider sign-in flow.
+    CancelProviderLogin {
+        login_id: String,
+    },
+    /// Signs out of an external CLI provider (`claude` or `codex`).
+    SignOutProvider {
+        backend: BackendKind,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
     /// Requests a graceful daemon shutdown (`force: true` interrupts running turns/tasks/terminals).
     ShutdownDaemon {
         #[serde(default)]
@@ -3044,6 +3144,10 @@ impl ClientCommand {
                 | Self::ClearBrowserProfile { .. }
                 | Self::GetBrowserInfo { .. }
                 | Self::CheckForUpdate
+                | Self::StartProviderLogin { .. }
+                | Self::GetProviderLoginPrompt { .. }
+                | Self::CancelProviderLogin { .. }
+                | Self::SignOutProvider { .. }
                 | Self::ShutdownDaemon { .. }
         )
     }
@@ -3674,6 +3778,17 @@ pub enum ServerEvent {
         latest_version: Option<String>,
         message: String,
     },
+    /// Status update for an external CLI provider sign-in or sign-out flow.
+    ProviderLoginUpdated {
+        status: ProviderLoginStatus,
+    },
+    /// Private sign-in URL and optional device code delivered only to the initiating client.
+    ProviderLoginPrompt {
+        login_id: String,
+        url: SecretText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_code: Option<SecretText>,
+    },
     /// Broadcast to every connected client just before `zeal-daemon` shuts down.
     DaemonStopping {
         reason: String,
@@ -3716,7 +3831,9 @@ impl ServerEvent {
             | Self::ConnectionsSnapshot { .. }
             | Self::ConnectionSetupChecked { .. }
             | Self::ConnectionUpdated { .. }
-            | Self::ConnectionActionFailed { .. } => true,
+            | Self::ConnectionActionFailed { .. }
+            | Self::ProviderLoginUpdated { .. }
+            | Self::ProviderLoginPrompt { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }

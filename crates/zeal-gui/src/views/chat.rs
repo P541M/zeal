@@ -2213,6 +2213,17 @@ fn render_recovery(
                 app.open_settings(SettingsSection::Models, cx);
             }))
         });
+    let sign_in_again_button = (block.kind == TurnFailureKind::Auth
+        && matches!(backend, BackendKind::Claude | BackendKind::Codex))
+    .then(|| {
+        button("recovery-sign-in-again", "Sign in again", false)
+            .tab_index(0)
+            .focus(super::provider_login::focus_style(tokens))
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                app.state.provider_login.expand(backend);
+                app.open_settings(SettingsSection::Agents, cx);
+            }))
+    });
     let switch_button = (block.kind != TurnFailureKind::Interrupted).then(|| {
         button("recovery-switch", "Switch Provider", false).on_click(cx.listener(
             |app, _ev, _w, cx| {
@@ -2325,6 +2336,7 @@ fn render_recovery(
                     .pt_0p5()
                     .children(continue_button)
                     .child(retry_button)
+                    .children(sign_in_again_button)
                     .children(keys_button)
                     .children(switch_button),
             )
