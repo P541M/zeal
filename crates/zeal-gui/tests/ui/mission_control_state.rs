@@ -6,6 +6,7 @@ use zeal_gui::actions::{
 use zeal_gui::palette::PaletteAction;
 use zeal_gui::right_pane::{
     DiffPanelState, DiffRow, FILE_PAGE_LINES, RightPaneTab, build_terminal_input_command,
+    inline_diff_text, numbered_lines, take_inline_lines,
 };
 use zeal_gui::state::{AttachedFile, ChatBlock, GuiState, PendingWorktreePrompt};
 use zeal_protocol::{
@@ -4640,16 +4641,14 @@ fn branch_review_keeps_its_own_results() {
             partial: false,
         },
     }));
-    assert_eq!(
+    assert!(
         state
             .right_pane
             .diffs(tab_id)
             .expect("diffs")
             .branch
             .list
-            .expanded_path
-            .as_deref(),
-        Some("committed.rs")
+            .is_expanded("committed.rs")
     );
 
     // Refresh with new revisions closes the open file.
@@ -4688,15 +4687,14 @@ fn branch_review_keeps_its_own_results() {
             partial: false,
         },
     }));
-    assert_eq!(
-        state
+    assert!(
+        !state
             .right_pane
             .diffs(tab_id)
             .expect("diffs")
             .branch
             .list
-            .expanded_path,
-        None
+            .is_expanded("committed.rs")
     );
 }
 
@@ -4762,4 +4760,138 @@ fn review_defaults_give_way_from_global_to_project_to_the_tab() {
     let branch = &mut state.right_pane.diffs_mut(tab_id).expect("diffs").branch;
     branch.choose_mode(false);
     assert!(state.request_branch_refresh().is_none());
+}
+
+#[test]
+fn review_files_expand_independently_and_refresh_open_diffs() {
+    let entry = |path: &str| SessionChangeEntry {
+        path: path.to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: false,
+        added_lines: Some(1),
+        removed_lines: Some(1),
+        unavailable: None,
+        attribution: ChangeAttribution::OriginUnknown,
+    };
+    let reply = |generation: u64, status: SessionChangesStatus| {
+        global_env(ServerEvent::SessionChanges {
+            session_id: "s1".to_string(),
+            generation,
+            checkout: SessionCheckoutIdentity {
+                mode: CheckoutMode::Local,
+                worktree_id: None,
+                path: None,
+                branch: Some("main".to_string()),
+                base_oid: None,
+                unborn: false,
+                baseline_known: true,
+            },
+            status,
+        })
+    };
+    let detail = |path: &str| SessionChangesStatus::Detail {
+        file: sample_diff_files("h1", "h2")
+            .into_iter()
+            .map(|mut f| {
+                f.path = path.to_string();
+                f
+            })
+            .next()
+            .expect("file"),
+        old_path: None,
+        index_only: false,
+        attribution: ChangeAttribution::OriginUnknown,
+    };
+    let generation = |command: ClientCommand| match command {
+        ClientCommand::GetSessionChanges { generation, .. } => generation,
+        other => panic!("expected GetSessionChanges, got {other:?}"),
+    };
+    let summary = |paths: &[&str]| SessionChangesStatus::Summary {
+        files: paths.iter().map(|p| entry(p)).collect(),
+        partial: false,
+    };
+
+    let mut state = session_state();
+    state.right_pane.open_tab(RightPaneTab::Diffs);
+    let first = generation(state.request_changes(None));
+    state.apply_event(reply(first, summary(&["a.rs", "b.rs"])));
+    assert!(state.take_detail_refresh().is_none(), "rows start closed");
+
+    // Two requests in flight at once: both answers arrive.
+    let list = &mut state.right_pane.active_diffs_mut().changes;
+    assert!(list.toggle_expand("a.rs"));
+    let a = generation(state.request_changes(Some("a.rs".to_string())));
+    assert!(
+        state
+            .right_pane
+            .active_diffs_mut()
+            .changes
+            .toggle_expand("b.rs")
+    );
+    let b = generation(state.request_changes(Some("b.rs".to_string())));
+    state.apply_event(reply(a, detail("a.rs")));
+    state.apply_event(reply(b, detail("b.rs")));
+    let list = &mut state.right_pane.active_diffs_mut().changes;
+    assert!(list.detail("a.rs").is_some() && list.detail("b.rs").is_some());
+
+    list.select_line("a.rs", 1, false);
+    list.select_line("a.rs", 3, true);
+    assert!(list.is_line_selected("a.rs", 2) && !list.is_line_selected("b.rs", 2));
+
+    // Refreshes of the open diffs go out one by one.
+    let both = generation(state.request_changes(None));
+    state.apply_event(reply(both, summary(&["a.rs", "b.rs"])));
+    let a = generation(state.take_detail_refresh().expect("a.rs"));
+    state.apply_event(reply(a, detail("a.rs")));
+    let b = generation(state.take_detail_refresh().expect("b.rs"));
+    state.apply_event(reply(b, detail("b.rs")));
+    assert!(state.take_detail_refresh().is_none());
+
+    // A newer summary keeps open rows, shows the old diff and asks again.
+    let next = generation(state.request_changes(None));
+    state.apply_event(reply(next, summary(&["a.rs"])));
+    let list = &state.right_pane.active_diffs().changes;
+    assert!(list.detail("a.rs").is_some() && !list.is_expanded("b.rs"));
+    assert!(!list.is_line_selected("b.rs", 2));
+    assert!(state.take_detail_refresh().is_some());
+    // A request in flight is not replaced, or frequent refreshes would never let it arrive.
+    let again = generation(state.request_changes(None));
+    state.apply_event(reply(again, summary(&["a.rs"])));
+    assert!(state.take_detail_refresh().is_none());
+
+    // A row that cannot be opened any more does not stay open over an old diff.
+    let conflict = generation(state.request_changes(None));
+    let mut conflicted = entry("a.rs");
+    conflicted.kind = ChangeFileKind::Conflicted;
+    state.apply_event(reply(
+        conflict,
+        SessionChangesStatus::Summary {
+            files: vec![conflicted],
+            partial: false,
+        },
+    ));
+    assert!(!state.right_pane.active_diffs().changes.is_expanded("a.rs"));
+
+    // Open files share one line budget, and a very long line is cut.
+    let file = &sample_diff_files("h1", "h2")[0];
+    let total: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+    let mut budget = total + 1;
+    assert_eq!(take_inline_lines(file, &mut budget), (total, 0));
+    assert_eq!(take_inline_lines(file, &mut budget), (1, total - 1));
+    assert_eq!(inline_diff_text("\tok\r\n"), "    ok");
+    assert_eq!(inline_diff_text(&"é".repeat(9000)).chars().count(), 501);
+
+    // Gutter numbers follow each side of the hunk.
+    let hunk = &sample_diff_files("h1", "h2")[0].hunks[0];
+    let numbers: Vec<_> = numbered_lines(hunk)
+        .map(|(old, new, _)| (old, new))
+        .collect();
+    assert_eq!(numbers.first(), Some(&(Some(10), Some(10))));
+    assert!(
+        numbers
+            .iter()
+            .any(|(old, new)| old.is_none() && new.is_some())
+    );
 }
