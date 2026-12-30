@@ -266,6 +266,12 @@ pub(crate) fn render_titlebar(
                                 .child(caret_bar(app.caret_visible, 14.0, tokens))
                                 .into_any_element()
                         } else {
+                            let full_title = sanitize_single_line(&state.session_title);
+                            let title_tooltip = if can_rename {
+                                format!("{full_title} · Double-click to rename")
+                            } else {
+                                full_title.clone()
+                            };
                             div()
                                 .id("titlebar-chat-title")
                                 .min_w_0()
@@ -273,13 +279,12 @@ pub(crate) fn render_titlebar(
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(radius::TRIGGER))
+                                .when(!full_title.is_empty(), |el| {
+                                    el.tooltip(text_tooltip(title_tooltip, tokens))
+                                })
                                 .when(can_rename, |el| {
                                     el.cursor_pointer()
                                         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                        .tooltip(text_tooltip(
-                                            "Double-click to rename chat",
-                                            tokens,
-                                        ))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|app, ev: &MouseDownEvent, window, cx| {
@@ -297,7 +302,7 @@ pub(crate) fn render_titlebar(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .truncate()
-                                .child(sanitize_single_line(&state.session_title))
+                                .child(full_title)
                                 .into_any_element()
                         }
                     })

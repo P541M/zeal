@@ -102,6 +102,7 @@ struct HoverTextTooltip {
 impl Render for HoverTextTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .max_w(px(420.0))
             .px_2p5()
             .py_1()
             .rounded_lg()
@@ -1134,6 +1135,12 @@ impl ZealGuiApp {
             self.open_new_project_modal(cx);
             return;
         }
+        if self.state.can_reuse_active_blank_session(&workspace_root) {
+            self.state.focus_composer();
+            self.state.settings.open = false;
+            cx.notify();
+            return;
+        }
         let create_cmd = self.state.new_session_command(workspace_root.clone());
 
         self.state.workspace_root = workspace_root.clone();
@@ -1371,6 +1378,7 @@ impl ZealGuiApp {
             if let Some(next_id) = next_session {
                 self.switch_to_session(next_id, cx);
             } else {
+                self.state.active_session_id = None;
                 self.create_new_session(cx);
             }
         } else {

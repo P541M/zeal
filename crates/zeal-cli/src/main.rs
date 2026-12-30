@@ -671,7 +671,7 @@ async fn connect_client(
     if no_daemon {
         let engine = build_engine(paths, config)?;
         let _ = local.set(Arc::clone(&engine));
-        let client = InProcessClient::connect(engine).await?;
+        let client = InProcessClient::connect_as(engine, client_kind).await?;
         Ok(ClientConnection::InProcess(client))
     } else {
         let exe_path =

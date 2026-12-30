@@ -204,6 +204,7 @@ mod tests {
             workspace_id: "w1".to_string(),
             workspace_root: "repo".to_string(),
             title: "Test".to_string(),
+            title_custom: true,
             autonomy_mode: AutonomyMode::Supervised,
             active_backend: BackendKind::Claude,
             model: None,

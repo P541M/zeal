@@ -3772,6 +3772,129 @@ fn thinking_is_live_only_while_the_model_is_thinking() {
 }
 
 #[test]
+fn replay_preserves_renamed_titles_palette_refreshes_and_blank_reuse_keeps_drafts() {
+    let ws = "C:\\repo".to_string();
+    let mut state = GuiState::new(ws.clone());
+    let mk = |id: &str, title: &str, pinned: bool| zeal_protocol::SessionSummary {
+        session_id: id.to_string(),
+        title: title.to_string(),
+        workspace_root: ws.clone(),
+        autonomy_mode: zeal_protocol::AutonomyMode::Supervised,
+        active_backend: zeal_protocol::BackendKind::Echo,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: None,
+        pinned,
+        archived: false,
+        last_message_at: 10,
+        created_at: 10,
+    };
+
+    // 1. Open palette and receive a SessionList update after auto-title / rename.
+    state.palette.open(zeal_gui::palette::build_palette_items(
+        &[mk("s1", "Untitled session", false)],
+        &[],
+    ));
+    state.palette.set_query("reconnect".to_string());
+    assert!(
+        !state
+            .palette
+            .filtered_items()
+            .iter()
+            .any(|item| item.action == zeal_gui::palette::PaletteAction::SwitchSession("s1".into()))
+    );
+
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionList {
+            sessions: vec![
+                mk("s1", "Fix named pipe reconnect race", false),
+                mk("s-blank", "Untitled session", false),
+                mk("s-pinned", "Untitled session", true),
+            ],
+        },
+    ));
+    assert!(
+        state
+            .palette
+            .filtered_items()
+            .iter()
+            .any(|item| item.action == zeal_gui::palette::PaletteAction::SwitchSession("s1".into())),
+        "open palette must refresh chat titles when SessionList arrives"
+    );
+    state.palette.close();
+
+    // 2. Switching to s1 and replaying its original seq-1 SessionCreated("Untitled session")
+    // must keep the current renamed/auto-derived title in the title bar.
+    state.select_session("s1".to_string());
+    assert_eq!(state.session_title, "Fix named pipe reconnect race");
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "Untitled session".to_string(),
+        },
+    ));
+    assert_eq!(state.session_title, "Fix named pipe reconnect race");
+
+    // 3. Untouched blank chat is reusable in place; pinned or messaged chats are not.
+    state.select_session("s-blank".to_string());
+    state.apply_event(env(
+        "s-blank",
+        1,
+        ServerEvent::ReplayComplete {
+            session_id: "s-blank".to_string(),
+            last_seq: 1,
+        },
+    ));
+    assert!(state.can_reuse_active_blank_session(&ws));
+
+    // Typing a draft into the active blank session and triggering NewSession keeps the draft.
+    type_text(&mut state, "unsent draft text");
+    let dispatch = zeal_gui::actions::apply_palette_action(
+        &mut state,
+        zeal_gui::palette::PaletteAction::NewSession,
+        24,
+        80,
+    );
+    assert!(dispatch.commands.is_empty());
+    assert_eq!(state.composer_text, "unsent draft text");
+
+    // Switching away saves s-blank's draft; reusing s-blank via SessionCreated restores it.
+    state.select_session("s1".to_string());
+    assert!(state.composer_text.is_empty());
+    state.begin_new_session();
+    type_text(&mut state, "typed while waiting");
+    state.apply_event(env(
+        "s-blank",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s-blank".to_string(),
+            title: "Untitled session".to_string(),
+        },
+    ));
+    assert_eq!(state.active_session_id.as_deref(), Some("s-blank"));
+    assert_eq!(
+        state.composer_text,
+        "unsent draft text\n\ntyped while waiting"
+    );
+
+    // Pinned blank sessions must never be treated as reusable blanks.
+    state.select_session("s-pinned".to_string());
+    state.apply_event(env(
+        "s-pinned",
+        1,
+        ServerEvent::ReplayComplete {
+            session_id: "s-pinned".to_string(),
+            last_seq: 1,
+        },
+    ));
+    assert!(!state.can_reuse_active_blank_session(&ws));
+}
+
+#[test]
 fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() {
     use zeal_protocol::{
         AdvertisedModel, BackendAvailability, BackendKind, ModelCatalog, ProviderModels,
