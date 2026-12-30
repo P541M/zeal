@@ -357,7 +357,7 @@ async fn handle_connection(
     // Dropped with the connection, which ends what it watches.
     let mut watcher = engine.browser_watcher();
     // Dropped with the connection, revoking caller-bound previews.
-    let caller = engine.register_caller();
+    let caller = engine.register_client(hello.client_kind);
 
     // Dedicated cancel-safe reader task so `tokio::select!` never drops
     // `read_frame` mid-frame.
@@ -463,6 +463,7 @@ async fn handle_connection(
 
                         match engine.events_since(&session_id, high_water).await {
                             Ok(events) => {
+                                engine.note_session_open(caller.id(), &session_id);
                                 subscriptions.insert(session_id.clone(), high_water);
                                 for env in events {
                                     if env.seq > high_water {
@@ -525,28 +526,59 @@ async fn handle_connection(
                             Ok(CommandOutcome::Accepted { session_id }) => {
                                 if is_create_session
                                     && let Some(sid) = session_id
-                                    && !subscriptions.contains_key(&sid)
                                 {
-                                    let already_delivered =
-                                        delivered_seq.get(&sid).copied().unwrap_or(0);
-                                    match engine.events_since(&sid, already_delivered).await {
-                                        Ok(events) => {
-                                            let mut high_water = already_delivered;
-                                            for env in events {
-                                                if env.seq > high_water {
-                                                    high_water = env.seq;
-                                                    delivered_seq.insert(sid.clone(), high_water);
-                                                    if write_frame(&mut writer, &env).await.is_err() {
-                                                        return;
+                                    if !subscriptions.contains_key(&sid) {
+                                        let already_delivered =
+                                            delivered_seq.get(&sid).copied().unwrap_or(0);
+                                        match engine.events_since(&sid, already_delivered).await {
+                                            Ok(events) if !events.is_empty() => {
+                                                let mut high_water = already_delivered;
+                                                for env in events {
+                                                    if env.seq > high_water {
+                                                        high_water = env.seq;
+                                                        delivered_seq
+                                                            .insert(sid.clone(), high_water);
+                                                        if write_frame(&mut writer, &env)
+                                                            .await
+                                                            .is_err()
+                                                        {
+                                                            return;
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                        Err(err) => {
-                                            if !send_rejected(&mut writer, err.to_string()).await {
-                                                return;
+                                            Ok(_) => {
+                                                if let Ok(events) =
+                                                    engine.events_since(&sid, 0).await
+                                                    && let Some(created) =
+                                                        events.into_iter().find(|env| {
+                                                            matches!(
+                                                                env.event,
+                                                                ServerEvent::SessionCreated { .. }
+                                                            )
+                                                        })
+                                                    && write_frame(&mut writer, &created)
+                                                        .await
+                                                        .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                if !send_rejected(&mut writer, err.to_string())
+                                                    .await
+                                                {
+                                                    return;
+                                                }
                                             }
                                         }
+                                    } else if let Ok(events) = engine.events_since(&sid, 0).await
+                                        && let Some(created) = events.into_iter().find(|env| {
+                                            matches!(env.event, ServerEvent::SessionCreated { .. })
+                                        })
+                                        && write_frame(&mut writer, &created).await.is_err()
+                                    {
+                                        return;
                                     }
                                 }
                             }

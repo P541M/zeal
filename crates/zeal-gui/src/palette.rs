@@ -184,6 +184,40 @@ impl CommandPaletteState {
             .unwrap_or(0);
     }
 
+    /// Replaces the chat session items while preserving commands, open files, the active
+    /// query, and the current selection when still present.
+    pub fn set_sessions(&mut self, sessions: &[SessionSummary]) {
+        let selected = self
+            .filtered_indices
+            .get(self.selected_index)
+            .filter(|_| self.selected_index > 0)
+            .and_then(|&idx| self.items.get(idx))
+            .map(|indexed| indexed.item.action.clone());
+        self.items
+            .retain(|indexed| !matches!(indexed.item.action, PaletteAction::SwitchSession(_)));
+        let insert_at = self
+            .items
+            .iter()
+            .position(|indexed| matches!(indexed.item.action, PaletteAction::OpenFile(_)))
+            .unwrap_or(self.items.len());
+        let session_items = sessions.iter().map(|session| {
+            IndexedItem::new(item(
+                session.title.clone(),
+                "Chats",
+                None,
+                session.workspace_root.clone(),
+                PaletteAction::SwitchSession(session.session_id.clone()),
+            ))
+        });
+        self.items.splice(insert_at..insert_at, session_items);
+        self.recompute_filtered();
+        self.selected_index = self
+            .filtered_items()
+            .iter()
+            .position(|item| Some(&item.action) == selected.as_ref())
+            .unwrap_or(0);
+    }
+
     /// Returns the currently matching palette items ordered by relevance score.
     #[must_use]
     pub fn filtered_items(&self) -> Vec<&PaletteItem> {

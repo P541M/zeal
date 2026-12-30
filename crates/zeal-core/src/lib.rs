@@ -34,6 +34,7 @@ pub mod side_chat;
 mod storage;
 pub mod store;
 pub mod terminal;
+pub mod titles;
 pub mod transport;
 pub mod trust;
 pub mod turn_summary;
@@ -86,6 +87,7 @@ pub use store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord, TaskRecord,
     WorktreeRecord,
 };
+pub use titles::{DEFAULT_SESSION_TITLE, MAX_AUTO_TITLE_CHARS, derive_session_title};
 pub use transport::InProcessClient;
 pub use trust::{ProjectLsp, ProjectPolicy, WorkspaceTrust, workspace_key};
 pub use updates::{ReleaseCheck, UpdateCheck, UpdateOutcome};

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use zeal_core::{CommandOutcome, CoreEngine, EventStore, ZealConfig};
-use zeal_protocol::{AutonomyMode, ClientCommand, EventEnvelope, ServerEvent};
+use zeal_protocol::{AutonomyMode, ClientCommand, ClientKind, EventEnvelope, ServerEvent};
 
 #[test]
 fn events_append_with_monotonic_seq_and_replay_since() {
@@ -468,4 +468,303 @@ async fn unprivileged_caller_rejected_on_privileged_command() {
             reasoning_effort: None,
         }
     );
+}
+
+#[tokio::test]
+async fn first_user_message_auto_titles_updates_fts_and_respects_manual_names() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("zeal.db");
+    let ws = tmp.path().to_string_lossy().into_owned();
+    let store = EventStore::open(&db_path).expect("open event store");
+    let engine = CoreEngine::new(store, ZealConfig::default());
+    let mut rx = engine.subscribe_broadcast();
+
+    // 1. Untitled session gets a local title from the first user message and updates FTS + broadcast.
+    let sid_auto = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.clone(),
+                title: None,
+                backend: None,
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create untitled session")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected create outcome: {other:?}"),
+    };
+
+    engine
+        .handle_command(
+            ClientCommand::SendPrompt {
+                session_id: sid_auto.clone(),
+                content: "Fix named pipe reconnect race on Windows".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send first prompt");
+
+    let mut saw_list_update = false;
+    for _ in 0..12 {
+        let env = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("broadcast timeout")
+            .expect("broadcast recv");
+        if let ServerEvent::SessionList { sessions } = env.event
+            && sessions.iter().any(|s| {
+                s.session_id == sid_auto && s.title == "Fix named pipe reconnect race on Windows"
+            })
+        {
+            saw_list_update = true;
+            break;
+        }
+    }
+    assert!(
+        saw_list_update,
+        "auto-titling must broadcast an updated SessionList"
+    );
+
+    // Search immediately finds the session by its auto-derived title.
+    let search_outcome = engine
+        .handle_command(
+            ClientCommand::SearchSessions {
+                query: "reconnect".to_string(),
+                limit: 10,
+            },
+            true,
+        )
+        .await
+        .expect("search sessions");
+    match search_outcome {
+        CommandOutcome::Direct(ServerEvent::SessionSearchResults { matches, .. }) => {
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].session_id, sid_auto);
+            assert_eq!(matches[0].title, "Fix named pipe reconnect race on Windows");
+        }
+        other => panic!("unexpected search outcome: {other:?}"),
+    }
+
+    // Second message never overwrites the derived title.
+    engine
+        .handle_command(
+            ClientCommand::SendPrompt {
+                session_id: sid_auto.clone(),
+                content: "Completely different follow-up topic".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send second prompt");
+    let rec = engine
+        .list_sessions()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|s| s.id == sid_auto)
+        .expect("session");
+    assert_eq!(rec.title, "Fix named pipe reconnect race on Windows");
+
+    // 2. Manual rename before the first user message is never overwritten (even if named "Untitled session").
+    let sid_manual = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.clone(),
+                title: None,
+                backend: None,
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create second session")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected create outcome: {other:?}"),
+    };
+    engine
+        .handle_command(
+            ClientCommand::RenameSession {
+                session_id: sid_manual.clone(),
+                title: "My custom name".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("manual rename");
+    engine
+        .handle_command(
+            ClientCommand::SendPrompt {
+                session_id: sid_manual.clone(),
+                content: "First message after manual rename".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send prompt on manually renamed session");
+    let manual_rec = engine
+        .list_sessions()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|s| s.id == sid_manual)
+        .expect("manual session");
+    assert_eq!(manual_rec.title, "My custom name");
+    assert!(manual_rec.title_custom);
+
+    // 3. Reopening the store preserves derived and custom titles across restarts.
+    drop(engine);
+    let reopened = EventStore::open(&db_path).expect("reopen store");
+    assert_eq!(
+        reopened.get_session(&sid_auto).expect("auto").title,
+        "Fix named pipe reconnect race on Windows"
+    );
+    assert_eq!(
+        reopened.get_session(&sid_manual).expect("manual").title,
+        "My custom name"
+    );
+    assert!(
+        reopened
+            .get_session(&sid_manual)
+            .expect("manual")
+            .title_custom
+    );
+}
+
+#[tokio::test]
+async fn create_session_reuses_untouched_blank_and_protects_pinned_named_and_used_sessions() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("zeal.db");
+    let ws = tmp.path().to_string_lossy().into_owned();
+    let store = EventStore::open(&db_path).expect("open store");
+    let engine = Arc::new(CoreEngine::new(store, ZealConfig::default()));
+
+    let mut client = zeal_core::InProcessClient::connect(Arc::clone(&engine))
+        .await
+        .expect("connect in-process client");
+
+    let new_blank = || ClientCommand::CreateSession {
+        workspace_root: ws.clone(),
+        title: None,
+        backend: None,
+        model: None,
+        autonomy_mode: None,
+        acp_agent: None,
+        reasoning_effort: None,
+    };
+
+    // Repeated CreateSession in the same workspace reuses the single untouched blank session
+    // and still replies with SessionCreated on the transport.
+    client.send_command(new_blank()).await.expect("create 1");
+    let first_id = match tokio::time::timeout(Duration::from_secs(5), client.recv_event())
+        .await
+        .expect("recv 1")
+        .expect("event 1")
+        .expect("some event 1")
+        .event
+    {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    client
+        .send_command(ClientCommand::SubscribeSession {
+            session_id: first_id.clone(),
+            last_seen_seq: 1,
+        })
+        .await
+        .expect("subscribe");
+    let _replay = tokio::time::timeout(Duration::from_secs(5), client.recv_event())
+        .await
+        .expect("replay");
+
+    client.send_command(new_blank()).await.expect("create 2");
+    let reused_id = match tokio::time::timeout(Duration::from_secs(5), client.recv_event())
+        .await
+        .expect("recv 2")
+        .expect("event 2")
+        .expect("some event 2")
+        .event
+    {
+        ServerEvent::SessionCreated { session_id, .. } => session_id,
+        other => panic!("expected reused SessionCreated, got {other:?}"),
+    };
+    assert_eq!(reused_id, first_id);
+    assert_eq!(engine.list_sessions().await.expect("list").len(), 1);
+
+    // A chat another client has open is not shared, and scripts always get a new one.
+    let create_as = async |caller: &zeal_core::engine::CallerGuard, privileged: bool| match engine
+        .handle_command_from_caller(new_blank(), privileged, caller.id())
+        .await
+        .expect("create")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected outcome: {other:?}"),
+    };
+    let ui = engine.register_client(ClientKind::Gui);
+    let ui_id = create_as(&ui, true).await;
+    assert_ne!(ui_id, first_id);
+    assert_eq!(create_as(&ui, true).await, ui_id);
+    assert_ne!(create_as(&ui, false).await, ui_id);
+    let script = engine.register_client(ClientKind::Cli);
+    let script_id = create_as(&script, true).await;
+    assert_ne!(create_as(&script, true).await, script_id);
+    drop(script);
+
+    // Pull request consent given to a blank chat does not carry over to a new one.
+    engine
+        .handle_command(
+            ClientCommand::SetPullDiscovery {
+                session_id: ui_id.clone(),
+                enabled: true,
+            },
+            true,
+        )
+        .await
+        .expect("consent");
+    assert_ne!(create_as(&ui, true).await, ui_id);
+
+    // Pinning the blank session protects it; the next CreateSession opens a fresh blank one.
+    let first_id = create_as(&ui, true).await;
+    engine
+        .handle_command(
+            ClientCommand::PinSession {
+                session_id: first_id.clone(),
+                pinned: true,
+            },
+            true,
+        )
+        .await
+        .expect("pin");
+    let second_id = create_as(&ui, true).await;
+    assert_ne!(second_id, first_id);
+
+    // Sending a message protects the second session; the next CreateSession opens a third.
+    engine
+        .handle_command(
+            ClientCommand::SendPrompt {
+                session_id: second_id.clone(),
+                content: "```rust\nfn verify_frame() {}\n```".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send code-only prompt");
+    let third_id = create_as(&ui, true).await;
+    assert_ne!(third_id, second_id);
 }
