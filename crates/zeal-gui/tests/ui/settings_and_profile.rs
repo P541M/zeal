@@ -364,6 +364,46 @@ fn opening_settings_sections_dispatches_expected_commands() {
             SettingsSection::BrowserPreview,
             Some("Browser window"),
         ),
+        (
+            "check for updates",
+            SettingsSection::About,
+            Some("Check for updates"),
+        ),
+        (
+            "clear browser profile",
+            SettingsSection::History,
+            Some("Clear browser profile"),
+        ),
+        (
+            "default model",
+            SettingsSection::Agents,
+            Some("Default model"),
+        ),
+        (
+            "diff layout",
+            SettingsSection::FilesDiffs,
+            Some("Diff layout"),
+        ),
+        (
+            "scrollback limit",
+            SettingsSection::Terminal,
+            Some("Scrollback limit"),
+        ),
+        (
+            "privacy mode",
+            SettingsSection::Privacy,
+            Some("Privacy mode"),
+        ),
+        (
+            "write repositories",
+            SettingsSection::GitHub,
+            Some("Write repositories"),
+        ),
+        (
+            "lifecycle stages",
+            SettingsSection::Hooks,
+            Some("Lifecycle stages"),
+        ),
     ] {
         assert_eq!(SettingsSection::results(query)[0], (page, row));
     }
@@ -423,6 +463,25 @@ fn opening_settings_sections_dispatches_expected_commands() {
             .iter()
             .any(|c| matches!(c, ClientCommand::CheckProviderHealth))
     );
+
+    let models_cmds = state.select_settings_section(SettingsSection::Models);
+    assert!(
+        models_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::CheckProviderHealth))
+    );
+
+    let history_cmds = state.select_settings_section(SettingsSection::History);
+    assert!(history_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::GetBrowserInfo { workspace_root: Some(root) } if root == "E:\\workspace\\zeal"
+    )));
+
+    assert!(!state.settings.is_detail_expanded("mcp:0:demo"));
+    state.settings.toggle_detail("mcp:0:demo");
+    assert!(state.settings.is_detail_expanded("mcp:0:demo"));
+    state.settings.toggle_detail("mcp:0:demo");
+    assert!(!state.settings.is_detail_expanded("mcp:0:demo"));
 
     let usage_cmds = state.select_settings_section(SettingsSection::Usage);
     assert!(usage_cmds.iter().any(|c| matches!(

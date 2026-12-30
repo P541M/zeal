@@ -1,6 +1,7 @@
 use super::{
-    group_label, grouped_card, option_pill, row_divider, section_heading, segment_pill,
-    segmented_group, setting_row, toggle_switch,
+    disclosure_row, empty_card_row, group_label, grouped_card, inline_search_bar, option_pill,
+    row_divider, section_heading, segment_pill, segmented_group, setting_row, status_badge,
+    toggle_switch,
 };
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
@@ -9,7 +10,9 @@ use crate::settings_model::SettingsFocus;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, ZealGuiApp, caret_bar};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
-use zeal_protocol::{AutonomyMode, ClientCommand, PermissionDecision, SandboxMode};
+use zeal_protocol::{
+    AutonomyMode, ClientCommand, PermissionDecision, SandboxMode, WorkspaceTrustState,
+};
 
 pub(super) fn render_permissions_section(
     app: &ZealGuiApp,
@@ -18,6 +21,198 @@ pub(super) fn render_permissions_section(
 ) -> impl IntoElement {
     let settings = &app.state.settings;
     let cfg = &settings.parsed_config;
+
+    let is_yolo = cfg.permissions.default_mode == AutonomyMode::Yolo;
+    let is_sandbox_off = cfg.sandbox.mode == SandboxMode::Off;
+
+    let (trust_label, trust_fg, trust_bg, trust_note) = match app.state.trust_banner.as_ref() {
+        Some(banner) => {
+            let ws = sanitize_single_line(&banner.workspace_root);
+            match banner.state {
+                WorkspaceTrustState::Trusted => (
+                    "Trusted",
+                    tokens.status_ready_text,
+                    tokens.status_ready_bg,
+                    format!("{ws} matches its hash-pinned trust record."),
+                ),
+                WorkspaceTrustState::NotRequired => (
+                    "Standard",
+                    tokens.status_ready_text,
+                    tokens.status_ready_bg,
+                    format!("{ws} has no repo-local executable config."),
+                ),
+                WorkspaceTrustState::Untrusted => (
+                    "Untrusted · Plan only",
+                    tokens.warning,
+                    tokens.status_warning_bg,
+                    format!("{ws} is restricted to Plan mode until reviewed and trusted."),
+                ),
+                WorkspaceTrustState::Changed => (
+                    "Changed · Plan only",
+                    tokens.warning,
+                    tokens.status_warning_bg,
+                    format!("{ws} config changed after trust; restricted to Plan mode."),
+                ),
+                WorkspaceTrustState::Invalid => (
+                    "Invalid · Plan only",
+                    tokens.danger,
+                    tokens.status_danger_bg,
+                    format!("{ws} config cannot be parsed; restricted to Plan mode."),
+                ),
+            }
+        }
+        None => (
+            "Unreported",
+            tokens.text_secondary,
+            tokens.surface_subtle,
+            "Open a workspace session to inspect repo trust status.".to_string(),
+        ),
+    };
+
+    let (mode_label, mode_fg, mode_bg, mode_note) = match cfg.permissions.default_mode {
+        AutonomyMode::Plan => (
+            "Plan",
+            tokens.text_primary,
+            tokens.surface_subtle,
+            "Read-only planning; agents cannot edit files or run modifying commands.",
+        ),
+        AutonomyMode::Supervised => (
+            "Supervised",
+            tokens.status_ready_text,
+            tokens.status_ready_bg,
+            "Agents ask for approval before editing files or running shell commands.",
+        ),
+        AutonomyMode::AutoWorkspace => (
+            "Auto",
+            tokens.accent_text,
+            tokens.accent_soft,
+            "Routine workspace edits proceed automatically; sensitive actions still prompt.",
+        ),
+        AutonomyMode::Yolo => (
+            "YOLO",
+            tokens.danger,
+            tokens.status_danger_bg,
+            "Bypasses approval prompts. Agents may edit files and run commands without asking.",
+        ),
+    };
+
+    let (sb_label, sb_fg, sb_bg, sb_note) = match cfg.sandbox.mode {
+        SandboxMode::Off => (
+            "Sandbox Off",
+            tokens.warning,
+            tokens.status_warning_bg,
+            "Commands run without OS filesystem isolation.",
+        ),
+        SandboxMode::WorkspaceWrite => (
+            "Workspace Write",
+            tokens.status_ready_text,
+            tokens.status_ready_bg,
+            "Agent commands may write inside the workspace and isolated temp dirs.",
+        ),
+        SandboxMode::ReadOnly => (
+            "Read Only",
+            tokens.status_ready_text,
+            tokens.status_ready_bg,
+            "Agent commands have read-only filesystem access.",
+        ),
+    };
+
+    let summary_border = if is_yolo {
+        tokens.danger
+    } else if is_sandbox_off {
+        tokens.warning
+    } else {
+        tokens.border_hairline
+    };
+
+    let summary_icon = if is_yolo {
+        Icon::ShieldExclamationPoint
+    } else if is_sandbox_off {
+        Icon::TriangleExclamationPoint
+    } else {
+        Icon::ShieldCheck
+    };
+
+    let summary_icon_color = if is_yolo {
+        tokens.danger
+    } else if is_sandbox_off {
+        tokens.warning
+    } else {
+        tokens.status_ready_text
+    };
+
+    let summary_card = div()
+        .w_full()
+        .rounded(px(radius::CARD))
+        .border_1()
+        .border_color(ThemeTokens::color(summary_border))
+        .bg(ThemeTokens::color(tokens.surface_raised))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(14.0))
+                .py(px(11.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(lucide_icon(summary_icon, 15.0, summary_icon_color))
+                        .child(
+                            div()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child("Effective policy & trust"),
+                        ),
+                )
+                .when(is_yolo, |row| {
+                    row.child(status_badge(
+                        "High risk: YOLO active",
+                        tokens.danger,
+                        tokens.status_danger_bg,
+                    ))
+                })
+                .when(!is_yolo && is_sandbox_off, |row| {
+                    row.child(status_badge(
+                        "Reduced isolation",
+                        tokens.warning,
+                        tokens.status_warning_bg,
+                    ))
+                }),
+        )
+        .child(row_divider(tokens))
+        .child(summary_row(
+            "Workspace trust",
+            trust_label,
+            trust_fg,
+            trust_bg,
+            &trust_note,
+            tokens,
+        ))
+        .child(row_divider(tokens))
+        .child(summary_row(
+            "Autonomy mode",
+            mode_label,
+            mode_fg,
+            mode_bg,
+            mode_note,
+            tokens,
+        ))
+        .child(row_divider(tokens))
+        .child(summary_row(
+            "OS sandbox",
+            sb_label,
+            sb_fg,
+            sb_bg,
+            sb_note,
+            tokens,
+        ));
 
     let mut mode_row = segmented_group(tokens);
     for (idx, (label, val, is_active)) in [
@@ -82,46 +277,23 @@ pub(super) fn render_permissions_section(
 
     let allow_net = cfg.sandbox.allow_network;
     let filter_lower = settings.audit_filter.trim().to_lowercase();
-    let audit_focused = settings.focus == SettingsFocus::AuditFilter;
 
-    let mut audit_card = grouped_card(tokens).child(
-        div()
-            .id("audit-filter-input")
-            .cursor_text()
-            .w_full()
-            .px_4()
-            .py_2p5()
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_size(px(font_size::BASE))
-            .text_color(ThemeTokens::color(if settings.audit_filter.is_empty() {
-                tokens.text_secondary
-            } else {
-                tokens.text_primary
-            }))
-            .child(lucide_icon(Icon::Search, 13.5, tokens.text_muted))
-            .when(audit_focused && settings.audit_filter.is_empty(), |row| {
-                row.child(caret_bar(app.caret_visible, 14.0, tokens))
-            })
-            .child(if settings.audit_filter.is_empty() {
-                "Filter audit log by tool, backend, or rule…".to_string()
-            } else {
-                sanitize_single_line(&settings.audit_filter)
-            })
-            .when(audit_focused && !settings.audit_filter.is_empty(), |row| {
-                row.child(caret_bar(app.caret_visible, 14.0, tokens))
-            })
-            .on_click(cx.listener(|app, _ev, _w, cx| {
-                app.state.settings.focus = SettingsFocus::AuditFilter;
-                cx.notify();
-            })),
-    );
+    let mut audit_card =
+        grouped_card(tokens).child(div().px_2p5().py_2().child(inline_search_bar(
+            app,
+            "audit-filter-input",
+            &settings.audit_filter,
+            "Filter audit log by tool, backend, or rule…",
+            SettingsFocus::AuditFilter,
+            tokens,
+            cx,
+        )));
 
     let filtered_audit: Vec<_> = settings
         .audit_log
         .iter()
-        .filter(|entry| {
+        .enumerate()
+        .filter(|(_, entry)| {
             if filter_lower.is_empty() {
                 return true;
             }
@@ -133,66 +305,149 @@ pub(super) fn render_permissions_section(
         .collect();
 
     if filtered_audit.is_empty() {
-        audit_card = audit_card.child(row_divider(tokens)).child(
-            div()
-                .px_4()
-                .py_3()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("No matching audit entries."),
-        );
+        audit_card = audit_card.child(row_divider(tokens)).child(empty_card_row(
+            Icon::Search,
+            "No matching audit entries",
+            Some("Refresh the log or adjust the filter query."),
+            tokens,
+        ));
     } else {
-        for entry in filtered_audit {
-            let (dec_label, dec_color) = match entry.decision {
-                PermissionDecision::AllowOnce => ("Allow Once", tokens.success),
-                PermissionDecision::AllowSession => ("Allow Session", tokens.success),
-                PermissionDecision::Deny => ("Deny", tokens.danger),
+        for (idx, entry) in filtered_audit {
+            let (dec_label, dec_fg, dec_bg) = match entry.decision {
+                PermissionDecision::AllowOnce => (
+                    "Allow Once",
+                    tokens.status_ready_text,
+                    tokens.status_ready_bg,
+                ),
+                PermissionDecision::AllowSession => (
+                    "Allow Session",
+                    tokens.status_ready_text,
+                    tokens.status_ready_bg,
+                ),
+                PermissionDecision::Deny => ("Deny", tokens.danger, tokens.status_danger_bg),
             };
-            audit_card =
-                audit_card.child(row_divider(tokens)).child(
-                    div()
-                        .px_4()
-                        .py_2p5()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
+            let detail_key = format!("audit:{idx}:{}", entry.id);
+            let is_expanded = settings.is_detail_expanded(&detail_key);
+            let detail_key_click = detail_key.clone();
+            let rule_text = sanitize_single_line(&entry.rule_matched);
+            let args_text = sanitize_single_line(&entry.args_json);
+            let preview = format!("rule: {rule_text} · args: {args_text}");
+
+            audit_card = audit_card.child(row_divider(tokens)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .pt(px(9.0))
+                            .pb(px(2.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(font_size::TRIGGER))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(format!(
+                                        "{} · {}",
+                                        sanitize_single_line(&entry.backend),
+                                        sanitize_single_line(&entry.tool_name)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(status_badge(dec_label, dec_fg, dec_bg))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(sanitize_single_line(&entry.decided_by)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        disclosure_row(
+                            ("audit-detail-toggle", idx),
+                            if is_expanded {
+                                "Hide rule & arguments"
+                            } else {
+                                "Rule & arguments"
+                            },
+                            Some(&preview),
+                            is_expanded,
+                            tokens,
+                        )
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.state.settings.toggle_detail(&detail_key_click);
+                            cx.notify();
+                        })),
+                    )
+                    .when(is_expanded, |el| {
+                        el.child(
                             div()
+                                .mx_3()
+                                .mb_2p5()
+                                .p_2p5()
+                                .rounded(px(radius::CONTROL))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .text_xs()
+                                .flex_col()
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child(format!(
-                                            "{} · {}",
-                                            sanitize_single_line(&entry.backend),
-                                            sanitize_single_line(&entry.tool_name)
-                                        )),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child("Matched rule"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(MONO_FONT)
+                                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                                .child(rule_text),
+                                        ),
                                 )
-                                .child(div().text_color(ThemeTokens::color(dec_color)).child(
-                                    format!(
-                                        "{dec_label} ({})",
-                                        sanitize_single_line(&entry.decided_by)
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child("Redacted arguments"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(MONO_FONT)
+                                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                                .child(args_text),
+                                        ),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .truncate()
-                                .child(format!(
-                                    "rule: {} · args: {}",
-                                    sanitize_single_line(&entry.rule_matched),
-                                    sanitize_single_line(&entry.args_json)
-                                )),
-                        ),
-                );
+                    }),
+            );
         }
     }
 
@@ -205,6 +460,7 @@ pub(super) fn render_permissions_section(
             "Authoritative permission policy, OS sandbox settings, and redacted audit log.",
             tokens,
         ))
+        .child(summary_card)
         .child(group_label("Policy & sandbox", tokens))
         .child(
             grouped_card(tokens)
@@ -243,7 +499,7 @@ pub(super) fn render_permissions_section(
                         .px_4()
                         .py_2p5()
                         .text_xs()
-                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(format!(
                             "Allowlist: {} rule(s) · Denylist: {} rule(s) · Protected globs: {} (edit lists in Raw config.toml)",
                             cfg.permissions.shell_allowlist.len(),
@@ -253,17 +509,17 @@ pub(super) fn render_permissions_section(
                 ),
         )
         .child(
-            super::search_row(app,"Permission audit log",tokens)
-                .px_1()
+            super::search_row(app, "Permission audit log", tokens)
+                .px(px(16.0))
                 .pt_2()
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(font_size::SECTION_HEADER))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child("Permission audit log"),
                 )
                 .child(
@@ -279,6 +535,46 @@ pub(super) fn render_permissions_section(
                 ),
         )
         .child(audit_card)
+}
+
+fn summary_row(
+    label: &'static str,
+    badge: &'static str,
+    badge_fg: u32,
+    badge_bg: u32,
+    note: &str,
+    tokens: &ThemeTokens,
+) -> gpui::Div {
+    div()
+        .px(px(14.0))
+        .py(px(9.0))
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(note.to_string()),
+                ),
+        )
+        .child(status_badge(badge, badge_fg, badge_bg))
 }
 
 /// The host list, what of it is enforced, and the settings that only one system has.
@@ -331,7 +627,7 @@ fn sandbox_rows(
 
     let mut rows = vec![
         setting_row(
-                    app,
+            app,
             "Network allowlist",
             Some("The only hosts that sandboxed processes may reach. Empty: no limit. Include your agents' providers."),
             div().flex().items_center().gap_2().child(input).child(
@@ -424,7 +720,7 @@ fn sandbox_rows(
         let contained = sandbox.app_container;
         rows.push(
             setting_row(
-                    app,
+                app,
                 "Windows AppContainer (experimental)",
                 Some("Experimental (external-agent combinations are unverified). Limits network and writes. Git and Git Bash do not work in it on Windows 10, and the terminal is refused. Changes file permissions; `zeal sandbox revoke` removes them."),
                 toggle_switch(("sb-container", 0), contained, tokens).on_click(cx.listener(

@@ -3,7 +3,7 @@ use super::{
     segmented_group, setting_row, stepper_pill, toggle_switch,
 };
 use crate::icons::Icon;
-use crate::settings_model::step_value;
+use crate::settings_model::{SettingsSection, step_value};
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*};
@@ -105,6 +105,22 @@ pub(super) fn render_general_section(
                     tokens,
                 )),
         )
+        .child(group_label("Updates", tokens))
+        .child(grouped_card(tokens).child(setting_row(
+            app,
+            "About & Updates",
+            Some(concat!(
+                "Zeal ",
+                env!("CARGO_PKG_VERSION"),
+                " · Check for updates and manage the update channel."
+            )),
+            option_pill(("general-open-about", 0), "Open", false, tokens).on_click(cx.listener(
+                |app, _ev, _w, cx| {
+                    app.select_settings_section(SettingsSection::About, cx);
+                },
+            )),
+            tokens,
+        )))
         .child(group_label("Daemon & logging", tokens))
         .child(
             grouped_card(tokens)
