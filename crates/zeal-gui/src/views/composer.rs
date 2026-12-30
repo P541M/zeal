@@ -5,9 +5,9 @@
 
 use crate::actions::{KeyTarget, sanitize_single_line};
 use crate::anim::{
-    MODEL_POPUP_DURATION, context_ring_color, ease_out_cubic, nearest_stop_index, popup_duration,
-    slider_fraction_from_x, stop_fraction, thermal_color_at_fraction, thermal_matrix_cell,
-    thermal_text_color, with_packed_alpha,
+    ComposerDockGeometry, MODEL_POPUP_DURATION, context_ring_color, ease_out_cubic,
+    nearest_stop_index, popup_duration, slider_fraction_from_x, stop_fraction,
+    thermal_color_at_fraction, thermal_matrix_cell, thermal_text_color, with_packed_alpha,
 };
 use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
@@ -345,6 +345,7 @@ const AUTONOMY_OPTIONS: &[AutonomyOptionMeta] = &[
 pub(crate) fn render_composer(
     app: &ZealGuiApp,
     budget: ComposerViewportBudget,
+    dock_progress: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -374,8 +375,7 @@ pub(crate) fn render_composer(
 
     let running = state.streaming;
     let waiting = state.queued_messages.len();
-    let queue_note = running.then(|| match waiting {
-        0 => "Zeal is responding. New messages wait for this turn.".to_string(),
+    let queue_note = (running && waiting > 0).then(|| match waiting {
         1 => "1 message waits for this turn.".to_string(),
         n => format!("{n} messages wait for this turn."),
     });
@@ -397,6 +397,18 @@ pub(crate) fn render_composer(
         app.composer_chips_scroll
             .set_offset(point(px(0.0), px(0.0)));
     }
+    let show_send = !running || has_content;
+    let stacked = state.composer_text.contains('\n') || !state.attached_files.is_empty();
+    let left_controls_w = 36.0;
+    let right_controls_w = if running && show_send { 70.0 } else { 36.0 };
+    let geom = ComposerDockGeometry::compute(
+        dock_progress,
+        compact,
+        stacked,
+        left_controls_w,
+        right_controls_w,
+    );
+    let open_downward = dock_progress < 0.5;
     let mode_icon_color = if is_elevated_mode {
         tokens.warning
     } else {
@@ -452,8 +464,19 @@ pub(crate) fn render_composer(
                     ),
             )
         })
-        // Chat input box: attached file chips on top, input in middle, circular
-        // Attach (+) and Send (↑) buttons inline along the bottom.
+        .when_some(queue_note, |column, note| {
+            column.child(
+                div()
+                    .id("queue-note")
+                    .px_2()
+                    .truncate()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(note),
+            )
+        })
+        // Chat input box: eases smoothly from a ~120px centered launchpad composer
+        // into a ~48px single-line docked pill while preserving the same stable editor.
         .child(
             div()
                 .w_full()
@@ -461,10 +484,10 @@ pub(crate) fn render_composer(
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap_2p5()
-                .px(px(if compact { 12.0 } else { 16.0 }))
-                .py(px(if compact { 10.0 } else { 14.0 }))
-                .rounded(px(radius::COMPOSER))
+                .gap_2()
+                .px(px(geom.pad_x))
+                .py(px(geom.pad_y))
+                .rounded(px(geom.corner_radius))
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
                 .bg(ThemeTokens::color(tokens.surface_composer))
@@ -544,188 +567,213 @@ pub(crate) fn render_composer(
                     }
                     box_el.child(chips)
                 })
-                .child({
-                    let focused = state.key_target() == KeyTarget::Composer;
-                    let is_empty = state.composer_text.is_empty();
-                    let selection = app.composer_selected_range();
-                    let input_content = if is_empty {
-                        *app.composer_layout.borrow_mut() = None;
-                        *app.composer_last_viewport.borrow_mut() = None;
-                        if f32::from(app.composer_scroll.offset().y).abs() > 0.5 {
-                            app.composer_scroll.set_offset(point(px(0.0), px(0.0)));
-                        }
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .pl(px(2.0))
-                            .flex()
-                            .items_center()
-                            .when(focused, |row| {
-                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
-                            })
-                            .child(div().flex_1().min_w_0().pl(px(1.0)).child(text_display))
-                            .into_any_element()
-                    } else {
-                        let styled = if let Some(range) = selection.clone() {
-                            StyledText::new(text_display).with_highlights([(
-                                range,
-                                HighlightStyle {
-                                    background_color: Some(
-                                        ThemeTokens::color(tokens.selection_bg()).into(),
-                                    ),
-                                    ..Default::default()
-                                },
-                            )])
-                        } else {
-                            StyledText::new(text_display)
-                        };
-                        let layout = styled.layout().clone();
-                        *app.composer_layout.borrow_mut() = Some(layout.clone());
-                        let show_caret = focused && selection.is_none() && app.caret_visible;
-                        let caret_idx = caret_index(&state.composer_text, state.composer_selection);
-                        let caret_color = ThemeTokens::color(tokens.accent);
-                        let reveal_caret = app.composer_reveal_caret;
-                        let scroll = app.composer_scroll.clone();
-                        let last_viewport = app.composer_last_viewport.clone();
-                        let entity = cx.entity();
-                        div()
-                            .relative()
-                            .w_full()
-                            .min_w_0()
-                            .pl(px(2.0))
-                            .child(styled)
-                            .child(
-                                canvas(
-                                    |_bounds, _window, _cx| (),
-                                    move |_bounds, (), window, cx| {
-                                        let caret_pos = layout.position_for_index(caret_idx);
-                                        let line_h = layout.line_height();
-                                        if show_caret && let Some(pos) = caret_pos {
-                                            window.paint_quad(quad(
-                                                Bounds::new(pos, size(px(1.5), line_h)),
-                                                Corners::default(),
-                                                caret_color,
-                                                Edges::default(),
-                                                gpui::transparent_black(),
-                                                gpui::BorderStyle::default(),
-                                            ));
-                                        }
-
-                                        let vp_bounds = scroll.bounds();
-                                        let vp_w = f32::from(vp_bounds.size.width);
-                                        let vp_h = f32::from(vp_bounds.size.height);
-                                        if vp_h <= 0.0 {
-                                            if reveal_caret {
-                                                let entity = entity.clone();
-                                                cx.defer(move |cx| {
-                                                    entity.update(cx, |_app, cx| cx.notify());
-                                                });
-                                            }
-                                            return;
-                                        }
-
-                                        let current_offset = scroll.offset();
-                                        let current_y = f32::from(current_offset.y);
-                                        let max_offset_h = f32::from(scroll.max_offset().height);
-                                        let prev_snapshot = *last_viewport.borrow();
-                                        let plan = plan_composer_scroll_on_layout(
-                                            prev_snapshot,
-                                            reveal_caret,
-                                            current_y,
-                                            max_offset_h,
-                                            f32::from(vp_bounds.origin.y),
-                                            vp_w,
-                                            vp_h,
-                                            caret_pos.map(|pos| {
-                                                (f32::from(pos.y), f32::from(line_h).max(16.0))
-                                            }),
-                                        );
-                                        *last_viewport.borrow_mut() = Some(plan.next_snapshot);
-
-                                        let needs_scroll = (plan.target_y - current_y).abs() > 0.5;
-                                        if needs_scroll || reveal_caret {
-                                            let entity = entity.clone();
-                                            let scroll = scroll.clone();
-                                            cx.defer(move |cx| {
-                                                entity.update(cx, |app, cx| {
-                                                    app.composer_reveal_caret = false;
-                                                    if needs_scroll {
-                                                        scroll.set_offset(point(
-                                                            current_offset.x,
-                                                            px(plan.target_y),
-                                                        ));
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            });
-                                        }
-                                    },
-                                )
-                                .absolute()
-                                .inset_0()
-                                .size_full(),
-                            )
-                            .into_any_element()
-                    };
-
-                    div()
-                        .id("composer-input")
-                        .cursor_text()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&app.composer_scroll)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
-                                app.state.focus_composer();
-                                app.last_caret_activity = Instant::now();
-                                app.caret_visible = true;
-                                app.composer_reveal_caret = true;
-                                let len = app.state.composer_text.len();
-                                if len == 0 {
-                                    app.state.composer_selection = None;
-                                    app.composer_selecting = false;
-                                } else if ev.click_count >= 3 {
-                                    app.state.composer_selection = Some((0, len));
-                                    app.composer_selecting = false;
-                                } else {
-                                    let idx = app.composer_index_for_position(ev.position);
-                                    if ev.click_count == 2 {
-                                        let (start, end) =
-                                            word_bounds_at(&app.state.composer_text, idx);
-                                        app.state.composer_selection = Some((start, end));
-                                        app.composer_selecting = false;
-                                    } else {
-                                        app.state.composer_selection = Some((idx, idx));
-                                        app.composer_selecting = true;
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .min_h(px(budget.min_editor_h))
-                        .max_h(px(budget.max_editor_h))
-                        .text_size(px(font_size::COMPOSER))
-                        .text_color(ThemeTokens::color(if is_empty {
-                            tokens.text_secondary
-                        } else {
-                            tokens.text_primary
-                        }))
-                        .child(input_content)
-                })
                 .child(
                     div()
+                        .relative()
                         .w_full()
                         .min_w_0()
-                        .flex_shrink_0()
+                        .min_h(px(geom.body_min_h))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .flex_col()
+                        .child({
+                            let focused = state.key_target() == KeyTarget::Composer;
+                            let is_empty = state.composer_text.is_empty();
+                            let selection = app.composer_selected_range();
+                            let input_content = if is_empty {
+                                *app.composer_layout.borrow_mut() = None;
+                                *app.composer_last_viewport.borrow_mut() = None;
+                                if f32::from(app.composer_scroll.offset().y).abs() > 0.5 {
+                                    app.composer_scroll.set_offset(point(px(0.0), px(0.0)));
+                                }
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pl(px(2.0))
+                                    .flex()
+                                    .items_center()
+                                    .when(focused, |row| {
+                                        row.child(caret_bar(app.caret_visible, 16.0, tokens))
+                                    })
+                                    .child(div().flex_1().min_w_0().pl(px(1.0)).child(text_display))
+                                    .into_any_element()
+                            } else {
+                                let styled = if let Some(range) = selection.clone() {
+                                    StyledText::new(text_display).with_highlights([(
+                                        range,
+                                        HighlightStyle {
+                                            background_color: Some(
+                                                ThemeTokens::color(tokens.selection_bg()).into(),
+                                            ),
+                                            ..Default::default()
+                                        },
+                                    )])
+                                } else {
+                                    StyledText::new(text_display)
+                                };
+                                let layout = styled.layout().clone();
+                                *app.composer_layout.borrow_mut() = Some(layout.clone());
+                                let show_caret =
+                                    focused && selection.is_none() && app.caret_visible;
+                                let caret_idx =
+                                    caret_index(&state.composer_text, state.composer_selection);
+                                let caret_color = ThemeTokens::color(tokens.accent);
+                                let reveal_caret = app.composer_reveal_caret;
+                                let scroll = app.composer_scroll.clone();
+                                let last_viewport = app.composer_last_viewport.clone();
+                                let entity = cx.entity();
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pl(px(2.0))
+                                    .child(styled)
+                                    .child(
+                                        canvas(
+                                            |_bounds, _window, _cx| (),
+                                            move |_bounds, (), window, cx| {
+                                                let caret_pos =
+                                                    layout.position_for_index(caret_idx);
+                                                let line_h = layout.line_height();
+                                                if show_caret && let Some(pos) = caret_pos {
+                                                    window.paint_quad(quad(
+                                                        Bounds::new(pos, size(px(1.5), line_h)),
+                                                        Corners::default(),
+                                                        caret_color,
+                                                        Edges::default(),
+                                                        gpui::transparent_black(),
+                                                        gpui::BorderStyle::default(),
+                                                    ));
+                                                }
+
+                                                let vp_bounds = scroll.bounds();
+                                                let vp_w = f32::from(vp_bounds.size.width);
+                                                let vp_h = f32::from(vp_bounds.size.height);
+                                                if vp_h <= 0.0 {
+                                                    if reveal_caret {
+                                                        let entity = entity.clone();
+                                                        cx.defer(move |cx| {
+                                                            entity
+                                                                .update(cx, |_app, cx| cx.notify());
+                                                        });
+                                                    }
+                                                    return;
+                                                }
+
+                                                let current_offset = scroll.offset();
+                                                let current_y = f32::from(current_offset.y);
+                                                let max_offset_h =
+                                                    f32::from(scroll.max_offset().height);
+                                                let prev_snapshot = *last_viewport.borrow();
+                                                let plan = plan_composer_scroll_on_layout(
+                                                    prev_snapshot,
+                                                    reveal_caret,
+                                                    current_y,
+                                                    max_offset_h,
+                                                    f32::from(vp_bounds.origin.y),
+                                                    vp_w,
+                                                    vp_h,
+                                                    caret_pos.map(|pos| {
+                                                        (
+                                                            f32::from(pos.y),
+                                                            f32::from(line_h).max(16.0),
+                                                        )
+                                                    }),
+                                                );
+                                                *last_viewport.borrow_mut() =
+                                                    Some(plan.next_snapshot);
+
+                                                let needs_scroll =
+                                                    (plan.target_y - current_y).abs() > 0.5;
+                                                if needs_scroll || reveal_caret {
+                                                    let entity = entity.clone();
+                                                    let scroll = scroll.clone();
+                                                    cx.defer(move |cx| {
+                                                        entity.update(cx, |app, cx| {
+                                                            app.composer_reveal_caret = false;
+                                                            if needs_scroll {
+                                                                scroll.set_offset(point(
+                                                                    current_offset.x,
+                                                                    px(plan.target_y),
+                                                                ));
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full(),
+                                    )
+                                    .into_any_element()
+                            };
+
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pl(px(geom.input_pad_left))
+                                .pr(px(geom.input_pad_right))
+                                .pb(px(geom.input_pad_bottom))
+                                .child(
+                                    div()
+                                        .id("composer-input")
+                                        .cursor_text()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&app.composer_scroll)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
+                                                app.state.focus_composer();
+                                                app.last_caret_activity = Instant::now();
+                                                app.caret_visible = true;
+                                                app.composer_reveal_caret = true;
+                                                let len = app.state.composer_text.len();
+                                                if len == 0 {
+                                                    app.state.composer_selection = None;
+                                                    app.composer_selecting = false;
+                                                } else if ev.click_count >= 3 {
+                                                    app.state.composer_selection = Some((0, len));
+                                                    app.composer_selecting = false;
+                                                } else {
+                                                    let idx = app
+                                                        .composer_index_for_position(ev.position);
+                                                    if ev.click_count == 2 {
+                                                        let (start, end) = word_bounds_at(
+                                                            &app.state.composer_text,
+                                                            idx,
+                                                        );
+                                                        app.state.composer_selection =
+                                                            Some((start, end));
+                                                        app.composer_selecting = false;
+                                                    } else {
+                                                        app.state.composer_selection =
+                                                            Some((idx, idx));
+                                                        app.composer_selecting = true;
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .min_h(px(if stacked { budget.min_editor_h } else { 28.0 }))
+                                        .max_h(px(budget.max_editor_h))
+                                        .text_size(px(font_size::COMPOSER))
+                                        .text_color(ThemeTokens::color(if is_empty {
+                                            tokens.text_secondary
+                                        } else {
+                                            tokens.text_primary
+                                        }))
+                                        .child(input_content),
+                                )
+                        })
                         .child(
                             div()
                                 .id("attach-files-btn")
+                                .absolute()
+                                .left_0()
+                                .bottom_0()
                                 .cursor_pointer()
                                 .flex_shrink_0()
                                 .size(px(28.0))
@@ -741,26 +789,17 @@ pub(crate) fn render_composer(
                                     app.open_attach_file_picker(cx);
                                 })),
                         )
-                        .when_some(queue_note, |row, note| {
-                            row.child(
-                                div()
-                                    .id("queue-note")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px_2()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(note),
-                            )
-                        })
                         .child(
                             div()
+                                .absolute()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(28.0))
                                 .flex()
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_1p5()
-                                .when(!running || has_content, |row| {
+                                .when(show_send, |row| {
                                     row.child(
                                         div()
                                             .id("send-btn")
@@ -842,7 +881,8 @@ pub(crate) fn render_composer(
                         ),
                 ),
         )
-        // Borderless inline metadata triggers directly below composer
+        // Borderless inline metadata triggers directly below composer:
+        // access + workspace on the left, model + context indicator on the right.
         .child(
             div()
                 .w_full()
@@ -863,26 +903,18 @@ pub(crate) fn render_composer(
                         .gap_1()
                         .min_w_0()
                         .max_w_full()
-                        .child({
-                            let inline_reasoning =
-                                active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
-                            let trigger = state.model_trigger();
-                            let model_tooltip = format!(
-                                "{}\n{}",
-                                format_model_selector_tooltip(&trigger.name, active_reasoning),
-                                sanitize_single_line(&trigger.tooltip),
-                            );
+                        // Borderless inline Autonomy / Workspace Trust trigger
+                        .child(
                             div()
-                                .id("model-selector-btn")
+                                .id("autonomy-mode-btn")
                                 .cursor_pointer()
-                                .min_w_0()
-                                .max_w(px(COMPOSER_MODEL_MAX_W_PX))
+                                .flex_shrink_0()
                                 .px_2()
                                 .py_1()
                                 .rounded(px(radius::TRIGGER))
                                 .border_1()
                                 .border_color(ThemeTokens::color(0x0000_0000))
-                                .when(state.model_menu_open, |el| {
+                                .when(state.autonomy_menu_open, |el| {
                                     el.bg(ThemeTokens::color(tokens.surface_subtle))
                                 })
                                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
@@ -892,72 +924,38 @@ pub(crate) fn render_composer(
                                 })
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_1()
                                 .text_size(px(font_size::TRIGGER))
-                                .text_color(ThemeTokens::color(if state.model_menu_open {
-                                    tokens.text_primary
-                                } else {
-                                    tokens.text_secondary
-                                }))
-                                .child(provider_logo(
-                                    active_spec.provider,
-                                    13.0,
-                                    tokens.text_secondary,
+                                .text_color(ThemeTokens::color(mode_text_color))
+                                .child(lucide_icon(mode_icon, 13.0, mode_icon_color))
+                                .child(mode_label)
+                                .when(is_elevated_mode, |btn| {
+                                    btn.child(lucide_icon(
+                                        Icon::TriangleExclamationPoint,
+                                        12.0,
+                                        tokens.warning,
+                                    ))
+                                })
+                                .tooltip(text_tooltip(
+                                    "Change autonomy mode & workspace trust",
+                                    tokens,
                                 ))
-                                .child({
-                                    let trigger = state.model_trigger();
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .max_w(px(220.0))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .max_w(px(160.0))
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(sanitize_single_line(&trigger.name)),
-                                        )
-                                        .when_some(trigger.note, |row, note| {
-                                            row.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(font_size::TRIGGER))
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_muted,
-                                                    ))
-                                                    .child(sanitize_single_line(&note)),
-                                            )
-                                        })
-                                })
-                                .when_some(inline_reasoning, |btn, lvl| {
-                                    btn.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .pl_0p5()
-                                            .text_size(px(font_size::TRIGGER))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .child(lvl.tick_label()),
-                                    )
-                                })
-                                .tooltip(text_tooltip(model_tooltip, tokens))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
                                         cx.stop_propagation();
-                                        if app.state.model_menu_open {
+                                        let _ = app.state.dismiss_transient_activity();
+                                        app.state.autonomy_menu_open =
+                                            !app.state.autonomy_menu_open;
+                                        if app.state.autonomy_menu_open {
                                             app.dismiss_model_picker(false);
-                                        } else {
-                                            app.open_model_picker(super::ModelPickerOrigin::Main);
+                                            app.state.slash_open = false;
+                                            app.state.mention_suggestions.clear();
                                         }
                                         cx.notify();
                                     }),
-                                )
-                        })
+                                ),
+                        )
                         // Keep checkout and branch paired so narrow wrapping never strands
                         // the branch label alone or drops it below the viewport edge.
                         .child(
@@ -1076,19 +1074,29 @@ pub(crate) fn render_composer(
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .min_w_0()
+                        .max_w_full()
                         .flex_shrink_0()
-                        // Borderless inline Autonomy / Workspace Trust trigger
-                        .child(
+                        .child({
+                            let inline_reasoning =
+                                active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
+                            let trigger = state.model_trigger();
+                            let model_tooltip = format!(
+                                "{}\n{}",
+                                format_model_selector_tooltip(&trigger.name, active_reasoning),
+                                sanitize_single_line(&trigger.tooltip),
+                            );
                             div()
-                                .id("autonomy-mode-btn")
+                                .id("model-selector-btn")
                                 .cursor_pointer()
-                                .flex_shrink_0()
+                                .min_w_0()
+                                .max_w(px(COMPOSER_MODEL_MAX_W_PX))
                                 .px_2()
                                 .py_1()
                                 .rounded(px(radius::TRIGGER))
                                 .border_1()
                                 .border_color(ThemeTokens::color(0x0000_0000))
-                                .when(state.autonomy_menu_open, |el| {
+                                .when(state.model_menu_open, |el| {
                                     el.bg(ThemeTokens::color(tokens.surface_subtle))
                                 })
                                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
@@ -1098,38 +1106,72 @@ pub(crate) fn render_composer(
                                 })
                                 .flex()
                                 .items_center()
-                                .gap_1()
+                                .gap_1p5()
                                 .text_size(px(font_size::TRIGGER))
-                                .text_color(ThemeTokens::color(mode_text_color))
-                                .child(lucide_icon(mode_icon, 13.0, mode_icon_color))
-                                .child(mode_label)
-                                .when(is_elevated_mode, |btn| {
-                                    btn.child(lucide_icon(
-                                        Icon::TriangleExclamationPoint,
-                                        12.0,
-                                        tokens.warning,
-                                    ))
-                                })
-                                .tooltip(text_tooltip(
-                                    "Change autonomy mode & workspace trust",
-                                    tokens,
+                                .text_color(ThemeTokens::color(if state.model_menu_open {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_secondary
+                                }))
+                                .child(provider_logo(
+                                    active_spec.provider,
+                                    13.0,
+                                    tokens.text_secondary,
                                 ))
+                                .child({
+                                    let trigger = state.model_trigger();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .max_w(px(220.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w(px(160.0))
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(sanitize_single_line(&trigger.name)),
+                                        )
+                                        .when_some(trigger.note, |row, note| {
+                                            row.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(font_size::TRIGGER))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_muted,
+                                                    ))
+                                                    .child(sanitize_single_line(&note)),
+                                            )
+                                        })
+                                })
+                                .when_some(inline_reasoning, |btn, lvl| {
+                                    btn.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .pl_0p5()
+                                            .text_size(px(font_size::TRIGGER))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(lvl.tick_label()),
+                                    )
+                                })
+                                .tooltip(text_tooltip(model_tooltip, tokens))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
                                         cx.stop_propagation();
-                                        let _ = app.state.dismiss_transient_activity();
-                                        app.state.autonomy_menu_open =
-                                            !app.state.autonomy_menu_open;
-                                        if app.state.autonomy_menu_open {
+                                        if app.state.model_menu_open {
                                             app.dismiss_model_picker(false);
-                                            app.state.slash_open = false;
-                                            app.state.mention_suggestions.clear();
+                                        } else {
+                                            app.open_model_picker(super::ModelPickerOrigin::Main);
                                         }
                                         cx.notify();
                                     }),
-                                ),
-                        )
+                                )
+                        })
                         // Dynamic animated circular context-window ring
                         .child(render_context_ring(
                             ring_fill,
@@ -1153,7 +1195,8 @@ pub(crate) fn render_composer(
         .when(state.model_menu_open, |el| {
             el.child(render_model_popover_anchored(
                 app,
-                state.blocks.is_empty(),
+                open_downward,
+                true,
                 tokens,
                 cx,
             ))
@@ -1166,6 +1209,7 @@ pub(crate) fn render_composer(
 pub(crate) fn render_model_popover_anchored(
     app: &ZealGuiApp,
     open_downward: bool,
+    align_right: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -1425,7 +1469,12 @@ pub(crate) fn render_model_popover_anchored(
         .id("model-selector-popover")
         .occlude()
         .when(!open_downward, |el| {
-            el.absolute().left(px(0.0)).bottom(px(36.0))
+            let el = el.absolute().bottom(px(36.0));
+            if align_right {
+                el.right(px(0.0))
+            } else {
+                el.left(px(0.0))
+            }
         })
         .w(px(256.0))
         .rounded(px(radius::POPOVER))
@@ -1641,12 +1690,20 @@ pub(crate) fn render_model_popover_anchored(
     }
     // Below a new chat's composer the popup can be taller than the room left, so it
     // moves up as far as it needs to stay in the window.
-    div()
-        .absolute()
-        .left(px(0.0))
-        .top_full()
+    let anchor = div().absolute().top_full();
+    let anchor = if align_right {
+        anchor.right(px(0.0))
+    } else {
+        anchor.left(px(0.0))
+    };
+    anchor
         .child(
             anchored()
+                .anchor(if align_right {
+                    Corner::TopRight
+                } else {
+                    Corner::TopLeft
+                })
                 .snap_to_window_with_margin(px(8.0))
                 .child(popover),
         )
@@ -2121,7 +2178,7 @@ fn render_autonomy_popover(
         .occlude()
         .absolute()
         .bottom(px(36.0))
-        .right(px(0.0))
+        .left(px(0.0))
         .w(px(336.0))
         .p_2()
         .rounded(px(radius::POPOVER))

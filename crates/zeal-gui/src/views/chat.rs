@@ -395,103 +395,120 @@ pub(crate) fn render_chat_canvas(
     }
 
     let active_approval = app.state.active_pending_approval();
+    let starter_actions = if app.state.is_launchpad() {
+        super::launchpad::render_starter_actions(app, tokens, cx)
+    } else {
+        None
+    };
+
     let composer_budget = composer::compute_composer_viewport(&composer::ComposerViewportInput {
         conversation_w,
         conversation_h,
         rem_size_px: app.state.appearance.rem_size_px(),
         compact,
-        is_launchpad: false,
-        has_launchpad_pills: false,
+        is_launchpad: app.state.is_launchpad(),
+        has_launchpad_pills: starter_actions.is_some(),
         has_pending_approval: active_approval.is_some(),
         has_session_plan: !app.state.session_plan.is_empty(),
         has_provider_off_notice: app.state.provider_off_notice().is_some(),
         has_attachments: !app.state.attached_files.is_empty(),
     });
+    let dock_progress = app.main_composer_dock_progress.clamp(0.0, 1.0);
+    let top_flex_grow = 1.0 + dock_progress;
+    let bottom_flex_grow = (1.0 - dock_progress).max(0.0);
+    let quiet_launchpad = app.state.is_launchpad() && !app.state.replaying;
 
-    if app.state.chat_scroll_state.pinned_to_bottom && app.state.pending_source_reveal_seq.is_none()
+    if !quiet_launchpad
+        && app.state.chat_scroll_state.pinned_to_bottom
+        && app.state.pending_source_reveal_seq.is_none()
     {
         app.chat_scroll.scroll_to_bottom();
     }
 
-    div()
+    let mut top_region = div()
+        .relative()
+        .flex_basis(px(0.0))
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col();
+    top_region.style().flex_grow = Some(top_flex_grow);
+
+    if !quiet_launchpad {
+        top_region = top_region
+            .child(
+                div()
+                    .id("chat-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&app.chat_scroll)
+                    .on_scroll_wheel(cx.listener(|app, ev: &gpui::ScrollWheelEvent, w, cx| {
+                        let off = app.chat_scroll.offset();
+                        let max = app.chat_scroll.max_offset();
+                        let delta_y = f32::from(ev.delta.pixel_delta(w.line_height()).y);
+                        app.state.chat_scroll_state.apply_wheel_scroll(
+                            f32::from(off.y),
+                            f32::from(max.height),
+                            delta_y,
+                        );
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, _ev, _w, cx| {
+                            app.state.focus_conversation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        // The width cap sits here, not on the column. Text under a capped child is
+                        // measured at the uncapped width, so auto-scroll stops short of the end.
+                        // A row here overestimates the height instead and scrolls into blank space.
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .max_w(px(CHAT_COLUMN_MAX_WIDTH + 2.0 * CHAT_GUTTER))
+                            .mx_auto()
+                            .px(px(CHAT_GUTTER))
+                            .child(column),
+                    ),
+            )
+            .when(app.state.chat_scroll_state.unseen_while_scrolled, |el| {
+                el.child(
+                    div()
+                        .id("jump-to-latest")
+                        .cursor_pointer()
+                        .absolute()
+                        .bottom_3()
+                        .right_6()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.chat_scroll_state.pin_to_bottom();
+                            app.chat_scroll.scroll_to_bottom();
+                            cx.notify();
+                        }))
+                        .child("Jump to latest"),
+                )
+            });
+    }
+
+    let mut root = div()
         .size_full()
         .min_h_0()
         .min_w_0()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id("chat-scroll")
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&app.chat_scroll)
-                        .on_scroll_wheel(cx.listener(|app, ev: &gpui::ScrollWheelEvent, w, cx| {
-                            let off = app.chat_scroll.offset();
-                            let max = app.chat_scroll.max_offset();
-                            let delta_y = f32::from(ev.delta.pixel_delta(w.line_height()).y);
-                            app.state.chat_scroll_state.apply_wheel_scroll(
-                                f32::from(off.y),
-                                f32::from(max.height),
-                                delta_y,
-                            );
-                            cx.notify();
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|app, _ev, _w, cx| {
-                                app.state.focus_conversation();
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            // The width cap sits here, not on the column. Text under a capped child is
-                            // measured at the uncapped width, so auto-scroll stops short of the end.
-                            // A row here overestimates the height instead and scrolls into blank space.
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .max_w(px(CHAT_COLUMN_MAX_WIDTH + 2.0 * CHAT_GUTTER))
-                                .mx_auto()
-                                .px(px(CHAT_GUTTER))
-                                .child(column),
-                        ),
-                )
-                .when(app.state.chat_scroll_state.unseen_while_scrolled, |el| {
-                    el.child(
-                        div()
-                            .id("jump-to-latest")
-                            .cursor_pointer()
-                            .absolute()
-                            .bottom_3()
-                            .right_6()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(ThemeTokens::color(tokens.border_hairline))
-                            .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                app.state.chat_scroll_state.pin_to_bottom();
-                                app.chat_scroll.scroll_to_bottom();
-                                cx.notify();
-                            }))
-                            .child("Jump to latest"),
-                    )
-                }),
-        )
+        .child(top_region)
         // Pinned permission card slot between chat transcript and composer so decisions
         // and Deny remain visible regardless of transcript scroll position or window height.
         .when_some(active_approval, |el, approval| {
@@ -544,9 +561,32 @@ pub(crate) fn render_chat_canvas(
                         .max_w(px(720.0))
                         .min_w_0()
                         .flex_shrink_0()
-                        .child(composer::render_composer(app, composer_budget, tokens, cx)),
+                        .child(composer::render_composer(
+                            app,
+                            composer_budget,
+                            dock_progress,
+                            tokens,
+                            cx,
+                        )),
                 ),
-        )
+        );
+
+    if bottom_flex_grow > 0.001 {
+        let mut bottom_spacer = div()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .flex_basis(px(0.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .px_6()
+            .when_some(starter_actions, |el, actions| el.child(actions));
+        bottom_spacer.style().flex_grow = Some(bottom_flex_grow);
+        root = root.child(bottom_spacer);
+    }
+
+    root
 }
 
 /// Computes the new `ScrollHandle` vertical offset (`y <= 0.0`) that brings

@@ -259,6 +259,8 @@ pub struct ZealGuiApp {
     setup_check_started: Instant,
     onboarding_anim: SmoothValue,
     onboarding_progress_val: f32,
+    pub(crate) main_composer_dock_progress: f32,
+    side_composer_dock_progress: HashMap<u64, f32>,
     context_gauge_anim: SmoothValue,
     pub(crate) context_ring_fill: f32,
     reasoning_thumb_anim: SmoothValue,
@@ -456,6 +458,8 @@ impl ZealGuiApp {
             setup_check_started: Instant::now(),
             onboarding_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
             onboarding_progress_val: 0.0,
+            main_composer_dock_progress: 0.0,
+            side_composer_dock_progress: HashMap::new(),
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
             context_ring_fill: gauge_init,
             reasoning_thumb_anim: SmoothValue::new(0.0, REASONING_THUMB_DURATION),
@@ -2485,6 +2489,24 @@ impl ZealGuiApp {
             self.state.awaiting_session_create = false;
         }
         cx.notify();
+    }
+
+    pub(crate) fn side_composer_dock_progress(&self, tab_id: u64) -> f32 {
+        self.side_composer_dock_progress
+            .get(&tab_id)
+            .copied()
+            .unwrap_or_else(|| {
+                if self
+                    .state
+                    .right_pane
+                    .side(tab_id)
+                    .is_some_and(|s| !s.entries.is_empty())
+                {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
     }
 
     pub(crate) fn submit_composer(&mut self, cx: &mut Context<Self>) {
@@ -5641,6 +5663,16 @@ impl Render for ZealGuiApp {
             .set_target_at(onboarding_dialog_target, now, reduced_motion);
         self.onboarding_progress_val = self.onboarding_anim.value_at(now);
 
+        self.main_composer_dock_progress = self.state.main_composer_dock.progress_at(now);
+        self.side_composer_dock_progress.clear();
+        for tab in &self.state.right_pane.tab_entries {
+            if tab.kind == RightPaneTab::SideChat {
+                let p = self.state.side_composer_dock(tab.id).progress_at(now);
+                self.side_composer_dock_progress.insert(tab.id, p);
+            }
+        }
+        let composer_dock_animating = self.state.tick_composer_docks(now);
+
         let source_highlight_animating = self.state.highlighted_source_seq.is_some()
             && !reduced_motion
             && self
@@ -5661,6 +5693,7 @@ impl Render for ZealGuiApp {
             || self.onboarding_anim.is_animating(now)
             || self.context_gauge_anim.is_animating(now)
             || self.reasoning_thumb_anim.is_animating(now)
+            || composer_dock_animating
             || wave_active
             || any_project_anim
             || source_highlight_animating;
@@ -5868,9 +5901,8 @@ impl Render for ZealGuiApp {
                     reduced_motion,
                 ))
                 .into_any_element()
-        } else if self.state.is_launchpad() {
-            launchpad::render_launchpad(self, conversation_w, conversation_h, &tokens, cx)
-                .into_any_element()
+        } else if !self.state.has_workspace() {
+            launchpad::render_project_picker(self, &tokens, cx).into_any_element()
         } else {
             chat::render_chat_canvas(self, conversation_w, conversation_h, &tokens, cx)
                 .into_any_element()
