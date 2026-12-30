@@ -8,8 +8,8 @@ use crate::browser_model::{AddressEntry, key_to_input, parse_address};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::markdown::{MarkdownBlock, markdown_links, parse_streaming_markdown};
 use crate::models::{
-    ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
-    visible_provider_groups,
+    ModelSpec, ProviderBrand, ProviderGroup, ReasoningLevel, effective_reasoning_level,
+    model_matches_active, resolve_active_model, visible_provider_groups,
 };
 use crate::palette::CommandPaletteState;
 use crate::projects::ProjectsPage;
@@ -46,10 +46,6 @@ use zeal_protocol::{
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
 pub const SOURCE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1600);
-
-/// Default context window budget assumed by the composer gauge ring before
-/// per-model metadata arrives from the daemon.
-const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
 
 /// Default number of output lines shown inline when a tool call is expanded.
 const DEFAULT_INLINE_TOOL_LINES: usize = 8;
@@ -890,25 +886,14 @@ pub struct ModelTrigger {
 }
 
 /// Compact token usage state powering the composer `◔` context window gauge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContextGauge {
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub cost_micros: u64,
+    /// `0` while no limit is known.
     pub window_tokens: u64,
-}
-
-impl Default for ContextGauge {
-    fn default() -> Self {
-        Self {
-            input_tokens: 0,
-            cached_tokens: 0,
-            output_tokens: 0,
-            cost_micros: 0,
-            window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
-        }
-    }
 }
 
 impl ContextGauge {
@@ -2071,6 +2056,9 @@ pub struct GuiState {
     pub model: Option<String>,
     /// Most recent provider-reported model for this session (kept separate from `model`).
     pub model_report: Option<zeal_protocol::ModelReport>,
+    /// Context limit the provider reported, with the backend and requested model
+    /// it belongs to.
+    pub reported_window: Option<(BackendKind, Option<String>, u64)>,
     pub acp_agent: Option<String>,
     pub reasoning_effort: Option<String>,
     pub available_backends: Vec<BackendAvailability>,
@@ -2271,6 +2259,7 @@ impl GuiState {
             active_backend: BackendKind::Claude,
             model: None,
             model_report: None,
+            reported_window: None,
             acp_agent: None,
             reasoning_effort: None,
             available_backends: Vec::new(),
@@ -2718,6 +2707,7 @@ impl GuiState {
         self.status_message = None;
         self.last_checkpoint_failure = None;
         self.model_report = None;
+        self.reported_window = None;
         self.focused_message_action = None;
         self.copied_message = None;
         self.invalidate_pulls();
@@ -2917,13 +2907,123 @@ impl GuiState {
             })
             .cloned()
             .collect();
-        visible_provider_groups(
+        let mut groups = visible_provider_groups(
             &keys,
             &backends,
             &self.provider_models,
             backend,
             model,
             acp_agent,
+        );
+        if self.settings.config_loaded && self.settings.config_problem.is_none() {
+            let default = config.llm.default_model.as_str();
+            for spec in groups.iter_mut().flat_map(|g| &mut g.models) {
+                if model_matches_active(spec, BackendKind::Native, Some(default), None) {
+                    spec.tag = Some("Default");
+                }
+            }
+        }
+        groups
+    }
+
+    /// What the picker says beside a provider's name, most urgent first.
+    #[must_use]
+    pub fn group_note(&self, brand: ProviderBrand) -> Option<&'static str> {
+        let cli = match brand {
+            ProviderBrand::ClaudeCode => Some(BackendKind::Claude),
+            ProviderBrand::Codex => Some(BackendKind::Codex),
+            _ => None,
+        };
+        if let Some(backend) = cli {
+            match self.setup.cli_health(backend, None).and_then(|e| e.sign_in) {
+                Some(CliSignIn::SignedOut) => return Some("Signed out"),
+                Some(CliSignIn::Expired) => return Some("Sign in again"),
+                _ => {}
+            }
+        }
+        let connected = match brand {
+            ProviderBrand::Anthropic => self.has_api_key(LlmProviderKind::Anthropic),
+            ProviderBrand::Gemini => self.has_api_key(LlmProviderKind::Gemini),
+            ProviderBrand::OpenAi => self.has_api_key(LlmProviderKind::OpenAi),
+            ProviderBrand::ClaudeCode | ProviderBrand::Codex => self
+                .available_backends
+                .iter()
+                .any(|b| Some(b.backend) == cli && b.available),
+            ProviderBrand::Acp => return None,
+        };
+        if !connected {
+            return Some("Not set up");
+        }
+        let Some(backend) = cli else {
+            return Some("Suggested");
+        };
+        match self
+            .provider_models
+            .iter()
+            .find(|p| p.backend == backend)
+            .map(|p| &p.catalog)
+        {
+            Some(zeal_protocol::ModelCatalog::Live { .. } | zeal_protocol::ModelCatalog::Empty) => {
+                None
+            }
+            Some(zeal_protocol::ModelCatalog::Stale { .. }) => Some("May be out of date"),
+            Some(
+                zeal_protocol::ModelCatalog::Unsupported | zeal_protocol::ModelCatalog::Failed,
+            )
+            | None => Some("Suggested"),
+        }
+    }
+
+    fn has_api_key(&self, provider: LlmProviderKind) -> bool {
+        self.settings
+            .provider_keys
+            .iter()
+            .any(|k| k.provider == provider && k.source != ApiKeySource::None)
+    }
+
+    /// Providers the user left on that the picker cannot use yet. `api_only` leaves
+    /// out the CLIs, for side chats. ACP agents are optional, so they never count.
+    #[must_use]
+    pub fn missing_providers(&self, api_only: bool) -> Vec<ProviderBrand> {
+        if !self.settings.config_loaded || self.available_backends.is_empty() {
+            return Vec::new();
+        }
+        let config = &self.settings.parsed_config;
+        ProviderBrand::ORDER
+            .into_iter()
+            .filter(|&brand| {
+                let (id, usable) = match brand {
+                    ProviderBrand::Anthropic => self.api_usable(LlmProviderKind::Anthropic),
+                    ProviderBrand::Gemini => self.api_usable(LlmProviderKind::Gemini),
+                    ProviderBrand::OpenAi => self.api_usable(LlmProviderKind::OpenAi),
+                    ProviderBrand::ClaudeCode | ProviderBrand::Codex if !api_only => {
+                        let backend = if brand == ProviderBrand::Codex {
+                            BackendKind::Codex
+                        } else {
+                            BackendKind::Claude
+                        };
+                        let signed_in = !matches!(
+                            self.setup.cli_health(backend, None).and_then(|e| e.sign_in),
+                            Some(CliSignIn::SignedOut | CliSignIn::Expired)
+                        );
+                        (
+                            ProviderId::for_route(backend, None, None, config),
+                            signed_in && self.cli_backend_launchable(backend, None),
+                        )
+                    }
+                    ProviderBrand::ClaudeCode | ProviderBrand::Codex | ProviderBrand::Acp => {
+                        return false;
+                    }
+                };
+                !usable && id.is_none_or(|id| config.providers.is_enabled(&id))
+            })
+            .collect()
+    }
+
+    fn api_usable(&self, provider: LlmProviderKind) -> (Option<ProviderId>, bool) {
+        (
+            Some(ProviderId::Native(provider)),
+            self.has_api_key(provider),
         )
     }
 
@@ -3066,6 +3166,10 @@ impl GuiState {
                 .iter()
                 .find(|p| p.backend == backend)
                 .map(|p| &p.catalog);
+            // No check runs until the CLI is ready, and the group header says why.
+            if catalog.is_none() && self.group_note(brand) != Some("Suggested") {
+                continue;
+            }
             let notice = match (backend, catalog) {
                 (_, Some(zeal_protocol::ModelCatalog::Live { .. })) => None,
                 (BackendKind::Claude, Some(zeal_protocol::ModelCatalog::Stale { .. })) => {
@@ -3252,14 +3356,32 @@ impl GuiState {
         effective_reasoning_level(&spec, self.reasoning_effort.as_deref())
     }
 
-    /// Synchronizes `context_gauge.window_tokens` with the active model's context window.
-    pub fn sync_context_window_for_active_model(&mut self) {
-        let spec = self.active_model_spec();
-        if spec.context_window_tokens > 0 {
-            self.context_gauge.window_tokens = spec.context_window_tokens;
+    /// The effort that picking `spec` sends. A CLI gets only what the user chose, so a
+    /// displayed default never turns into an override there.
+    #[must_use]
+    pub fn effort_for_switch(&self, spec: &ModelSpec) -> Option<ReasoningLevel> {
+        let current = if matches!(spec.backend, BackendKind::Claude | BackendKind::Codex) {
+            self.reasoning_effort
+                .as_deref()
+                .and_then(ReasoningLevel::from_wire_str)
         } else {
-            self.context_gauge.window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS;
-        }
+            self.active_reasoning_level()
+        };
+        crate::models::reasoning_for_selection(spec, current)
+    }
+
+    /// Sets the gauge's limit: what the provider reported, else the catalog's, else `0`.
+    pub fn sync_context_window_for_active_model(&mut self) {
+        let reported = self
+            .reported_window
+            .as_ref()
+            .filter(|(backend, model, _)| {
+                *backend == self.active_backend
+                    && zeal_protocol::explicit_model(model.as_deref()) == self.requested_model()
+            })
+            .map(|(_, _, limit)| *limit);
+        self.context_gauge.window_tokens =
+            reported.unwrap_or_else(|| self.active_model_spec().context_window_tokens);
     }
 
     /// Opens or closes the thread search, which takes the keys while it is open.
@@ -5884,6 +6006,7 @@ impl GuiState {
         self.load_session_composer_draft(&session_id);
         self.active_session_id = Some(session_id);
         self.model_report = None;
+        self.reported_window = None;
         self.awaiting_session_create = false;
         self.session_switch_failed = false;
         self.awaiting_initial_workspace = false;
@@ -8246,6 +8369,7 @@ impl GuiState {
                     }
                     self.active_session_id = Some(session_id);
                     self.model_report = None;
+                    self.reported_window = None;
                     self.awaiting_session_create = false;
                     self.session_switch_failed = false;
                     self.blocks.clear();
@@ -8694,7 +8818,14 @@ impl GuiState {
                 cached_tokens,
                 output_tokens,
                 cost_micros,
+                context_window_tokens,
             } => {
+                if let Some(limit) = context_window_tokens
+                    && let Some(report) = &self.model_report
+                {
+                    self.reported_window = Some((report.backend, report.requested.clone(), limit));
+                    self.sync_context_window_for_active_model();
+                }
                 if let Some(v) = input_tokens {
                     self.context_gauge.input_tokens = v;
                 }

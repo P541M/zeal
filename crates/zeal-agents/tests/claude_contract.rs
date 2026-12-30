@@ -108,6 +108,7 @@ async fn parses_recorded_streaming_turn_and_ignores_unknown_events() {
             cached_tokens: Some(20),
             output_tokens: Some(15),
             cost_micros: Some(12_300),
+            context_window_tokens: Some(300_000),
         }
     );
     assert_eq!(events[9], BackendEvent::TurnCompleted);
@@ -765,6 +766,7 @@ fn claude_usage_without_input_is_unknown() {
                 cached_tokens: Some(20),
                 output_tokens: Some(15),
                 cost_micros: None,
+                context_window_tokens: None,
             },
             BackendEvent::TurnCompleted,
         ])
@@ -782,10 +784,45 @@ fn claude_usage_without_input_is_unknown() {
                 cached_tokens: Some(20),
                 output_tokens: Some(15),
                 cost_micros: None,
+                context_window_tokens: None,
             },
             BackendEvent::TurnCompleted,
         ])
     );
+}
+
+#[test]
+fn claude_reports_a_context_limit_only_when_its_models_agree() {
+    use zeal_agents::claude::{ParsedClaudeLine, parse_stream_line};
+
+    for (model_usage, expected) in [
+        (
+            r#"{"a":{"contextWindow":300000},"b":{"contextWindow":300000}}"#,
+            Some(300_000),
+        ),
+        (
+            r#"{"a":{"contextWindow":300000},"b":{"contextWindow":100000}}"#,
+            None,
+        ),
+        (r#"{"a":{"contextWindow":300000},"b":{}}"#, None),
+        (r#"{}"#, None),
+    ] {
+        let line = format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"usage":{{}},"modelUsage":{model_usage}}}"#
+        );
+        let Ok(Some(ParsedClaudeLine::Events(events))) = parse_stream_line(&line) else {
+            panic!("no events for {model_usage}");
+        };
+        assert!(
+            matches!(
+                events[0],
+                BackendEvent::UsageUpdated { context_window_tokens, .. }
+                    if context_window_tokens == expected
+            ),
+            "{model_usage}: {:?}",
+            events[0]
+        );
+    }
 }
 
 #[test]

@@ -222,13 +222,8 @@ impl ClaudeCodeBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
         {
-            let cli_effort = if effort.eq_ignore_ascii_case("xhigh") {
-                "max"
-            } else {
-                effort
-            };
             args.push("--effort".to_string());
-            args.push(cli_effort.to_string());
+            args.push(effort.to_string());
         }
 
         if !req.project_config_trusted {
@@ -681,6 +676,7 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
                     cached_tokens,
                     output_tokens,
                     cost_micros,
+                    context_window_tokens: shared_context_window(&value),
                 });
             }
             events.push(BackendEvent::TurnCompleted);
@@ -695,6 +691,18 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
             Ok(Some(ParsedClaudeLine::Ignored))
         }
     }
+}
+
+/// The limit every model in the turn's `modelUsage` agrees on.
+// shortcut: mixed-model turns report no limit, match the main model when that matters
+fn shared_context_window(result: &Value) -> Option<u64> {
+    let mut windows = result
+        .get("modelUsage")?
+        .as_object()?
+        .values()
+        .map(|usage| usage.get("contextWindow").and_then(Value::as_u64));
+    let first = windows.next()??;
+    (first > 0 && windows.all(|window| window == Some(first))).then_some(first)
 }
 
 /// Runs the bidirectional Claude Code `stream-json` stdio state machine over
@@ -917,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_flag_omits_off_and_maps_xhigh_to_max() {
+    fn effort_flag_omits_off_and_passes_levels_unchanged() {
         let backend = ClaudeCodeBackend::new(ClaudeCodeConfig::default());
         let mk_req = |effort: Option<&str>| BackendTurnRequest {
             session_id: "s1".to_string(),
@@ -940,19 +948,14 @@ mod tests {
         let off_args = backend.build_args(&mk_req(Some("off")));
         assert!(!off_args.iter().any(|a| a == "--effort"), "{off_args:?}");
 
-        let xhigh_args = backend.build_args(&mk_req(Some("xhigh")));
-        let pos = xhigh_args
-            .iter()
-            .position(|a| a == "--effort")
-            .expect("missing --effort");
-        assert_eq!(xhigh_args[pos + 1], "max");
-
-        let high_args = backend.build_args(&mk_req(Some("high")));
-        let pos = high_args
-            .iter()
-            .position(|a| a == "--effort")
-            .expect("missing --effort");
-        assert_eq!(high_args[pos + 1], "high");
+        for level in ["xhigh", "max", "high"] {
+            let args = backend.build_args(&mk_req(Some(level)));
+            let pos = args
+                .iter()
+                .position(|a| a == "--effort")
+                .expect("missing --effort");
+            assert_eq!(args[pos + 1], level);
+        }
     }
 
     #[test]

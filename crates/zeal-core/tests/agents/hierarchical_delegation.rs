@@ -487,6 +487,7 @@ impl AgentBackend for SessionTrackingChildBackend {
                     cached_tokens: None,
                     output_tokens: Some(10),
                     cost_micros: Some(5),
+                    context_window_tokens: None,
                 })
                 .await;
             let _ = event_tx.send(BackendEvent::TurnCompleted).await;

@@ -301,6 +301,7 @@ pub enum BackendEvent {
         cached_tokens: Option<u64>,
         output_tokens: Option<u64>,
         cost_micros: Option<u64>,
+        context_window_tokens: Option<u64>,
     },
     /// Raw model identifier reported by the backend during a turn.
     ModelReported(String),

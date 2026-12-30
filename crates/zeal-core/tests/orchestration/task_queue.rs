@@ -179,6 +179,7 @@ impl AgentBackend for ParkFirstThenRunSecondBackend {
                         cached_tokens: None,
                         output_tokens: Some(50),
                         cost_micros: Some(7),
+                        context_window_tokens: None,
                     },
                     BackendEvent::TokenDelta("task two done".to_string()),
                 ] {
