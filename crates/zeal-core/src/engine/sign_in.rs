@@ -27,9 +27,9 @@ use zeal_agents::login::{
 use zeal_llm::SecretStore;
 use zeal_protocol::{
     AdvertisedModel, BackendKind, CliSignIn, EventEnvelope, LlmProviderKind, ModelCatalog,
-    ProviderHealthEntry, ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod,
-    ProviderLoginPhase, ProviderLoginStatus, ProviderModels, ServerEvent, explicit_model,
-    same_model,
+    ProviderAccountInfo, ProviderHealthEntry, ProviderLoginAction, ProviderLoginFailure,
+    ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus, ProviderModels,
+    ProviderQuotaStatus, ServerEvent, explicit_model, same_model,
 };
 
 struct ActiveLogin {
@@ -54,6 +54,7 @@ struct SignInState {
     /// Generation of the probe that has not reported a sign-in state yet.
     checking: HashMap<BackendKind, u64>,
     models: HashMap<BackendKind, (Option<u64>, ModelCatalog)>,
+    accounts: HashMap<BackendKind, (Option<u64>, Vec<ProviderAccountInfo>)>,
     active: HashMap<BackendKind, ActiveLogin>,
     setup: SetupState,
     last_final: HashMap<BackendKind, ProviderLoginStatus>,
@@ -220,6 +221,63 @@ impl SignInState {
             };
         let changed = prev_catalog.as_ref() != Some(&new_entry.1);
         self.models.insert(backend, new_entry);
+        changed
+    }
+
+    fn apply_accounts(&mut self, backend: BackendKind, generation: u64, probe: &CliProbe) -> bool {
+        if self.generation(backend) != generation {
+            return false;
+        }
+        if probe.sign_in == CliSignIn::SignedOut {
+            return self.accounts.remove(&backend).is_some();
+        }
+        if probe.accounts.is_empty() {
+            if probe.sign_in == CliSignIn::Unknown
+                && let Some((_, existing)) = self.accounts.get_mut(&backend)
+            {
+                let mut changed = false;
+                for acc in existing.iter_mut() {
+                    if acc.quota_status == ProviderQuotaStatus::Reported {
+                        acc.quota_status = ProviderQuotaStatus::Stale;
+                        changed = true;
+                    }
+                }
+                return changed;
+            }
+            return false;
+        }
+
+        let mut next = probe.accounts.clone();
+        let expired = self.cache.get(&backend) == Some(&CliSignIn::Expired);
+        if let Some((old_account, old_list)) = self.accounts.get(&backend) {
+            let same_account = old_account.is_some() && *old_account == probe.account;
+            if same_account {
+                for acc in &mut next {
+                    if acc.quota_status == ProviderQuotaStatus::Unavailable
+                        && acc.quota_windows.is_empty()
+                        && let Some(prev) = old_list
+                            .iter()
+                            .find(|p| p.masked_identity == acc.masked_identity)
+                        && !prev.quota_windows.is_empty()
+                    {
+                        acc.quota_windows.clone_from(&prev.quota_windows);
+                        acc.quota_status = ProviderQuotaStatus::Stale;
+                        acc.quota_updated_at_unix = prev.quota_updated_at_unix;
+                    }
+                }
+            }
+        }
+        if expired {
+            for acc in &mut next {
+                if !acc.quota_windows.is_empty() {
+                    acc.quota_status = ProviderQuotaStatus::Stale;
+                }
+            }
+        }
+
+        let prev = self.accounts.get(&backend).map(|(_, a)| a.clone());
+        let changed = prev.as_ref() != Some(&next);
+        self.accounts.insert(backend, (probe.account, next));
         changed
     }
 }
@@ -436,6 +494,13 @@ impl SignInService {
                 *catalog = ModelCatalog::Stale { models };
                 self.send_models(&guard);
             }
+            if let Some((_, accounts)) = guard.accounts.get_mut(&backend) {
+                for acc in accounts.iter_mut() {
+                    if acc.quota_status == ProviderQuotaStatus::Reported {
+                        acc.quota_status = ProviderQuotaStatus::Stale;
+                    }
+                }
+            }
             prev != Some(CliSignIn::Expired)
         };
         if changed {
@@ -476,6 +541,7 @@ impl SignInService {
             guard.cache.remove(&BackendKind::Codex);
             guard.versions.remove(&BackendKind::Codex);
             guard.models.remove(&BackendKind::Codex);
+            guard.accounts.remove(&BackendKind::Codex);
             guard.setup.plans.remove(&BackendKind::Codex);
             guard.setup.incompatible.remove(&BackendKind::Codex);
             self.send_models(&guard);
@@ -552,6 +618,7 @@ impl SignInService {
                         None => CliProbe {
                             sign_in: CliSignIn::Unknown,
                             account: None,
+                            accounts: Vec::new(),
                             version: None,
                             incompatible: false,
                             models: Some(Err(ModelListError::Failed)),
@@ -579,10 +646,11 @@ impl SignInService {
                 }
                 let ended = guard.finish_probe(backend, generation);
                 let sign_in_changed = guard.apply_probe(backend, generation, probed.sign_in);
+                let accounts_changed = guard.apply_accounts(backend, generation, &probed);
                 if guard.apply_models(backend, generation, &probed) {
                     service.send_models(&guard);
                 }
-                (sign_in_changed, ended || planned)
+                (sign_in_changed, ended || planned || accounts_changed)
             };
             if sign_in_changed || refresh {
                 service
@@ -720,6 +788,7 @@ impl SignInService {
                     LoginOutcome::Succeeded(state) => {
                         guard.cache.insert(backend, state);
                         guard.models.remove(&backend);
+                        guard.accounts.remove(&backend);
                         service.send_models(&guard);
                         notify_change = true;
                         reprobe = true;
@@ -727,6 +796,7 @@ impl SignInService {
                     }
                     LoginOutcome::Unconfirmed => {
                         guard.models.remove(&backend);
+                        guard.accounts.remove(&backend);
                         service.send_models(&guard);
                         reprobe = true;
                         ProviderLoginPhase::Unconfirmed
@@ -839,6 +909,7 @@ impl SignInService {
                     LoginOutcome::Succeeded(state) => {
                         guard.cache.insert(backend, state);
                         guard.models.remove(&backend);
+                        guard.accounts.remove(&backend);
                         service.send_models(&guard);
                         notify_change = true;
                         reprobe = true;
@@ -846,6 +917,7 @@ impl SignInService {
                     }
                     LoginOutcome::Unconfirmed => {
                         guard.models.remove(&backend);
+                        guard.accounts.remove(&backend);
                         service.send_models(&guard);
                         reprobe = true;
                         ProviderLoginPhase::Unconfirmed
@@ -1021,6 +1093,11 @@ fn apply_sign_in(state: &SignInState, providers: &mut [ProviderHealthEntry]) {
                 entry.cli_version.as_deref(),
                 entry.setup.as_ref(),
             );
+            entry.accounts = state
+                .accounts
+                .get(&entry.backend)
+                .map(|(_, accounts)| accounts.clone())
+                .unwrap_or_default();
         }
         if let Some(provider) = entry.llm_provider {
             entry.sign_in_checking = state.api.get(&provider).is_some_and(|api| api.checking);
@@ -1290,6 +1367,7 @@ mod tests {
         let late = CliProbe {
             sign_in: signed_in,
             account: Some(1),
+            accounts: Vec::new(),
             version: None,
             incompatible: false,
             models: Some(Ok(vec![model("old-model")])),
@@ -1303,6 +1381,7 @@ mod tests {
         let live_a = CliProbe {
             sign_in: signed_in,
             account: Some(10),
+            accounts: Vec::new(),
             version: None,
             incompatible: false,
             models: Some(Ok(vec![model("gpt-a")])),
@@ -1320,6 +1399,7 @@ mod tests {
         let fail_same = CliProbe {
             sign_in: signed_in,
             account: Some(10),
+            accounts: Vec::new(),
             version: None,
             incompatible: false,
             models: Some(Err(ModelListError::Failed)),
@@ -1336,6 +1416,7 @@ mod tests {
         let fail_unknown = CliProbe {
             sign_in: CliSignIn::Unknown,
             account: None,
+            accounts: Vec::new(),
             version: None,
             incompatible: false,
             models: Some(Err(ModelListError::Failed)),
@@ -1347,6 +1428,7 @@ mod tests {
         let fail_other = CliProbe {
             sign_in: signed_in,
             account: Some(20),
+            accounts: Vec::new(),
             version: None,
             incompatible: false,
             models: Some(Err(ModelListError::Failed)),
@@ -1362,6 +1444,7 @@ mod tests {
         let live_b = CliProbe {
             sign_in: signed_in,
             account: Some(20),
+            accounts: Vec::new(),
             version: None,
             incompatible: false,
             models: Some(Ok(vec![model("gpt-b")])),
@@ -1378,11 +1461,136 @@ mod tests {
         let signed_out = CliProbe {
             sign_in: CliSignIn::SignedOut,
             account: None,
+            accounts: Vec::new(),
             version: None,
             incompatible: false,
             models: None,
         };
         assert!(state.apply_models(backend, g1, &signed_out));
         assert!(!state.models.contains_key(&backend));
+    }
+
+    #[test]
+    fn apply_accounts_discards_stale_generations_and_isolates_profile_switches() {
+        use zeal_protocol::{ProviderAccountInfo, ProviderQuotaStatus, ProviderQuotaWindow};
+
+        let make_account = |identity: &str, pct: Option<u8>| ProviderAccountInfo {
+            masked_identity: identity.to_string(),
+            avatar_initial: Some('P'),
+            avatar_tone: 1,
+            auth_method: CliAuthMethod::Subscription,
+            plan: Some("ChatGPT Plus".to_string()),
+            in_use: true,
+            quota_status: if pct.is_some() {
+                ProviderQuotaStatus::Reported
+            } else {
+                ProviderQuotaStatus::Unavailable
+            },
+            quota_windows: pct
+                .map(|p| {
+                    vec![ProviderQuotaWindow {
+                        label: "Session".to_string(),
+                        used_percent: p,
+                        window_minutes: Some(300),
+                        resets_at_unix: Some(1_760_003_600),
+                    }]
+                })
+                .unwrap_or_default(),
+            quota_updated_at_unix: pct.map(|_| 1_760_000_000),
+        };
+        let signed_in = CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription,
+        };
+        let backend = BackendKind::Codex;
+
+        let mut state = SignInState::default();
+        let g0 = state.start_probe(backend).expect("g0");
+        state.bump(backend);
+        let g1 = state.start_probe(backend).expect("g1");
+
+        // Stale g0 reply is discarded.
+        let stale_probe = CliProbe {
+            sign_in: signed_in,
+            account: Some(1),
+            accounts: vec![make_account(
+                "o\u{2022}\u{2022}\u{2022}@example.test",
+                Some(90),
+            )],
+            version: None,
+            incompatible: false,
+            models: None,
+        };
+        assert!(!state.apply_accounts(backend, g0, &stale_probe));
+        assert!(!state.accounts.contains_key(&backend));
+
+        // Current g1 reply populates account A with reported limits.
+        let probe_a = CliProbe {
+            sign_in: signed_in,
+            account: Some(10),
+            accounts: vec![make_account(
+                "a\u{2022}\u{2022}\u{2022}@example.test",
+                Some(60),
+            )],
+            version: None,
+            incompatible: false,
+            models: None,
+        };
+        assert!(state.apply_accounts(backend, g1, &probe_a));
+        assert_eq!(
+            state.accounts.get(&backend).expect("a").1[0].quota_status,
+            ProviderQuotaStatus::Reported
+        );
+
+        // Same account with unavailable quota preserves earlier windows as Stale.
+        let probe_a_no_quota = CliProbe {
+            sign_in: signed_in,
+            account: Some(10),
+            accounts: vec![make_account("a\u{2022}\u{2022}\u{2022}@example.test", None)],
+            version: None,
+            incompatible: false,
+            models: None,
+        };
+        assert!(state.apply_accounts(backend, g1, &probe_a_no_quota));
+        let cached_a = &state.accounts.get(&backend).expect("a stale").1[0];
+        assert_eq!(cached_a.quota_status, ProviderQuotaStatus::Stale);
+        assert_eq!(cached_a.quota_windows.len(), 1);
+
+        let unidentified = CliProbe {
+            account: None,
+            ..probe_a_no_quota.clone()
+        };
+        assert!(state.apply_accounts(backend, g1, &unidentified));
+        assert!(state.accounts[&backend].1[0].quota_windows.is_empty());
+        assert!(state.apply_accounts(backend, g1, &probe_a));
+
+        // Different account (profile switch) never carries over previous account's windows.
+        let probe_b = CliProbe {
+            sign_in: signed_in,
+            account: Some(20),
+            accounts: vec![make_account("b\u{2022}\u{2022}\u{2022}@example.test", None)],
+            version: None,
+            incompatible: false,
+            models: None,
+        };
+        assert!(state.apply_accounts(backend, g1, &probe_b));
+        let cached_b = &state.accounts.get(&backend).expect("b").1[0];
+        assert_eq!(
+            cached_b.masked_identity,
+            "b\u{2022}\u{2022}\u{2022}@example.test"
+        );
+        assert_eq!(cached_b.quota_status, ProviderQuotaStatus::Unavailable);
+        assert!(cached_b.quota_windows.is_empty());
+
+        // Signed out clears cached accounts.
+        let signed_out = CliProbe {
+            sign_in: CliSignIn::SignedOut,
+            account: None,
+            accounts: Vec::new(),
+            version: None,
+            incompatible: false,
+            models: None,
+        };
+        assert!(state.apply_accounts(backend, g1, &signed_out));
+        assert!(!state.accounts.contains_key(&backend));
     }
 }

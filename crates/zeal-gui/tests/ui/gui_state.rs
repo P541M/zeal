@@ -1139,6 +1139,7 @@ fn setup_health_is_evidence_based() {
         cli_version: None,
         sign_in_checking: false,
         setup: None,
+        accounts: Vec::new(),
         last_checked_at: 1,
     };
     let label = setup_provider_status_label(&cli_entry.status, true);
@@ -1163,6 +1164,7 @@ fn setup_health_is_evidence_based() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1,
         },
     ];
@@ -3707,6 +3709,7 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
         cli_version: None,
         sign_in_checking: false,
         setup: None,
+        accounts: Vec::new(),
         last_checked_at: 1,
     };
     assert_eq!(
@@ -4337,6 +4340,7 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
         cli_version: None,
         sign_in_checking: false,
         setup: None,
+        accounts: Vec::new(),
         last_checked_at: 0,
     }];
     assert_eq!(

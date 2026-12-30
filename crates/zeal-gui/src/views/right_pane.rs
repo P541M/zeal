@@ -2349,7 +2349,8 @@ fn render_inline_diff(
     let mut row_idx = 0;
     let mut texts = texts.into_iter();
     for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
-        if row_idx == shown {
+        // An empty added or deleted file has a hunk without lines, which can be merged.
+        if row_idx == shown && !hunk.lines.is_empty() {
             break;
         }
         let header_text = format!(
@@ -2478,10 +2479,9 @@ fn render_inline_diff(
     let selection_bar = selected_range.and_then(|(lo, hi)| {
         let copy_text = selected_diff_lines_text(file, lo, hi)?;
         let line_count = hi - lo + 1;
-        let mention = selected_diff_lines_mention(file, lo, hi);
-        // A side question reads the main checkout, not the worktree.
-        let side_targets =
-            (mode != InlineDiffMode::Worktree).then(|| side_chat_mention_targets(app));
+        let (main_reads_it, side_reads_it) = diffs.mention_targets();
+        let mention = selected_diff_lines_mention(file, lo, hi).filter(|_| main_reads_it);
+        let side_targets = side_reads_it.then(|| side_chat_mention_targets(app));
         Some(
             div()
                 .id(("review-selection-bar", file_idx))
@@ -2571,6 +2571,7 @@ fn render_inline_diff(
         )
     });
 
+    let has_rows = !rows.is_empty();
     let mut block = div()
         .id(("review-detail-hunks", file_idx))
         .flex_shrink_0()
@@ -2588,7 +2589,7 @@ fn render_inline_diff(
         .flex()
         .flex_col()
         .when_some(selection_bar, |el, bar| el.child(bar))
-        .when(shown > 0, |el| el.child(block))
+        .when(has_rows, |el| el.child(block))
         .when(hidden > 0, |el| {
             let note = |text: String| {
                 div()
@@ -2677,14 +2678,15 @@ fn render_worktree_files(
             .iter()
             .filter(|h| diffs.is_hunk_merged(&h.id))
             .count();
-        let mut tip = path.clone();
-        if total_hunks > 0 {
+        let tip = path.clone();
+        // Visible while collapsed, because these hunks merge even if the file was never opened.
+        let selection = (total_hunks > 0).then(|| {
             if merged_hunks == total_hunks {
-                tip.push_str(" · all hunks merged");
+                "merged".to_string()
             } else {
-                tip.push_str(&format!(" · {accepted_hunks}/{total_hunks} hunks selected"));
+                format!("{accepted_hunks}/{total_hunks} selected")
             }
-        }
+        });
         let file_findings_count = diffs.findings_for_file(&file.path).len()
             + file
                 .hunks
@@ -2735,6 +2737,13 @@ fn render_worktree_files(
                     .child(parent.to_string()),
             )
             .children(status.map(|label| {
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(label)
+            }))
+            .children(selection.map(|label| {
                 div()
                     .flex_shrink_0()
                     .text_size(px(font_size::CAPTION))

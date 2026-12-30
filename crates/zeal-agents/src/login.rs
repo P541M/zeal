@@ -21,8 +21,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use zeal_process::{ManagedChild, resolve_outside_workspaces, set_windows_batch_cwd_guard};
 use zeal_protocol::{
-    AdvertisedModel, BackendKind, CliAuthMethod, CliSignIn, ProviderLoginFailure,
-    ProviderLoginMethod, SecretText,
+    AdvertisedModel, BackendKind, CliAuthMethod, CliSignIn, ProviderAccountInfo,
+    ProviderLoginFailure, ProviderLoginMethod, ProviderQuotaStatus, ProviderQuotaWindow,
+    SecretText,
 };
 
 /// Whether Zeal starts `claude auth login` directly rather than showing only the
@@ -76,6 +77,8 @@ pub struct CliProbe {
     pub sign_in: CliSignIn,
     /// Identifies the account within this process only. Never sent, stored or logged.
     pub account: Option<u64>,
+    /// Masked, non-sensitive account summaries reported by the CLI.
+    pub accounts: Vec<ProviderAccountInfo>,
     /// Version the CLI reported. `None` if it gave no usable one.
     pub version: Option<String>,
     /// The CLI reports a version but rejects an interface Zeal needs.
@@ -336,6 +339,231 @@ fn hash_claude_account(status: &Value) -> Option<u64> {
     Some(hasher.finish())
 }
 
+/// Masks an account email or identifier before it leaves `zeal-agents`.
+///
+/// Raw email addresses must never be broadcast or stored.
+#[must_use]
+pub fn mask_account_identity(raw: &str) -> Option<String> {
+    let clean: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some((local, domain)) = clean.split_once('@')
+        && !local.is_empty()
+        && !domain.is_empty()
+    {
+        let mut chars = local.chars();
+        let masked_local = match (chars.next(), chars.next()) {
+            (Some(first), Some(_)) => format!("{first}\u{2022}\u{2022}\u{2022}"),
+            _ => "\u{2022}".to_string(),
+        };
+        return Some(format!("{masked_local}@{domain}"));
+    }
+    let truncated: String = clean.chars().take(48).collect();
+    Some(truncated)
+}
+
+fn avatar_initial_for(raw: Option<&str>, fallback: &str) -> Option<char> {
+    raw.into_iter()
+        .chain(std::iter::once(fallback))
+        .flat_map(str::chars)
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+}
+
+fn avatar_tone_for(seed: Option<u64>, fallback: &str) -> u8 {
+    let hash = seed.unwrap_or_else(|| {
+        let mut hasher = DefaultHasher::new();
+        fallback.hash(&mut hasher);
+        hasher.finish()
+    });
+    (hash % 8) as u8
+}
+
+fn normalize_plan_label(backend: BackendKind, raw: &str) -> Option<String> {
+    let clean: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    let mapped = match backend {
+        BackendKind::Codex => match lower.as_str() {
+            "plus" => Some("ChatGPT Plus"),
+            "pro" => Some("ChatGPT Pro"),
+            "team" => Some("ChatGPT Team"),
+            "enterprise" => Some("ChatGPT Enterprise"),
+            "free" => Some("Free"),
+            _ => None,
+        },
+        BackendKind::Claude => match lower.as_str() {
+            "pro" => Some("Claude Pro"),
+            "max" => Some("Claude Max"),
+            "team" => Some("Claude Team"),
+            "enterprise" => Some("Claude Enterprise"),
+            _ => None,
+        },
+        _ => None,
+    };
+    Some(mapped.map_or_else(|| clean.chars().take(48).collect(), str::to_string))
+}
+
+fn parse_claude_account_info(
+    status: &Value,
+    sign_in: CliSignIn,
+    account_hash: Option<u64>,
+) -> Option<ProviderAccountInfo> {
+    let CliSignIn::SignedIn { method } = sign_in else {
+        return None;
+    };
+    let obj = status.as_object()?;
+    let raw_email = obj.get("email").and_then(Value::as_str);
+    let raw_org = obj
+        .get("orgName")
+        .or_else(|| obj.get("organization"))
+        .and_then(Value::as_str);
+    let raw_plan = obj.get("subscriptionType").and_then(Value::as_str);
+    let masked_identity = raw_email
+        .and_then(mask_account_identity)
+        .or_else(|| raw_org.and_then(mask_account_identity))
+        .unwrap_or_else(|| match method {
+            CliAuthMethod::ApiKey => "API key".to_string(),
+            CliAuthMethod::Subscription | CliAuthMethod::Other => "Claude Code account".to_string(),
+        });
+    let plan = raw_plan.and_then(|p| normalize_plan_label(BackendKind::Claude, p));
+    Some(ProviderAccountInfo {
+        avatar_initial: avatar_initial_for(raw_email.or(raw_org), &masked_identity),
+        avatar_tone: avatar_tone_for(account_hash, &masked_identity),
+        masked_identity,
+        auth_method: method,
+        plan,
+        in_use: true,
+        quota_status: ProviderQuotaStatus::Unavailable,
+        quota_windows: Vec::new(),
+        quota_updated_at_unix: None,
+    })
+}
+
+fn merge_claude_initialize_account(
+    target: &mut Option<ProviderAccountInfo>,
+    init_account: &Value,
+    sign_in: CliSignIn,
+    account_hash: Option<u64>,
+) {
+    let Some(parsed) = parse_claude_account_info(init_account, sign_in, account_hash) else {
+        return;
+    };
+    match target {
+        Some(existing) => {
+            if existing.plan.is_none() {
+                existing.plan = parsed.plan;
+            }
+            if existing.masked_identity == "Claude Code account"
+                && parsed.masked_identity != "Claude Code account"
+            {
+                existing.masked_identity = parsed.masked_identity;
+                existing.avatar_initial = parsed.avatar_initial;
+            }
+        }
+        None => *target = Some(parsed),
+    }
+}
+
+fn parse_codex_account_info(
+    result: &Value,
+    sign_in: CliSignIn,
+    account_hash: Option<u64>,
+) -> Option<ProviderAccountInfo> {
+    let CliSignIn::SignedIn { method } = sign_in else {
+        return None;
+    };
+    let obj = result.get("account")?.as_object()?;
+    let raw_email = obj.get("email").and_then(Value::as_str);
+    let raw_plan = obj.get("planType").and_then(Value::as_str);
+    let masked_identity =
+        raw_email
+            .and_then(mask_account_identity)
+            .unwrap_or_else(|| match method {
+                CliAuthMethod::ApiKey => "API key".to_string(),
+                CliAuthMethod::Subscription | CliAuthMethod::Other => "Codex account".to_string(),
+            });
+    let plan = raw_plan.and_then(|p| normalize_plan_label(BackendKind::Codex, p));
+    Some(ProviderAccountInfo {
+        avatar_initial: avatar_initial_for(raw_email, &masked_identity),
+        avatar_tone: avatar_tone_for(account_hash, &masked_identity),
+        masked_identity,
+        auth_method: method,
+        plan,
+        in_use: true,
+        quota_status: ProviderQuotaStatus::Unavailable,
+        quota_windows: Vec::new(),
+        quota_updated_at_unix: None,
+    })
+}
+
+fn parse_quota_window(slot: &Value) -> Option<ProviderQuotaWindow> {
+    let obj = slot.as_object()?;
+    let raw_pct = obj.get("usedPercent").and_then(Value::as_f64)?;
+    if !raw_pct.is_finite() {
+        return None;
+    }
+    let used_percent = raw_pct.round().clamp(0.0, 100.0) as u8;
+    let window_minutes = obj
+        .get("windowDurationMins")
+        .or_else(|| obj.get("windowMinutes"))
+        .and_then(Value::as_u64)
+        .and_then(|m| u32::try_from(m).ok())
+        .filter(|&m| m > 0);
+    let resets_at_unix = obj.get("resetsAt").and_then(Value::as_i64);
+    Some(ProviderQuotaWindow {
+        label: match window_minutes? {
+            300 => "Session".into(),
+            1_440 => "Day".into(),
+            10_080 => "Week".into(),
+            mins if mins % 60 == 0 => format!("{}h", mins / 60),
+            mins => format!("{mins}m"),
+        },
+        used_percent,
+        window_minutes,
+        resets_at_unix,
+    })
+}
+
+/// Parses Codex `account/rateLimits/read` results or `account/rateLimits/updated` params.
+///
+/// Returns reported quota windows and an optional fallback plan name.
+#[must_use]
+pub fn parse_codex_rate_limits(value: &Value) -> (Vec<ProviderQuotaWindow>, Option<String>) {
+    let limits = value
+        .get("rateLimits")
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            value
+                .get("rateLimitsByLimitId")
+                .and_then(Value::as_object)
+                .and_then(|map| map.get("codex").or_else(|| map.values().next()))
+                .filter(|v| v.is_object())
+        })
+        .unwrap_or(value);
+    let mut windows = Vec::new();
+    if let Some(primary) = limits.get("primary").and_then(parse_quota_window) {
+        windows.push(primary);
+    }
+    if let Some(secondary) = limits.get("secondary").and_then(parse_quota_window) {
+        windows.push(secondary);
+    }
+    let plan = limits
+        .get("planType")
+        .and_then(Value::as_str)
+        .and_then(|p| normalize_plan_label(BackendKind::Codex, p));
+    (windows, plan)
+}
+
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// Parses `claude auth status --json` output into a [`CliSignIn`] value.
 ///
 /// Extracts the JSON object between the first `{` and last `}`, reading only
@@ -400,6 +628,7 @@ pub async fn probe_cli(
         _ => CliProbe {
             sign_in: CliSignIn::Unknown,
             account: None,
+            accounts: Vec::new(),
             version: None,
             incompatible: false,
             models: None,
@@ -562,6 +791,7 @@ async fn probe_codex_cli(
     let failed = CliProbe {
         sign_in: CliSignIn::Unknown,
         account: None,
+        accounts: Vec::new(),
         version: None,
         incompatible: false,
         models: Some(Err(ModelListError::Failed)),
@@ -828,12 +1058,16 @@ async fn probe_claude_models(
         .as_ref()
         .map_or(CliSignIn::Unknown, parse_claude_auth_status_value);
     let account = status_json.as_ref().and_then(hash_claude_account);
+    let mut account_info = status_json
+        .as_ref()
+        .and_then(|val| parse_claude_account_info(val, sign_in, account));
 
     match sign_in {
         CliSignIn::SignedOut => {
             return CliProbe {
                 sign_in,
                 account: None,
+                accounts: Vec::new(),
                 version: None,
                 incompatible: false,
                 models: None,
@@ -843,6 +1077,7 @@ async fn probe_claude_models(
             return CliProbe {
                 sign_in,
                 account: None,
+                accounts: Vec::new(),
                 version: None,
                 incompatible: false,
                 models: Some(Err(ModelListError::Failed)),
@@ -877,6 +1112,7 @@ async fn probe_claude_models(
         return CliProbe {
             sign_in,
             account,
+            accounts: account_info.into_iter().collect(),
             version: None,
             incompatible: false,
             models: Some(Err(ModelListError::Failed)),
@@ -887,6 +1123,7 @@ async fn probe_claude_models(
         return CliProbe {
             sign_in,
             account,
+            accounts: account_info.into_iter().collect(),
             version: None,
             incompatible: false,
             models: Some(Err(ModelListError::Failed)),
@@ -897,6 +1134,7 @@ async fn probe_claude_models(
         return CliProbe {
             sign_in,
             account,
+            accounts: account_info.into_iter().collect(),
             version: None,
             incompatible: false,
             models: Some(Err(ModelListError::Failed)),
@@ -904,9 +1142,13 @@ async fn probe_claude_models(
     };
     let stderr = child.child_mut().stderr.take();
 
-    let mut models = run_claude_models_protocol(BufReader::new(stdout), stdin, PROBE_TIMEOUT).await;
+    let (mut models, init_account) =
+        run_claude_models_protocol_with_account(BufReader::new(stdout), stdin, PROBE_TIMEOUT).await;
     child.kill_tree();
     let _ = child.wait().await;
+    if let Some(init_acc) = init_account.as_ref() {
+        merge_claude_initialize_account(&mut account_info, init_acc, sign_in, account);
+    }
 
     if matches!(models, Err(ModelListError::Failed))
         && let Some(mut stderr) = stderr
@@ -929,6 +1171,7 @@ async fn probe_claude_models(
     CliProbe {
         sign_in,
         account,
+        accounts: account_info.into_iter().collect(),
         version: None,
         incompatible: false,
         models: Some(models),
@@ -937,10 +1180,24 @@ async fn probe_claude_models(
 
 /// Asks Claude Code for its models. Sends no prompt, so no turn starts.
 pub async fn run_claude_models_protocol<R, W>(
+    reader: R,
+    writer: W,
+    timeout: Duration,
+) -> Result<Vec<AdvertisedModel>, ModelListError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_claude_models_protocol_with_account(reader, writer, timeout)
+        .await
+        .0
+}
+
+async fn run_claude_models_protocol_with_account<R, W>(
     mut reader: R,
     mut writer: W,
     timeout: Duration,
-) -> Result<Vec<AdvertisedModel>, ModelListError>
+) -> (Result<Vec<AdvertisedModel>, ModelListError>, Option<Value>)
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -954,7 +1211,7 @@ where
             }
         });
         if write_jsonrpc(&mut writer, &req).await.is_err() {
-            return Err(ModelListError::Failed);
+            return (Err(ModelListError::Failed), None);
         }
         // Keep `writer` alive until the reply arrives so stdin stays open.
         while let Ok(Some(msg)) = read_next_json(&mut reader, MAX_MODEL_LIST_LINE_BYTES).await {
@@ -968,10 +1225,14 @@ where
                 continue;
             }
             return match resp.get("subtype").and_then(Value::as_str) {
-                Some("success") => resp
-                    .get("response")
-                    .and_then(parse_claude_models)
-                    .ok_or(ModelListError::Unsupported),
+                Some("success") => {
+                    let payload = resp.get("response");
+                    let init_account = payload.and_then(|p| p.get("account")).cloned();
+                    let models = payload
+                        .and_then(parse_claude_models)
+                        .ok_or(ModelListError::Unsupported);
+                    (models, init_account)
+                }
                 Some("error") => {
                     let is_unsupported = resp.get("error_code").and_then(Value::as_str)
                         == Some("unsupported_request")
@@ -980,19 +1241,19 @@ where
                             .and_then(Value::as_str)
                             .is_some_and(|m| m.starts_with("Unsupported control request"));
                     if is_unsupported {
-                        Err(ModelListError::Unsupported)
+                        (Err(ModelListError::Unsupported), None)
                     } else {
-                        Err(ModelListError::Failed)
+                        (Err(ModelListError::Failed), None)
                     }
                 }
-                _ => Err(ModelListError::Failed),
+                _ => (Err(ModelListError::Failed), None),
             };
         }
-        Err(ModelListError::Failed)
+        (Err(ModelListError::Failed), None)
     };
     let result = tokio::time::timeout(timeout, work)
         .await
-        .unwrap_or(Err(ModelListError::Failed));
+        .unwrap_or((Err(ModelListError::Failed), None));
     drop(writer);
     result
 }
@@ -1285,6 +1546,7 @@ async fn fetch_codex_model_list<R, W>(
     reader: &mut R,
     writer: &mut W,
     timeout: Duration,
+    observed_rate_limits: &mut Option<Value>,
 ) -> Result<Vec<AdvertisedModel>, ModelListError>
 where
     R: AsyncBufRead + Unpin,
@@ -1314,6 +1576,11 @@ where
 
             let mut page_reply = None;
             while let Ok(Some(msg)) = read_next_json(reader, MAX_MODEL_LIST_LINE_BYTES).await {
+                if msg.get("method").and_then(Value::as_str) == Some("account/rateLimits/updated")
+                    && let Some(params) = msg.get("params")
+                {
+                    *observed_rate_limits = Some(params.clone());
+                }
                 if msg.get("id").and_then(Value::as_i64) == Some(req_id) {
                     page_reply = Some(msg);
                     break;
@@ -1356,7 +1623,43 @@ where
         .unwrap_or(Err(ModelListError::Failed))
 }
 
-/// Runs the Codex `account/read` and `model/list` JSON-RPC protocol over generic async streams.
+async fn fetch_codex_rate_limits<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    timeout: Duration,
+) -> Option<Value>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    const RATE_LIMITS_REQ_ID: i64 = 100;
+    let work = async {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": RATE_LIMITS_REQ_ID,
+            "method": "account/rateLimits/read",
+            "params": {}
+        });
+        if write_jsonrpc(writer, &req).await.is_err() {
+            return None;
+        }
+        while let Ok(Some(msg)) = read_next_json(reader, MAX_OUTPUT_LINE_BYTES).await {
+            if msg.get("id").and_then(Value::as_i64) == Some(RATE_LIMITS_REQ_ID) {
+                if msg.get("error").is_some() {
+                    return None;
+                }
+                return msg.get("result").cloned();
+            }
+        }
+        None
+    };
+    tokio::time::timeout(timeout.min(Duration::from_secs(5)), work)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Runs the Codex `account/read`, `model/list`, and `account/rateLimits/read` JSON-RPC protocol over generic async streams.
 ///
 /// `on_sign_in` gets the sign-in state and CLI version before the model list is
 /// requested.
@@ -1373,6 +1676,7 @@ where
     let mut version = None;
     // Set if the CLI ended or refused before it answered `initialize`.
     let mut refused = false;
+    let mut observed_rate_limits: Option<Value> = None;
     let account_work = async {
         version = send_codex_initialize(&mut reader, &mut writer, timeout)
             .await
@@ -1388,21 +1692,26 @@ where
             return None;
         }
         while let Ok(Some(msg)) = read_next_json(&mut reader, MAX_OUTPUT_LINE_BYTES).await {
+            if msg.get("method").and_then(Value::as_str) == Some("account/rateLimits/updated")
+                && let Some(params) = msg.get("params")
+            {
+                observed_rate_limits = Some(params.clone());
+            }
             if msg.get("id").and_then(Value::as_i64) == Some(2) {
                 if msg.get("error").is_some() {
                     return None;
                 }
                 let result = msg.get("result")?;
-                return Some((
-                    parse_codex_account_read_result(result),
-                    hash_codex_account(result),
-                ));
+                let sign_in = parse_codex_account_read_result(result);
+                let hash = hash_codex_account(result);
+                let info = parse_codex_account_info(result, sign_in, hash);
+                return Some((sign_in, hash, info));
             }
         }
         None
     };
 
-    let Some((sign_in, account)) = tokio::time::timeout(timeout, account_work)
+    let Some((sign_in, account, mut account_info)) = tokio::time::timeout(timeout, account_work)
         .await
         .ok()
         .flatten()
@@ -1410,6 +1719,7 @@ where
         return CliProbe {
             sign_in: CliSignIn::Unknown,
             account: None,
+            accounts: Vec::new(),
             version,
             incompatible: refused,
             models: Some(Err(ModelListError::Failed)),
@@ -1420,6 +1730,7 @@ where
         return CliProbe {
             sign_in,
             account,
+            accounts: Vec::new(),
             version,
             incompatible: false,
             models: None,
@@ -1427,10 +1738,26 @@ where
     }
 
     on_sign_in(sign_in, version.as_deref());
-    let models = fetch_codex_model_list(&mut reader, &mut writer, timeout).await;
+    let models =
+        fetch_codex_model_list(&mut reader, &mut writer, timeout, &mut observed_rate_limits).await;
+    let rate_limits = fetch_codex_rate_limits(&mut reader, &mut writer, timeout)
+        .await
+        .or(observed_rate_limits);
+    if let (Some(info), Some(limits_val)) = (account_info.as_mut(), rate_limits.as_ref()) {
+        let (windows, fallback_plan) = parse_codex_rate_limits(limits_val);
+        if info.plan.is_none() {
+            info.plan = fallback_plan;
+        }
+        if !windows.is_empty() {
+            info.quota_status = ProviderQuotaStatus::Reported;
+            info.quota_windows = windows;
+            info.quota_updated_at_unix = Some(current_unix_secs());
+        }
+    }
     CliProbe {
         sign_in,
         account,
+        accounts: account_info.into_iter().collect(),
         version,
         incompatible: false,
         models: Some(models),

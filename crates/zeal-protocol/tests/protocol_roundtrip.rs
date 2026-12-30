@@ -792,6 +792,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
@@ -806,6 +807,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
@@ -822,6 +824,30 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             cli_version: Some("0.180.0".to_string()),
             sign_in_checking: true,
             setup: None,
+            accounts: vec![zeal_protocol::ProviderAccountInfo {
+                masked_identity: "p•••@example.test".to_string(),
+                avatar_initial: Some('P'),
+                avatar_tone: 2,
+                auth_method: CliAuthMethod::Subscription,
+                plan: Some("ChatGPT Plus".to_string()),
+                in_use: true,
+                quota_status: zeal_protocol::ProviderQuotaStatus::Reported,
+                quota_windows: vec![
+                    zeal_protocol::ProviderQuotaWindow {
+                        label: "Session".to_string(),
+                        used_percent: 60,
+                        window_minutes: Some(300),
+                        resets_at_unix: Some(1_760_000_500),
+                    },
+                    zeal_protocol::ProviderQuotaWindow {
+                        label: "Week".to_string(),
+                        used_percent: 25,
+                        window_minutes: Some(10_080),
+                        resets_at_unix: Some(1_760_500_000),
+                    },
+                ],
+                quota_updated_at_unix: Some(1_760_000_000),
+            }],
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
@@ -836,6 +862,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         },
     ];
@@ -848,6 +875,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
     assert_eq!(legacy.llm_provider, None);
     assert_eq!(legacy.detail, None);
     assert_eq!(legacy.sign_in, None);
+    assert!(legacy.accounts.is_empty());
     assert_eq!(legacy.cli_version, None);
     assert!(!legacy.sign_in_checking);
     assert_eq!(legacy.status, ProviderHealthStatus::Ready);

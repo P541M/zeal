@@ -593,6 +593,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         }],
     }));
@@ -1332,6 +1333,7 @@ fn a_diff_shows_hidden_characters_and_whole_lines() {
     let whole = whole_diff_text(&long, 4);
     assert_eq!(whole, long.trim_end().replace('\u{202E}', "<U+202E>"));
     assert!(inline_diff_text(&long, 4).ends_with('…'));
+    assert_eq!(whole_diff_text("x\r", 4), "x<U+000D>");
 }
 
 #[test]
@@ -5496,6 +5498,16 @@ fn worktree_review_collapsible_rows_and_diff_line_copy_mention() {
         diffs.selected_diff_mention().as_deref(),
         Some("@\"src/my file.rs\":10-11")
     );
+
+    // Side chat reads the main checkout, and no chat reads a branch that was picked to compare.
+    assert_eq!(diffs.mention_targets(), (true, false));
+    assert_eq!(DiffPanelState::default().mention_targets(), (true, true));
+    let mut other_branch = DiffPanelState::default();
+    other_branch.branch.choose_mode(true);
+    other_branch
+        .branch
+        .select_branch(Some("refs/heads/other".to_string()));
+    assert_eq!(other_branch.mention_targets(), (false, false));
 
     // Pure-deletion selection can still be copied, but produces no @mention.
     diffs.select_worktree_line("src/my file.rs", 1, false);

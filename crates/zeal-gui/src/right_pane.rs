@@ -715,7 +715,8 @@ pub fn inline_diff_text(content: &str, tab_width: u8) -> String {
 /// [`inline_diff_text`] without the cut, for worktree lines that a merge writes.
 #[must_use]
 pub fn whole_diff_text(content: &str, tab_width: u8) -> String {
-    reveal_with_tabs(content.trim_end_matches(['\r', '\n']), tab_width)
+    // A carriage return left at the end is part of the change, so it is written out.
+    reveal_with_tabs(content.strip_suffix('\n').unwrap_or(content), tab_width)
 }
 
 /// The lines of a hunk with their line numbers in the old and the new file.
@@ -1265,6 +1266,19 @@ impl DiffPanelState {
         } else {
             self.changes.selected_mention()
         }
+    }
+
+    /// Whether an `@` mention of a shown line in main chat, and in side chat, reads the shown
+    /// checkout. Side questions read the main checkout, and neither reads another branch.
+    #[must_use]
+    pub fn mention_targets(&self) -> (bool, bool) {
+        let main = !self.branch.active || self.branch.branch.is_none();
+        let in_worktree = self.worktree_id.is_some()
+            || self
+                .checkout
+                .as_ref()
+                .is_some_and(|checkout| checkout.mode == CheckoutMode::Worktree);
+        (main, main && !in_worktree)
     }
 
     /// Clears the diff line selection in the active Review view.
