@@ -120,7 +120,6 @@ impl SettingsSection {
     pub(crate) fn entry_row(self) -> Option<&'static str> {
         match self {
             Self::History => Some("Profile data"),
-            Self::About => Some("Updates"),
             _ => None,
         }
     }
@@ -219,11 +218,9 @@ impl SettingsSection {
             Self::History => "cookies profile clear site data",
             Self::GitHub => "github account review token repositories",
             Self::Privacy => "local storage screen sharing",
-            Self::About => "build version updates release",
+            Self::About => "about update version channel build release notes",
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
-            Self::General => {
-                "general default backend autonomy workspace logging daemon update version"
-            }
+            Self::General => "general default backend autonomy workspace logging daemon",
             Self::Appearance => {
                 "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"
             }
@@ -269,7 +266,6 @@ impl SettingsSection {
                 Self::General => &[
                     "Log level",
                     "Daemon idle shutdown",
-                    "Check for new versions",
                     "Shadow Git checkpoints",
                     "Max checkpointed file size",
                     "Run setup",
@@ -343,6 +339,7 @@ impl SettingsSection {
                     "Blocked origins",
                 ],
                 Self::DataStorage => &["Orphan worktree cleanup"],
+                Self::About => &["Check for new versions", "Release notes"],
                 Self::Usage => &["Token & spend breakdown"],
 
                 _ => &[],
@@ -355,6 +352,7 @@ impl SettingsSection {
                     "Background task failed" => "errors failure",
                     "Daemon idle shutdown" => "timeout",
                     "Browser window" => "headless visible",
+                    "Check for new versions" => "updates channel",
                     "Attach page errors" => "capture console",
                     "Reduced motion" => "reduce animations",
                     "Interface font size" => "ui text size",

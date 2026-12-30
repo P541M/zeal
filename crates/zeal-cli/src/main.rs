@@ -20,7 +20,7 @@ use zeal_core::{
 use zeal_daemon::{DaemonClient, DaemonServer};
 #[cfg(feature = "gui")]
 use zeal_gui::{
-    GuiLaunchOptions, StartupErrorReport, SurfaceStyle, ThemeMode, run_gui,
+    GuiLaunchOptions, StartupErrorReport, SurfaceStyle, ThemeMode, about::BuildInfo, run_gui,
     run_startup_error_window,
 };
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
@@ -481,6 +481,11 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
         CodexConfig::default(),
         secrets,
     );
+    let exe =
+        std::env::current_exe().context("failed to determine current zeal executable path")?;
+    let managed = update::detect_package_manager_with_state(&exe, Some(&paths.state_dir));
+    let release_check =
+        ReleaseCheck::github().managed_by(managed.map(update::PackageManager::upgrade_command));
     let engine = CoreEngine::with_shared_store(
         store,
         config,
@@ -492,12 +497,10 @@ fn build_engine(paths: &ZealPaths, config: ZealConfig) -> Result<Arc<CoreEngine>
     .with_safety_net()
     .with_code_intel()
     .with_global_hooks(paths.config_dir.clone())
-    .with_updates(Arc::new(ReleaseCheck::github()))
+    .with_updates(Arc::new(release_check))
     .with_extensions(paths.config_dir.clone(), engine_secrets)
     .with_cli_sign_in(paths.config_dir.clone())
-    .with_browser(
-        std::env::current_exe().context("failed to determine current zeal executable path")?,
-    );
+    .with_browser(exe);
     Ok(Arc::new(engine))
 }
 
@@ -2270,7 +2273,19 @@ fn main() -> Result<()> {
                 None
             };
             let recovery_paths = paths.clone();
+            let managed =
+                update::detect_package_manager_with_state(&exe_path, Some(&paths.state_dir));
+            let build = BuildInfo::new(
+                env!("CARGO_PKG_VERSION"),
+                env!("ZEAL_BUILD_CHANNEL"),
+                option_env!("ZEAL_BUILD_COMMIT"),
+                option_env!("ZEAL_BUILD_DATE"),
+                zeal_update::ReleaseKey::embedded().is_ok(),
+                zeal_update::TARGET,
+                managed.map(|pm| (pm.name(), pm.upgrade_command())),
+            );
             let opts = GuiLaunchOptions {
+                build,
                 log_path: log_path.clone(),
                 reduced_motion,
                 paths,

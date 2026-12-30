@@ -1,5 +1,6 @@
 //! Native GPUI desktop thin client for Zeal.
 
+pub mod about;
 pub mod actions;
 pub mod activity_model;
 pub mod anim;
@@ -103,6 +104,7 @@ pub struct GuiLaunchOptions {
     pub surface_style: SurfaceStyle,
     pub reduced_motion: bool,
     pub log_path: Option<PathBuf>,
+    pub build: about::BuildInfo,
 }
 
 fn connect(opts: &GuiLaunchOptions) -> Result<GuiBridge, GuiError> {

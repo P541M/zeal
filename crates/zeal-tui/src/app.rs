@@ -7282,6 +7282,7 @@ mod tests {
                 current_version: "0.1.0".to_string(),
                 latest_version: latest.map(str::to_string),
                 message: message.to_string(),
+                state: zeal_protocol::UpdateState::Current,
             })
         };
         let available = || {
@@ -7359,6 +7360,7 @@ mod tests {
             current_version: "0.1.0".to_string(),
             latest_version: None,
             message: "Zeal 0.1.0 is up to date.\u{1b}".to_string(),
+            state: zeal_protocol::UpdateState::Current,
         }));
         let rendered = render_to_string(&app, 100, 30);
         assert!(

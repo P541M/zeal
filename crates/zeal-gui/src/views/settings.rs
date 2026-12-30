@@ -3,6 +3,7 @@
 //! viewer/editor + New Skill wizard), Audit Log, Memory Browser, Usage export,
 //! Data & Storage cleanup, and comment-preserving raw `config.toml` editor.
 
+mod about;
 mod browser;
 mod general;
 mod git;
@@ -426,9 +427,6 @@ pub(crate) fn render_settings_workspace(
             SettingsSection::GitHub => {
                 render_github_accounts_section(app, tokens, cx).into_any_element()
             }
-            SettingsSection::About => {
-                general::render_general_section(app, tokens, cx).into_any_element()
-            }
             SettingsSection::History => {
                 browser::render_browser_section(app, tokens, cx).into_any_element()
             }
@@ -442,6 +440,9 @@ pub(crate) fn render_settings_workspace(
             .into_any_element(),
             SettingsSection::Profile => {
                 profile::render_profile_section(app, tokens, cx).into_any_element()
+            }
+            SettingsSection::About => {
+                about::render_about_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::General => {
                 general::render_general_section(app, tokens, cx).into_any_element()

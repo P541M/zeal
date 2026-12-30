@@ -300,6 +300,7 @@ impl ZealGuiApp {
             None => GuiState::new_without_workspace(),
         };
         state.state_dir = Some(opts.paths.state_dir.clone());
+        state.build = opts.build.clone();
         state.set_theme(opts.theme_mode, opts.surface_style);
         if let Some(backend) = opts.backend {
             state.active_backend = backend;

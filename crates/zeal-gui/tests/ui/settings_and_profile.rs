@@ -370,6 +370,12 @@ fn opening_settings_sections_dispatches_expected_commands() {
     assert!(SettingsSection::results("secret-value-123").is_empty());
     assert_eq!(SettingsSection::ALL.len(), 25);
     assert_eq!(SettingsSection::BrowserPreview.label(), "Browsing");
+    assert!(SettingsSection::About.matches_query("update version"));
+    assert!(!SettingsSection::General.matches_query("update"));
+    assert_eq!(
+        SettingsSection::results("check for new versions")[0],
+        (SettingsSection::About, Some("Check for new versions"))
+    );
 
     let profile_cmds = state.open_settings(SettingsSection::Profile);
     assert!(state.settings.open);
