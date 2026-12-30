@@ -3495,6 +3495,34 @@ fn message_action_keyboard_navigation_works_in_standard_preset() {
     state.clear_message_action_focus();
     assert_eq!(state.focused_message_action, None);
     assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // A reply's links come before its Copy action: open, then copy.
+    if let ChatBlock::Assistant { markdown, .. } = &mut state.blocks[1] {
+        *markdown = "[a](https://example.com/?q=1) [a](https://example.com/?q=2)".to_string();
+    }
+    assert_eq!(
+        state.message_links(1),
+        ["https://example.com/?q=1", "https://example.com/?q=2"]
+    );
+    for expected in [
+        MessageActionKind::Copy,
+        MessageActionKind::OpenInSideChat,
+        MessageActionKind::Link(0),
+        MessageActionKind::CopyLink(0),
+        MessageActionKind::Link(1),
+    ] {
+        assert!(state.step_message_action_focus(false));
+        assert_eq!(
+            state.focused_message_action.map(|f| f.action),
+            Some(expected)
+        );
+    }
+    // The other message has no links, so moving there falls back to Copy.
+    assert!(state.step_focused_message(-1));
+    assert_eq!(
+        state.focused_message_action.map(|f| f.action),
+        Some(MessageActionKind::Copy)
+    );
 }
 
 #[test]
