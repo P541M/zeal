@@ -62,6 +62,10 @@ fn expected_only_first_hunk(label: &str) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
+/// Only ends a hung test. A busy machine needs much longer than usual for the Git
+/// processes that the awaited work starts.
+const HANG_GUARD: Duration = Duration::from_secs(90);
+
 fn init_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
         let status = Command::new("git")
@@ -204,7 +208,7 @@ async fn edit_in_sandbox(root: &Path, file: &str, content: &str, policy: &Sandbo
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = SandboxRunner::spawn(&mut cmd, policy).expect("spawn in sandbox");
-    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+    let status = tokio::time::timeout(HANG_GUARD, child.wait())
         .await
         .expect("edit timed out")
         .expect("wait for edit");
@@ -215,7 +219,7 @@ async fn wait_for_tasks(
     engine: &CoreEngine,
     predicate: impl Fn(&[TaskSummary]) -> bool,
 ) -> Vec<TaskSummary> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     loop {
         let tasks = engine.list_tasks().await.expect("list tasks");
         if predicate(&tasks) {

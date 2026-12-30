@@ -75,7 +75,8 @@ pub fn read_log(log: &Path) -> Vec<Value> {
 
 fn append_log(log_path: &str, entry: &Value) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(file, "{entry}");
+        // One write per line: several fake processes append to the same log.
+        let _ = file.write_all(format!("{entry}\n").as_bytes());
     }
 }
 

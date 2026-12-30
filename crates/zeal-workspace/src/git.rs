@@ -6,13 +6,17 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 /// Oldest supported git: 2.32 introduced `GIT_CONFIG_GLOBAL`, which isolation relies on.
 pub const MIN_GIT_VERSION: (u32, u32) = (2, 32);
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Git reads the entry of every worktree in these commands, and fails on one that another
+/// `worktree add` has not finished writing.
+static WORKTREE_LOCK: Mutex<()> = Mutex::new(());
 
 /// A verified `git` executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +187,12 @@ impl GitBinary {
                 overrides.extend(self.program_overrides(dir)?);
             }
         }
+        let lists_worktrees = args
+            .first()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, "branch" | "switch" | "worktree"));
+        let _lock =
+            lists_worktrees.then(|| WORKTREE_LOCK.lock().unwrap_or_else(PoisonError::into_inner));
         self.run_isolated(cwd, &args, &overrides)
     }
 
@@ -905,13 +915,17 @@ mod tests {
             p
         } else {
             let p = dir.path().join("hang-git.sh");
-            std::fs::write(&p, "#!/bin/sh\nsleep 30\n").expect("write");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
-                    .expect("chmod");
-            }
+            // Another process writes it. A test that starts a child meanwhile would else
+            // pass on the open file, and running it would fail with "Text file busy".
+            let status = Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '#!/bin/sh\\nsleep 30\\n' >\"$0\" && chmod 755 \"$0\"",
+                ])
+                .arg(&p)
+                .status()
+                .expect("sh");
+            assert!(status.success(), "could not write the script");
             p
         };
         let err = find_git_with_timeout(Some(&fake_git), &ws, Duration::from_millis(300))
