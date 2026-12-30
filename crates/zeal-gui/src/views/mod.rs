@@ -577,7 +577,13 @@ impl ZealGuiApp {
                 changed = true;
             }
             if self.checking_providers {
-                self.provider_check_failed();
+                let replied = self.state.setup.provider_health.iter();
+                if replied.clone().any(|entry| entry.sign_in_checking) {
+                    // The daemon answered; only a CLI is slow.
+                    self.checking_providers = false;
+                } else {
+                    self.provider_check_failed();
+                }
                 changed = true;
             }
         }
@@ -654,7 +660,10 @@ impl ZealGuiApp {
         }
         if self.checking_providers {
             match envelope.event {
-                ServerEvent::ProviderHealthUpdated { .. } => self.checking_providers = false,
+                // The check runs until no CLI reports one of its own.
+                ServerEvent::ProviderHealthUpdated { ref providers } => {
+                    self.checking_providers = providers.iter().any(|entry| entry.sign_in_checking);
+                }
                 ServerEvent::CommandRejected { .. } | ServerEvent::Error { .. } => {
                     self.provider_check_failed();
                 }

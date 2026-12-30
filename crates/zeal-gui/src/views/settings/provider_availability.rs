@@ -18,6 +18,7 @@ pub(super) fn render(
         &app.state.available_backends,
         &settings.provider_keys,
         &settings.parsed_config,
+        &app.state.setup.provider_health,
     );
     let mut card = grouped_card(tokens);
     for (idx, row) in rows.into_iter().enumerate() {

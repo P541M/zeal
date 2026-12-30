@@ -18,6 +18,7 @@ use zeal_agents::login::{
     CliProbe, CliProgram, LoginContext, LoginOutcome, LoginProgress, LoginPrompt, ModelListError,
     logout_terminal_command, probe_cli, sign_in, sign_out, terminal_command,
 };
+use zeal_llm::SecretStore;
 use zeal_protocol::{
     BackendKind, CliSignIn, EventEnvelope, ModelCatalog, ProviderHealthEntry, ProviderLoginAction,
     ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus,
@@ -42,6 +43,9 @@ pub(super) enum PromptReply {
 #[derive(Default)]
 struct SignInState {
     cache: HashMap<BackendKind, CliSignIn>,
+    versions: HashMap<BackendKind, String>,
+    /// Generation of the probe that has not reported a sign-in state yet.
+    checking: HashMap<BackendKind, u64>,
     models: HashMap<BackendKind, (Option<u64>, ModelCatalog)>,
     active: HashMap<BackendKind, ActiveLogin>,
     last_final: HashMap<BackendKind, ProviderLoginStatus>,
@@ -96,12 +100,43 @@ impl SignInState {
             return None;
         }
         self.in_flight_probes.insert(backend, generation);
+        self.checking.insert(backend, generation);
         Some(generation)
     }
 
-    fn finish_probe(&mut self, backend: BackendKind, generation: u64) {
+    /// Returns `true` if a check ended.
+    fn finish_probe(&mut self, backend: BackendKind, generation: u64) -> bool {
         if self.in_flight_probes.get(&backend) == Some(&generation) {
             self.in_flight_probes.remove(&backend);
+        }
+        self.end_check(backend, generation)
+    }
+
+    /// Returns `true` if the check of this `generation` was still running.
+    fn end_check(&mut self, backend: BackendKind, generation: u64) -> bool {
+        let running = self.checking.get(&backend) == Some(&generation);
+        if running {
+            self.checking.remove(&backend);
+        }
+        running
+    }
+
+    /// Returns `true` if the version changed.
+    fn apply_version(
+        &mut self,
+        backend: BackendKind,
+        generation: u64,
+        version: Option<&str>,
+    ) -> bool {
+        if self.generation(backend) != generation {
+            return false;
+        }
+        match version {
+            Some(version) => {
+                let previous = self.versions.insert(backend, version.to_string());
+                previous.as_deref() != Some(version)
+            }
+            None => self.versions.remove(&backend).is_some(),
         }
     }
 
@@ -113,8 +148,9 @@ impl SignInState {
             // A `SignedIn` probe must not clear `Expired`, since the CLI may only
             // be reading a cached token that the server already rejected.
             (Some(CliSignIn::Expired), CliSignIn::SignedIn { .. }) => false,
-            // `Unknown` says nothing new.
-            (Some(known), CliSignIn::Unknown) if *known != CliSignIn::Unknown => false,
+            // `Unknown` says nothing new, but an old `SignedOut` must not keep blocking
+            // a user who may have signed in since.
+            (Some(CliSignIn::SignedIn { .. } | CliSignIn::Expired), CliSignIn::Unknown) => false,
             _ => self.cache.insert(backend, probed) != Some(probed),
         }
     }
@@ -253,17 +289,9 @@ impl SignInService {
         }
     }
 
-    /// Overlays cached CLI sign-in states onto `providers`.
+    /// Overlays cached CLI sign-in states, versions and running checks onto `providers`.
     pub(super) fn apply_cached_sign_in(&self, providers: &mut [ProviderHealthEntry]) {
-        let guard = self.lock_state();
-        for entry in providers {
-            if entry.acp_agent.is_none()
-                && matches!(entry.backend, BackendKind::Claude | BackendKind::Codex)
-                && let Some(sign_in) = guard.cache.get(&entry.backend).copied()
-            {
-                entry.sign_in = Some(sign_in);
-            }
-        }
+        apply_sign_in(&self.lock_state(), providers);
     }
 
     /// Broadcasts the current provider models snapshot.
@@ -373,7 +401,7 @@ impl SignInService {
             prev != Some(CliSignIn::Expired)
         };
         if changed {
-            self.spawn_sign_in_changed(settings_change);
+            self.spawn_sign_in_changed(settings_change, true);
         }
     }
 
@@ -397,7 +425,7 @@ impl SignInService {
             }
         };
         if was_expired {
-            self.spawn_sign_in_changed(settings_change);
+            self.spawn_sign_in_changed(settings_change, true);
         }
     }
 
@@ -408,6 +436,7 @@ impl SignInService {
             let mut guard = self.lock_state();
             guard.bump(BackendKind::Codex);
             guard.cache.remove(&BackendKind::Codex);
+            guard.versions.remove(&BackendKind::Codex);
             guard.models.remove(&BackendKind::Codex);
             self.send_models(&guard);
         }
@@ -447,12 +476,16 @@ impl SignInService {
         let service = Arc::clone(self);
         let handle = tokio::spawn(async move {
             // The model list can take much longer than the sign-in state.
-            let on_sign_in = |sign_in| {
-                let changed = service
-                    .lock_state()
-                    .apply_probe(backend, generation, sign_in);
-                if changed {
-                    service.spawn_sign_in_changed(settings_change.clone());
+            let on_sign_in = |sign_in, version: Option<&str>| {
+                let (changed, refresh) = {
+                    let mut guard = service.lock_state();
+                    let changed = guard.apply_probe(backend, generation, sign_in);
+                    let version = guard.apply_version(backend, generation, version);
+                    let ended = guard.end_check(backend, generation);
+                    (changed, version || ended)
+                };
+                if changed || refresh {
+                    service.spawn_sign_in_changed(settings_change.clone(), changed);
                 }
             };
             let probed = tokio::select! {
@@ -467,22 +500,26 @@ impl SignInService {
                         None => CliProbe {
                             sign_in: CliSignIn::Unknown,
                             account: None,
+                            version: None,
                             models: Some(Err(ModelListError::Failed)),
                         },
                     }
                 } => res,
             };
-            let sign_in_changed = {
+            let (sign_in_changed, refresh) = {
                 let mut guard = service.lock_state();
-                guard.finish_probe(backend, generation);
+                let ended = guard.finish_probe(backend, generation);
                 let sign_in_changed = guard.apply_probe(backend, generation, probed.sign_in);
+                let version = guard.apply_version(backend, generation, probed.version.as_deref());
                 if guard.apply_models(backend, generation, &probed) {
                     service.send_models(&guard);
                 }
-                sign_in_changed
+                (sign_in_changed, ended || version)
             };
-            if sign_in_changed {
-                service.broadcast_sign_in_changed(settings_change).await;
+            if sign_in_changed || refresh {
+                service
+                    .broadcast_sign_in_changed(settings_change, sign_in_changed)
+                    .await;
             }
         });
         self.record_task(handle);
@@ -647,7 +684,7 @@ impl SignInService {
             }
             if notify_change {
                 service
-                    .broadcast_sign_in_changed(settings_change.clone())
+                    .broadcast_sign_in_changed(settings_change.clone(), true)
                     .await;
             }
             if reprobe {
@@ -763,7 +800,7 @@ impl SignInService {
             }
             if notify_change {
                 service
-                    .broadcast_sign_in_changed(settings_change.clone())
+                    .broadcast_sign_in_changed(settings_change.clone(), true)
                     .await;
             }
             if reprobe {
@@ -827,22 +864,50 @@ impl SignInService {
         Ok(status)
     }
 
-    fn spawn_sign_in_changed(self: &Arc<Self>, settings_change: Option<SettingsChange>) {
+    fn spawn_sign_in_changed(
+        self: &Arc<Self>,
+        settings_change: Option<SettingsChange>,
+        announce: bool,
+    ) {
         let service = Arc::clone(self);
         let handle = tokio::spawn(async move {
-            service.broadcast_sign_in_changed(settings_change).await;
+            service
+                .broadcast_sign_in_changed(settings_change, announce)
+                .await;
         });
         self.record_task(handle);
     }
 
-    async fn broadcast_sign_in_changed(&self, settings_change: Option<SettingsChange>) {
+    /// Sends the health list, and the settings too if `announce` is set.
+    async fn broadcast_sign_in_changed(
+        &self,
+        settings_change: Option<SettingsChange>,
+        announce: bool,
+    ) {
+        let secrets = settings_change.as_ref().map(|sc| sc.source.secrets());
+        self.broadcast_health(secrets).await;
+        if let Some(change) = settings_change.filter(|_| announce) {
+            let res = blocking(move || {
+                let mut applied = change.source.lock();
+                let state = change.sync(&mut applied)?;
+                change.announce(state);
+                Ok(())
+            })
+            .await;
+            if let Err(err) = res {
+                warn!(error = %err, "failed to announce settings after sign-in change");
+            }
+        }
+    }
+
+    /// Sends the complete provider health list to every client.
+    pub(super) async fn broadcast_health(&self, secrets: Option<Arc<dyn SecretStore>>) {
         let config = self.live_config.current();
         let default_backend = config
             .routing
             .default_backend
             .unwrap_or(self.default_backend);
         let rate_limits = Arc::clone(&self.rate_limits);
-        let secrets = settings_change.as_ref().map(|sc| sc.source.secrets());
         let probe_dir = self.config_dir.clone();
         let providers = blocking(move || {
             Ok(evaluate_provider_health(
@@ -856,25 +921,34 @@ impl SignInService {
         })
         .await;
         if let Ok(mut providers) = providers {
-            self.apply_cached_sign_in(&mut providers);
-            let _ = self.tx.send(EventEnvelope {
-                session_id: String::new(),
-                seq: 0,
-                event: ServerEvent::ProviderHealthUpdated { providers },
-            });
+            // Sent under the lock, so an older state never arrives last.
+            let guard = self.lock_state();
+            apply_sign_in(&guard, &mut providers);
+            let _ = self.tx.send(health_event(providers));
         }
-        if let Some(change) = settings_change {
-            let res = blocking(move || {
-                let mut applied = change.source.lock();
-                let state = change.sync(&mut applied)?;
-                change.announce(state);
-                Ok(())
-            })
-            .await;
-            if let Err(err) = res {
-                warn!(error = %err, "failed to announce settings after sign-in change");
+    }
+}
+
+fn apply_sign_in(state: &SignInState, providers: &mut [ProviderHealthEntry]) {
+    for entry in providers {
+        if entry.acp_agent.is_none()
+            && matches!(entry.backend, BackendKind::Claude | BackendKind::Codex)
+        {
+            if let Some(sign_in) = state.cache.get(&entry.backend).copied() {
+                entry.sign_in = Some(sign_in);
             }
+            entry.cli_version = state.versions.get(&entry.backend).cloned();
+            entry.sign_in_checking = state.checking.contains_key(&entry.backend);
         }
+    }
+}
+
+/// The live, never stored, health list that every client shows.
+pub(super) fn health_event(providers: Vec<ProviderHealthEntry>) -> EventEnvelope {
+    EventEnvelope {
+        session_id: String::new(),
+        seq: 0,
+        event: ServerEvent::ProviderHealthUpdated { providers },
     }
 }
 
@@ -981,6 +1055,8 @@ mod tests {
         assert!(!state.apply_probe(backend, current, CliSignIn::Unknown));
         assert_eq!(state.cache.get(&backend), Some(&signed_in));
         assert!(state.apply_probe(backend, current, CliSignIn::SignedOut));
+        // Onboarding blocks on `SignedOut`, so a failed check must not keep it.
+        assert!(state.apply_probe(backend, current, CliSignIn::Unknown));
     }
 
     #[test]
@@ -1017,6 +1093,7 @@ mod tests {
         let late = CliProbe {
             sign_in: signed_in,
             account: Some(1),
+            version: None,
             models: Some(Ok(vec![model("old-model")])),
         };
         state.finish_probe(backend, g0);
@@ -1028,6 +1105,7 @@ mod tests {
         let live_a = CliProbe {
             sign_in: signed_in,
             account: Some(10),
+            version: None,
             models: Some(Ok(vec![model("gpt-a")])),
         };
         state.finish_probe(backend, g1);
@@ -1043,6 +1121,7 @@ mod tests {
         let fail_same = CliProbe {
             sign_in: signed_in,
             account: Some(10),
+            version: None,
             models: Some(Err(ModelListError::Failed)),
         };
         assert!(state.apply_models(backend, g1, &fail_same));
@@ -1057,6 +1136,7 @@ mod tests {
         let fail_unknown = CliProbe {
             sign_in: CliSignIn::Unknown,
             account: None,
+            version: None,
             models: Some(Err(ModelListError::Failed)),
         };
         assert!(!state.apply_models(backend, g1, &fail_unknown));
@@ -1066,6 +1146,7 @@ mod tests {
         let fail_other = CliProbe {
             sign_in: signed_in,
             account: Some(20),
+            version: None,
             models: Some(Err(ModelListError::Failed)),
         };
         assert!(state.apply_models(backend, g1, &fail_other));
@@ -1079,6 +1160,7 @@ mod tests {
         let live_b = CliProbe {
             sign_in: signed_in,
             account: Some(20),
+            version: None,
             models: Some(Ok(vec![model("gpt-b")])),
         };
         assert!(state.apply_models(backend, g1, &live_b));
@@ -1093,6 +1175,7 @@ mod tests {
         let signed_out = CliProbe {
             sign_in: CliSignIn::SignedOut,
             account: None,
+            version: None,
             models: None,
         };
         assert!(state.apply_models(backend, g1, &signed_out));

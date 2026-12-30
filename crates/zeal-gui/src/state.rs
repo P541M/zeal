@@ -31,11 +31,11 @@ use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
     ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserPhase,
-    CheckoutMode, CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage,
-    LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
-    ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus, RepoPullDiscovery, ServerEvent,
-    SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus, WorkspaceTrustState,
-    WorktreeStatus, WorktreeSummary,
+    CheckoutMode, CheckpointKind, CliSignIn, ClientCommand, ConnectionKey, EventEnvelope,
+    HookStage, LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind,
+    PermissionDecision, ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus,
+    RepoPullDiscovery, ServerEvent, SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus,
+    WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -2821,6 +2821,7 @@ impl GuiState {
             &self.available_backends,
             &self.settings.provider_keys,
             config,
+            &self.setup.provider_health,
         );
         Some(if rows.iter().any(|row| row.ready && row.enabled) {
             format!(
@@ -2859,6 +2860,7 @@ impl GuiState {
             &self.available_backends,
             &self.settings.provider_keys,
             config,
+            &self.setup.provider_health,
         );
         if !rows
             .iter()
@@ -3369,7 +3371,9 @@ impl GuiState {
                 let provider = model_provider_for_id(model);
                 self.native_provider_configured(provider)
             }
-            BackendKind::Claude | BackendKind::Codex => self.cli_backend_launchable(backend, None),
+            BackendKind::Claude | BackendKind::Codex => {
+                self.cli_backend_launchable(backend, None) && !self.cli_signed_out(backend)
+            }
             BackendKind::Acp => {
                 let agent = self
                     .setup
@@ -3380,6 +3384,16 @@ impl GuiState {
             }
             BackendKind::Echo => true,
         }
+    }
+
+    /// Returns `true` if the CLI reported that nobody is signed in. An expired or
+    /// unverified sign-in may continue: it can outlast a sign-in done in a terminal.
+    fn cli_signed_out(&self, backend: BackendKind) -> bool {
+        matches!(backend, BackendKind::Claude | BackendKind::Codex)
+            && self
+                .setup
+                .cli_health(backend, None)
+                .is_some_and(|entry| entry.sign_in == Some(CliSignIn::SignedOut))
     }
 
     /// Returns `true` if a CLI/ACP backend is locally executable/launchable
@@ -3448,10 +3462,12 @@ impl GuiState {
                     return false;
                 }
                 match self.setup.agent_mode {
-                    SetupAgentMode::Cli => self.cli_backend_launchable(
-                        self.setup.selected_backend,
-                        self.setup.selected_acp_agent.as_deref(),
-                    ),
+                    SetupAgentMode::Cli => {
+                        self.cli_backend_launchable(
+                            self.setup.selected_backend,
+                            self.setup.selected_acp_agent.as_deref(),
+                        ) && !self.cli_signed_out(self.setup.selected_backend)
+                    }
                     SetupAgentMode::ApiKey => {
                         self.native_provider_configured(self.setup.selected_provider)
                             && self.setup_model_matches_provider(self.setup.selected_provider)

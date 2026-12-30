@@ -192,7 +192,8 @@ async fn core_engine_broadcasts_provider_health_updated_on_rate_limit_hit() {
             () = &mut deadline => panic!("timed out waiting for idle"),
             res = rx.recv() => {
                 if let Ok(EventEnvelope { session_id, event, .. }) = res
-                    && session_id == sid
+                    // The health list is live only, so it names no session.
+                    && (session_id == sid || session_id.is_empty())
                 {
                     if let ServerEvent::ProviderHealthUpdated { ref providers } = event
                         && providers.iter().any(|p| {
