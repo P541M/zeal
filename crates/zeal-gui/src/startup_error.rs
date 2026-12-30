@@ -302,7 +302,7 @@ enum StopDaemonState {
     Failed(String),
 }
 
-struct StartupErrorView {
+pub(super) struct StartupErrorView {
     report: StartupErrorReport,
     paths: Option<ZealPaths>,
     stop_state: StopDaemonState,
@@ -315,7 +315,7 @@ struct StartupErrorView {
 }
 
 impl StartupErrorView {
-    fn new(
+    pub(super) fn new(
         report: StartupErrorReport,
         paths: Option<ZealPaths>,
         window: &mut Window,

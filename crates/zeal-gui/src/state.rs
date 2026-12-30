@@ -2864,7 +2864,7 @@ impl GuiState {
         if self.pending_confirmation.is_some() {
             return KeyTarget::Confirmation;
         }
-        if self.setup.open {
+        if self.setup.open && self.pending_approvals.is_empty() {
             return KeyTarget::Onboarding;
         }
         if self.new_project_modal.open {
@@ -3538,6 +3538,18 @@ impl GuiState {
         self.invalidate_changes();
         self.invalidate_pulls_generation();
         self.clear_active_review_for_disconnect();
+        if self.setup.open {
+            self.setup.awaiting_default_save = false;
+            self.setup.pending_advance_to_project = false;
+            self.setup.awaiting_status_save = None;
+            if self.setup.step == SetupStep::Pending && !self.setup.session_confirmed {
+                self.setup.session_create_error=Some("Connection lost. Check your recent sessions before opening this project again.".into());
+                self.setup.active_request_id = None;
+                self.setup.pending_project_root = None;
+                self.setup.step = SetupStep::Project;
+                self.awaiting_session_create = false;
+            }
+        }
         self.settings.apply_disconnect();
         self.connections.apply_disconnect();
     }
