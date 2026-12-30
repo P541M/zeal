@@ -5,9 +5,9 @@ use super::{
 use crate::actions::sanitize_single_line;
 use crate::icons::Icon;
 use crate::settings_model::{NewTabChoice, OriginList, SettingsFocus, format_bytes, next_zoom};
-use crate::theme::{ThemeTokens, radius};
+use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar};
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_core::config::{BrowserViewport, LinkTarget, SearchProvider};
 use zeal_protocol::ClientCommand;
 
@@ -95,10 +95,8 @@ fn toggle_row(
 }
 
 /// The values of one key, each as `(label, TOML literal, selected)`.
-fn choice_row<const N: usize>(
+fn choice_group<const N: usize>(
     id: &'static str,
-    title: &str,
-    description: Option<&str>,
     key: &'static str,
     choices: [(&str, &'static str, bool); N],
     tokens: &ThemeTokens,
@@ -112,7 +110,50 @@ fn choice_row<const N: usize>(
             }),
         ));
     }
-    setting_row(title, description, group, tokens)
+    group
+}
+
+/// A setting whose control moves below the text when both do not fit side by side.
+fn wrapping_row(
+    title: &'static str,
+    description: &'static str,
+    control: impl IntoElement,
+    tokens: &ThemeTokens,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(radius::ROW))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(220.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(font_size::BASE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(description),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
 }
 
 /// A one-line text field of the settings.
@@ -193,9 +234,9 @@ fn zoom_row(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>
             app.remove_config_key("browser", "zoom_percent", cx);
         }))
     };
-    setting_row(
+    wrapping_row(
         "Default zoom",
-        Some("Applies to every page, also while an agent uses it."),
+        "Applies to every page, also while an agent uses it.",
         div()
             .flex()
             .items_center()
@@ -237,52 +278,58 @@ fn browsing_card(
     }
 
     let mut card = grouped_card(tokens)
-        .child(choice_row(
-            "br-links",
+        .child(wrapping_row(
             "Open web links in",
-            Some("Zeal's browser has its own profile, so you may need to sign in."),
-            "open_links",
-            [
-                ("System browser", "\"system\"", links == LinkTarget::System),
-                (
-                    "Zeal browser",
-                    "\"embedded\"",
-                    links == LinkTarget::Embedded,
-                ),
-            ],
+            "Zeal's browser has its own profile, so you may need to sign in.",
+            choice_group(
+                "br-links",
+                "open_links",
+                [
+                    ("System browser", "\"system\"", links == LinkTarget::System),
+                    (
+                        "Zeal browser",
+                        "\"embedded\"",
+                        links == LinkTarget::Embedded,
+                    ),
+                ],
+                tokens,
+                cx,
+            ),
             tokens,
-            cx,
         ))
         .child(row_divider(tokens))
-        .child(choice_row(
-            "br-search",
+        .child(wrapping_row(
             "Search engine",
-            Some("Used when you press Enter on text that is not an address."),
-            "search_provider",
-            [
-                ("Google", "\"google\"", search == SearchProvider::Google),
-                (
-                    "DuckDuckGo",
-                    "\"duckduckgo\"",
-                    search == SearchProvider::DuckDuckGo,
-                ),
-                ("Bing", "\"bing\"", search == SearchProvider::Bing),
-                ("Brave", "\"brave\"", search == SearchProvider::Brave),
-            ],
+            "Used when you press Enter on text that is not an address.",
+            choice_group(
+                "br-search",
+                "search_provider",
+                [
+                    ("Google", "\"google\"", search == SearchProvider::Google),
+                    (
+                        "DuckDuckGo",
+                        "\"duckduckgo\"",
+                        search == SearchProvider::DuckDuckGo,
+                    ),
+                    ("Bing", "\"bing\"", search == SearchProvider::Bing),
+                    ("Brave", "\"brave\"", search == SearchProvider::Brave),
+                ],
+                tokens,
+                cx,
+            ),
             tokens,
-            cx,
         ))
         .child(row_divider(tokens))
-        .child(setting_row(
+        .child(wrapping_row(
             "New tab page",
-            Some("A public page keeps local pages closed in the other chats of this project."),
+            "A public page keeps local pages closed in the other chats of this project.",
             tabs,
             tokens,
         ));
     if new_tab == NewTabChoice::Custom {
         card = card.child(
             div()
-                .px_4()
+                .px(px(14.0))
                 .pb_3()
                 .flex()
                 .flex_row()
@@ -438,38 +485,44 @@ pub(super) fn render_browser_section(
         .child(row_divider(tokens))
         .child(setting_row("Browser", Some(&chosen), selector, tokens))
         .child(row_divider(tokens))
-        .child(choice_row(
-            "br-viewport",
+        .child(setting_row(
             "Viewport",
             None,
-            "viewport",
-            [
-                (
-                    "Desktop",
-                    "\"desktop\"",
-                    browser.viewport == BrowserViewport::Desktop,
-                ),
-                (
-                    "Mobile",
-                    "\"mobile\"",
-                    browser.viewport == BrowserViewport::Mobile,
-                ),
-            ],
+            choice_group(
+                "br-viewport",
+                "viewport",
+                [
+                    (
+                        "Desktop",
+                        "\"desktop\"",
+                        browser.viewport == BrowserViewport::Desktop,
+                    ),
+                    (
+                        "Mobile",
+                        "\"mobile\"",
+                        browser.viewport == BrowserViewport::Mobile,
+                    ),
+                ],
+                tokens,
+                cx,
+            ),
             tokens,
-            cx,
         ))
         .child(row_divider(tokens))
-        .child(choice_row(
-            "br-headless",
+        .child(setting_row(
             "Browser window",
             None,
-            "headless",
-            [
-                ("Headless", "true", browser.headless),
-                ("Visible", "false", !browser.headless),
-            ],
+            choice_group(
+                "br-headless",
+                "headless",
+                [
+                    ("Headless", "true", browser.headless),
+                    ("Visible", "false", !browser.headless),
+                ],
+                tokens,
+                cx,
+            ),
             tokens,
-            cx,
         ))
         .child(row_divider(tokens))
         .child(toggle_row(
