@@ -1,4 +1,5 @@
-//! Git & Worktrees: where new worktrees go, GitHub accounts, and branch discovery consent.
+//! Git & Worktrees: where new worktrees go, what Review compares, GitHub accounts, and branch
+//! discovery consent.
 
 use super::{
     group_label, grouped_card, option_pill, row_divider, section_heading, segment_pill,
@@ -10,6 +11,7 @@ use crate::settings_model::{GitPreferences, SettingsSection};
 use crate::theme::{ThemeTokens, font_size};
 use crate::views::{MONO_FONT, ZealGuiApp, text_tooltip};
 use gpui::{Context, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
+use zeal_core::config::{ReviewComparison, ReviewDefaults};
 use zeal_protocol::{ClientCommand, GitHubAccountSummary, PullDiscoveryPolicy, RepoPullDiscovery};
 
 /// Longest path shown in one line. The rest is in the tooltip.
@@ -83,11 +85,13 @@ pub(super) fn render_git_section(
         .gap_3()
         .child(section_heading(
             "Git & Worktrees",
-            "Where new worktrees go, and what Zeal may ask GitHub.",
+            "Where new worktrees go, what Review compares, and what Zeal may ask GitHub.",
             tokens,
         ))
         .child(group_label("Worktrees", tokens))
         .child(worktree_card(app, preferences, tokens, cx))
+        .child(group_label("Review", tokens))
+        .child(review_card(app, tokens, cx))
         .child(group_label("GitHub", tokens))
         .child(accounts_card(app, tokens, cx))
         .child(group_label("Pull request discovery", tokens))
@@ -161,6 +165,128 @@ fn worktree_card(
         ));
     }
     card
+}
+
+/// A segmented choice between Review modes. `None` stands for the value of all projects.
+fn comparison_control(
+    id: &'static str,
+    choices: &[(&str, Option<ReviewComparison>)],
+    selected: Option<ReviewComparison>,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+    save: fn(&mut ZealGuiApp, Option<ReviewComparison>) -> Option<ClientCommand>,
+) -> gpui::Div {
+    let mut group = segmented_group(tokens);
+    for (index, (label, choice)) in choices.iter().copied().enumerate() {
+        group = group.child(
+            segment_pill((id, index), label, choice == selected, tokens).on_click(cx.listener(
+                move |app, _ev, _w, cx| {
+                    if let Some(command) = save(app, choice) {
+                        app.send(command);
+                    }
+                    cx.notify();
+                },
+            )),
+        );
+    }
+    group
+}
+
+fn review_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>) -> gpui::Div {
+    let settings = &app.state.settings;
+    let global = &settings.parsed_config.review;
+    let working = ("Working tree", Some(ReviewComparison::WorkingTree));
+    let branch = ("Branch", Some(ReviewComparison::Branch));
+    let mut card = grouped_card(tokens).child(setting_row(
+        "Comparison",
+        Some("What Review shows first: uncommitted changes, or a branch against its base."),
+        comparison_control(
+            "review-comparison",
+            &[working, branch],
+            Some(global.comparison),
+            tokens,
+            cx,
+            |app, choice| {
+                let literal = match choice? {
+                    ReviewComparison::WorkingTree => "\"working_tree\"",
+                    ReviewComparison::Branch => "\"branch\"",
+                };
+                app.state
+                    .settings
+                    .build_set_config_value_command("review", "comparison", literal)
+            },
+        ),
+        tokens,
+    ));
+    let short = |base: &str| {
+        let name = base
+            .strip_prefix("refs/heads/")
+            .or_else(|| base.strip_prefix("refs/remotes/"));
+        sanitize_single_line(name.unwrap_or(base))
+    };
+    if let Some(base) = &global.base {
+        card = card.child(note(
+            format!("Base for all projects, from config.toml: {}", short(base)),
+            tokens.text_secondary,
+        ));
+    }
+    if !app.state.has_workspace() {
+        return card.child(note(
+            "Open a project to set its own comparison and base.",
+            tokens.text_muted,
+        ));
+    }
+    let project = settings.project_review(&app.state.workspace_root);
+    let defaults = project.map(|(_, p)| p);
+    card = card.child(row_divider(tokens)).child(setting_row(
+        "This project",
+        Some("Default follows the choice above."),
+        comparison_control(
+            "review-project-comparison",
+            &[("Default", None), working, branch],
+            defaults.and_then(|p| p.comparison),
+            tokens,
+            cx,
+            |app, choice| {
+                let root = app.state.workspace_root.clone();
+                let settings = &mut app.state.settings;
+                let mut defaults = settings
+                    .project_review(&root)
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_default();
+                defaults.comparison = choice;
+                settings.build_set_project_review_command(&root, &defaults)
+            },
+        ),
+        tokens,
+    ));
+    let base = match defaults.and_then(|p| p.base.as_deref()) {
+        Some(base) => format!("{} for this project.", short(base)),
+        None => match &global.base {
+            Some(base) => format!("{}, as for all projects.", short(base)),
+            None => "The repository's default branch.".to_string(),
+        },
+    };
+    let help = format!("{base} Change it from the base menu in Review.");
+    let mut control = div();
+    if project.is_some() {
+        control = control.child(
+            option_pill(("review-project-reset", 0), "Reset", false, tokens).on_click(cx.listener(
+                |app, _ev, _w, cx| {
+                    let root = app.state.workspace_root.clone();
+                    if let Some(command) = app
+                        .state
+                        .settings
+                        .build_set_project_review_command(&root, &ReviewDefaults::default())
+                    {
+                        app.send(command);
+                    }
+                    cx.notify();
+                },
+            )),
+        );
+    }
+    card.child(setting_row("Base", Some(&help), control, tokens))
 }
 
 fn account_lines(account: &GitHubAccountSummary, now: i64) -> (String, String) {

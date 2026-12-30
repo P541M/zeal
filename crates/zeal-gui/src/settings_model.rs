@@ -3,8 +3,10 @@
 //! `config.toml` editing, and CSV/JSON usage export.
 
 use crate::actions::{reveal_hidden_characters, sanitize_single_line};
+use crate::right_pane::normalize_workspace_key;
 use crate::text_cursor::TextCursor;
 use std::fmt;
+use zeal_core::config::{ReviewComparison, ReviewDefaults};
 use zeal_core::{DEFAULT_NEW_TAB_URL, ProviderId, ZealConfig, set_provider_enabled_toml};
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DetectedBrowser,
@@ -888,6 +890,12 @@ pub fn set_toml_value(
     key: &str,
     value_literal: &str,
 ) -> Result<String, TomlEditError> {
+    // The line scan splits at the first `=`.
+    if key.contains('=') {
+        return Err(TomlEditError::UnsafeToEdit(format!(
+            "A name with '=' cannot be saved here; edit [{table}] in the raw config.toml editor."
+        )));
+    }
     let before = parse_toml_table(raw)?;
     let parsed_value = parse_value_literal(value_literal)?;
     let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
@@ -947,6 +955,17 @@ pub fn remove_toml_key(raw: &str, table: &str, key: &str) -> Result<String, Toml
     let mut lines = split_lines_preserving_endings(raw);
     let scan = scan_toml_lines(&lines, table, key)?;
     let Some(target_idx) = scan.key_line else {
+        // A key that is written another way must not pass as removed.
+        let name = key_name(key);
+        let present = table
+            .split('.')
+            .try_fold(&before, |t, segment| t.get(segment)?.as_table())
+            .is_some_and(|t| t.contains_key(&name));
+        if present {
+            return Err(TomlEditError::UnsafeToEdit(format!(
+                "[{table}] is written in another form; edit it in the raw config.toml editor."
+            )));
+        }
         return Ok(raw.to_string());
     };
     let (content, _) = &lines[target_idx];
@@ -957,6 +976,14 @@ pub fn remove_toml_key(raw: &str, table: &str, key: &str) -> Result<String, Toml
     let output = join_lines(&lines);
     verify_single_key_change(&before, &output, table, key, None)?;
     Ok(output)
+}
+
+/// The name that a key means. A quoted key, such as a path, is decoded.
+fn key_name(key: &str) -> String {
+    toml::from_str::<toml::Table>(&format!("{key} = 0"))
+        .ok()
+        .and_then(|table| table.into_iter().next())
+        .map_or_else(|| key.to_string(), |(name, _)| name)
 }
 
 fn parse_toml_table(raw: &str) -> Result<toml::Table, TomlEditError> {
@@ -1322,12 +1349,13 @@ fn verify_single_key_change(
         };
         cursor = sub;
     }
+    let name = key_name(key);
     match new_val {
         Some(v) => {
-            cursor.insert(key.to_string(), v);
+            cursor.insert(name, v);
         }
         None => {
-            cursor.remove(key);
+            cursor.remove(&name);
         }
     }
     if expected != after {
@@ -1820,6 +1848,57 @@ impl SettingsViewState {
         // As a TOML string, so that the backslashes of a Windows path survive.
         let literal = toml::Value::String(path.to_string()).to_string();
         self.build_set_config_value_command("worktrees", "root", &literal)
+    }
+
+    /// The `[review.projects]` entry of `workspace_root`, with the path as it is configured.
+    #[must_use]
+    pub fn project_review(&self, workspace_root: &str) -> Option<(&str, &ReviewDefaults)> {
+        let key = normalize_workspace_key(workspace_root.trim());
+        self.parsed_config
+            .review
+            .projects
+            .iter()
+            .find(|(path, _)| normalize_workspace_key(path) == key)
+            .map(|(path, defaults)| (path.as_str(), defaults))
+    }
+
+    /// What Review starts with in `workspace_root`: the project's value, then the global one.
+    #[must_use]
+    pub fn review_defaults(&self, workspace_root: &str) -> (ReviewComparison, Option<String>) {
+        let global = &self.parsed_config.review;
+        let project = self.project_review(workspace_root).map(|(_, p)| p);
+        (
+            project
+                .and_then(|p| p.comparison)
+                .unwrap_or(global.comparison),
+            project
+                .and_then(|p| p.base.clone())
+                .or_else(|| global.base.clone()),
+        )
+    }
+
+    /// Saves the Review defaults of one project, or removes its entry when both are unset.
+    pub fn build_set_project_review_command(
+        &mut self,
+        workspace_root: &str,
+        defaults: &ReviewDefaults,
+    ) -> Option<ClientCommand> {
+        if workspace_root.trim().is_empty() {
+            return None;
+        }
+        // An entry for the same folder keeps its spelling, so that there is never a second.
+        let configured = self.project_review(workspace_root).map(|(path, _)| path);
+        let exists = configured.is_some();
+        let path = configured.unwrap_or(workspace_root).to_string();
+        let key = toml::Value::String(path).to_string();
+        let value = toml::Value::try_from(defaults).ok()?;
+        if value.as_table().is_some_and(toml::Table::is_empty) {
+            if !exists {
+                return None;
+            }
+            return self.build_remove_config_key_command("review.projects", &key);
+        }
+        self.build_set_config_value_command("review.projects", &key, &value.to_string())
     }
 
     /// Marks an outgoing `ListExtensions` refresh request.
