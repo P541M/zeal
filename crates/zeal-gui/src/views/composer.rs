@@ -1125,6 +1125,58 @@ pub(crate) fn render_model_popover_anchored(
                     ),
             )
         })
+        .when_some(app.state.codex_catalog_notice(), |card, notice| {
+            let checking = app.checking_providers;
+            card.child(
+                div()
+                    .mx_2()
+                    .my_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .child(notice),
+                    )
+                    .child(
+                        div()
+                            .id("refresh-codex-models-btn")
+                            .flex_shrink_0()
+                            .when(!checking, |btn| btn.cursor_pointer())
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(radius::TRIGGER))
+                            .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                            .when(!checking, |btn| {
+                                btn.hover(|s| {
+                                    s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover))
+                                })
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(if checking {
+                                tokens.text_muted
+                            } else {
+                                tokens.text_primary
+                            }))
+                            .child(if checking { "Checking…" } else { "Refresh" })
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                if !app.checking_providers {
+                                    app.check_agents();
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+        })
         .when_some(app.model_picker_notice.clone(), |card, notice| {
             card.child(
                 div()

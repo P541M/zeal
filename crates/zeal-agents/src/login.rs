@@ -2,8 +2,11 @@
 
 use crate::ChildPidCallback;
 use crate::claude::claude_child_env;
-use crate::codex::codex_child_env;
+use crate::codex::{codex_child_env, parse_model_list_page};
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use zeal_process::{ManagedChild, resolve_outside_workspaces, set_windows_batch_cwd_guard};
 use zeal_protocol::{
-    BackendKind, CliAuthMethod, CliSignIn, ProviderLoginFailure, ProviderLoginMethod, SecretText,
+    AdvertisedModel, BackendKind, CliAuthMethod, CliSignIn, ProviderLoginFailure,
+    ProviderLoginMethod, SecretText,
 };
 
 /// Whether Zeal starts `claude auth login` directly rather than showing only the
@@ -41,12 +45,35 @@ const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// Maximum length of a single output line read from a CLI subprocess.
 const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
+/// Maximum length of a single `model/list` JSON-RPC response line (1 MiB).
+const MAX_MODEL_LIST_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum number of `model/list` pages fetched during a single probe.
+const MAX_MODEL_LIST_PAGES: usize = 20;
+/// Maximum number of unique models collected across all `model/list` pages.
+const MAX_MODEL_LIST_MODELS: usize = 500;
 /// Maximum byte length of a sign-in URL accepted from a CLI.
 const MAX_URL_BYTES: usize = 8 * 1024;
 /// Maximum byte length of a device code accepted from a CLI.
 const MAX_USER_CODE_BYTES: usize = 128;
 /// Image names considered part of the Claude CLI process chain on Windows.
 const CLAUDE_CLI_IMAGE_NAMES: &[&str] = &["cmd.exe", "claude.exe", "node.exe"];
+
+/// Failure mode when listing models from a provider CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelListError {
+    Unsupported,
+    Failed,
+}
+
+/// Result of one status probe of a provider CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliProbe {
+    pub sign_in: CliSignIn,
+    /// Identifies the account within this process only. Never sent, stored or logged.
+    pub account: Option<u64>,
+    /// `None` if models were not asked for (Claude Code, or signed out).
+    pub models: Option<Result<Vec<AdvertisedModel>, ModelListError>>,
+}
 
 /// Executable and optional arguments used to invoke a provider CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,22 +329,26 @@ pub fn parse_codex_account_read_result(result: &Value) -> CliSignIn {
     }
 }
 
-/// Probes the current CLI sign-in state for `backend` (`Claude` or `Codex`).
-pub async fn probe_sign_in(
-    backend: BackendKind,
-    program: &CliProgram,
-    ctx: &LoginContext,
-) -> CliSignIn {
+/// Probes the current CLI sign-in state (and Codex model catalog) for `backend`.
+pub async fn probe_cli(backend: BackendKind, program: &CliProgram, ctx: &LoginContext) -> CliProbe {
     let started = Instant::now();
     let result = match backend {
-        BackendKind::Codex => probe_codex_sign_in(program, ctx).await,
-        BackendKind::Claude => probe_claude_sign_in(program, ctx).await,
-        _ => CliSignIn::Unknown,
+        BackendKind::Codex => probe_codex_cli(program, ctx).await,
+        BackendKind::Claude => CliProbe {
+            sign_in: probe_claude_sign_in(program, ctx).await,
+            account: None,
+            models: None,
+        },
+        _ => CliProbe {
+            sign_in: CliSignIn::Unknown,
+            account: None,
+            models: None,
+        },
     };
     debug!(
         backend = backend.as_str(),
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "completed provider sign-in probe"
+        "completed provider CLI probe"
     );
     result
 }
@@ -457,7 +488,12 @@ fn claude_args(program: &CliProgram, subcommand: &[&str]) -> Vec<String> {
     args
 }
 
-async fn probe_codex_sign_in(program: &CliProgram, ctx: &LoginContext) -> CliSignIn {
+async fn probe_codex_cli(program: &CliProgram, ctx: &LoginContext) -> CliProbe {
+    let failed = CliProbe {
+        sign_in: CliSignIn::Unknown,
+        account: None,
+        models: Some(Err(ModelListError::Failed)),
+    };
     let args = codex_args(program);
     let Ok((mut child, _guard)) = spawn_login_child(
         BackendKind::Codex,
@@ -468,21 +504,20 @@ async fn probe_codex_sign_in(program: &CliProgram, ctx: &LoginContext) -> CliSig
         Stdio::piped(),
         Stdio::null(),
     ) else {
-        return CliSignIn::Unknown;
+        return failed;
     };
     let Some(stdin) = child.child_mut().stdin.take() else {
         child.kill_tree();
-        return CliSignIn::Unknown;
+        return failed;
     };
     let Some(stdout) = child.child_mut().stdout.take() else {
         child.kill_tree();
-        return CliSignIn::Unknown;
+        return failed;
     };
-    let status =
-        run_codex_account_read_protocol(BufReader::new(stdout), stdin, PROBE_TIMEOUT).await;
+    let probe = run_codex_probe_protocol(BufReader::new(stdout), stdin, PROBE_TIMEOUT).await;
     child.kill_tree();
     let _ = child.wait().await;
-    status
+    probe
 }
 
 async fn sign_in_codex(
@@ -770,8 +805,11 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-async fn read_next_json<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Value>> {
-    while let Some(line) = read_bounded_line(reader, MAX_OUTPUT_LINE_BYTES).await? {
+async fn read_next_json<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Value>> {
+    while let Some(line) = read_bounded_line(reader, max_bytes).await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -808,7 +846,7 @@ where
         .map_err(|_| ProviderLoginFailure::CliFailed)?;
 
     let wait_init = async {
-        while let Some(msg) = read_next_json(reader)
+        while let Some(msg) = read_next_json(reader, MAX_OUTPUT_LINE_BYTES)
             .await
             .map_err(|_| ProviderLoginFailure::CliFailed)?
         {
@@ -844,22 +882,125 @@ fn classify_rpc_error(err: &Value, is_device: bool) -> ProviderLoginFailure {
     }
 }
 
-/// Runs the Codex `account/read` JSON-RPC protocol over generic async streams.
-pub async fn run_codex_account_read_protocol<R, W>(
-    mut reader: R,
-    mut writer: W,
+fn hash_codex_account(result: &Value) -> Option<u64> {
+    let account = result.get("account")?.as_object()?;
+    // shortcut: an API-key account reports no identity (only `{"type":"apiKey"}`),
+    // so swapping one key for another looks like the same account. A successful
+    // refresh still replaces the list; only a failed one could show the old key's
+    // list, marked stale.
+    let compact = serde_json::to_string(account).ok()?;
+    let mut hasher = DefaultHasher::new();
+    compact.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+fn classify_model_list_rpc_error(err: &Value) -> ModelListError {
+    let code = err.get("code").and_then(Value::as_i64);
+    match code {
+        Some(-32601) => ModelListError::Unsupported,
+        Some(-32600)
+            if err
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.contains("unknown variant")) =>
+        {
+            ModelListError::Unsupported
+        }
+        _ => ModelListError::Failed,
+    }
+}
+
+async fn fetch_codex_model_list<R, W>(
+    reader: &mut R,
+    writer: &mut W,
     timeout: Duration,
-) -> CliSignIn
+) -> Result<Vec<AdvertisedModel>, ModelListError>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let work = async {
+        let mut req_id: i64 = 3;
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut models: Vec<AdvertisedModel> = Vec::new();
+
+        for _ in 0..MAX_MODEL_LIST_PAGES {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "model/list",
+                "params": params,
+            });
+            if write_jsonrpc(writer, &req).await.is_err() {
+                return Err(ModelListError::Failed);
+            }
+
+            let mut page_reply = None;
+            while let Ok(Some(msg)) = read_next_json(reader, MAX_MODEL_LIST_LINE_BYTES).await {
+                if msg.get("id").and_then(Value::as_i64) == Some(req_id) {
+                    page_reply = Some(msg);
+                    break;
+                }
+            }
+            let Some(msg) = page_reply else {
+                return Err(ModelListError::Failed);
+            };
+            if let Some(err) = msg.get("error") {
+                return Err(classify_model_list_rpc_error(err));
+            }
+            let Some((page_models, next_cursor)) =
+                msg.get("result").and_then(parse_model_list_page)
+            else {
+                return Err(ModelListError::Failed);
+            };
+            for model in page_models {
+                if seen_ids.insert(model.id.clone()) {
+                    if models.len() >= MAX_MODEL_LIST_MODELS {
+                        return Err(ModelListError::Failed);
+                    }
+                    models.push(model);
+                }
+            }
+            match next_cursor {
+                None => return Ok(models),
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(ModelListError::Failed);
+                    }
+                    cursor = Some(next);
+                    req_id += 1;
+                }
+            }
+        }
+        Err(ModelListError::Failed)
+    };
+    tokio::time::timeout(timeout, work)
+        .await
+        .unwrap_or(Err(ModelListError::Failed))
+}
+
+/// Runs the Codex `account/read` and `model/list` JSON-RPC protocol over generic async streams.
+pub async fn run_codex_probe_protocol<R, W>(
+    mut reader: R,
+    mut writer: W,
+    timeout: Duration,
+) -> CliProbe
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let account_work = async {
         if send_codex_initialize(&mut reader, &mut writer, timeout)
             .await
             .is_err()
         {
-            return CliSignIn::Unknown;
+            return None;
         }
         let req = json!({
             "jsonrpc": "2.0",
@@ -868,23 +1009,49 @@ where
             "params": { "refreshToken": false }
         });
         if write_jsonrpc(&mut writer, &req).await.is_err() {
-            return CliSignIn::Unknown;
+            return None;
         }
-        while let Ok(Some(msg)) = read_next_json(&mut reader).await {
+        while let Ok(Some(msg)) = read_next_json(&mut reader, MAX_OUTPUT_LINE_BYTES).await {
             if msg.get("id").and_then(Value::as_i64) == Some(2) {
                 if msg.get("error").is_some() {
-                    return CliSignIn::Unknown;
+                    return None;
                 }
-                return msg
-                    .get("result")
-                    .map_or(CliSignIn::Unknown, parse_codex_account_read_result);
+                let result = msg.get("result")?;
+                return Some((
+                    parse_codex_account_read_result(result),
+                    hash_codex_account(result),
+                ));
             }
         }
-        CliSignIn::Unknown
+        None
     };
-    tokio::time::timeout(timeout, work)
+
+    let Some((sign_in, account)) = tokio::time::timeout(timeout, account_work)
         .await
-        .unwrap_or(CliSignIn::Unknown)
+        .ok()
+        .flatten()
+    else {
+        return CliProbe {
+            sign_in: CliSignIn::Unknown,
+            account: None,
+            models: Some(Err(ModelListError::Failed)),
+        };
+    };
+
+    if sign_in == CliSignIn::SignedOut {
+        return CliProbe {
+            sign_in,
+            account,
+            models: None,
+        };
+    }
+
+    let models = fetch_codex_model_list(&mut reader, &mut writer, timeout).await;
+    CliProbe {
+        sign_in,
+        account,
+        models: Some(models),
+    }
 }
 
 /// Runs the Codex `account/logout` JSON-RPC protocol over generic async streams.
@@ -910,7 +1077,7 @@ where
         if write_jsonrpc(&mut writer, &req).await.is_err() {
             return LoginOutcome::Failed(ProviderLoginFailure::CliFailed);
         }
-        while let Ok(Some(msg)) = read_next_json(&mut reader).await {
+        while let Ok(Some(msg)) = read_next_json(&mut reader, MAX_OUTPUT_LINE_BYTES).await {
             if msg.get("id").and_then(Value::as_i64) == Some(2) {
                 if let Some(err) = msg.get("error") {
                     return LoginOutcome::Failed(classify_rpc_error(err, false));
@@ -970,7 +1137,7 @@ where
     let start_reply = tokio::select! {
         () = cancel.cancelled() => return LoginOutcome::Cancelled,
         res = tokio::time::timeout(start_timeout, async {
-            while let Some(msg) = read_next_json(&mut reader)
+            while let Some(msg) = read_next_json(&mut reader, MAX_OUTPUT_LINE_BYTES)
                 .await
                 .map_err(|_| ProviderLoginFailure::CliFailed)?
             {
@@ -1054,7 +1221,9 @@ where
                 // The sign-in can complete before the cancel arrives. That
                 // result stands.
                 let completed = tokio::time::timeout(CANCEL_GRACE, async {
-                    while let Ok(Some(msg)) = read_next_json(&mut reader).await {
+                    while let Ok(Some(msg)) =
+                        read_next_json(&mut reader, MAX_OUTPUT_LINE_BYTES).await
+                    {
                         if let Some(success) = login_completed(&msg, &cli_login_id) {
                             return success;
                         }
@@ -1075,7 +1244,10 @@ where
                     LoginOutcome::Cancelled
                 };
             }
-            res = tokio::time::timeout_at(deadline, read_next_json(&mut reader)) => match res {
+            res = tokio::time::timeout_at(
+                deadline,
+                read_next_json(&mut reader, MAX_OUTPUT_LINE_BYTES),
+            ) => match res {
                 Ok(Ok(Some(msg))) => msg,
                 Ok(Ok(None)) | Ok(Err(_)) => {
                     return LoginOutcome::Failed(ProviderLoginFailure::CliFailed);

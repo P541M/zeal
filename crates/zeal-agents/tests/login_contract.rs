@@ -7,9 +7,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::login::{
-    LoginContext, LoginOutcome, LoginProgress, parse_claude_auth_status,
-    parse_codex_account_read_result, probe_sign_in, run_codex_account_read_protocol,
-    run_codex_login_protocol, sign_in, sign_out, terminal_command, url_host, validate_login_url,
+    LoginContext, LoginOutcome, LoginProgress, ModelListError, parse_claude_auth_status,
+    parse_codex_account_read_result, probe_cli, run_codex_login_protocol, run_codex_probe_protocol,
+    sign_in, sign_out, terminal_command, url_host, validate_login_url,
 };
 use zeal_protocol::{
     BackendKind, CliAuthMethod, CliSignIn, ProviderLoginFailure, ProviderLoginMethod,
@@ -262,7 +262,7 @@ async fn codex_browser_device_failed_and_account_read_fixtures() {
         );
     }
 
-    // Account read fixture
+    // Account read fixture (ends in EOF before model/list)
     {
         let (mut server_out, client_in) = tokio::io::duplex(8192);
         let (client_out, _server_in) = tokio::io::duplex(8192);
@@ -270,18 +270,190 @@ async fn codex_browser_device_failed_and_account_read_fixtures() {
         server_out.write_all(fixture.as_bytes()).await.unwrap();
         drop(server_out);
 
-        let status = run_codex_account_read_protocol(
+        let probe = run_codex_probe_protocol(
             BufReader::new(client_in),
             client_out,
             Duration::from_secs(5),
         )
         .await;
         assert_eq!(
-            status,
+            probe.sign_in,
             CliSignIn::SignedIn {
                 method: CliAuthMethod::Subscription
             }
         );
+        assert!(probe.account.is_some());
+        assert_eq!(probe.models, Some(Err(ModelListError::Failed)));
+    }
+}
+
+#[tokio::test]
+async fn codex_model_list_pagination_fixture_and_error_cases() {
+    // Paginated fixture with hidden entry, id != model, unrelated notification, and custom effort.
+    {
+        let (mut server_out, client_in) = tokio::io::duplex(16384);
+        let (client_out, server_in) = tokio::io::duplex(16384);
+        let fixture = include_str!("fixtures/codex_model_list.ndjson");
+        server_out.write_all(fixture.as_bytes()).await.unwrap();
+        drop(server_out);
+
+        let probe = run_codex_probe_protocol(
+            BufReader::new(client_in),
+            client_out,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            probe.sign_in,
+            CliSignIn::SignedIn {
+                method: CliAuthMethod::Subscription
+            }
+        );
+        assert!(probe.account.is_some());
+        let models = probe
+            .models
+            .expect("models asked")
+            .expect("models succeeded");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gpt-9-future");
+        assert_eq!(models[0].display_name, "GPT-9 Future");
+        assert!(models[0].is_default);
+        assert_eq!(models[0].reasoning_efforts, vec!["low", "high", "ultra"]);
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(models[0].input_modalities, vec!["text", "image"]);
+        assert_eq!(models[1].id, "gpt-5.4-mini");
+        assert!(!models[1].is_default);
+
+        // Verify the second model/list request carried the cursor from page 1.
+        let mut lines = BufReader::new(server_in).lines();
+        let mut requests = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                requests.push(v);
+            }
+        }
+        let model_reqs: Vec<_> = requests
+            .iter()
+            .filter(|r| r.get("method").and_then(|m| m.as_str()) == Some("model/list"))
+            .collect();
+        assert_eq!(model_reqs.len(), 2);
+        assert_eq!(model_reqs[0]["params"], json!({}));
+        assert_eq!(
+            model_reqs[1]["params"],
+            json!({ "cursor": "page-2-cursor" })
+        );
+    }
+
+    // Inline error and signed-out cases.
+    let init = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+    let signed_in = r#"{"jsonrpc":"2.0","id":2,"result":{"account":{"type":"chatgpt","email":"a@example.test"},"requiresOpenaiAuth":true}}"#;
+    let signed_out =
+        r#"{"jsonrpc":"2.0","id":2,"result":{"account":null,"requiresOpenaiAuth":true}}"#;
+
+    type ModelListCase = (
+        &'static str,
+        String,
+        CliSignIn,
+        Option<Result<(), ModelListError>>,
+        bool,
+    );
+    let cases: &[ModelListCase] = &[
+        (
+            "method not found",
+            format!(
+                "{init}\n{signed_in}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n"
+            ),
+            CliSignIn::SignedIn {
+                method: CliAuthMethod::Subscription,
+            },
+            Some(Err(ModelListError::Unsupported)),
+            true,
+        ),
+        (
+            "unknown variant on older app-server",
+            format!(
+                "{init}\n{signed_in}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{{\"code\":-32600,\"message\":\"unknown variant `model/list`\"}}}}\n"
+            ),
+            CliSignIn::SignedIn {
+                method: CliAuthMethod::Subscription,
+            },
+            Some(Err(ModelListError::Unsupported)),
+            true,
+        ),
+        (
+            "generic rpc error",
+            format!(
+                "{init}\n{signed_in}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{{\"code\":-32000,\"message\":\"internal\"}}}}\n"
+            ),
+            CliSignIn::SignedIn {
+                method: CliAuthMethod::Subscription,
+            },
+            Some(Err(ModelListError::Failed)),
+            true,
+        ),
+        (
+            "eof before model/list reply",
+            format!("{init}\n{signed_in}\n"),
+            CliSignIn::SignedIn {
+                method: CliAuthMethod::Subscription,
+            },
+            Some(Err(ModelListError::Failed)),
+            true,
+        ),
+        (
+            "repeated cursor",
+            format!(
+                "{init}\n{signed_in}\n\
+                 {{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"data\":[],\"nextCursor\":\"loop\"}}}}\n\
+                 {{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{{\"data\":[],\"nextCursor\":\"loop\"}}}}\n"
+            ),
+            CliSignIn::SignedIn {
+                method: CliAuthMethod::Subscription,
+            },
+            Some(Err(ModelListError::Failed)),
+            true,
+        ),
+        (
+            "signed out skips model/list",
+            format!("{init}\n{signed_out}\n"),
+            CliSignIn::SignedOut,
+            None,
+            false,
+        ),
+    ];
+
+    for (name, script, expected_sign_in, expected_models, expect_model_req) in cases {
+        let (mut server_out, client_in) = tokio::io::duplex(8192);
+        let (client_out, server_in) = tokio::io::duplex(8192);
+        server_out.write_all(script.as_bytes()).await.unwrap();
+        drop(server_out);
+
+        let probe = run_codex_probe_protocol(
+            BufReader::new(client_in),
+            client_out,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(probe.sign_in, *expected_sign_in, "case: {name}");
+        assert_eq!(
+            probe
+                .models
+                .as_ref()
+                .map(|r| r.as_ref().map(|_| ()).map_err(|e| *e)),
+            *expected_models,
+            "case: {name}"
+        );
+
+        let mut lines = BufReader::new(server_in).lines();
+        let mut saw_model_list = false;
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && v.get("method").and_then(|m| m.as_str()) == Some("model/list")
+            {
+                saw_model_list = true;
+            }
+        }
+        assert_eq!(saw_model_list, *expect_model_req, "case: {name}");
     }
 }
 
@@ -308,14 +480,14 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
         &[("state", state.display().to_string())],
     );
     assert_eq!(
-        probe_sign_in(BackendKind::Claude, &prog, &ctx).await,
+        probe_cli(BackendKind::Claude, &prog, &ctx).await.sign_in,
         CliSignIn::SignedOut
     );
 
     // Exit 1 WITHOUT valid JSON => Unknown.
     std::fs::write(&state, "unknown").unwrap();
     assert_eq!(
-        probe_sign_in(BackendKind::Claude, &prog, &ctx).await,
+        probe_cli(BackendKind::Claude, &prog, &ctx).await.sign_in,
         CliSignIn::Unknown
     );
 

@@ -331,7 +331,11 @@ impl SettingsChange {
     fn apply(&self, config: ZealConfig) -> Vec<String> {
         let catalog = load_plugins(&config, &self.source.config_dir);
         self.backends.set_plugin_skills(plugin_skill_dirs(&catalog));
+        let codex_changed = self.live.current().codex != config.codex;
         self.live.replace(config.clone());
+        if codex_changed && let Some(sign_in) = &self.sign_in {
+            sign_in.codex_changed(Some(self.clone()));
+        }
         self.sandbox_network.settings_changed(&config.sandbox);
         if let Some(browser) = &self.browser {
             browser.refresh();

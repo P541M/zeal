@@ -92,6 +92,7 @@ fn serve() {
     let mut state_path: Option<String> = None;
     let mut gate_path: Option<String> = None;
     let mut ready_path: Option<String> = None;
+    let mut models_path: Option<String> = None;
 
     for arg in &args {
         if let Some(v) = arg.strip_prefix("scenario=") {
@@ -104,6 +105,8 @@ fn serve() {
             gate_path = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("ready=") {
             ready_path = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("models=") {
+            models_path = Some(v.to_string());
         }
     }
 
@@ -158,6 +161,7 @@ fn serve() {
             state_path.as_deref(),
             gate_path.as_deref(),
             ready_path.as_deref(),
+            models_path.as_deref(),
         );
     } else if is_claude_status {
         run_fake_claude_status(&scenario, state_path.as_deref());
@@ -303,6 +307,7 @@ fn run_fake_codex(
     state_path: Option<&str>,
     gate_path: Option<&str>,
     ready_path: Option<&str>,
+    models_path: Option<&str>,
 ) -> ! {
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -347,11 +352,21 @@ fn run_fake_codex(
                     _ => "signed_in",
                 };
                 let state = read_state(state_path, default_state);
+                let models_override = models_path
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok());
                 let result = match state.as_str() {
-                    "signed_in" => json!({
-                        "account": { "type": "chatgpt", "email": FAKE_EMAIL },
-                        "requiresOpenaiAuth": true
-                    }),
+                    "signed_in" => {
+                        let account = models_override
+                            .as_ref()
+                            .and_then(|v| v.get("account"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "type": "chatgpt", "email": FAKE_EMAIL }));
+                        json!({
+                            "account": account,
+                            "requiresOpenaiAuth": true
+                        })
+                    }
                     "api_key" => json!({
                         "account": { "type": "apiKey" },
                         "requiresOpenaiAuth": true
@@ -370,6 +385,31 @@ fn run_fake_codex(
                         &mut out,
                         &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                     );
+                }
+            }
+            "model/list" => {
+                if let Some(id) = id {
+                    let models_override = models_path
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                    let reply = match models_override {
+                        Some(ref v) if v.get("error").is_some() => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": v["error"]
+                        }),
+                        Some(ref v) if v.get("result").is_some() => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": v["result"]
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "data": [], "nextCursor": null }
+                        }),
+                    };
+                    write_json(&mut out, &reply);
                 }
             }
             "account/logout" => {

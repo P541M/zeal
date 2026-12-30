@@ -2019,6 +2019,7 @@ pub struct GuiState {
     pub acp_agent: Option<String>,
     pub reasoning_effort: Option<String>,
     pub available_backends: Vec<BackendAvailability>,
+    pub provider_models: Vec<zeal_protocol::ProviderModels>,
     pub autonomy_mode: AutonomyMode,
     pub checkout_mode: CheckoutMode,
     pub active_worktree_id: Option<String>,
@@ -2208,6 +2209,7 @@ impl GuiState {
             acp_agent: None,
             reasoning_effort: None,
             available_backends: Vec::new(),
+            provider_models: Vec::new(),
             autonomy_mode: AutonomyMode::Supervised,
             checkout_mode: CheckoutMode::Local,
             active_worktree_id: None,
@@ -2825,33 +2827,66 @@ impl GuiState {
         visible_provider_groups(
             &keys,
             &backends,
+            &self.provider_models,
             self.active_backend,
             self.requested_model(),
             self.acp_agent.as_deref(),
         )
     }
 
+    /// Returns the status notice shown below the model list for Codex discovery, if any.
+    #[must_use]
+    pub fn codex_catalog_notice(&self) -> Option<&'static str> {
+        if !self
+            .visible_model_groups()
+            .iter()
+            .any(|g| g.brand == crate::models::ProviderBrand::Codex)
+        {
+            return None;
+        }
+        match self
+            .provider_models
+            .iter()
+            .find(|p| p.backend == BackendKind::Codex)
+            .map(|p| &p.catalog)
+        {
+            Some(zeal_protocol::ModelCatalog::Live { .. }) => None,
+            Some(zeal_protocol::ModelCatalog::Stale { .. }) => {
+                Some("Codex list may be out of date.")
+            }
+            Some(zeal_protocol::ModelCatalog::Empty) => Some("Codex reported no models."),
+            Some(zeal_protocol::ModelCatalog::Unsupported) => {
+                Some("Suggested Codex models. This CLI can't list yours.")
+            }
+            Some(zeal_protocol::ModelCatalog::Failed) => {
+                Some("Suggested Codex models. Couldn't load yours.")
+            }
+            None => Some("Suggested Codex models. Not checked yet."),
+        }
+    }
+
     /// Resolves the [`ModelSpec`] for the active session's backend/model/acp_agent.
     #[must_use]
     pub fn active_model_spec(&self) -> ModelSpec {
         let groups = self.visible_model_groups();
+        let catalog =
+            crate::models::curated_catalog(&self.available_backends, &self.provider_models);
         let mut spec = resolve_active_model(
             &groups,
             self.active_backend,
             self.requested_model(),
             self.acp_agent.as_deref(),
+            &catalog,
         );
         if spec.is_provider_default()
             && let zeal_protocol::ModelIdentity::DefaultConfirmed { model } = self.model_identity()
-        {
-            let catalog = crate::models::curated_catalog(&self.available_backends);
-            if let Some(matched) = catalog.iter().find(|entry| {
+            && let Some(matched) = catalog.iter().find(|entry| {
                 entry.backend == self.active_backend && zeal_protocol::same_model(&entry.id, model)
-            }) {
-                spec.supported_reasoning = matched.supported_reasoning.clone();
-                spec.unset_display_reasoning = matched.unset_display_reasoning;
-                spec.context_window_tokens = matched.context_window_tokens;
-            }
+            })
+        {
+            spec.supported_reasoning = matched.supported_reasoning.clone();
+            spec.unset_display_reasoning = matched.unset_display_reasoning;
+            spec.context_window_tokens = matched.context_window_tokens;
         }
         spec
     }
@@ -2867,7 +2902,8 @@ impl GuiState {
                 tooltip: "Select model & reasoning mode".to_string(),
             };
         }
-        let catalog = crate::models::curated_catalog(&self.available_backends);
+        let catalog =
+            crate::models::curated_catalog(&self.available_backends, &self.provider_models);
         let display_for = |id: &str| -> String {
             catalog
                 .iter()
@@ -2944,7 +2980,8 @@ impl GuiState {
                 tooltip: format!("{prefix}Provider default."),
             },
             Some(requested) => {
-                let catalog = crate::models::curated_catalog(&self.available_backends);
+                let catalog =
+                    crate::models::curated_catalog(&self.available_backends, &self.provider_models);
                 let name = catalog
                     .iter()
                     .find(|entry| {
@@ -7663,6 +7700,7 @@ impl GuiState {
                 | ServerEvent::ProviderHealthUpdated { .. }
                 | ServerEvent::ProviderLoginUpdated { .. }
                 | ServerEvent::ProviderLoginPrompt { .. }
+                | ServerEvent::ProviderModelsUpdated { .. }
                 | ServerEvent::TaskQueueUpdated { .. }
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::SubagentList { .. }
@@ -8833,6 +8871,10 @@ impl GuiState {
                 user_code,
             } => {
                 self.provider_login.apply_prompt(&login_id, url, user_code);
+            }
+            ServerEvent::ProviderModelsUpdated { providers } => {
+                self.provider_models = providers;
+                self.sync_context_window_for_active_model();
             }
             ServerEvent::SettingsSnapshot {
                 raw_toml,

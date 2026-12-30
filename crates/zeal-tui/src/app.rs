@@ -2415,6 +2415,7 @@ impl TuiApp {
                 | ServerEvent::ProviderHealthUpdated { .. }
                 | ServerEvent::ProviderLoginUpdated { .. }
                 | ServerEvent::ProviderLoginPrompt { .. }
+                | ServerEvent::ProviderModelsUpdated { .. }
                 | ServerEvent::TaskQueueUpdated { .. }
                 | ServerEvent::SubagentUpdated { .. }
                 | ServerEvent::SubagentList { .. }
@@ -3228,6 +3229,7 @@ impl TuiApp {
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::ProviderModelsUpdated { .. }
             | ServerEvent::SessionChanges { .. }
             | ServerEvent::SessionPulls { .. }
             | ServerEvent::SessionPullsUpdated { .. }

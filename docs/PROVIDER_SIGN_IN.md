@@ -7,7 +7,7 @@ Credentials remain owned and stored exclusively by each provider's CLI.
 ## How It Works
 
 ### Codex (`codex app-server`)
-- Zeal speaks `codex app-server` over JSON-RPC 2.0 stdio (`account/login/start`, `account/login/cancel`, `account/read`, `account/logout`).
+- Zeal speaks `codex app-server` over JSON-RPC 2.0 stdio (`account/login/start`, `account/login/cancel`, `account/read`, `account/logout`, `model/list`).
 - Zeal never spawns `codex login` directly, because `codex login` revokes existing credentials before the user completes sign-in.
 - Supports both **Browser** (`chatgpt`) and **Device code** (`chatgptDeviceCode`) flows.
 - Zeal opens the validated `https://` URL only in the client window that started the login; device-code flows never open a browser automatically.
@@ -26,6 +26,7 @@ Credentials remain owned and stored exclusively by each provider's CLI.
 - On Desktop, Tab and Shift+Tab move between the sign-in buttons, Enter or Space presses one, and the sign-out confirmation starts on Cancel.
 - A permission request hides the TUI sign-in modal, withdraws an open sign-out question and takes the keys.
 - After a sign-in or sign-out completes, Zeal broadcasts `ProviderHealthUpdated` and `SettingsReloaded` so open clients refresh without a restart.
+- During a Codex status probe (when signed in or unknown), Zeal also pages `model/list` in the same `codex app-server` process and broadcasts `ProviderModelsUpdated` (privileged, never stored) with one of five states: `live`, `stale` (cached for the same account after a failed refresh or expired sign-in), `empty`, `unsupported`, or `failed`. It refreshes on privileged `CheckProviderHealth`, after Codex sign-in/sign-out completes, and when `[codex]` settings change. Account identity is hashed in memory only to detect account switches and is never sent, stored, or logged.
 - Environment note: the daemon inherits `PATH`, `CODEX_HOME`, and `CLAUDE_CONFIG_DIR` from the environment that started it. If you change those in a new shell, restart the daemon to pick them up.
 
 ## Security Invariants
