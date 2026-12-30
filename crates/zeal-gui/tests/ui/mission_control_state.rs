@@ -514,6 +514,8 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
     }));
     assert_eq!(state.right_pane.checkpoints.checkpoints.len(), 1);
 
+    // The history has arrived.
+    state.replaying = false;
     state.apply_event(env(
         "s1",
         13,
@@ -531,7 +533,6 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
         state.take_connection_commands().as_slice(),
         [.., ClientCommand::ResyncSession { session_id }] if session_id == "s1"
     ));
-    state.replaying = false;
 
     // Left Pane: tasks, subagents, provider health, workspace grouping
     state.apply_event(global_env(ServerEvent::TaskQueueUpdated {
