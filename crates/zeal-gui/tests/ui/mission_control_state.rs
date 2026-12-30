@@ -722,6 +722,24 @@ fn terminal_screens_show_every_output_once_and_ignore_earlier_terminals() {
         screen.visible_lines()[0].clone()
     };
 
+    // The tab is named after the shell; the whole title stays available.
+    state.right_pane.open_tab(RightPaneTab::Terminal);
+    let entry = state.right_pane.tab_entries[0];
+    let titles = |state: &GuiState| state.right_pane.tab_titles(Some("s1"), entry);
+    assert_eq!(titles(&state).0, "Terminal");
+    state
+        .right_pane
+        .terminal_for_session_mut("s1")
+        .expect("terminal")
+        .process_bytes(b"\x1b]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07");
+    assert_eq!(
+        titles(&state),
+        (
+            "pwsh".to_string(),
+            "C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_string()
+        )
+    );
+
     // Output 2 was still on its way when the terminal was opened again.
     state.apply_event(started(5, 2, "ab"));
     state.apply_event(output(5, 2, "b"));
@@ -4678,4 +4696,68 @@ fn branch_review_keeps_its_own_results() {
             .expanded_path,
         None
     );
+}
+
+#[test]
+fn review_defaults_give_way_from_global_to_project_to_the_tab() {
+    use zeal_protocol::{BranchComparison, SessionChangesStatus};
+
+    let mut state = session_state();
+    state.right_pane.open_tab(RightPaneTab::Diffs);
+    let tab_id = state.right_pane.active_diffs_tab_id().expect("diffs tab");
+    let sent_base = |command: Option<ClientCommand>| match command {
+        Some(ClientCommand::GetBranchChanges { base, .. }) => base,
+        other => panic!("expected GetBranchChanges, got {other:?}"),
+    };
+    let configure = |state: &mut GuiState, raw: &str| {
+        state.settings.parsed_config = toml::from_str(raw).expect("valid");
+    };
+
+    assert!(state.request_branch_refresh().is_none(), "working tree");
+    let global = "[review]\ncomparison = \"branch\"\nbase = \"refs/heads/develop\"\n";
+    configure(&mut state, global);
+    assert_eq!(
+        sent_base(state.request_branch_refresh()).as_deref(),
+        Some("refs/heads/develop")
+    );
+
+    let project =
+        format!("{global}[review.projects]\n'E:\\repo' = {{ base = \"refs/heads/release\" }}\n");
+    configure(&mut state, &project);
+    let ClientCommand::GetBranchChanges {
+        generation, base, ..
+    } = state.request_branch_refresh().expect("request")
+    else {
+        panic!("expected GetBranchChanges");
+    };
+    assert_eq!(base.as_deref(), Some("refs/heads/release"));
+
+    // A missing configured base is reported and not replaced.
+    state.apply_event(global_env(ServerEvent::BranchChanges {
+        session_id: "s1".to_string(),
+        generation,
+        comparison: BranchComparison::default(),
+        status: SessionChangesStatus::Unavailable {
+            reason: "Branch 'release' no longer exists. Choose another.".to_string(),
+        },
+    }));
+    assert_eq!(
+        state.default_base_note(tab_id),
+        Some("This is the default base for this project.")
+    );
+
+    // The tab's own base and mode come first.
+    let branch = &mut state.right_pane.diffs_mut(tab_id).expect("diffs").branch;
+    branch.select_base(Some("refs/heads/main".to_string()));
+    assert_eq!(
+        sent_base(state.request_branch_refresh()).as_deref(),
+        Some("refs/heads/main")
+    );
+    assert_eq!(
+        state.project_base_candidate(tab_id).as_deref(),
+        Some("refs/heads/main")
+    );
+    let branch = &mut state.right_pane.diffs_mut(tab_id).expect("diffs").branch;
+    branch.choose_mode(false);
+    assert!(state.request_branch_refresh().is_none());
 }
