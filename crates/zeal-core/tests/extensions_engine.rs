@@ -1111,7 +1111,9 @@ async fn second_side_question_is_refused() {
     let mut h = Setup::new()
         .start(BackendKind::Native, AutonomyMode::Yolo, move |request| {
             let mut step = say("ok");
-            if text_of(request).ends_with("first") {
+            let text = text_of(request);
+            // Both are cancelled below, so neither may answer on its own.
+            if text.ends_with("first") || text.ends_with("thread A") {
                 step.gate = Some(Arc::clone(&never));
             }
             step
