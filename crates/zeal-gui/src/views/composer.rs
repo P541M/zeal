@@ -29,6 +29,280 @@ use zeal_protocol::AutonomyMode;
 const COMPOSER_MODEL_MAX_W_PX: f32 = 220.0;
 const COMPOSER_BRANCH_MAX_W_PX: f32 = 180.0;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ComposerViewportInput {
+    pub conversation_w: f32,
+    pub conversation_h: f32,
+    pub rem_size_px: f32,
+    pub compact: bool,
+    pub is_launchpad: bool,
+    pub has_launchpad_pills: bool,
+    pub has_pending_approval: bool,
+    pub has_session_plan: bool,
+    pub has_provider_off_notice: bool,
+    pub has_attachments: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ComposerViewportBudget {
+    pub min_editor_h: f32,
+    pub max_editor_h: f32,
+    pub max_chips_h: f32,
+}
+
+/// Computes the natural resting minimum and bounded scroll maximum for the
+/// main composer editor and its wrapped attachment chips so action buttons,
+/// footer metadata, and any pending permission controls stay reachable.
+pub(crate) fn compute_composer_viewport(input: &ComposerViewportInput) -> ComposerViewportBudget {
+    let min_editor_h = if input.compact { 28.0 } else { 36.0 };
+    let rem_scale = if input.rem_size_px.is_finite() && input.rem_size_px > 0.0 {
+        (input.rem_size_px / 16.0).clamp(0.75, 2.5)
+    } else {
+        1.0
+    };
+    let default_chips_h = (68.0 * rem_scale).round();
+
+    let conv_h = if input.conversation_h.is_finite() && input.conversation_h > 0.0 {
+        input.conversation_h
+    } else {
+        return ComposerViewportBudget {
+            min_editor_h,
+            max_editor_h: if input.is_launchpad {
+                280.0_f32
+            } else {
+                220.0_f32
+            }
+            .max(min_editor_h),
+            max_chips_h: default_chips_h,
+        };
+    };
+    let conv_w = if input.conversation_w.is_finite() && input.conversation_w > 0.0 {
+        input.conversation_w
+    } else {
+        720.0
+    };
+    // Center column has px_6 (24px * 2 = 48px) outer padding and caps at 720px.
+    let composer_w = (conv_w - 48.0 * rem_scale).clamp(160.0, 720.0);
+
+    let outer_and_transcript_h = if input.is_launchpad {
+        let pills_h = if input.has_launchpad_pills {
+            44.0 * rem_scale
+        } else {
+            0.0
+        };
+        32.0 * rem_scale + pills_h
+    } else {
+        let min_transcript_h = if conv_h > 300.0 {
+            (conv_h * 0.28).clamp(84.0, 180.0)
+        } else {
+            conv_h * 0.20
+        };
+        24.0 * rem_scale + min_transcript_h
+    };
+
+    let approval_h = if input.has_pending_approval {
+        220.0 * rem_scale
+    } else {
+        0.0
+    };
+    let plan_h = if input.has_session_plan {
+        52.0 * rem_scale
+    } else {
+        0.0
+    };
+    let provider_notice_h = if input.has_provider_off_notice {
+        32.0 * rem_scale
+    } else {
+        0.0
+    };
+
+    // Composer card vertical padding + border + gap + action row (28px).
+    let box_chrome_h = if input.compact { 22.0 } else { 30.0 } + 28.0 + 10.0 * rem_scale;
+
+    // Metadata footer below the composer box; wraps to 2+ rows in narrow panes
+    // or at larger text scales.
+    let footer_rows_h = if composer_w < 320.0 * rem_scale {
+        96.0 * rem_scale
+    } else if composer_w < 540.0 * rem_scale {
+        64.0 * rem_scale
+    } else {
+        34.0 * rem_scale
+    };
+    let footer_h = 8.0 * rem_scale + footer_rows_h;
+
+    let reserved_h =
+        outer_and_transcript_h + approval_h + plan_h + provider_notice_h + box_chrome_h + footer_h;
+
+    let remaining = (conv_h - reserved_h).max(min_editor_h);
+
+    let (max_chips_h, editor_available) = if input.has_attachments {
+        let chip_gap = 10.0 * rem_scale;
+        let chips_cap = ((remaining - min_editor_h - chip_gap).max(0.0) * 0.35)
+            .clamp(32.0, 76.0 * rem_scale)
+            .round();
+        let avail = (remaining - chips_cap - chip_gap).max(min_editor_h);
+        (chips_cap, avail)
+    } else {
+        (default_chips_h, remaining)
+    };
+
+    let proportion_cap = if input.is_launchpad {
+        (conv_h * 0.48).clamp(160.0, 360.0)
+    } else {
+        (conv_h * 0.38).clamp(120.0, 280.0)
+    };
+
+    let max_editor_h = editor_available
+        .min(proportion_cap)
+        .max(min_editor_h)
+        .floor();
+
+    ComposerViewportBudget {
+        min_editor_h,
+        max_editor_h,
+        max_chips_h,
+    }
+}
+
+/// Computes the vertical `ScrollHandle` offset (`<= 0.0`) that keeps the active
+/// caret line visible inside the composer viewport without jumping when already
+/// in view.
+pub(crate) fn compute_caret_scroll_offset(
+    current_y: f32,
+    max_offset_height: f32,
+    viewport_top: f32,
+    viewport_height: f32,
+    caret_top: f32,
+    caret_height: f32,
+) -> f32 {
+    let max_scroll = if max_offset_height.is_finite() {
+        max_offset_height.max(0.0)
+    } else {
+        0.0
+    };
+    if max_scroll <= 0.0 || !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return 0.0;
+    }
+    let clamped_current = if current_y.is_finite() {
+        current_y.clamp(-max_scroll, 0.0)
+    } else {
+        0.0
+    };
+    if !viewport_top.is_finite() || !caret_top.is_finite() || !caret_height.is_finite() {
+        return clamped_current;
+    }
+
+    let caret_h = caret_height.max(1.0);
+    let pad = (caret_h * 0.25)
+        .min(6.0)
+        .min((viewport_height - caret_h).max(0.0) * 0.5);
+    let vp_top = viewport_top + pad;
+    let vp_bottom = viewport_top + viewport_height - pad;
+    let caret_bottom = caret_top + caret_h;
+
+    let desired = if caret_top < vp_top {
+        clamped_current + (vp_top - caret_top)
+    } else if caret_bottom > vp_bottom {
+        clamped_current - (caret_bottom - vp_bottom)
+    } else {
+        clamped_current
+    };
+
+    desired.clamp(-max_scroll, 0.0)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ComposerViewportSnapshot {
+    pub width: f32,
+    pub height: f32,
+    pub caret_visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ComposerScrollPlan {
+    pub target_y: f32,
+    pub next_snapshot: ComposerViewportSnapshot,
+}
+
+/// Plans the vertical scroll offset on layout/paint.
+///
+/// Reveals the caret whenever `reveal_caret` is explicitly requested or when the
+/// editor viewport resizes (window resize or pane toggle) while the caret was
+/// previously visible inside the viewport. Otherwise preserves manual scroll
+/// position, clamping only if `max_offset_height` shrank.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_composer_scroll_on_layout(
+    prev: Option<ComposerViewportSnapshot>,
+    reveal_caret: bool,
+    current_y: f32,
+    max_offset_height: f32,
+    viewport_top: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    caret: Option<(f32, f32)>,
+) -> ComposerScrollPlan {
+    let max_scroll = if max_offset_height.is_finite() {
+        max_offset_height.max(0.0)
+    } else {
+        0.0
+    };
+    let clamped_current = if current_y.is_finite() {
+        current_y.clamp(-max_scroll, 0.0)
+    } else {
+        0.0
+    };
+    let resized = prev.is_some_and(|p| {
+        (p.width - viewport_width).abs() > 0.5 || (p.height - viewport_height).abs() > 0.5
+    });
+    let prev_caret_visible = prev.is_some_and(|p| p.caret_visible);
+    let should_reveal = reveal_caret || (resized && prev_caret_visible);
+
+    let target_y = if should_reveal {
+        if let Some((caret_top, caret_h)) = caret {
+            compute_caret_scroll_offset(
+                clamped_current,
+                max_scroll,
+                viewport_top,
+                viewport_height,
+                caret_top,
+                caret_h,
+            )
+        } else {
+            clamped_current
+        }
+    } else {
+        clamped_current
+    };
+
+    let caret_visible = if let Some((caret_top, caret_h)) = caret
+        && viewport_top.is_finite()
+        && viewport_height.is_finite()
+        && viewport_height > 0.0
+        && caret_top.is_finite()
+        && caret_h.is_finite()
+    {
+        let shift = if current_y.is_finite() {
+            target_y - current_y
+        } else {
+            0.0
+        };
+        let after_top = caret_top + shift;
+        let after_bottom = after_top + caret_h.max(1.0);
+        after_top >= viewport_top - 1.0 && after_bottom <= viewport_top + viewport_height + 1.0
+    } else {
+        false
+    };
+
+    ComposerScrollPlan {
+        target_y,
+        next_snapshot: ComposerViewportSnapshot {
+            width: viewport_width,
+            height: viewport_height,
+            caret_visible,
+        },
+    }
+}
+
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/compact", "Summarize older turns to save context"),
     ("/rewind", "Restore workspace and chat to a checkpoint"),
@@ -70,6 +344,7 @@ const AUTONOMY_OPTIONS: &[AutonomyOptionMeta] = &[
 
 pub(crate) fn render_composer(
     app: &ZealGuiApp,
+    budget: ComposerViewportBudget,
     dock_progress: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -116,6 +391,12 @@ pub(crate) fn render_composer(
     };
 
     let compact = state.appearance.density.is_compact();
+    if state.attached_files.is_empty()
+        && f32::from(app.composer_chips_scroll.offset().y).abs() > 0.5
+    {
+        app.composer_chips_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+    }
     let show_send = !running || has_content;
     let stacked = state.composer_text.contains('\n') || !state.attached_files.is_empty();
     let left_controls_w = 36.0;
@@ -218,8 +499,12 @@ pub(crate) fn render_composer(
                 }])
                 .when(!state.attached_files.is_empty(), |box_el| {
                     let mut chips = div()
+                        .id("composer-attached-chips")
                         .w_full()
                         .min_w_0()
+                        .max_h(px(budget.max_chips_h))
+                        .overflow_y_scroll()
+                        .track_scroll(&app.composer_chips_scroll)
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -234,6 +519,7 @@ pub(crate) fn render_composer(
                         chips = chips.child(
                             div()
                                 .id(("attached-file-chip", idx))
+                                .max_w_full()
                                 .px_2()
                                 .py_1()
                                 .rounded_xl()
@@ -295,6 +581,10 @@ pub(crate) fn render_composer(
                             let selection = app.composer_selected_range();
                             let input_content = if is_empty {
                                 *app.composer_layout.borrow_mut() = None;
+                                *app.composer_last_viewport.borrow_mut() = None;
+                                if f32::from(app.composer_scroll.offset().y).abs() > 0.5 {
+                                    app.composer_scroll.set_offset(point(px(0.0), px(0.0)));
+                                }
                                 div()
                                     .w_full()
                                     .min_w_0()
@@ -327,37 +617,95 @@ pub(crate) fn render_composer(
                                 let caret_idx =
                                     caret_index(&state.composer_text, state.composer_selection);
                                 let caret_color = ThemeTokens::color(tokens.accent);
+                                let reveal_caret = app.composer_reveal_caret;
+                                let scroll = app.composer_scroll.clone();
+                                let last_viewport = app.composer_last_viewport.clone();
+                                let entity = cx.entity();
                                 div()
                                     .relative()
                                     .w_full()
                                     .min_w_0()
                                     .pl(px(2.0))
                                     .child(styled)
-                                    .when(show_caret, |el| {
-                                        el.child(
-                                            canvas(
-                                                |_bounds, _window, _cx| (),
-                                                move |_bounds, (), window, _cx| {
-                                                    if let Some(pos) =
-                                                        layout.position_for_index(caret_idx)
-                                                    {
-                                                        let height = layout.line_height();
-                                                        window.paint_quad(quad(
-                                                            Bounds::new(pos, size(px(1.5), height)),
-                                                            Corners::default(),
-                                                            caret_color,
-                                                            Edges::default(),
-                                                            gpui::transparent_black(),
-                                                            gpui::BorderStyle::default(),
-                                                        ));
+                                    .child(
+                                        canvas(
+                                            |_bounds, _window, _cx| (),
+                                            move |_bounds, (), window, cx| {
+                                                let caret_pos =
+                                                    layout.position_for_index(caret_idx);
+                                                let line_h = layout.line_height();
+                                                if show_caret && let Some(pos) = caret_pos {
+                                                    window.paint_quad(quad(
+                                                        Bounds::new(pos, size(px(1.5), line_h)),
+                                                        Corners::default(),
+                                                        caret_color,
+                                                        Edges::default(),
+                                                        gpui::transparent_black(),
+                                                        gpui::BorderStyle::default(),
+                                                    ));
+                                                }
+
+                                                let vp_bounds = scroll.bounds();
+                                                let vp_w = f32::from(vp_bounds.size.width);
+                                                let vp_h = f32::from(vp_bounds.size.height);
+                                                if vp_h <= 0.0 {
+                                                    if reveal_caret {
+                                                        let entity = entity.clone();
+                                                        cx.defer(move |cx| {
+                                                            entity
+                                                                .update(cx, |_app, cx| cx.notify());
+                                                        });
                                                     }
-                                                },
-                                            )
-                                            .absolute()
-                                            .inset_0()
-                                            .size_full(),
+                                                    return;
+                                                }
+
+                                                let current_offset = scroll.offset();
+                                                let current_y = f32::from(current_offset.y);
+                                                let max_offset_h =
+                                                    f32::from(scroll.max_offset().height);
+                                                let prev_snapshot = *last_viewport.borrow();
+                                                let plan = plan_composer_scroll_on_layout(
+                                                    prev_snapshot,
+                                                    reveal_caret,
+                                                    current_y,
+                                                    max_offset_h,
+                                                    f32::from(vp_bounds.origin.y),
+                                                    vp_w,
+                                                    vp_h,
+                                                    caret_pos.map(|pos| {
+                                                        (
+                                                            f32::from(pos.y),
+                                                            f32::from(line_h).max(16.0),
+                                                        )
+                                                    }),
+                                                );
+                                                *last_viewport.borrow_mut() =
+                                                    Some(plan.next_snapshot);
+
+                                                let needs_scroll =
+                                                    (plan.target_y - current_y).abs() > 0.5;
+                                                if needs_scroll || reveal_caret {
+                                                    let entity = entity.clone();
+                                                    let scroll = scroll.clone();
+                                                    cx.defer(move |cx| {
+                                                        entity.update(cx, |app, cx| {
+                                                            app.composer_reveal_caret = false;
+                                                            if needs_scroll {
+                                                                scroll.set_offset(point(
+                                                                    current_offset.x,
+                                                                    px(plan.target_y),
+                                                                ));
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                            },
                                         )
-                                    })
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full(),
+                                    )
                                     .into_any_element()
                             };
 
@@ -373,16 +721,15 @@ pub(crate) fn render_composer(
                                         .cursor_text()
                                         .w_full()
                                         .min_w_0()
-                                        .min_h(px(28.0))
-                                        .flex()
-                                        .items_center()
-                                        .overflow_hidden()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&app.composer_scroll)
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
                                                 app.state.focus_composer();
                                                 app.last_caret_activity = Instant::now();
                                                 app.caret_visible = true;
+                                                app.composer_reveal_caret = true;
                                                 let len = app.state.composer_text.len();
                                                 if len == 0 {
                                                     app.state.composer_selection = None;
@@ -410,6 +757,8 @@ pub(crate) fn render_composer(
                                                 cx.notify();
                                             }),
                                         )
+                                        .min_h(px(if stacked { budget.min_editor_h } else { 28.0 }))
+                                        .max_h(px(budget.max_editor_h))
                                         .text_size(px(font_size::COMPOSER))
                                         .text_color(ThemeTokens::color(if is_empty {
                                             tokens.text_secondary
@@ -2183,7 +2532,11 @@ fn render_mention_popover(
                     el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 })
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.state.accept_mention(&insert);
+                    if app.state.accept_mention(&insert) {
+                        let len = app.state.composer_text.len();
+                        app.state.composer_selection = Some((len, len));
+                        app.composer_reveal_caret = true;
+                    }
                     cx.notify();
                 }))
                 .child(
@@ -2405,5 +2758,281 @@ mod tests {
             assert!(COMPOSER_MODEL_MAX_W_PX <= 240.0);
             assert!(COMPOSER_BRANCH_MAX_W_PX <= 200.0);
         }
+    }
+
+    #[test]
+    fn composer_viewport_preserves_resting_min_height_and_caps_multiline_growth() {
+        // 1082x762 window with both panes open -> ~458x716 center conversation pane.
+        let active = compute_composer_viewport(&ComposerViewportInput {
+            conversation_w: 458.0,
+            conversation_h: 716.0,
+            rem_size_px: 16.0,
+            compact: false,
+            is_launchpad: false,
+            has_launchpad_pills: false,
+            has_pending_approval: false,
+            has_session_plan: false,
+            has_provider_off_notice: false,
+            has_attachments: false,
+        });
+        assert_eq!(active.min_editor_h, 36.0);
+        assert!(active.max_editor_h >= 120.0 && active.max_editor_h <= 280.0);
+
+        let compact_active = compute_composer_viewport(&ComposerViewportInput {
+            conversation_w: 458.0,
+            conversation_h: 716.0,
+            rem_size_px: 16.0,
+            compact: true,
+            is_launchpad: false,
+            has_launchpad_pills: false,
+            has_pending_approval: false,
+            has_session_plan: false,
+            has_provider_off_notice: false,
+            has_attachments: false,
+        });
+        assert_eq!(compact_active.min_editor_h, 28.0);
+
+        let launchpad = compute_composer_viewport(&ComposerViewportInput {
+            conversation_w: 458.0,
+            conversation_h: 716.0,
+            rem_size_px: 16.0,
+            compact: false,
+            is_launchpad: true,
+            has_launchpad_pills: true,
+            has_pending_approval: false,
+            has_session_plan: false,
+            has_provider_off_notice: false,
+            has_attachments: false,
+        });
+        assert_eq!(launchpad.min_editor_h, 36.0);
+        assert!(launchpad.max_editor_h >= active.max_editor_h);
+        assert!(launchpad.max_editor_h <= 360.0);
+    }
+
+    #[test]
+    fn composer_viewport_reserves_permissions_plan_chips_and_125_percent_scale() {
+        let base = ComposerViewportInput {
+            conversation_w: 458.0,
+            conversation_h: 716.0,
+            rem_size_px: 16.0,
+            compact: false,
+            is_launchpad: false,
+            has_launchpad_pills: false,
+            has_pending_approval: false,
+            has_session_plan: false,
+            has_provider_off_notice: false,
+            has_attachments: false,
+        };
+        let plain = compute_composer_viewport(&base);
+        let with_approval = compute_composer_viewport(&ComposerViewportInput {
+            has_pending_approval: true,
+            ..base
+        });
+        assert!(
+            with_approval.max_editor_h < plain.max_editor_h,
+            "pending permission card must shrink max editor height: {} vs {}",
+            with_approval.max_editor_h,
+            plain.max_editor_h
+        );
+
+        let with_chips_and_scale = compute_composer_viewport(&ComposerViewportInput {
+            rem_size_px: 16.0 * (18.0 / 14.0),
+            has_pending_approval: true,
+            has_session_plan: true,
+            has_provider_off_notice: true,
+            has_attachments: true,
+            ..base
+        });
+        assert!(with_chips_and_scale.max_chips_h >= 32.0);
+        assert!(with_chips_and_scale.max_chips_h <= 104.0);
+        assert!(with_chips_and_scale.max_editor_h >= with_chips_and_scale.min_editor_h);
+        assert!(with_chips_and_scale.max_editor_h <= with_approval.max_editor_h);
+
+        // Very short pane still keeps at least the resting 1-line editor height and finite values.
+        let tiny = compute_composer_viewport(&ComposerViewportInput {
+            conversation_w: 360.0,
+            conversation_h: 280.0,
+            rem_size_px: 20.0,
+            has_pending_approval: true,
+            has_attachments: true,
+            ..base
+        });
+        assert!(tiny.max_editor_h.is_finite());
+        assert!(tiny.max_chips_h.is_finite());
+        assert!(tiny.max_editor_h >= tiny.min_editor_h);
+
+        let non_finite = compute_composer_viewport(&ComposerViewportInput {
+            conversation_w: f32::NAN,
+            conversation_h: f32::INFINITY,
+            rem_size_px: 0.0,
+            ..base
+        });
+        assert!(non_finite.max_editor_h.is_finite());
+        assert!(non_finite.max_editor_h >= non_finite.min_editor_h);
+    }
+
+    #[test]
+    fn caret_scroll_offset_keeps_active_line_visible_without_jumping() {
+        // Caret already inside viewport [100, 300]: offset stays untouched.
+        let steady = compute_caret_scroll_offset(-40.0, 400.0, 100.0, 200.0, 180.0, 20.0);
+        assert!((steady - (-40.0)).abs() < 0.01);
+
+        // Caret below viewport bottom (line 36 at y=680): scrolls down to reveal it.
+        let down = compute_caret_scroll_offset(0.0, 420.0, 100.0, 200.0, 680.0, 20.0);
+        assert!((down - (-405.0)).abs() < 0.01, "got {down}");
+
+        // Caret above viewport top (line 1 at y=40): scrolls up to reveal it.
+        let up = compute_caret_scroll_offset(-300.0, 420.0, 100.0, 200.0, 40.0, 20.0);
+        assert!((up - (-235.0)).abs() < 0.01, "got {up}");
+
+        // Clamps to top (0.0) when caret is way above.
+        let top_clamped = compute_caret_scroll_offset(-30.0, 420.0, 100.0, 200.0, 10.0, 20.0);
+        assert_eq!(top_clamped, 0.0);
+
+        // Draft shrank so max_offset is now 0: resets stale negative offset to 0.
+        let reset = compute_caret_scroll_offset(-240.0, 0.0, 100.0, 200.0, 100.0, 20.0);
+        assert_eq!(reset, 0.0);
+    }
+
+    #[test]
+    fn composer_fixture_36_steps_preserves_text_on_line_1_and_36_edits_and_fits_125_percent() {
+        use crate::text_cursor::{CursorStep, insert_at_selection, move_selection};
+
+        // Build the 36-step (~2,000 char) fixture from issue #217.
+        let fixture: String = (1..=36)
+            .map(|n| {
+                format!("{n}. Inspect composer height cap, caret scroll, and footer reachability.")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(fixture.len() > 1900);
+
+        let mut draft = String::new();
+        let mut selection = None;
+        insert_at_selection(&mut draft, &mut selection, &fixture);
+        assert_eq!(draft, fixture);
+
+        // Edit line 36 (at the end).
+        insert_at_selection(&mut draft, &mut selection, " [edited-36]");
+        assert!(draft.ends_with(" [edited-36]"));
+
+        // Move up 35 lines to line 1, go to line start, and edit line 1.
+        for _ in 0..35 {
+            move_selection(&draft, &mut selection, CursorStep::Up, false);
+        }
+        move_selection(&draft, &mut selection, CursorStep::LineStart, false);
+        insert_at_selection(&mut draft, &mut selection, "[edited-1] ");
+        assert!(draft.starts_with("[edited-1] 1. "));
+        assert!(draft.ends_with(" [edited-36]"));
+        assert_eq!(draft.lines().count(), 36);
+
+        // Verify viewport budget at 1082x762 with both panes open at 100% and 125% text size
+        // for both empty (launchpad) and active chats, with and without chips/approvals.
+        for &rem_size_px in &[16.0_f32, 20.0_f32] {
+            for &is_launchpad in &[true, false] {
+                for &conversation_w in &[458.0_f32, 1050.0_f32] {
+                    let budget = compute_composer_viewport(&ComposerViewportInput {
+                        conversation_w,
+                        conversation_h: 716.0,
+                        rem_size_px,
+                        compact: false,
+                        is_launchpad,
+                        has_launchpad_pills: is_launchpad,
+                        has_pending_approval: !is_launchpad,
+                        has_session_plan: false,
+                        has_provider_off_notice: false,
+                        has_attachments: true,
+                    });
+                    assert_eq!(budget.min_editor_h, 36.0);
+                    assert!(budget.max_editor_h >= budget.min_editor_h);
+                    assert!(budget.max_editor_h + budget.max_chips_h < 716.0);
+                }
+            }
+        }
+
+        // Clearing the draft restores empty text and scroll resets to 0.0.
+        draft.clear();
+        selection = None;
+        assert!(draft.is_empty());
+        assert_eq!(caret_index(&draft, selection), 0);
+        assert_eq!(
+            compute_caret_scroll_offset(-320.0, 0.0, 100.0, 200.0, 100.0, 20.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn resize_keeps_end_caret_visible_without_typing_and_respects_manual_scroll_away() {
+        // Initial layout at 1082x762: viewport height 272px, end caret (step 36) visible at bottom.
+        let initial = plan_composer_scroll_on_layout(
+            None,
+            true,
+            0.0,
+            268.0,
+            400.0,
+            680.0,
+            272.0,
+            Some((915.0, 20.0)),
+        );
+        assert_eq!(initial.target_y, -268.0);
+        assert!(initial.next_snapshot.caret_visible);
+
+        // Window shrinks to 1082x540 without any typing (reveal_caret = false):
+        // viewport height drops to 190px and max_offset grows to 350px, pushing step 36 below vp_bottom.
+        let after_short_resize = plan_composer_scroll_on_layout(
+            Some(initial.next_snapshot),
+            false,
+            -268.0,
+            350.0,
+            280.0,
+            680.0,
+            190.0,
+            Some((527.0, 20.0)),
+        );
+        assert_eq!(after_short_resize.target_y, -350.0);
+        assert!(after_short_resize.next_snapshot.caret_visible);
+
+        // Right pane opens so width narrows from 680px to 410px and text wraps taller (max_offset=460):
+        // caret stays visible automatically without typing.
+        let after_pane_toggle = plan_composer_scroll_on_layout(
+            Some(after_short_resize.next_snapshot),
+            false,
+            -350.0,
+            460.0,
+            280.0,
+            410.0,
+            190.0,
+            Some((555.0, 20.0)),
+        );
+        assert_eq!(after_pane_toggle.target_y, -460.0);
+        assert!(after_pane_toggle.next_snapshot.caret_visible);
+
+        // User manually scrolls up to line 1 while caret remains on step 36 (below viewport):
+        let scrolled_away = plan_composer_scroll_on_layout(
+            Some(after_pane_toggle.next_snapshot),
+            false,
+            0.0,
+            460.0,
+            280.0,
+            410.0,
+            190.0,
+            Some((915.0, 20.0)),
+        );
+        assert_eq!(scrolled_away.target_y, 0.0);
+        assert!(!scrolled_away.next_snapshot.caret_visible);
+
+        // Subsequent resize does NOT jump away from line 1 since caret was not visible.
+        let resized_while_scrolled_away = plan_composer_scroll_on_layout(
+            Some(scrolled_away.next_snapshot),
+            false,
+            0.0,
+            500.0,
+            260.0,
+            410.0,
+            150.0,
+            Some((895.0, 20.0)),
+        );
+        assert_eq!(resized_while_scrolled_away.target_y, 0.0);
+        assert!(!resized_while_scrolled_away.next_snapshot.caret_visible);
     }
 }
