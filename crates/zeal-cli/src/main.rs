@@ -25,9 +25,9 @@ use zeal_gui::{
 };
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ClientCommand, ClientKind, DiffLineKind, FileDiff, FileDiffStatus,
-    LlmProviderKind, ProviderHealthStatus, SandboxMode, ServerEvent, TaskIsolation, UsageRow,
-    WorkspaceRef, WorkspaceTrustState,
+    AutonomyMode, BackendKind, CliInstallState, ClientCommand, ClientKind, DiffLineKind, FileDiff,
+    FileDiffStatus, LlmProviderKind, ProviderHealthStatus, SandboxMode, ServerEvent, TaskIsolation,
+    UsageRow, WorkspaceRef, WorkspaceTrustState,
 };
 use zeal_sandbox::{SandboxCapabilities, SandboxRunner};
 use zeal_tui::{
@@ -1758,6 +1758,18 @@ async fn run_health(
                 println!("  {name:<18} {status}, {sign_in}");
             }
             _ => println!("  {name:<18} {status}"),
+        }
+        if let Some(setup) = &entry.setup
+            && setup.state != CliInstallState::Current
+        {
+            let indent = "";
+            println!("  {indent:<18} {}", setup.state.label());
+            if setup.state.needs_action() {
+                match &setup.command {
+                    Some(command) => println!("  {indent:<18} run: {command}"),
+                    None => println!("  {indent:<18} see {}", setup.docs_url),
+                }
+            }
         }
     }
 

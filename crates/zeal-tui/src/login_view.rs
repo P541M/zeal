@@ -114,6 +114,10 @@ impl ProviderLoginModalState {
         status: ProviderLoginStatus,
         outbox: &mut Vec<ClientCommand>,
     ) {
+        // Another client's install or update is not a sign-in to show.
+        if status.action.is_setup() {
+            return;
+        }
         let current_active = self.active_login_id().is_some();
         if self.backend.is_some_and(|b| b != status.backend) {
             // Another provider's login must not replace the one on screen.
@@ -462,7 +466,29 @@ pub(crate) fn extract_https_host(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_https_host;
+    use super::{ProviderLoginModalState, extract_https_host};
+    use zeal_protocol::{
+        BackendKind, ProviderLoginAction, ProviderLoginMethod, ProviderLoginPhase,
+        ProviderLoginStatus,
+    };
+
+    #[test]
+    fn an_install_from_another_client_opens_nothing() {
+        let mut view = ProviderLoginModalState::default();
+        let mut outbox = Vec::new();
+        view.apply_status(
+            ProviderLoginStatus {
+                login_id: "setup-1".to_string(),
+                backend: BackendKind::Claude,
+                action: ProviderLoginAction::Install,
+                method: ProviderLoginMethod::Browser,
+                phase: ProviderLoginPhase::Starting,
+                terminal_command: String::new(),
+            },
+            &mut outbox,
+        );
+        assert!(view.backend.is_none() && outbox.is_empty());
+    }
 
     #[test]
     fn malformed_url_has_no_host_and_does_not_panic() {

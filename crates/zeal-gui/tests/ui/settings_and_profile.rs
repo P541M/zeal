@@ -2324,6 +2324,7 @@ fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
             sign_in: Some(zeal_protocol::CliSignIn::SignedOut),
             cli_version: None,
             sign_in_checking: false,
+            setup: None,
             last_checked_at: 1,
         }],
     );

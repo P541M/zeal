@@ -590,6 +590,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             sign_in: None,
             cli_version: None,
             sign_in_checking: false,
+            setup: None,
             last_checked_at: 1_760_000_000,
         }],
     }));

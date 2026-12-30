@@ -17,7 +17,7 @@ pub use self::changes::CreateWorktreeHook;
 use self::changes::WorktreeCreationState;
 use self::settings::{SettingsChange, SettingsSource};
 use self::side::{SideChats, SideTasks};
-use self::sign_in::{PromptReply, SignInService};
+use self::sign_in::{PromptReply, SignInService, use_cli};
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
 use crate::CoreError;
 use crate::activity;
@@ -1762,9 +1762,13 @@ impl CoreEngine {
             .filter(|state| Arc::strong_count(&state.busy) > 1)
             .count();
         let side_questions = self.side_chats.lock().map_or(0, |running| running.len());
+        let setups = self
+            .sign_in
+            .as_ref()
+            .map_or(0, |service| service.running_setups());
         EngineActivity {
             turns: busy_sessions + side_questions,
-            tasks: self.queue.running_count().await + self.orchestrator.running_count(),
+            tasks: self.queue.running_count().await + self.orchestrator.running_count() + setups,
             terminals: self.terminals.running_count(),
         }
     }
@@ -4436,6 +4440,33 @@ impl CoreEngine {
                 }
             }
 
+            ClientCommand::CheckCliUpdates => {
+                let Some(sign_in) = &self.sign_in else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "this program cannot check for CLI updates".to_string(),
+                    });
+                };
+                sign_in.check_updates(self.settings_change());
+                Ok(CommandOutcome::Accepted { session_id: None })
+            }
+
+            ClientCommand::StartProviderSetup { backend, command } => {
+                let Some(sign_in) = &self.sign_in else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "Installing provider CLIs is not enabled.".to_string(),
+                    });
+                };
+                match sign_in
+                    .start_setup(backend, &command, caller_id, self.settings_change())
+                    .await
+                {
+                    Ok(status) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
+                        status,
+                    })),
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
             ClientCommand::GetProviderLoginPrompt { login_id } => {
                 let Some(sign_in) = &self.sign_in else {
                     return Ok(CommandOutcome::Rejected {
@@ -5448,7 +5479,11 @@ async fn run_compaction(
         bridge_endpoint: None,
     };
 
-    let result = backend.compact(request, ev_tx, cancel.clone()).await;
+    let result = async {
+        let _cli = use_cli(shared.sign_in.as_ref(), backend.kind(), &cancel).await?;
+        backend.compact(request, ev_tx, cancel.clone()).await
+    }
+    .await;
     let (usage, reported, failed_emitted) = forward_task
         .await
         .unwrap_or_else(|_| (TurnUsage::default(), false, false));
@@ -6526,6 +6561,8 @@ async fn run_backend(
     request: BackendTurnRequest,
     on_permission: PermissionCallback,
 ) -> Result<(), AgentError> {
+    // Held for the whole turn, so that its CLI is not replaced under it.
+    let _cli = use_cli(shared.sign_in.as_ref(), backend.kind(), &scope.cancel).await?;
     let (ev_tx, ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
     let mut ev_rx = RedactedEvents::new(ev_rx);
     let forward = shared.clone();

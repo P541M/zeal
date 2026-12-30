@@ -6,6 +6,7 @@ pub mod claude;
 pub mod codex;
 pub mod echo;
 pub mod login;
+pub mod setup;
 
 pub use zeal_process as process;
 use zeal_sandbox::{SandboxError, SandboxPolicy, SandboxRunner, SandboxedChild};

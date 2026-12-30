@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 37;
+pub const PROTOCOL_VERSION: u32 = 38;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1918,6 +1918,71 @@ pub enum ProviderLoginMethod {
 pub enum ProviderLoginAction {
     SignIn,
     SignOut,
+    Install,
+    Update,
+}
+
+impl ProviderLoginAction {
+    /// Whether the flow installs or updates the CLI rather than changing its sign-in.
+    #[must_use]
+    pub const fn is_setup(self) -> bool {
+        matches!(self, Self::Install | Self::Update)
+    }
+}
+
+/// Whether a provider CLI is installed and current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliInstallState {
+    Missing,
+    /// The CLI reports a version but rejects an interface Zeal needs.
+    Incompatible,
+    UpdateAvailable,
+    Current,
+    /// Installed, but not compared with the newest release.
+    Unknown,
+}
+
+impl CliInstallState {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "Not installed",
+            Self::Incompatible => "Too old to work with Zeal",
+            Self::UpdateAvailable => "Update available",
+            Self::Current => "Up to date",
+            Self::Unknown => "Not checked for updates",
+        }
+    }
+
+    /// Whether the user has to act before the CLI is installed and current.
+    #[must_use]
+    pub const fn needs_action(self) -> bool {
+        matches!(
+            self,
+            Self::Missing | Self::Incompatible | Self::UpdateAvailable
+        )
+    }
+}
+
+/// The install state of a provider CLI and the action Zeal proposes for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSetup {
+    pub state: CliInstallState,
+    /// Newest version the npm registry reported after the user asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    /// Command to show and copy. Core never executes text sent by a client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Zeal can run the action itself when the user asks.
+    #[serde(default)]
+    pub runnable: bool,
+    /// Official installation instructions.
+    pub docs_url: String,
+    /// The last update check did not get an answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_failed: bool,
 }
 
 /// Coarse failure classification for a provider login flow.
@@ -1982,6 +2047,9 @@ pub struct ProviderHealthEntry {
     /// A sign-in status check for this CLI, or an API model-list request, is still running.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sign_in_checking: bool,
+    /// Set for Claude Code and Codex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<CliSetup>,
     pub last_checked_at: i64,
 }
 
@@ -3223,6 +3291,14 @@ pub enum ClientCommand {
     },
     /// Triggers an on-demand signed release check.
     CheckForUpdate,
+    /// Asks the npm registry for the newest CLI versions. Nothing else contacts it.
+    CheckCliUpdates,
+    /// Installs or updates a provider CLI, only if `command` still matches the
+    /// action core proposes. The text is compared, never executed.
+    StartProviderSetup {
+        backend: BackendKind,
+        command: String,
+    },
     /// Starts an interactive sign-in flow for an external CLI provider (`claude` or `codex`).
     StartProviderLogin {
         backend: BackendKind,
@@ -3345,6 +3421,8 @@ impl ClientCommand {
                 | Self::GetProviderLoginPrompt { .. }
                 | Self::CancelProviderLogin { .. }
                 | Self::SignOutProvider { .. }
+                | Self::CheckCliUpdates
+                | Self::StartProviderSetup { .. }
                 | Self::ShutdownDaemon { .. }
         )
     }

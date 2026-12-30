@@ -866,3 +866,37 @@ async fn codex_completion_that_races_a_cancel_is_honored() {
         })
     );
 }
+
+#[tokio::test]
+async fn a_cli_that_rejects_what_zeal_needs_is_incompatible_and_a_silent_one_is_not() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = dir.path().join("fake.jsonl");
+    let ctx = LoginContext {
+        excluded_roots: Vec::new(),
+        working_dir: dir.path().to_path_buf(),
+        on_spawn: None,
+        on_exit: None,
+    };
+
+    let mut old_codex = fake_login::codex_program("codex_old", &log, &[]);
+    old_codex.extra_args.push("--".to_string());
+    let probe = probe_cli(BackendKind::Codex, &old_codex, &ctx, |_, _| {}).await;
+    assert!(probe.incompatible);
+    assert_eq!(probe.version.as_deref(), Some("0.40.0"));
+
+    let old_claude = fake_login::claude_program("claude_no_auth", &log, &[]);
+    let probe = probe_cli(BackendKind::Claude, &old_claude, &ctx, |_, _| {}).await;
+    assert!(probe.incompatible);
+    assert_eq!(probe.version.as_deref(), Some("2.1.358"));
+
+    // No answer in time says nothing about the interface.
+    let (_keep, silent) = tokio::io::duplex(64);
+    let probe = run_codex_probe_protocol(
+        BufReader::new(silent),
+        tokio::io::sink(),
+        Duration::from_millis(50),
+        |_, _| {},
+    )
+    .await;
+    assert!(!probe.incompatible);
+}

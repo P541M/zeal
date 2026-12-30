@@ -78,6 +78,8 @@ pub struct CliProbe {
     pub account: Option<u64>,
     /// Version the CLI reported. `None` if it gave no usable one.
     pub version: Option<String>,
+    /// The CLI reports a version but rejects an interface Zeal needs.
+    pub incompatible: bool,
     /// `None` if models were not asked for (e.g. signed out or unsupported backend).
     pub models: Option<Result<Vec<AdvertisedModel>, ModelListError>>,
 }
@@ -167,17 +169,23 @@ pub fn terminal_command(
 }
 
 fn quote_program_for_shell(program: &str) -> String {
-    #[cfg(windows)]
-    {
+    let quoted = quote_argument(program);
+    if cfg!(windows) {
+        format!("& {quoted}")
+    } else {
+        quoted
+    }
+}
+
+/// Quotes one argument so that it can be pasted into a terminal.
+pub(crate) fn quote_argument(argument: &str) -> String {
+    let escaped = if cfg!(windows) {
         // Single quotes stop PowerShell from expanding `$` in the path.
-        let escaped = program.replace('\'', "''");
-        format!("& '{escaped}'")
-    }
-    #[cfg(not(windows))]
-    {
-        let escaped = program.replace('\'', "'\\''");
-        format!("'{escaped}'")
-    }
+        argument.replace('\'', "''")
+    } else {
+        argument.replace('\'', "'\\''")
+    };
+    format!("'{escaped}'")
 }
 
 /// Formats the manual terminal fallback command for signing out.
@@ -393,6 +401,7 @@ pub async fn probe_cli(
             sign_in: CliSignIn::Unknown,
             account: None,
             version: None,
+            incompatible: false,
             models: None,
         },
     };
@@ -447,9 +456,15 @@ pub async fn sign_out(
     outcome
 }
 
-struct PidExitGuard {
+pub(crate) struct PidExitGuard {
     pid: Option<u32>,
     on_exit: Option<ChildPidCallback>,
+}
+
+impl PidExitGuard {
+    pub(crate) fn new(pid: Option<u32>, on_exit: Option<ChildPidCallback>) -> Self {
+        Self { pid, on_exit }
+    }
 }
 
 impl Drop for PidExitGuard {
@@ -472,7 +487,7 @@ fn resolve_trusted_program(
     })
 }
 
-fn build_cli_command(
+pub(crate) fn build_cli_command(
     backend: BackendKind,
     resolved: &Path,
     args: &[String],
@@ -548,6 +563,7 @@ async fn probe_codex_cli(
         sign_in: CliSignIn::Unknown,
         account: None,
         version: None,
+        incompatible: false,
         models: Some(Err(ModelListError::Failed)),
     };
     let args = codex_args(program);
@@ -570,11 +586,36 @@ async fn probe_codex_cli(
         child.kill_tree();
         return failed;
     };
-    let probe =
+    let mut probe =
         run_codex_probe_protocol(BufReader::new(stdout), stdin, PROBE_TIMEOUT, on_sign_in).await;
+    // A CLI that is still running has not rejected `app-server`.
+    let exited = probe.incompatible
+        && matches!(
+            tokio::time::timeout(DRAIN_GRACE, child.wait()).await,
+            Ok(Ok(status)) if !status.success()
+        );
     child.kill_tree();
     let _ = child.wait().await;
+    probe.incompatible = false;
+    if exited && let Some(version) = read_codex_version(program, ctx).await {
+        probe.incompatible = true;
+        probe.version = Some(version);
+    }
     probe
+}
+
+/// `codex --version` prints `codex-cli 0.125.0`.
+async fn read_codex_version(program: &CliProgram, ctx: &LoginContext) -> Option<String> {
+    let args = claude_args(program, &["--version"]);
+    let output = read_cli_output(BackendKind::Codex, program, &args, ctx, Stdio::null()).await?;
+    let line = output
+        .stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?;
+    line.split_whitespace()
+        .find_map(parse_cli_version)
+        .filter(|_| output.success)
 }
 
 async fn sign_in_codex(
@@ -652,22 +693,29 @@ async fn sign_out_codex(program: &CliProgram, ctx: &LoginContext) -> LoginOutcom
     outcome
 }
 
-/// Runs a short `claude` command. Returns its bounded stdout and whether it
-/// exited successfully.
-async fn read_claude_output(
+struct CliOutput {
+    stdout: String,
+    success: bool,
+    /// The CLI did not know an option or command.
+    rejected: bool,
+}
+
+/// Runs a short command. Keeps a bounded part of its output.
+async fn read_cli_output(
+    backend: BackendKind,
     program: &CliProgram,
+    args: &[String],
     ctx: &LoginContext,
-    subcommand: &[&str],
-) -> Option<(String, bool)> {
-    let args = claude_args(program, subcommand);
+    stderr: Stdio,
+) -> Option<CliOutput> {
     let Ok((mut child, _guard)) = spawn_login_child(
-        BackendKind::Claude,
+        backend,
         program,
-        &args,
+        args,
         ctx,
         Stdio::null(),
         Stdio::piped(),
-        Stdio::null(),
+        stderr,
     ) else {
         return None;
     };
@@ -675,15 +723,36 @@ async fn read_claude_output(
         child.kill_tree();
         return None;
     };
+    let mut stderr = child.child_mut().stderr.take();
     let read_fut = async {
-        let mut buf = Vec::new();
-        let mut limited = (&mut stdout).take(MAX_OUTPUT_LINE_BYTES as u64);
-        let _ = limited.read_to_end(&mut buf).await;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let read_out = async {
+            let mut limited = (&mut stdout).take(MAX_OUTPUT_LINE_BYTES as u64);
+            let _ = limited.read_to_end(&mut out).await;
+        };
+        // Drained together, so that neither pipe can block the other.
+        let read_err = async {
+            if let Some(stderr) = stderr.as_mut() {
+                let mut limited = stderr.take(MAX_PROBE_STDERR_BYTES as u64);
+                let _ = limited.read_to_end(&mut err).await;
+            }
+        };
+        tokio::join!(read_out, read_err);
         let success = child.wait().await.is_ok_and(|status| status.success());
-        (buf, success)
+        (out, err, success)
     };
     match tokio::time::timeout(PROBE_TIMEOUT, read_fut).await {
-        Ok((bytes, success)) => Some((String::from_utf8_lossy(&bytes).into_owned(), success)),
+        Ok((out, err, success)) => {
+            // Never logged; only matched.
+            let err = String::from_utf8_lossy(&err).to_ascii_lowercase();
+            Some(CliOutput {
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                success,
+                rejected: !success
+                    && (err.contains("unknown option") || err.contains("unknown command")),
+            })
+        }
         Err(_) => {
             child.kill_tree();
             let _ = child.wait().await;
@@ -693,23 +762,30 @@ async fn read_claude_output(
 }
 
 /// `claude auth status` exits with a failure when signed out, so the exit
-/// status is not used.
-async fn read_claude_auth_status(program: &CliProgram, ctx: &LoginContext) -> Option<String> {
-    let args = ["auth", "status", "--json"];
-    Some(read_claude_output(program, ctx, &args).await?.0)
+/// status does not decide the sign-in state.
+async fn read_claude_auth_status(program: &CliProgram, ctx: &LoginContext) -> Option<CliOutput> {
+    let args = claude_args(program, &["auth", "status", "--json"]);
+    read_cli_output(BackendKind::Claude, program, &args, ctx, Stdio::piped()).await
 }
 
 async fn read_claude_version(program: &CliProgram, ctx: &LoginContext) -> Option<String> {
-    let (text, success) = read_claude_output(program, ctx, &["--version"]).await?;
+    let args = claude_args(program, &["--version"]);
+    let output = read_cli_output(BackendKind::Claude, program, &args, ctx, Stdio::null()).await?;
     // The last line, so that a warning a shim prints first does not hide it.
-    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
-    parse_cli_version(line.split_whitespace().next().filter(|_| success)?)
+    let line = output
+        .stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?;
+    parse_cli_version(line.split_whitespace().next().filter(|_| output.success)?)
 }
 
 async fn probe_claude_sign_in(program: &CliProgram, ctx: &LoginContext) -> CliSignIn {
     read_claude_auth_status(program, ctx)
         .await
-        .map_or(CliSignIn::Unknown, |text| parse_claude_auth_status(&text))
+        .map_or(CliSignIn::Unknown, |output| {
+            parse_claude_auth_status(&output.stdout)
+        })
 }
 
 async fn probe_claude_cli(
@@ -721,9 +797,12 @@ async fn probe_claude_cli(
         read_claude_auth_status(program, ctx),
         read_claude_version(program, ctx)
     );
+    let incompatible = version.is_some() && status.as_ref().is_some_and(|out| out.rejected);
+    let status = status.map(|out| out.stdout);
     let on_sign_in = |sign_in| on_sign_in(sign_in, version.as_deref());
     let mut probe = probe_claude_models(program, ctx, status, on_sign_in).await;
     probe.version = version;
+    probe.incompatible = incompatible;
     probe
 }
 
@@ -745,6 +824,7 @@ async fn probe_claude_models(
                 sign_in,
                 account: None,
                 version: None,
+                incompatible: false,
                 models: None,
             };
         }
@@ -753,6 +833,7 @@ async fn probe_claude_models(
                 sign_in,
                 account: None,
                 version: None,
+                incompatible: false,
                 models: Some(Err(ModelListError::Failed)),
             };
         }
@@ -786,6 +867,7 @@ async fn probe_claude_models(
             sign_in,
             account,
             version: None,
+            incompatible: false,
             models: Some(Err(ModelListError::Failed)),
         };
     };
@@ -795,6 +877,7 @@ async fn probe_claude_models(
             sign_in,
             account,
             version: None,
+            incompatible: false,
             models: Some(Err(ModelListError::Failed)),
         };
     };
@@ -804,6 +887,7 @@ async fn probe_claude_models(
             sign_in,
             account,
             version: None,
+            incompatible: false,
             models: Some(Err(ModelListError::Failed)),
         };
     };
@@ -835,6 +919,7 @@ async fn probe_claude_models(
         sign_in,
         account,
         version: None,
+        incompatible: false,
         models: Some(models),
     }
 }
@@ -1275,9 +1360,12 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut version = None;
+    // Set if the CLI ended or refused before it answered `initialize`.
+    let mut refused = false;
     let account_work = async {
         version = send_codex_initialize(&mut reader, &mut writer, timeout)
             .await
+            .inspect_err(|reason| refused = *reason == ProviderLoginFailure::CliFailed)
             .ok()?;
         let req = json!({
             "jsonrpc": "2.0",
@@ -1312,6 +1400,7 @@ where
             sign_in: CliSignIn::Unknown,
             account: None,
             version,
+            incompatible: refused,
             models: Some(Err(ModelListError::Failed)),
         };
     };
@@ -1321,6 +1410,7 @@ where
             sign_in,
             account,
             version,
+            incompatible: false,
             models: None,
         };
     }
@@ -1331,6 +1421,7 @@ where
         sign_in,
         account,
         version,
+        incompatible: false,
         models: Some(models),
     }
 }

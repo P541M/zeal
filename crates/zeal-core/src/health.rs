@@ -12,12 +12,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use zeal_agents::builtin_acp_presets;
 use zeal_agents::login::terminal_command;
-use zeal_agents::{builtin_acp_presets, process::resolve_cli};
+use zeal_agents::process::{resolve_cli, resolve_outside_workspaces};
+use zeal_agents::setup::{Os, Places, install_state, plan};
 use zeal_llm::{SecretStore, parse_provider_and_model, provider_env_var};
 use zeal_protocol::{
-    ApiKeySource, BackendKind, CliSignIn, LlmProviderKind, ProviderHealthEntry,
-    ProviderHealthStatus, ProviderLoginMethod,
+    ApiKeySource, BackendKind, CliInstallState, CliSetup, CliSignIn, LlmProviderKind,
+    ProviderHealthEntry, ProviderHealthStatus, ProviderLoginMethod,
 };
 use zeal_workspace::find_git;
 
@@ -135,6 +137,7 @@ fn probe_native_providers(
             sign_in: None,
             cli_version: None,
             sign_in_checking: false,
+            setup: None,
             last_checked_at: now_unix,
         });
     }
@@ -173,6 +176,7 @@ fn probe_native_providers(
         sign_in: None,
         cli_version: None,
         sign_in_checking: false,
+        setup: None,
         last_checked_at: now_unix,
     });
     entries.extend(per_provider_entries);
@@ -205,6 +209,68 @@ pub(crate) fn find_cli(command: &Path, workspace_root: &Path) -> io::Result<Path
     }
 }
 
+/// A state without an action. The caller adds the command and links.
+pub(crate) fn cli_setup_entry(
+    installed: bool,
+    incompatible: bool,
+    version: Option<&str>,
+    latest: Option<&str>,
+) -> CliSetup {
+    CliSetup {
+        state: install_state(installed, incompatible, version, latest),
+        latest_version: latest.map(str::to_string),
+        command: None,
+        runnable: false,
+        docs_url: String::new(),
+        check_failed: false,
+    }
+}
+
+/// Official instructions for the built-in ACP agents, which Zeal does not install.
+fn acp_docs_url(agent: &str) -> Option<&'static str> {
+    match agent {
+        "agy" => Some("https://antigravity.google/docs/cli-overview"),
+        "gemini" => Some("https://github.com/google-gemini/gemini-cli"),
+        "opencode" => Some("https://opencode.ai/docs/"),
+        _ => None,
+    }
+}
+
+/// The install state the file system alone shows, before any probe.
+fn local_setup(
+    backend: BackendKind,
+    acp_agent: Option<&str>,
+    command: &Path,
+    resolved: Option<&Path>,
+    workspace_root: &Path,
+) -> Option<CliSetup> {
+    let mut entry = cli_setup_entry(resolved.is_some(), false, None, None);
+    match backend {
+        BackendKind::Claude | BackendKind::Codex => {
+            let roots = [workspace_root.to_path_buf()];
+            let plan = plan(
+                backend,
+                command,
+                resolved,
+                None,
+                Os::current(),
+                &Places::from_env(),
+                &|name| resolve_outside_workspaces(Path::new(name), &roots).ok(),
+            );
+            entry.runnable = plan.runnable();
+            entry.command = plan.command;
+            entry.docs_url = plan.docs_url.to_string();
+        }
+        _ => {
+            entry.docs_url = acp_docs_url(acp_agent?)?.to_string();
+            if entry.state != CliInstallState::Missing {
+                return None;
+            }
+        }
+    }
+    Some(entry)
+}
+
 fn probe_cli_entry(
     backend: BackendKind,
     acp_agent: Option<String>,
@@ -214,7 +280,15 @@ fn probe_cli_entry(
     now_unix: i64,
 ) -> ProviderHealthEntry {
     let cooldown = rate_limits.status(backend, now_unix);
-    let (local_status, detail) = match find_cli(command, workspace_root) {
+    let found = find_cli(command, workspace_root);
+    let setup = local_setup(
+        backend,
+        acp_agent.as_deref(),
+        command,
+        found.as_deref().ok(),
+        workspace_root,
+    );
+    let (local_status, detail) = match found {
         Ok(resolved) => (
             ProviderHealthStatus::ExecutableFound {
                 detail: CLI_AUTH_UNVERIFIED_DETAIL.to_string(),
@@ -237,6 +311,7 @@ fn probe_cli_entry(
         sign_in: None,
         cli_version: None,
         sign_in_checking: false,
+        setup,
         last_checked_at: now_unix,
     }
 }
@@ -334,6 +409,7 @@ fn probe_cli_providers(
                     sign_in: None,
                     cli_version: None,
                     sign_in_checking: false,
+                    setup: None,
                     last_checked_at: now_unix,
                 });
             } else {
@@ -547,6 +623,9 @@ pub fn overlay_runtime_health(
         if let Some(runtime) = runtime {
             entry.sign_in = runtime.sign_in;
             entry.cli_version = runtime.cli_version.clone();
+            if runtime.setup.is_some() {
+                entry.setup.clone_from(&runtime.setup);
+            }
             entry.sign_in_checking = runtime.sign_in_checking;
         }
         // An installed CLI always reports a state, also when the daemon has none.
@@ -941,6 +1020,7 @@ mod tests {
             sign_in: None,
             cli_version: None,
             sign_in_checking: false,
+            setup: None,
             last_checked_at: 1_760_000_000,
         }];
         overlay_runtime_health(&mut report, &runtime, None);

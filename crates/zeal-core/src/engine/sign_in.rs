@@ -1,8 +1,11 @@
 //! Provider CLI sign-in, sign-out, and sign-in status cache for `CoreEngine`.
 
 mod api_models;
+mod cli_setup;
 
 use self::api_models::ApiModels;
+pub(in crate::engine) use self::cli_setup::use_cli;
+use self::cli_setup::{CliLocks, SetupHooks, SetupState};
 use super::{CallerId, CoreEngine, SettingsChange, blocking, now_unix_secs};
 use crate::config::LiveConfig;
 use crate::health::evaluate_provider_health;
@@ -52,6 +55,7 @@ struct SignInState {
     checking: HashMap<BackendKind, u64>,
     models: HashMap<BackendKind, (Option<u64>, ModelCatalog)>,
     active: HashMap<BackendKind, ActiveLogin>,
+    setup: SetupState,
     last_final: HashMap<BackendKind, ProviderLoginStatus>,
     in_flight_probes: HashMap<BackendKind, u64>,
     /// Bumped by every change that makes a running probe's answer stale.
@@ -145,6 +149,15 @@ impl SignInState {
         }
     }
 
+    /// Returns `true` if it changed.
+    fn apply_incompatible(&mut self, backend: BackendKind, incompatible: bool) -> bool {
+        if incompatible {
+            self.setup.incompatible.insert(backend)
+        } else {
+            self.setup.incompatible.remove(&backend)
+        }
+    }
+
     fn apply_probe(&mut self, backend: BackendKind, generation: u64, probed: CliSignIn) -> bool {
         if self.generation(backend) != generation {
             return false;
@@ -227,6 +240,8 @@ pub(super) struct SignInService {
     on_spawn: ChildPidCallback,
     on_exit: ChildPidCallback,
     override_programs: Option<HashMap<BackendKind, CliProgram>>,
+    hooks: Mutex<SetupHooks>,
+    locks: CliLocks,
 }
 
 impl SignInService {
@@ -256,6 +271,8 @@ impl SignInService {
             on_spawn,
             on_exit,
             override_programs,
+            hooks: Mutex::default(),
+            locks: CliLocks::default(),
         }
     }
 
@@ -291,7 +308,8 @@ impl SignInService {
     pub(super) fn cancel_for_caller(&self, caller_id: CallerId) {
         let guard = self.lock_state();
         for active in guard.active.values() {
-            if active.owner == caller_id {
+            // Closing a window must not stop an installer halfway.
+            if active.owner == caller_id && !active.status.action.is_setup() {
                 active.cancel.cancel();
             }
         }
@@ -457,6 +475,8 @@ impl SignInService {
             guard.cache.remove(&BackendKind::Codex);
             guard.versions.remove(&BackendKind::Codex);
             guard.models.remove(&BackendKind::Codex);
+            guard.setup.plans.remove(&BackendKind::Codex);
+            guard.setup.incompatible.remove(&BackendKind::Codex);
             self.send_models(&guard);
         }
         self.spawn_probe(BackendKind::Codex, settings_change);
@@ -507,6 +527,7 @@ impl SignInService {
                     service.spawn_sign_in_changed(settings_change.clone(), changed);
                 }
             };
+            let ctx = service.context(None).await;
             let probed = tokio::select! {
                 () = service.shutdown.cancelled() => {
                     let mut guard = service.lock_state();
@@ -514,26 +535,43 @@ impl SignInService {
                     return;
                 }
                 res = async {
-                    match service.context(None).await {
-                        Some(ctx) => probe_cli(backend, &program, &ctx, on_sign_in).await,
+                    let _cli = use_cli(Some(&service), backend, &service.shutdown).await;
+                    match &ctx {
+                        Some(ctx) => probe_cli(backend, &program, ctx, on_sign_in).await,
                         None => CliProbe {
                             sign_in: CliSignIn::Unknown,
                             account: None,
                             version: None,
+                            incompatible: false,
                             models: Some(Err(ModelListError::Failed)),
                         },
                     }
                 } => res,
             };
+            {
+                let mut guard = service.lock_state();
+                guard.apply_version(backend, generation, probed.version.as_deref());
+            }
+            let plan = match &ctx {
+                Some(ctx) => service.build_plan(backend, ctx).await,
+                None => None,
+            };
             let (sign_in_changed, refresh) = {
                 let mut guard = service.lock_state();
+                let mut planned = false;
+                if guard.generation(backend) == generation {
+                    planned = guard.apply_incompatible(backend, probed.incompatible);
+                    if let Some(plan) = plan {
+                        planned |= guard.setup.plans.get(&backend) != Some(&plan);
+                        guard.setup.plans.insert(backend, plan);
+                    }
+                }
                 let ended = guard.finish_probe(backend, generation);
                 let sign_in_changed = guard.apply_probe(backend, generation, probed.sign_in);
-                let version = guard.apply_version(backend, generation, probed.version.as_deref());
                 if guard.apply_models(backend, generation, &probed) {
                     service.send_models(&guard);
                 }
-                (sign_in_changed, ended || version)
+                (sign_in_changed, ended || planned)
             };
             if sign_in_changed || refresh {
                 service
@@ -568,7 +606,10 @@ impl SignInService {
             let mut guard = self.lock_state();
             let previous = match guard.claim(backend) {
                 Ok(previous) => previous,
-                Err(running) => return Ok(running),
+                Err(running) => {
+                    Self::setup_rejects_sign_in(&running)?;
+                    return Ok(running);
+                }
             };
             guard.bump(backend);
             let status = ProviderLoginStatus {
@@ -737,7 +778,10 @@ impl SignInService {
             let mut guard = self.lock_state();
             let previous = match guard.claim(backend) {
                 Ok(previous) => previous,
-                Err(running) => return Ok(running),
+                Err(running) => {
+                    Self::setup_rejects_sign_in(&running)?;
+                    return Ok(running);
+                }
             };
             guard.bump(backend);
             let status = ProviderLoginStatus {
@@ -876,6 +920,9 @@ impl SignInService {
                 .finished(login_id)
                 .ok_or_else(|| "No active sign-in matches that ID.".to_string());
         };
+        if active.status.action.is_setup() {
+            return Err("An install or update cannot be cancelled.".to_string());
+        }
         active.prompt = None;
         active.cancel.cancel();
         let mut status = active.status.clone();
@@ -958,6 +1005,11 @@ fn apply_sign_in(state: &SignInState, providers: &mut [ProviderHealthEntry]) {
             }
             entry.cli_version = state.versions.get(&entry.backend).cloned();
             entry.sign_in_checking = state.checking.contains_key(&entry.backend);
+            entry.setup = state.setup.view(
+                entry.backend,
+                entry.cli_version.as_deref(),
+                entry.setup.as_ref(),
+            );
         }
         if let Some(provider) = entry.llm_provider {
             entry.sign_in_checking = state.api.get(&provider).is_some_and(|api| api.checking);
@@ -1086,6 +1138,22 @@ impl CoreEngine {
         self.sign_in = Some(service);
     }
 
+    /// Replaces the package manager and the npm registry, for tests.
+    #[must_use]
+    pub fn with_cli_setup_hooks(
+        self,
+        installer: Option<CliProgram>,
+        registry: Option<String>,
+    ) -> Self {
+        if let Some(service) = &self.sign_in {
+            *service.hooks() = SetupHooks {
+                installer,
+                registry,
+            };
+        }
+        self
+    }
+
     /// Returns current provider login status envelopes for a lagged privileged client.
     #[must_use]
     pub fn missed_provider_logins(&self) -> Vec<EventEnvelope> {
@@ -1211,6 +1279,7 @@ mod tests {
             sign_in: signed_in,
             account: Some(1),
             version: None,
+            incompatible: false,
             models: Some(Ok(vec![model("old-model")])),
         };
         state.finish_probe(backend, g0);
@@ -1223,6 +1292,7 @@ mod tests {
             sign_in: signed_in,
             account: Some(10),
             version: None,
+            incompatible: false,
             models: Some(Ok(vec![model("gpt-a")])),
         };
         state.finish_probe(backend, g1);
@@ -1239,6 +1309,7 @@ mod tests {
             sign_in: signed_in,
             account: Some(10),
             version: None,
+            incompatible: false,
             models: Some(Err(ModelListError::Failed)),
         };
         assert!(state.apply_models(backend, g1, &fail_same));
@@ -1254,6 +1325,7 @@ mod tests {
             sign_in: CliSignIn::Unknown,
             account: None,
             version: None,
+            incompatible: false,
             models: Some(Err(ModelListError::Failed)),
         };
         assert!(!state.apply_models(backend, g1, &fail_unknown));
@@ -1264,6 +1336,7 @@ mod tests {
             sign_in: signed_in,
             account: Some(20),
             version: None,
+            incompatible: false,
             models: Some(Err(ModelListError::Failed)),
         };
         assert!(state.apply_models(backend, g1, &fail_other));
@@ -1278,6 +1351,7 @@ mod tests {
             sign_in: signed_in,
             account: Some(20),
             version: None,
+            incompatible: false,
             models: Some(Ok(vec![model("gpt-b")])),
         };
         assert!(state.apply_models(backend, g1, &live_b));
@@ -1293,6 +1367,7 @@ mod tests {
             sign_in: CliSignIn::SignedOut,
             account: None,
             version: None,
+            incompatible: false,
             models: None,
         };
         assert!(state.apply_models(backend, g1, &signed_out));
