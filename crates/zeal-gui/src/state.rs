@@ -27,6 +27,7 @@ use crate::theme::{
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+use unicode_segmentation::GraphemeCursor;
 use zeal_core::config::{
     LinkTarget, ReviewComparison, set_default_backend_toml, set_setup_status_toml,
 };
@@ -539,6 +540,21 @@ impl Default for ChatScrollState {
         }
     }
 }
+
+/// How much of the streaming reply is on screen. Its block keeps all received text.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplyReveal {
+    seq: u64,
+    shown: usize,
+    at: Instant,
+}
+
+/// Time constant of the catch-up: each burst is mostly on screen after three of these.
+const REVEAL_CATCH_UP_SECS: f32 = 0.1;
+/// Slowest reveal, so the last few characters do not crawl.
+const REVEAL_MIN_BYTES_PER_SEC: f32 = 240.0;
+/// Longest step one frame may stand for, so text after a pause still arrives smoothly.
+const REVEAL_MAX_STEP_SECS: f32 = 0.05;
 
 impl ChatScrollState {
     /// GPUI `ScrollHandle` uses `0.0` at the top and `-max_offset_height` at the bottom.
@@ -2082,6 +2098,7 @@ pub struct GuiState {
     /// Timestamp when `highlighted_source_seq` started (used for ease-out fade).
     pub highlighted_source_at: Option<Instant>,
     pub streaming: bool,
+    pub reply_reveal: Option<ReplyReveal>,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
     pub pending_approvals: VecDeque<PendingApproval>,
@@ -2284,6 +2301,7 @@ impl GuiState {
             highlighted_source_seq: None,
             highlighted_source_at: None,
             streaming: false,
+            reply_reveal: None,
             turn_started_at: None,
             thinking_started_at: None,
             pending_approvals: VecDeque::new(),
@@ -8562,6 +8580,12 @@ impl GuiState {
             ServerEvent::ReplayComplete { last_seq, .. } => {
                 self.replaying = false;
                 self.session_switch_failed = false;
+                // What the history holds is shown at once. Only later text is paced.
+                self.reply_reveal = self.live_reply().map(|(seq, markdown)| ReplyReveal {
+                    seq,
+                    shown: markdown.len(),
+                    at: Instant::now(),
+                });
                 if last_seq > self.last_seq {
                     self.last_seq = last_seq;
                 }
@@ -10132,6 +10156,82 @@ impl GuiState {
         }
         if blocks_before == 0 && self.blocks.is_empty() && self.block_seqs.is_empty() {
             // Keeps invariants clean when non-transcript events arrive.
+        }
+    }
+
+    /// The sequence and text of the reply that is still arriving.
+    fn live_reply(&self) -> Option<(u64, &str)> {
+        match self.blocks.last() {
+            Some(ChatBlock::Assistant {
+                markdown,
+                streaming: true,
+                ..
+            }) if self.streaming => Some((
+                self.block_seqs.last().copied().unwrap_or(0),
+                markdown.as_str(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Reveals more of the streaming reply. Returns `true` while received text is
+    /// still hidden, so the view asks for another frame.
+    pub fn advance_reply_reveal(&mut self, now: Instant) -> bool {
+        let instant = self.replaying || self.appearance.reduced_motion;
+        let next = self.live_reply().map(|(seq, markdown)| {
+            let len = markdown.len();
+            let (shown, at) = match self.reply_reveal {
+                Some(reveal) if reveal.seq == seq => (reveal.shown.min(len), reveal.at),
+                _ => (0, now),
+            };
+            // A reply's first frame counts as one display refresh.
+            let dt = match now.saturating_duration_since(at).as_secs_f32() {
+                dt if dt > 0.0 => dt.min(REVEAL_MAX_STEP_SECS),
+                _ => 0.016,
+            };
+            let backlog = (len - shown) as f32;
+            let step = (backlog * (1.0 - (-dt / REVEAL_CATCH_UP_SECS).exp()))
+                .max(REVEAL_MIN_BYTES_PER_SEC * dt)
+                .ceil() as usize;
+            let mut end = if instant { len } else { len.min(shown + step) };
+            // Never split a grapheme cluster.
+            while !markdown.is_char_boundary(end) {
+                end += 1;
+            }
+            let mut cursor = GraphemeCursor::new(end, len, true);
+            if !matches!(cursor.is_boundary(markdown, 0), Ok(true)) {
+                end = cursor
+                    .next_boundary(markdown, 0)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(len);
+            }
+            (
+                ReplyReveal {
+                    seq,
+                    shown: end,
+                    at: now,
+                },
+                end < len,
+            )
+        });
+        self.reply_reveal = next.map(|(reveal, _)| reveal);
+        next.is_some_and(|(_, pending)| pending)
+    }
+
+    /// The part of the assistant text at `idx` to draw. Every reply that is not
+    /// arriving right now is shown in full.
+    #[must_use]
+    pub fn shown_reply<'a>(&self, idx: usize, markdown: &'a str) -> &'a str {
+        match (self.reply_reveal, self.live_reply()) {
+            (Some(reveal), Some((seq, _)))
+                if idx + 1 == self.blocks.len()
+                    && reveal.seq == seq
+                    && !self.appearance.reduced_motion =>
+            {
+                markdown.get(..reveal.shown).unwrap_or(markdown)
+            }
+            _ => markdown,
         }
     }
 
