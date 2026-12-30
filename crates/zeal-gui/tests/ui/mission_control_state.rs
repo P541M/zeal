@@ -1535,7 +1535,8 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         .iter()
         .map(|t| t.id.as_str())
         .collect();
-    assert_eq!(order, ["running", "queued", "done-new", "done-old"]);
+    // Failed tasks sort ahead of queued work so failures needing attention stay visible.
+    assert_eq!(order, ["running", "done-new", "queued", "done-old"]);
 
     for (id, status) in [
         ("a", zeal_protocol::SubagentStatus::Completed),
@@ -1598,6 +1599,222 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         .map(|(_, sessions)| sessions.len())
         .sum();
     assert_eq!(found, 2);
+}
+
+#[test]
+fn left_pane_sidebar_work_priority_counts_and_pagination() {
+    use zeal_gui::right_pane::{DEFAULT_SIDEBAR_TASK_ROWS, SidebarWorkCounts};
+    use zeal_protocol::SubagentStatus;
+
+    let task = |id: &str, status, created_at| TaskSummary {
+        id: id.to_string(),
+        workspace_root: "E:\\repo".to_string(),
+        prompt: id.to_string(),
+        backend: None,
+        acp_agent: None,
+        isolation: TaskIsolation::Worktree,
+        autonomy_mode: AutonomyMode::Supervised,
+        status,
+        session_id: None,
+        worktree_id: None,
+        error: None,
+        created_at,
+        finished_at: None,
+    };
+    let subagent = |id: &str, status| SubagentSummary {
+        agent_id: id.to_string(),
+        parent_agent_id: None,
+        session_id: id.to_string(),
+        backend: BackendKind::Claude,
+        model: None,
+        acp_agent: None,
+        worktree_id: None,
+        branch: None,
+        autonomy_mode: AutonomyMode::Supervised,
+        status,
+        prompt: format!("agent {id}"),
+        summary: None,
+        error: None,
+        diff_stat: None,
+        plan: Vec::new(),
+        recent_activity: Vec::new(),
+        created_at: 1,
+        finished_at: None,
+    };
+
+    // Empty state: hidden section and zeroed counts.
+    let mut state = session_state();
+    assert!(!state.left_pane.has_tasks_or_subagents());
+    assert_eq!(
+        state.left_pane.task_status_counts(),
+        SidebarWorkCounts::default()
+    );
+    assert_eq!(
+        state.left_pane.visible_task_limit(),
+        DEFAULT_SIDEBAR_TASK_ROWS
+    );
+    assert_eq!(
+        state.left_pane.visible_subagent_limit(),
+        DEFAULT_SIDEBAR_TASK_ROWS
+    );
+
+    // Single running task.
+    state
+        .left_pane
+        .set_tasks(vec![task("solo", TaskStatus::Running, 1)]);
+    assert!(state.left_pane.has_tasks_or_subagents());
+    assert_eq!(
+        state.left_pane.task_status_counts(),
+        SidebarWorkCounts {
+            attention: 0,
+            running: 1,
+            tasks: 1,
+            subagents: 0,
+        }
+    );
+
+    // Mixed task states: Parked > Running > Failed > Queued > Done/Cancelled, newest first per tier.
+    state.left_pane.set_tasks(vec![
+        task("cancelled-new", TaskStatus::Cancelled, 99),
+        task("done-old", TaskStatus::Done, 1),
+        task("done-new", TaskStatus::Done, 50),
+        task("queued-old", TaskStatus::Queued, 2),
+        task("queued-new", TaskStatus::Queued, 20),
+        task("failed-old", TaskStatus::Failed, 3),
+        task("failed-new", TaskStatus::Failed, 30),
+        task("running-old", TaskStatus::Running, 4),
+        task("running-new", TaskStatus::Running, 40),
+        task("parked-old", TaskStatus::Parked, 5),
+        task("parked-new", TaskStatus::Parked, 15),
+    ]);
+    let task_order: Vec<&str> = state
+        .left_pane
+        .ordered_tasks()
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(
+        task_order,
+        [
+            "parked-new",
+            "parked-old",
+            "running-new",
+            "running-old",
+            "failed-new",
+            "failed-old",
+            "queued-new",
+            "queued-old",
+            "cancelled-new",
+            "done-new",
+            "done-old",
+        ]
+    );
+
+    // Mixed subagents: Running > Failed > Completed/Cancelled, reverse-insertion order per tier.
+    for (id, status) in [
+        ("done-1", SubagentStatus::Completed),
+        ("fail-1", SubagentStatus::Failed),
+        ("run-1", SubagentStatus::Running),
+        ("cancel-1", SubagentStatus::Cancelled),
+        ("fail-2", SubagentStatus::Failed),
+        ("run-2", SubagentStatus::Running),
+    ] {
+        state.left_pane.upsert_subagent(subagent(id, status));
+    }
+    let agent_order: Vec<&str> = state
+        .left_pane
+        .ordered_subagents()
+        .iter()
+        .map(|a| a.agent_id.as_str())
+        .collect();
+    assert_eq!(
+        agent_order,
+        ["run-2", "run-1", "fail-2", "fail-1", "cancel-1", "done-1"]
+    );
+    assert_eq!(
+        state.left_pane.task_status_counts(),
+        SidebarWorkCounts {
+            attention: 6, // 2 parked + 2 failed tasks + 2 failed subagents
+            running: 4,   // 2 running tasks + 2 running subagents
+            tasks: 11,
+            subagents: 6,
+        }
+    );
+
+    // 51 tasks: reveal_more exposes the 51st entry without dropping data; reset returns to 50.
+    state.left_pane.subagents.clear();
+    let mut many_tasks: Vec<TaskSummary> = (0..51)
+        .map(|i| task(&format!("task-{i:02}"), TaskStatus::Done, i as i64))
+        .collect();
+    state.left_pane.set_tasks(many_tasks.clone());
+    assert_eq!(state.left_pane.tasks.len(), 51);
+    let initial_limit = state.left_pane.visible_task_limit();
+    assert_eq!(initial_limit, DEFAULT_SIDEBAR_TASK_ROWS);
+    let ordered = state.left_pane.ordered_tasks();
+    assert_eq!(ordered.len() - initial_limit, 1);
+    assert_eq!(ordered[50].id, "task-00");
+    state.left_pane.reveal_more_tasks();
+    assert!(state.left_pane.visible_task_limit() >= 51);
+    let revealed_ids: Vec<&str> = state
+        .left_pane
+        .ordered_tasks()
+        .into_iter()
+        .take(state.left_pane.visible_task_limit())
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(revealed_ids.len(), 51);
+    assert!(revealed_ids.contains(&"task-00"));
+
+    // Live status change from Queued -> Parked increments attention, promotes task, and keeps limit.
+    let saved_limit = state.left_pane.tasks_display_limit;
+    many_tasks[0].status = TaskStatus::Queued;
+    state.left_pane.set_tasks(many_tasks.clone());
+    assert_eq!(state.left_pane.task_status_counts().attention, 0);
+    many_tasks[0].status = TaskStatus::Parked;
+    state.left_pane.set_tasks(many_tasks);
+    assert_eq!(state.left_pane.task_status_counts().attention, 1);
+    assert_eq!(state.left_pane.ordered_tasks()[0].id, "task-00");
+    assert_eq!(state.left_pane.tasks_display_limit, saved_limit);
+    assert_eq!(state.left_pane.tasks.len(), 51);
+
+    state.left_pane.reset_task_limit();
+    assert_eq!(
+        state.left_pane.visible_task_limit(),
+        DEFAULT_SIDEBAR_TASK_ROWS
+    );
+
+    // 51 subagents: reveal_more exposes the 51st entry without dropping data; reset returns to 50.
+    state.left_pane.subagents.clear();
+    for i in 0..51 {
+        state.left_pane.upsert_subagent(subagent(
+            &format!("agent-{i:02}"),
+            SubagentStatus::Completed,
+        ));
+    }
+    assert_eq!(state.left_pane.subagents.len(), 51);
+    let initial_agent_limit = state.left_pane.visible_subagent_limit();
+    assert_eq!(initial_agent_limit, DEFAULT_SIDEBAR_TASK_ROWS);
+    let ordered_agents = state.left_pane.ordered_subagents();
+    assert_eq!(ordered_agents.len() - initial_agent_limit, 1);
+    assert_eq!(ordered_agents[50].agent_id, "agent-00");
+    state.left_pane.reveal_more_subagents();
+    assert!(state.left_pane.visible_subagent_limit() >= 51);
+    let revealed_agents: Vec<&str> = state
+        .left_pane
+        .ordered_subagents()
+        .into_iter()
+        .take(state.left_pane.visible_subagent_limit())
+        .map(|a| a.agent_id.as_str())
+        .collect();
+    assert_eq!(revealed_agents.len(), 51);
+    assert!(revealed_agents.contains(&"agent-00"));
+    assert_eq!(state.left_pane.subagents.len(), 51);
+
+    state.left_pane.reset_subagent_limit();
+    assert_eq!(
+        state.left_pane.visible_subagent_limit(),
+        DEFAULT_SIDEBAR_TASK_ROWS
+    );
 }
 
 #[test]

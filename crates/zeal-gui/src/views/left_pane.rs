@@ -4,19 +4,22 @@
 use crate::actions::{InputFocus, PendingConfirmation, sanitize_single_line};
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
-use crate::right_pane::{LeftPaneState, format_relative_time, is_running, session_activity_ts};
+use crate::right_pane::{
+    DEFAULT_SIDEBAR_TASK_ROWS, LeftPaneState, format_relative_time, is_running, session_activity_ts,
+};
 use crate::shortcuts::ShortcutAction;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, BoxShadow, ClickEvent, Context, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Styled, canvas, div, point, prelude::*, px, rgba,
+    MouseDownEvent, ParentElement, SharedString, Styled, canvas, div, point, prelude::*, px, rgba,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeal_protocol::{SessionSummary, TaskStatus};
+use zeal_protocol::{SessionSummary, SubagentStatus, TaskStatus};
 
-/// Most tasks and subagents that are drawn.
-const MAX_ROWS: usize = 50;
+fn keyed_element_id(prefix: &str, key: &str) -> SharedString {
+    SharedString::from(format!("{prefix}-{key}"))
+}
 
 pub(crate) fn render_left_pane(
     app: &ZealGuiApp,
@@ -600,281 +603,568 @@ pub(crate) fn render_left_pane(
         scroll.into_any_element()
     };
 
-    let mut tasks_list = div()
-        .id("left-tasks-scroll")
-        .max_h(px(220.0))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap_1();
-    if state.left_pane.tasks.is_empty() && state.left_pane.subagents.is_empty() {
-        tasks_list = tasks_list.child(
-            div()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("No tasks or subagents"),
-        );
+    let tasks_section = if !state.left_pane.has_tasks_or_subagents() {
+        None
     } else {
-        for (idx, task) in state
-            .left_pane
-            .ordered_tasks()
-            .into_iter()
-            .take(MAX_ROWS)
-            .enumerate()
-        {
-            let status_color = match task.status {
-                TaskStatus::Running => tokens.accent_text,
-                TaskStatus::Parked => tokens.warning,
-                TaskStatus::Done => tokens.success,
-                TaskStatus::Failed => tokens.danger,
-                TaskStatus::Queued | TaskStatus::Cancelled => tokens.text_secondary,
-            };
-            let status_icon = match task.status {
-                TaskStatus::Parked => Icon::ShieldExclamationPoint,
-                TaskStatus::Failed => Icon::TriangleExclamationPoint,
-                TaskStatus::Done => Icon::Check,
-                TaskStatus::Cancelled => Icon::X,
-                TaskStatus::Running | TaskStatus::Queued => Icon::Activity,
-            };
-            let backend_label = task
-                .backend
-                .map(|b| crate::activity_model::backend_display_label(b, task.acp_agent.as_deref()))
-                .unwrap_or_else(|| "auto".to_string());
-            let task_id = task.id.clone();
-            let attach_sid = task.session_id.clone();
-            let can_cancel = matches!(
-                task.status,
-                TaskStatus::Queued | TaskStatus::Running | TaskStatus::Parked
-            );
-            let prompt = sanitize_single_line(task.prompt.lines().next().unwrap_or(""));
-            let error_preview = (task.status == TaskStatus::Failed)
-                .then_some(task.error.as_deref())
-                .flatten()
-                .map(sanitize_single_line)
-                .filter(|s| !s.is_empty());
-            tasks_list = tasks_list.child(
+        let counts = state.left_pane.task_status_counts();
+        let collapsed = state.left_pane.tasks_section_collapsed;
+        let ordered_tasks = state.left_pane.ordered_tasks();
+        let ordered_subagents = state.left_pane.ordered_subagents();
+        let total_tasks = ordered_tasks.len();
+        let total_subagents = ordered_subagents.len();
+        let total_work = total_tasks + total_subagents;
+        let task_limit = state.left_pane.visible_task_limit();
+        let subagent_limit = state.left_pane.visible_subagent_limit();
+
+        let section_label = match (total_tasks > 0, total_subagents > 0) {
+            (true, true) => "Tasks & Subagents",
+            (true, false) => "Tasks",
+            (false, true) => "Subagents",
+            (false, false) => "Tasks",
+        };
+        let header_tooltip = format!(
+            "{section_label} · {} needing attention, {} running, {total_work} total — click to {}",
+            counts.attention,
+            counts.running,
+            if collapsed { "expand" } else { "collapse" }
+        );
+        let summary_el = if counts.attention > 0 {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(font_size::CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.warning))
+                .child(lucide_icon(
+                    Icon::TriangleExclamationPoint,
+                    11.0,
+                    tokens.warning,
+                ))
+                .child(format!("{} attention", counts.attention))
+                .into_any_element()
+        } else if counts.running > 0 {
+            div()
+                .flex_shrink_0()
+                .text_size(px(font_size::CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.accent_text))
+                .child(format!("{} running", counts.running))
+                .into_any_element()
+        } else {
+            div()
+                .flex_shrink_0()
+                .text_size(px(font_size::CAPTION))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(total_work.to_string())
+                .into_any_element()
+        };
+
+        let header = div()
+            .id("left-tasks-header")
+            .cursor_pointer()
+            .w_full()
+            .h(px(row_h))
+            .px_2p5()
+            .rounded(px(radius::ROW))
+            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .tooltip(text_tooltip(header_tooltip, tokens))
+            .child(
                 div()
-                    .id(("left-task", idx))
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .child(lucide_icon(
+                        if collapsed {
+                            Icon::ChevronRight
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        12.0,
+                        tokens.icon_muted(),
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .min_w_0()
-                                    .child(lucide_icon(status_icon, 11.5, status_color))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(ThemeTokens::color(status_color))
-                                            .truncate()
-                                            .child(format!(
-                                                "{} · {backend_label}",
-                                                crate::activity_model::task_status_label(
-                                                    task.status
-                                                )
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .when_some(attach_sid, |row, sid| {
-                                        row.child(
+                            .min_w_0()
+                            .text_size(px(font_size::SECTION_HEADER))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .truncate()
+                            .child(section_label),
+                    ),
+            )
+            .child(summary_el)
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.state.left_pane.tasks_section_collapsed =
+                    !app.state.left_pane.tasks_section_collapsed;
+                cx.notify();
+            }));
+
+        let mut section = div()
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .px_2()
+            .pt_1p5()
+            .pb_0p5()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(header);
+
+        if !collapsed {
+            let mut tasks_list = div()
+                .id("left-tasks-scroll")
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_0p5();
+
+            for task in ordered_tasks.into_iter().take(task_limit) {
+                let status_color = match task.status {
+                    TaskStatus::Running => tokens.accent_text,
+                    TaskStatus::Parked => tokens.warning,
+                    TaskStatus::Done => tokens.success,
+                    TaskStatus::Failed => tokens.danger,
+                    TaskStatus::Queued | TaskStatus::Cancelled => tokens.text_secondary,
+                };
+                let status_icon = match task.status {
+                    TaskStatus::Parked => Icon::ShieldExclamationPoint,
+                    TaskStatus::Failed => Icon::TriangleExclamationPoint,
+                    TaskStatus::Done => Icon::Check,
+                    TaskStatus::Cancelled => Icon::X,
+                    TaskStatus::Running | TaskStatus::Queued => Icon::Activity,
+                };
+                let backend_label = task
+                    .backend
+                    .map(|b| {
+                        crate::activity_model::backend_display_label(b, task.acp_agent.as_deref())
+                    })
+                    .unwrap_or_else(|| "auto".to_string());
+                let task_id = task.id.clone();
+                let attach_sid = task.session_id.clone();
+                let can_cancel = matches!(
+                    task.status,
+                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Parked
+                );
+                let prompt = sanitize_single_line(task.prompt.lines().next().unwrap_or(""));
+                let error_preview = (task.status == TaskStatus::Failed)
+                    .then_some(task.error.as_deref())
+                    .flatten()
+                    .map(sanitize_single_line)
+                    .filter(|s| !s.is_empty());
+
+                tasks_list = tasks_list.child(
+                    div()
+                        .id(keyed_element_id("left-task", &task.id))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(lucide_icon(status_icon, 11.5, status_color))
+                                        .child(
                                             div()
-                                                .id(("task-attach", idx))
-                                                .cursor_pointer()
-                                                .px_1()
-                                                .rounded_sm()
-                                                .tooltip(text_tooltip("Open task session", tokens))
-                                                .bg(ThemeTokens::color(tokens.bg_pill))
+                                                .min_w_0()
                                                 .text_xs()
+                                                .text_color(ThemeTokens::color(status_color))
+                                                .truncate()
+                                                .child(format!(
+                                                    "{} · {backend_label}",
+                                                    crate::activity_model::task_status_label(
+                                                        task.status
+                                                    )
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when_some(attach_sid, |row, sid| {
+                                            row.child(
+                                                div()
+                                                    .id(keyed_element_id("task-attach", &task.id))
+                                                    .cursor_pointer()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(radius::KEYCAP))
+                                                    .hover(|s| {
+                                                        s.bg(ThemeTokens::color(
+                                                            tokens.surface_active_item,
+                                                        ))
+                                                    })
+                                                    .tooltip(text_tooltip(
+                                                        "Open task session",
+                                                        tokens,
+                                                    ))
+                                                    .text_xs()
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child("Open")
+                                                    .on_click(cx.listener(
+                                                        move |app, _ev, _w, cx| {
+                                                            app.switch_to_session(sid.clone(), cx);
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(can_cancel, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(keyed_element_id("task-cancel", &task.id))
+                                                    .cursor_pointer()
+                                                    .p_0p5()
+                                                    .rounded(px(radius::KEYCAP))
+                                                    .hover(|s| {
+                                                        s.bg(ThemeTokens::color(
+                                                            tokens.surface_active_item,
+                                                        ))
+                                                    })
+                                                    .tooltip(text_tooltip(
+                                                        "Cancel background task",
+                                                        tokens,
+                                                    ))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(lucide_icon(
+                                                        Icon::X,
+                                                        12.0,
+                                                        tokens.danger,
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |app, _ev, _w, cx| {
+                                                            app.send(
+                                                                LeftPaneState::build_cancel_task_command(
+                                                                    &task_id,
+                                                                ),
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(keyed_element_id("task-prompt", &task.id))
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .truncate()
+                                .when(!prompt.is_empty(), |el| {
+                                    el.tooltip(text_tooltip(prompt.clone(), tokens))
+                                })
+                                .child(prompt),
+                        )
+                        .when_some(error_preview, |el, err| {
+                            el.child(
+                                div()
+                                    .id(keyed_element_id("task-error", &task.id))
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .truncate()
+                                    .tooltip(text_tooltip(err.clone(), tokens))
+                                    .child(err),
+                            )
+                        }),
+                );
+            }
+
+            if total_tasks > task_limit {
+                let remaining = total_tasks - task_limit;
+                let label = if remaining == 1 {
+                    "Show 1 more task".to_string()
+                } else {
+                    format!("Show {remaining} more tasks")
+                };
+                tasks_list = tasks_list.child(
+                    div()
+                        .id("left-tasks-show-more")
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(label)
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.left_pane.reveal_more_tasks();
+                            cx.notify();
+                        })),
+                );
+            } else if task_limit > DEFAULT_SIDEBAR_TASK_ROWS
+                && total_tasks > DEFAULT_SIDEBAR_TASK_ROWS
+            {
+                tasks_list = tasks_list.child(
+                    div()
+                        .id("left-tasks-show-less")
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("Show fewer tasks")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.left_pane.reset_task_limit();
+                            cx.notify();
+                        })),
+                );
+            }
+
+            if total_tasks > 0 && total_subagents > 0 {
+                tasks_list = tasks_list.child(
+                    div()
+                        .px_2p5()
+                        .pt_1()
+                        .pb_0p5()
+                        .text_size(px(font_size::SECTION_HEADER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(format!("Subagents ({total_subagents})")),
+                );
+            }
+
+            for agent in ordered_subagents.into_iter().take(subagent_limit) {
+                let open_sid = agent.session_id.clone();
+                let open_aid = agent.agent_id.clone();
+                let stop_sid = agent.session_id.clone();
+                let stop_aid = agent.agent_id.clone();
+                let agent_status_color = match agent.status {
+                    SubagentStatus::Running => tokens.accent_text,
+                    SubagentStatus::Completed => tokens.success,
+                    SubagentStatus::Failed => tokens.danger,
+                    SubagentStatus::Cancelled => tokens.text_secondary,
+                };
+                let agent_status_icon = match agent.status {
+                    SubagentStatus::Running => Icon::Activity,
+                    SubagentStatus::Completed => Icon::Check,
+                    SubagentStatus::Failed => Icon::TriangleExclamationPoint,
+                    SubagentStatus::Cancelled => Icon::X,
+                };
+                let backend_label = crate::activity_model::backend_display_label(
+                    agent.backend,
+                    agent.acp_agent.as_deref(),
+                );
+                let full_prompt = if !agent.prompt.trim().is_empty() {
+                    sanitize_single_line(agent.prompt.lines().next().unwrap_or(""))
+                } else {
+                    sanitize_single_line(&agent.agent_id)
+                };
+                let task_label = if !agent.prompt.trim().is_empty() {
+                    crate::activity_model::first_line_preview(&agent.prompt, 44)
+                } else {
+                    sanitize_single_line(&agent.agent_id)
+                };
+
+                tasks_list = tasks_list.child(
+                    div()
+                        .id(keyed_element_id("left-subagent", &agent.agent_id))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(lucide_icon(
+                                            agent_status_icon,
+                                            11.5,
+                                            agent_status_color,
+                                        ))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(ThemeTokens::color(agent_status_color))
+                                                .truncate()
+                                                .child(format!(
+                                                    "{} · {backend_label}",
+                                                    crate::activity_model::subagent_status_label(
+                                                        agent.status
+                                                    )
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .id(keyed_element_id(
+                                                    "subagent-open",
+                                                    &agent.agent_id,
+                                                ))
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(radius::KEYCAP))
+                                                .hover(|s| {
+                                                    s.bg(ThemeTokens::color(
+                                                        tokens.surface_active_item,
+                                                    ))
+                                                })
+                                                .tooltip(text_tooltip(
+                                                    "Open subagent details",
+                                                    tokens,
+                                                ))
                                                 .text_color(ThemeTokens::color(
                                                     tokens.text_secondary,
                                                 ))
                                                 .child("Open")
                                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                                    app.switch_to_session(sid.clone(), cx);
+                                                    if app.state.active_session_id.as_deref()
+                                                        == Some(open_sid.as_str())
+                                                    {
+                                                        app.state.open_agent_detail(&open_aid);
+                                                        cx.notify();
+                                                    } else {
+                                                        app.switch_to_session(open_sid.clone(), cx);
+                                                        app.state.focused_agent_id =
+                                                            Some(open_aid.clone());
+                                                    }
                                                 })),
                                         )
-                                    })
-                                    .when(can_cancel, |row| {
-                                        row.child(
-                                            div()
-                                                .id(("task-cancel", idx))
-                                                .cursor_pointer()
-                                                .p_0p5()
-                                                .rounded_sm()
-                                                .tooltip(text_tooltip(
-                                                    "Cancel background task",
-                                                    tokens,
-                                                ))
-                                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(lucide_icon(Icon::X, 12.0, tokens.danger))
-                                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                                    app.send(
-                                                        LeftPaneState::build_cancel_task_command(
-                                                            &task_id,
-                                                        ),
-                                                    );
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .truncate()
-                            .child(prompt),
-                    )
-                    .when_some(error_preview, |el, err| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.danger))
-                                .truncate()
-                                .child(err),
+                                        .when(is_running(agent), |row| {
+                                            row.child(
+                                                div()
+                                                    .id(keyed_element_id(
+                                                        "subagent-stop",
+                                                        &agent.agent_id,
+                                                    ))
+                                                    .cursor_pointer()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(radius::KEYCAP))
+                                                    .hover(|s| {
+                                                        s.bg(ThemeTokens::color(
+                                                            tokens.surface_active_item,
+                                                        ))
+                                                    })
+                                                    .tooltip(text_tooltip("Stop subagent", tokens))
+                                                    .text_color(ThemeTokens::color(tokens.danger))
+                                                    .child("Stop")
+                                                    .on_click(cx.listener(
+                                                        move |app, _ev, _w, cx| {
+                                                            app.state.request_confirmation(
+                                                                PendingConfirmation::StopAgent {
+                                                                    session_id: stop_sid.clone(),
+                                                                    agent_id: stop_aid.clone(),
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                ),
                         )
-                    }),
-            );
+                        .child(
+                            div()
+                                .id(keyed_element_id("subagent-prompt", &agent.agent_id))
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .truncate()
+                                .when(!full_prompt.is_empty(), |el| {
+                                    el.tooltip(text_tooltip(full_prompt, tokens))
+                                })
+                                .child(task_label),
+                        ),
+                );
+            }
+
+            if total_subagents > subagent_limit {
+                let remaining = total_subagents - subagent_limit;
+                let label = if remaining == 1 {
+                    "Show 1 more subagent".to_string()
+                } else {
+                    format!("Show {remaining} more subagents")
+                };
+                tasks_list = tasks_list.child(
+                    div()
+                        .id("left-subagents-show-more")
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(label)
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.left_pane.reveal_more_subagents();
+                            cx.notify();
+                        })),
+                );
+            } else if subagent_limit > DEFAULT_SIDEBAR_TASK_ROWS
+                && total_subagents > DEFAULT_SIDEBAR_TASK_ROWS
+            {
+                tasks_list = tasks_list.child(
+                    div()
+                        .id("left-subagents-show-less")
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("Show fewer subagents")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.left_pane.reset_subagent_limit();
+                            cx.notify();
+                        })),
+                );
+            }
+
+            section = section.child(tasks_list);
         }
 
-        for (idx, agent) in state
-            .left_pane
-            .ordered_subagents()
-            .into_iter()
-            .take(MAX_ROWS)
-            .enumerate()
-        {
-            let open_sid = agent.session_id.clone();
-            let open_aid = agent.agent_id.clone();
-            let stop_sid = agent.session_id.clone();
-            let stop_aid = agent.agent_id.clone();
-            let agent_status_color = match agent.status {
-                zeal_protocol::SubagentStatus::Running => tokens.accent_text,
-                zeal_protocol::SubagentStatus::Completed => tokens.success,
-                zeal_protocol::SubagentStatus::Failed => tokens.danger,
-                zeal_protocol::SubagentStatus::Cancelled => tokens.text_secondary,
-            };
-            let backend_label = crate::activity_model::backend_display_label(
-                agent.backend,
-                agent.acp_agent.as_deref(),
-            );
-            let task_label = if !agent.prompt.trim().is_empty() {
-                crate::activity_model::first_line_preview(&agent.prompt, 44)
-            } else {
-                sanitize_single_line(&agent.agent_id)
-            };
-            tasks_list = tasks_list.child(
-                div()
-                    .id(("left-subagent", idx))
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(agent_status_color))
-                                    .truncate()
-                                    .child(format!(
-                                        "{} · {backend_label}",
-                                        crate::activity_model::subagent_status_label(agent.status)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .id(("subagent-open", idx))
-                                            .cursor_pointer()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .bg(ThemeTokens::color(tokens.bg_pill))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("Open")
-                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                                if app.state.active_session_id.as_deref()
-                                                    == Some(open_sid.as_str())
-                                                {
-                                                    app.state.open_agent_detail(&open_aid);
-                                                    cx.notify();
-                                                } else {
-                                                    app.switch_to_session(open_sid.clone(), cx);
-                                                    app.state.focused_agent_id =
-                                                        Some(open_aid.clone());
-                                                }
-                                            })),
-                                    )
-                                    .when(is_running(agent), |row| {
-                                        row.child(
-                                            div()
-                                                .id(("subagent-stop", idx))
-                                                .cursor_pointer()
-                                                .px_1()
-                                                .rounded_sm()
-                                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                                .text_color(ThemeTokens::color(tokens.danger))
-                                                .child("Stop")
-                                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                                    app.state.request_confirmation(
-                                                        PendingConfirmation::StopAgent {
-                                                            session_id: stop_sid.clone(),
-                                                            agent_id: stop_aid.clone(),
-                                                        },
-                                                    );
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .truncate()
-                            .child(task_label),
-                    ),
-            );
-        }
-    }
+        Some(section.into_any_element())
+    };
 
     let action_row_h = if state.appearance.density.is_compact() {
         26.0
@@ -1040,23 +1330,8 @@ pub(crate) fn render_left_pane(
                 .flex_col()
                 .child(threads_section),
         )
-        // Tasks & Subagents
-        .child(
-            div()
-                .px_2p5()
-                .py_1p5()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(font_size::SECTION_HEADER))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("Tasks & Subagents"),
-                )
-                .child(tasks_list),
-        )
+        // Tasks & Subagents (omitted completely when empty so sessions reclaim vertical space)
+        .when_some(tasks_section, |pane, section| pane.child(section))
         // Clean, unboxed bottom Settings footer row flush with sidebar padding
         .child(
             div().px_2().pb_2().pt_1().child(
