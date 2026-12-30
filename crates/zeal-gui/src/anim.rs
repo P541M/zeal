@@ -1,12 +1,14 @@
 //! Smooth UI animation helpers and context-window gauge color logic.
 
 use crate::models::ReasoningLevel;
-use crate::theme::{ThemeMode, ThemeTokens};
+use crate::theme::{ThemeMode, ThemeTokens, radius};
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 /// Standard duration for sliding pane open/close transitions.
 pub const PANE_SLIDE_DURATION: Duration = Duration::from_millis(200);
+/// Standard duration for composer docking from centered launchpad into the compact bottom pill.
+pub const COMPOSER_DOCK_DURATION: Duration = Duration::from_millis(240);
 /// Standard duration for popup / modal entrance transitions.
 pub const POPUP_ENTER_DURATION: Duration = Duration::from_millis(160);
 /// Standard duration for the blooming model selector popup entrance.
@@ -94,6 +96,161 @@ impl SmoothValue {
         {
             self.from = self.to;
             self.started_at = None;
+        }
+    }
+}
+
+/// Resting layout mode for a main or side chat composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerDockMode {
+    /// Generous centered launchpad composer (~120 px tall).
+    Launchpad,
+    /// Compact docked pill composer anchored at the bottom (~48 px tall when empty/single-line).
+    Docked,
+}
+
+impl ComposerDockMode {
+    const fn target(self) -> f32 {
+        match self {
+            Self::Launchpad => 0.0,
+            Self::Docked => 1.0,
+        }
+    }
+}
+
+/// Stateful eased transition between [`ComposerDockMode::Launchpad`] (`0.0`)
+/// and [`ComposerDockMode::Docked`] (`1.0`).
+#[derive(Debug, Clone, Copy)]
+pub struct ComposerDockTransition {
+    anim: SmoothValue,
+    mode: ComposerDockMode,
+}
+
+impl ComposerDockTransition {
+    /// Creates a settled transition at `mode`.
+    #[must_use]
+    pub const fn new(mode: ComposerDockMode) -> Self {
+        Self {
+            anim: SmoothValue::new(mode.target(), COMPOSER_DOCK_DURATION),
+            mode,
+        }
+    }
+
+    /// Returns the target resting mode.
+    #[must_use]
+    pub const fn mode(&self) -> ComposerDockMode {
+        self.mode
+    }
+
+    /// Snaps immediately to `mode` without animating (used on history replay or fresh reset).
+    pub fn snap(&mut self, mode: ComposerDockMode) {
+        self.mode = mode;
+        self.anim = SmoothValue::new(mode.target(), COMPOSER_DOCK_DURATION);
+    }
+
+    /// Transitions smoothly to `mode` starting at `now`, or snaps immediately when `reduced_motion` is set.
+    pub fn transition_to(&mut self, mode: ComposerDockMode, now: Instant, reduced_motion: bool) {
+        self.mode = mode;
+        self.anim.set_target_at(mode.target(), now, reduced_motion);
+    }
+
+    /// Evaluates the normalized eased progress in `0.0..=1.0` at `now`.
+    #[must_use]
+    pub fn progress_at(&self, now: Instant) -> f32 {
+        self.anim.value_at(now).clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` while the dock transition is actively animating at `now`.
+    #[must_use]
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.anim.is_animating(now)
+    }
+
+    /// Clears active animation timestamps once complete at `now`.
+    pub fn settle_if_done(&mut self, now: Instant) {
+        self.anim.settle_if_done(now);
+    }
+}
+
+/// Synchronized composer outer/inner geometry for a single frame of the dock transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComposerDockGeometry {
+    /// Normalized dock progress in `0.0..=1.0` (`0.0` = centered launchpad, `1.0` = docked pill).
+    pub progress: f32,
+    /// Flex-grow weight for the top region above the composer (`1.0 + progress`).
+    pub top_flex_grow: f32,
+    /// Flex-grow weight for the bottom spacer below the composer (`1.0 - progress`).
+    pub bottom_flex_grow: f32,
+    /// Outer corner radius in logical px.
+    pub corner_radius: f32,
+    /// Horizontal inner padding in logical px.
+    pub pad_x: f32,
+    /// Vertical inner padding in logical px.
+    pub pad_y: f32,
+    /// Minimum height of the inner composer body (input + inline/bottom controls) in logical px.
+    pub body_min_h: f32,
+    /// Left inset on the input wrapper to clear the inline Attach button.
+    pub input_pad_left: f32,
+    /// Right inset on the input wrapper to clear the inline Send/Stop controls.
+    pub input_pad_right: f32,
+    /// Bottom inset on the input wrapper to clear the stacked action row in launchpad/multiline mode.
+    pub input_pad_bottom: f32,
+}
+
+impl ComposerDockGeometry {
+    /// Computes synchronized layout metrics for `progress ∈ 0.0..=1.0`.
+    ///
+    /// - When `stacked` is `false` (empty or single-line draft without attachments/quotes),
+    ///   the composer eases from a ~120 px centered box (20 px radius) into a ~48 px
+    ///   single-line pill (24 px radius) with inline attach/send controls.
+    /// - When `stacked` is `true` (multiline draft, attachments, or quote), the composer
+    ///   keeps full input width with the action row underneath while still docking vertically.
+    #[must_use]
+    pub fn compute(
+        progress: f32,
+        compact: bool,
+        stacked: bool,
+        left_controls_w: f32,
+        right_controls_w: f32,
+    ) -> Self {
+        let p = progress.clamp(0.0, 1.0);
+        let inline_t = if stacked { 0.0 } else { p };
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+
+        let launch_pad_x = if compact { 12.0 } else { 16.0 };
+        let docked_pad_x = if compact { 10.0 } else { 12.0 };
+        let launch_pad_y = if compact { 10.0 } else { 14.0 };
+        let docked_inline_pad_y = if compact { 6.0 } else { 9.0 };
+        let docked_stacked_pad_y = if compact { 9.0 } else { 12.0 };
+        let target_pad_y = if stacked {
+            docked_stacked_pad_y
+        } else {
+            docked_inline_pad_y
+        };
+
+        let launch_body_min_h = if compact { 76.0 } else { 90.0 };
+        let docked_stacked_body_min_h = if compact { 58.0 } else { 66.0 };
+        let docked_inline_body_min_h = 28.0;
+        let target_body_min_h = if stacked {
+            docked_stacked_body_min_h
+        } else {
+            docked_inline_body_min_h
+        };
+
+        let docked_pill_radius = if compact { 21.0 } else { 24.0 };
+        let stacked_bottom_clearance = if compact { 34.0 } else { 38.0 };
+
+        Self {
+            progress: p,
+            top_flex_grow: 1.0 + p,
+            bottom_flex_grow: 1.0 - p,
+            corner_radius: lerp(radius::COMPOSER, docked_pill_radius, inline_t),
+            pad_x: lerp(launch_pad_x, docked_pad_x, inline_t),
+            pad_y: lerp(launch_pad_y, target_pad_y, p),
+            body_min_h: lerp(launch_body_min_h, target_body_min_h, p),
+            input_pad_left: lerp(0.0, left_controls_w.max(0.0), inline_t),
+            input_pad_right: lerp(0.0, right_controls_w.max(0.0), inline_t),
+            input_pad_bottom: lerp(stacked_bottom_clearance, 0.0, inline_t),
         }
     }
 }
@@ -550,5 +707,78 @@ mod tests {
             fast_out.sample(0.25) > 0.60,
             "fast-out curve should exceed 0.60 by t=0.25"
         );
+    }
+
+    #[test]
+    fn composer_dock_transition_eases_snaps_and_honors_reduced_motion() {
+        let t0 = Instant::now();
+        let mut dock = ComposerDockTransition::new(ComposerDockMode::Launchpad);
+        assert_eq!(dock.mode(), ComposerDockMode::Launchpad);
+        assert_eq!(dock.progress_at(t0), 0.0);
+        assert!(!dock.is_animating(t0));
+
+        // First accepted message eases smoothly from 0.0 -> 1.0.
+        dock.transition_to(ComposerDockMode::Docked, t0, false);
+        assert_eq!(dock.mode(), ComposerDockMode::Docked);
+        assert!(dock.is_animating(t0));
+        let mid = dock.progress_at(t0 + COMPOSER_DOCK_DURATION / 2);
+        assert!(mid > 0.5 && mid < 1.0, "expected ease-out > 0.5, got {mid}");
+
+        let end = t0 + COMPOSER_DOCK_DURATION;
+        assert!(!dock.is_animating(end));
+        assert_eq!(dock.progress_at(end), 1.0);
+        dock.settle_if_done(end);
+        assert_eq!(dock.progress_at(end), 1.0);
+
+        // Snap immediately resets without animating (restored history / fresh chat).
+        dock.snap(ComposerDockMode::Launchpad);
+        assert_eq!(dock.mode(), ComposerDockMode::Launchpad);
+        assert_eq!(dock.progress_at(end), 0.0);
+        assert!(!dock.is_animating(end));
+
+        // Reduced motion reaches the final docked layout immediately.
+        dock.transition_to(ComposerDockMode::Docked, end, true);
+        assert_eq!(dock.mode(), ComposerDockMode::Docked);
+        assert_eq!(dock.progress_at(end), 1.0);
+        assert!(!dock.is_animating(end));
+    }
+
+    #[test]
+    fn composer_dock_geometry_interpolates_height_radius_padding_and_preserves_multiline() {
+        // Comfortable launchpad: ~120px outer box (2px border + 2*14 pad_y + 90 body_min_h).
+        let launch = ComposerDockGeometry::compute(0.0, false, false, 36.0, 36.0);
+        assert_eq!(launch.top_flex_grow, 1.0);
+        assert_eq!(launch.bottom_flex_grow, 1.0);
+        assert!((2.0 + 2.0 * launch.pad_y + launch.body_min_h - 120.0).abs() < 0.01);
+        assert_eq!(launch.input_pad_left, 0.0);
+        assert_eq!(launch.input_pad_right, 0.0);
+        assert!(launch.input_pad_bottom > 30.0);
+
+        // Mid-transition synchronizes flex weights, height, radius, and inline insets.
+        let mid = ComposerDockGeometry::compute(0.5, false, false, 36.0, 36.0);
+        assert!((mid.top_flex_grow - 1.5).abs() < 0.001);
+        assert!((mid.bottom_flex_grow - 0.5).abs() < 0.001);
+        assert!(mid.body_min_h < launch.body_min_h && mid.body_min_h > 28.0);
+        assert!(mid.corner_radius > launch.corner_radius);
+        assert!(mid.input_pad_left > 0.0 && mid.input_pad_left < 36.0);
+        assert!(mid.input_pad_bottom > 0.0 && mid.input_pad_bottom < launch.input_pad_bottom);
+
+        // Docked empty/single-line pill: ~48px outer box (2px border + 2*9 pad_y + 28 body_min_h).
+        let docked = ComposerDockGeometry::compute(1.0, false, false, 36.0, 36.0);
+        assert_eq!(docked.top_flex_grow, 2.0);
+        assert_eq!(docked.bottom_flex_grow, 0.0);
+        assert!((2.0 + 2.0 * docked.pad_y + docked.body_min_h - 48.0).abs() < 0.01);
+        assert_eq!(docked.input_pad_left, 36.0);
+        assert_eq!(docked.input_pad_right, 36.0);
+        assert_eq!(docked.input_pad_bottom, 0.0);
+
+        // Multiline draft while docked preserves full width & bottom action row clearance,
+        // while staying docked at the bottom.
+        let multi = ComposerDockGeometry::compute(1.0, false, true, 36.0, 36.0);
+        assert_eq!(multi.bottom_flex_grow, 0.0);
+        assert_eq!(multi.input_pad_left, 0.0);
+        assert_eq!(multi.input_pad_right, 0.0);
+        assert!(multi.input_pad_bottom > 30.0);
+        assert_eq!(multi.corner_radius, launch.corner_radius);
     }
 }

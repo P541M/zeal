@@ -4665,3 +4665,216 @@ fn an_install_sends_the_shown_command_once_and_never_offers_sign_in_controls() {
     assert_eq!(phase_summary_text(&status), "Installed. No restart needed.");
     assert!(!state.codex.is_active());
 }
+
+#[test]
+fn composer_dock_animates_on_first_accepted_send_and_skips_restore_and_failures() {
+    use std::time::Instant;
+    use zeal_gui::actions::KeyTarget;
+    use zeal_gui::anim::{COMPOSER_DOCK_DURATION, ComposerDockMode};
+    use zeal_gui::right_pane::RightPaneTab;
+
+    // 1. Fresh chat starts centered in Launchpad (not animating).
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.apply_event(env(
+        "s1",
+        0,
+        ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "New chat".to_string(),
+        },
+    ));
+    let t0 = Instant::now();
+    assert!(state.is_launchpad());
+    assert_eq!(state.main_composer_dock.mode(), ComposerDockMode::Launchpad);
+    assert!(!state.main_composer_dock.is_animating(t0));
+    assert_eq!(state.main_composer_dock.progress_at(t0), 0.0);
+
+    // 2. Failed/rejected send keeps Launchpad centered and restores the draft.
+    state.composer_text = "first prompt".to_string();
+    state.track_submission(
+        "s1".to_string(),
+        "first prompt".to_string(),
+        "first prompt".to_string(),
+    );
+    state.clear_composer();
+    assert!(state.is_launchpad());
+    assert_eq!(state.main_composer_dock.mode(), ComposerDockMode::Launchpad);
+
+    state.apply_event(env(
+        "s1",
+        0,
+        ServerEvent::CommandRejected {
+            reason: "offline".to_string(),
+        },
+    ));
+    assert_eq!(state.composer_text, "first prompt");
+    assert_eq!(state.main_composer_dock.mode(), ComposerDockMode::Launchpad);
+    assert!(!state.main_composer_dock.is_animating(Instant::now()));
+
+    // 3. First accepted UserMessage starts the eased dock transition and preserves focus.
+    state.focus_composer();
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::UserMessage {
+            content: "first prompt".to_string(),
+        },
+    ));
+    let after_send = Instant::now();
+    assert!(!state.is_launchpad());
+    assert_eq!(state.main_composer_dock.mode(), ComposerDockMode::Docked);
+    assert!(state.main_composer_dock.is_animating(after_send));
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+
+    // 4. Fast reply arriving mid-motion does not snap or restart the dock animation,
+    // and queued typing in the composer stays intact.
+    state.composer_text = "follow-up".to_string();
+    state.composer_selection = Some((9, 9));
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::TokenDelta {
+            text: "Quick Echo reply".to_string(),
+        },
+    ));
+    assert!(state.main_composer_dock.is_animating(after_send));
+    assert_eq!(state.composer_text, "follow-up");
+    assert_eq!(state.composer_selection, Some((9, 9)));
+    assert_eq!(
+        state
+            .main_composer_dock
+            .progress_at(after_send + COMPOSER_DOCK_DURATION),
+        1.0
+    );
+
+    // 5. Restored history (replay) skips the entrance animation and lands immediately in Docked.
+    let mut restored = GuiState::new("C:\\repo".to_string());
+    restored.select_session("s-hist".to_string());
+    assert!(restored.replaying);
+    restored.apply_event(env(
+        "s-hist",
+        1,
+        ServerEvent::UserMessage {
+            content: "old question".to_string(),
+        },
+    ));
+    restored.apply_event(env(
+        "s-hist",
+        2,
+        ServerEvent::ReplayComplete {
+            session_id: "s-hist".to_string(),
+            last_seq: 2,
+        },
+    ));
+    let now = Instant::now();
+    assert_eq!(restored.main_composer_dock.mode(), ComposerDockMode::Docked);
+    assert!(!restored.main_composer_dock.is_animating(now));
+    assert_eq!(restored.main_composer_dock.progress_at(now), 1.0);
+
+    // 6. Fresh chat resets cleanly back to Launchpad without animating.
+    restored.begin_new_session();
+    assert_eq!(
+        restored.main_composer_dock.mode(),
+        ComposerDockMode::Launchpad
+    );
+    assert!(!restored.main_composer_dock.is_animating(Instant::now()));
+
+    // 7. Reduced motion reaches the final Docked layout immediately on first accepted send.
+    let mut reduced = GuiState::new("C:\\repo".to_string());
+    reduced.appearance.reduced_motion = true;
+    reduced.apply_event(env(
+        "s2",
+        0,
+        ServerEvent::SessionCreated {
+            session_id: "s2".to_string(),
+            title: "Reduced".to_string(),
+        },
+    ));
+    reduced.apply_event(env(
+        "s2",
+        1,
+        ServerEvent::UserMessage {
+            content: "instant dock".to_string(),
+        },
+    ));
+    let now = Instant::now();
+    assert_eq!(reduced.main_composer_dock.mode(), ComposerDockMode::Docked);
+    assert!(!reduced.main_composer_dock.is_animating(now));
+    assert_eq!(reduced.main_composer_dock.progress_at(now), 1.0);
+
+    // 8. Side chat tabs animate independently on first accepted SideChatQuestion,
+    // stay centered on failed send, and snap on replay.
+    let tab_id = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    let thread_id = state
+        .right_pane
+        .side(tab_id)
+        .and_then(|s| s.thread_id.clone());
+    assert_eq!(
+        state.side_composer_dock(tab_id).mode(),
+        ComposerDockMode::Launchpad
+    );
+    assert!(
+        !state
+            .side_composer_dock(tab_id)
+            .is_animating(Instant::now())
+    );
+
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::SideChatQuestion {
+            content: "side question".to_string(),
+            fresh: false,
+            thread_id: thread_id.clone(),
+            quote: None,
+            target: None,
+        },
+    ));
+    let side_now = Instant::now();
+    assert_eq!(
+        state.side_composer_dock(tab_id).mode(),
+        ComposerDockMode::Docked
+    );
+    assert!(state.side_composer_dock(tab_id).is_animating(side_now));
+
+    // Replayed side chat question snaps immediately without animating.
+    let mut restored_side = GuiState::new("C:\\repo".to_string());
+    restored_side.select_session("s-side".to_string());
+    restored_side.right_pane.open_tab(RightPaneTab::SideChat);
+    let default_tab = restored_side
+        .right_pane
+        .active_tab_id
+        .expect("side chat tab id");
+    let restored_thread_id = restored_side
+        .right_pane
+        .side(default_tab)
+        .and_then(|s| s.thread_id.clone());
+    restored_side.apply_event(env(
+        "s-side",
+        1,
+        ServerEvent::SideChatQuestion {
+            content: "replayed side".to_string(),
+            fresh: false,
+            thread_id: restored_thread_id,
+            quote: None,
+            target: None,
+        },
+    ));
+    restored_side.apply_event(env(
+        "s-side",
+        1,
+        ServerEvent::ReplayComplete {
+            session_id: "s-side".to_string(),
+            last_seq: 1,
+        },
+    ));
+    assert_eq!(
+        restored_side.side_composer_dock(default_tab).mode(),
+        ComposerDockMode::Docked
+    );
+    assert!(
+        !restored_side
+            .side_composer_dock(default_tab)
+            .is_animating(Instant::now())
+    );
+}

@@ -6,99 +6,84 @@ use crate::icons::{Icon, lucide_icon};
 use crate::models::has_any_connected_provider;
 use crate::state::{NewProjectMode, ONBOARDING_STARTER_PROMPT, SetupStep};
 use crate::theme::{ThemeTokens, font_size, radius};
-use crate::views::{ZealGuiApp, composer};
+use crate::views::ZealGuiApp;
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_protocol::ClientCommand;
 
-pub(crate) fn render_launchpad(
+pub(crate) fn render_starter_actions(
     app: &ZealGuiApp,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
-) -> impl IntoElement {
-    if !app.state.has_workspace() {
-        return render_project_picker(app, tokens, cx).into_any_element();
-    }
+) -> Option<gpui::AnyElement> {
     let show_starter =
         app.state.setup.show_starter_suggestion && app.state.composer_text.trim().is_empty();
     let needs_agent = !has_any_connected_provider(
         &app.state.settings.provider_keys,
         &app.state.available_backends,
     );
+    if !show_starter && !needs_agent {
+        return None;
+    }
 
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .px_6()
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w(px(720.0))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(composer::render_composer(app, tokens, cx))
-                .when(show_starter || needs_agent, |col| {
-                    col.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .when(show_starter, |row| {
-                                row.child(
-                                    div()
-                                        .id("onboarding-starter-prompt")
-                                        .cursor_pointer()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded(px(radius::CONTROL))
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                                        .text_size(px(font_size::TRIGGER))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(ONBOARDING_STARTER_PROMPT)
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.state.apply_starter_prompt_suggestion();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .when(needs_agent, |row| {
-                                row.child(
-                                    div()
-                                        .id("launchpad-connect-agent")
-                                        .cursor_pointer()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded(px(radius::CONTROL))
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                                        .text_size(px(font_size::TRIGGER))
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child("Connect an agent")
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.state.open_setup_from_settings();
-                                            app.state.set_setup_step(SetupStep::Agent);
-                                            app.send(ClientCommand::CheckProviderHealth);
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                }),
-        )
-        .into_any_element()
+    Some(
+        div()
+            .w_full()
+            .min_w_0()
+            .max_w(px(720.0))
+            .pt_3()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .when(show_starter, |row| {
+                row.child(
+                    div()
+                        .id("onboarding-starter-prompt")
+                        .cursor_pointer()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(ONBOARDING_STARTER_PROMPT)
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.apply_starter_prompt_suggestion();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(needs_agent, |row| {
+                row.child(
+                    div()
+                        .id("launchpad-connect-agent")
+                        .cursor_pointer()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child("Connect an agent")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.open_setup_from_settings();
+                            app.state.set_setup_step(SetupStep::Agent);
+                            app.send(ClientCommand::CheckProviderHealth);
+                            cx.notify();
+                        })),
+                )
+            })
+            .into_any_element(),
+    )
 }
 
-fn render_project_picker(
+pub(crate) fn render_project_picker(
     app: &ZealGuiApp,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
