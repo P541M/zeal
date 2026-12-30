@@ -1283,3 +1283,50 @@ async fn model_list_failures_never_carry_the_key_or_follow_redirects() {
     }
     assert!(other_captured.lock().unwrap().is_none());
 }
+
+#[tokio::test]
+async fn streaming_does_not_follow_redirects_with_api_keys() {
+    let ok = |headers| MockResponse {
+        status: "200 OK".to_string(),
+        headers,
+        body: String::new(),
+    };
+    for kind in [
+        LlmProviderKind::Anthropic,
+        LlmProviderKind::OpenAi,
+        LlmProviderKind::Gemini,
+    ] {
+        let (target_url, leaked, target) = spawn_mock_server(ok(Vec::new())).await;
+        let (base_url, _, _) = spawn_mock_server(MockResponse {
+            status: "307 Temporary Redirect".to_string(),
+            ..ok(vec![("Location".to_string(), target_url)])
+        })
+        .await;
+
+        let key = SecretString::new("test-key".into());
+        let base = Some(base_url);
+        let provider: Box<dyn LlmProvider> = match kind {
+            LlmProviderKind::Anthropic => Box::new(AnthropicProvider::new(key, base)),
+            LlmProviderKind::OpenAi => Box::new(OpenAiProvider::new(key, base)),
+            LlmProviderKind::Gemini => Box::new(GeminiProvider::new(key, base)),
+        };
+        let (tx, _rx) = mpsc::channel(32);
+        let result = provider
+            .stream(
+                sample_request("test-model", false),
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(
+            leaked.lock().expect("lock").is_none(),
+            "{kind:?} followed the redirect"
+        );
+        assert!(
+            matches!(result, Err(LlmError::ApiStatus { status: 307, .. })),
+            "{kind:?}: {result:?}"
+        );
+        target.abort();
+    }
+}

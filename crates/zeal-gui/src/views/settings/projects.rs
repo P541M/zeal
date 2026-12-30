@@ -1,13 +1,13 @@
 //! The Projects and Archived Chats pages, and what their buttons do.
 
-use super::{grouped_card, option_pill, row_divider, section_heading};
+use super::{empty_card_row, grouped_card, inline_search_bar, option_pill, row_divider};
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
 use crate::projects::{FolderStatus, ProjectRow, chosen_project_folder, probe_folder};
 use crate::right_pane::{format_relative_time, normalize_workspace_key, session_activity_ts};
 use crate::settings_model::{SettingsFocus, SettingsSection};
 use crate::theme::{ThemeTokens, font_size, radius};
-use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
+use crate::views::{ZealGuiApp, text_tooltip};
 use gpui::{
     Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Styled, div, prelude::*, px,
 };
@@ -17,9 +17,38 @@ use zeal_protocol::WorkspaceTrustState;
 
 /// Longest title and location shown. GPUI does not put an ellipsis on text in these rows.
 const MAX_TITLE_CHARS: usize = 48;
-const MAX_LOCATION_CHARS: usize = 48;
+const MAX_LOCATION_CHARS: usize = 44;
 /// The actions of a row go to a line of their own when less than this is left for its text.
-const MIN_TEXT_WIDTH: f32 = 300.0;
+const MIN_TEXT_WIDTH: f32 = 260.0;
+
+/// Deterministic muted accent pairs `(bg_rgb, fg_dark, fg_light)` for project initial tiles.
+const TILE_ACCENTS: [(u32, u32, u32); 6] = [
+    (0x9482F0, 0xC8BDF9FF, 0x5B47B8FF), // lavender
+    (0x4C8BF5, 0x9FC2FDFF, 0x1E56B5FF), // blue
+    (0x4CC09D, 0x8DE0C4FF, 0x0F7A58FF), // teal
+    (0xE0A243, 0xF2CE8CFF, 0x8E5E0AFF), // amber
+    (0xE86A60, 0xF5AAA4FF, 0xB4362DFF), // coral
+    (0xE8894F, 0xF5BC98FF, 0x9E4B18FF), // peach
+];
+
+fn is_dark_surface(color: u32) -> bool {
+    let r = (color >> 24) & 0xFF;
+    let g = (color >> 16) & 0xFF;
+    let b = (color >> 8) & 0xFF;
+    (r * 299 + g * 587 + b * 114) < 128_000
+}
+
+fn project_tile_colors(name: &str, tokens: &ThemeTokens) -> (u32, u32) {
+    let hash = name.bytes().fold(2_166_136_261u32, |acc, byte| {
+        (acc ^ u32::from(byte)).wrapping_mul(16_777_619)
+    });
+    let (rgb, fg_dark, fg_light) = TILE_ACCENTS[(hash as usize) % TILE_ACCENTS.len()];
+    if is_dark_surface(tokens.surface_raised) {
+        ((rgb << 8) | 0x33, fg_dark)
+    } else {
+        ((rgb << 8) | 0x24, fg_light)
+    }
+}
 
 impl ZealGuiApp {
     /// Looks for the project folders off the UI thread, then asks for their trust state.
@@ -116,113 +145,60 @@ fn count(number: usize, one: &str) -> String {
     format!("{number} {one}{}", if number == 1 { "" } else { "s" })
 }
 
-fn search_field(
-    app: &ZealGuiApp,
-    id: &'static str,
-    value: &str,
-    placeholder: &'static str,
-    focus: SettingsFocus,
+fn page_header(
+    title: &str,
+    subtitle: &str,
+    controls: impl IntoElement,
     tokens: &ThemeTokens,
-    cx: &mut Context<ZealGuiApp>,
-) -> impl IntoElement {
-    let focused = app.state.settings.focus == focus;
-    let caret = || caret_bar(app.caret_visible, 13.0, tokens);
+) -> gpui::Div {
     div()
-        .id(id)
-        .cursor_text()
-        .flex_1()
-        .min_w_0()
-        .px_2p5()
-        .py_1p5()
-        .rounded(px(radius::CONTROL))
-        .border_1()
-        .border_color(ThemeTokens::color(if focused {
-            tokens.border_focus
-        } else {
-            tokens.border_hairline
-        }))
-        .bg(ThemeTokens::color(tokens.surface_input_subtle))
+        .w_full()
+        .px(px(16.0))
+        .pb_1()
         .flex()
-        .items_center()
-        .gap_1p5()
-        .text_size(px(font_size::BASE))
-        .child(lucide_icon(Icon::Search, 13.0, tokens.text_muted))
-        .when(focused && value.is_empty(), |row| row.child(caret()))
+        .flex_wrap()
+        .items_end()
+        .justify_between()
+        .gap_x_4()
+        .gap_y_3()
         .child(
             div()
-                .min_w_0()
-                .truncate()
-                .text_color(ThemeTokens::color(if value.is_empty() {
-                    tokens.text_muted
-                } else {
-                    tokens.text_primary
-                }))
-                .child(if value.is_empty() {
-                    placeholder.to_string()
-                } else {
-                    sanitize_single_line(value)
-                }),
+                .flex_1()
+                .min_w(px(210.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(font_size::PAGE_TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(title.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(font_size::BASE))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(subtitle.to_owned()),
+                ),
         )
-        .when(focused && !value.is_empty(), |row| row.child(caret()))
-        .on_click(cx.listener(move |app, _ev, _w, cx| {
-            app.state.settings.focus = focus;
-            cx.notify();
-        }))
-}
-
-fn empty_state(text: String, tokens: &ThemeTokens) -> gpui::Div {
-    div()
-        .px_1()
-        .py_4()
-        .text_size(px(font_size::BASE))
-        .text_color(ThemeTokens::color(tokens.text_secondary))
-        .child(text)
-}
-
-/// Name, location and a line of facts: the left side of a row.
-fn row_text(
-    id: (&'static str, usize),
-    title: String,
-    location: Option<String>,
-    facts: gpui::Div,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let mut text = div()
-        .flex_1()
-        .flex_basis(px(MIN_TEXT_WIDTH))
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
         .child(
             div()
-                .w_full()
-                .truncate()
-                .text_size(px(font_size::BASE))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(tokens.text_primary))
-                .child(elide_end(&title, MAX_TITLE_CHARS)),
-        );
-    if let Some(location) = location {
-        let full = location.clone();
-        text = text.child(
-            div()
-                .id(id)
-                .w_full()
-                .truncate()
-                .text_size(px(font_size::TRIGGER))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(elide_middle(&location, MAX_LOCATION_CHARS))
-                .tooltip(text_tooltip(full, tokens)),
-        );
-    }
-    text.child(facts)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(controls),
+        )
 }
 
-fn list_row() -> gpui::Div {
+fn list_row(tokens: &ThemeTokens) -> gpui::Div {
     div()
-        .px(px(14.0))
+        .w_full()
+        .px(px(12.0))
         .py(px(10.0))
+        .rounded(px(radius::ROW))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
         .flex()
         .flex_wrap()
         .items_center()
@@ -239,21 +215,8 @@ fn row_actions() -> gpui::Div {
         .gap_1p5()
 }
 
-fn facts_line(tokens: &ThemeTokens) -> gpui::Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .gap_x_1()
-        .text_size(px(font_size::SECTION_HEADER))
-        .text_color(ThemeTokens::color(tokens.text_secondary))
-}
-
-fn project_facts(row: &ProjectRow, tokens: &ThemeTokens) -> gpui::Div {
-    let mut line = facts_line(tokens).child(count(row.chats, "chat"));
-    if row.archived > 0 {
-        line = line.child(format!("· {} archived", row.archived));
-    }
-    let (label, warns) = match (row.folder, row.trust) {
+fn project_trust_status(row: &ProjectRow) -> (&'static str, bool) {
+    match (row.folder, row.trust) {
         (Some(FolderStatus::Missing), _) => ("Folder not found", true),
         (Some(FolderStatus::DriveUnavailable), _) => ("Drive unavailable", true),
         (_, Some(WorkspaceTrustState::Trusted)) => ("Trusted", false),
@@ -262,14 +225,41 @@ fn project_facts(row: &ProjectRow, tokens: &ThemeTokens) -> gpui::Div {
         (_, Some(WorkspaceTrustState::Invalid)) => ("Invalid project config", true),
         (_, Some(WorkspaceTrustState::NotRequired)) => ("No trust needed", false),
         _ => ("Checking…", false),
-    };
-    line.child(
-        div()
-            .when(warns, |el| {
-                el.text_color(ThemeTokens::color(tokens.warning))
-            })
-            .child(format!("· {label}")),
-    )
+    }
+}
+
+fn project_subtitle(
+    idx: usize,
+    row: &ProjectRow,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let full_path = sanitize_single_line(&row.root);
+    let elided = elide_middle(&full_path, MAX_LOCATION_CHARS);
+    let (trust_label, warns) = project_trust_status(row);
+    let mut sessions = count(row.chats, "session");
+    if row.archived > 0 {
+        sessions.push_str(&format!(" · {} archived", row.archived));
+    }
+
+    div()
+        .id(("project-location", idx))
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_1()
+        .text_size(px(font_size::TRIGGER))
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .child(sessions)
+        .child(format!("· {elided}"))
+        .child(
+            div()
+                .when(warns, |el| {
+                    el.text_color(ThemeTokens::color(tokens.warning))
+                })
+                .child(format!("· {trust_label}")),
+        )
+        .tooltip(text_tooltip(full_path, tokens))
 }
 
 fn project_actions(
@@ -337,36 +327,98 @@ pub(super) fn render_projects_section(
     let rows = app.state.project_rows();
     let query = app.state.projects_page.search.trim();
 
-    let toolbar = div()
+    let header_controls = div()
         .flex()
         .items_center()
         .gap_2()
-        .child(search_field(
-            app,
-            "projects-search",
-            &app.state.projects_page.search,
-            "Search by name or location…",
-            SettingsFocus::ProjectSearch,
-            tokens,
-            cx,
-        ))
         .child(
-            option_pill(("project-add", 0), "Add project…", false, tokens).on_click(cx.listener(
-                |app, _ev, _w, cx| {
+            div()
+                .w(px(184.0))
+                .flex()
+                .items_center()
+                .child(inline_search_bar(
+                    app,
+                    "projects-search",
+                    &app.state.projects_page.search,
+                    "Find a project",
+                    SettingsFocus::ProjectSearch,
+                    tokens,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .id(("project-add", 0usize))
+                .tab_index(0)
+                .focus(super::super::provider_login::focus_style(tokens))
+                .active(|s| s.opacity(0.85))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .h(px(32.0))
+                .px_3()
+                .rounded(px(radius::CONTROL))
+                .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .whitespace_nowrap()
+                .text_size(px(font_size::BUTTON))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(lucide_icon(Icon::Plus, 13.0, tokens.text_primary))
+                .child("Add project…")
+                .on_click(cx.listener(|app, _ev, _w, cx| {
                     app.open_new_project_modal(cx);
-                },
-            )),
+                })),
+        );
+
+    let group_header = div()
+        .px(px(16.0))
+        .pt(px(12.0))
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_size(px(font_size::CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("LOCAL WORKSPACES"),
+        )
+        .child(
+            div()
+                .px_1p5()
+                .py(px(1.5))
+                .rounded(px(radius::TRIGGER))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .text_size(px(font_size::CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child("This device"),
         );
 
     let list = if rows.is_empty() {
-        empty_state(
-            if query.is_empty() {
-                "No projects yet. Add a folder to start.".to_string()
-            } else {
-                format!("No projects match “{}”.", sanitize_single_line(query))
-            },
+        let (title, detail) = if query.is_empty() {
+            (
+                "No projects yet".to_string(),
+                Some("Add a local folder to start organizing your chats.".to_string()),
+            )
+        } else {
+            (
+                "No matching projects".to_string(),
+                Some(format!(
+                    "No projects match “{}”.",
+                    sanitize_single_line(query)
+                )),
+            )
+        };
+        grouped_card(tokens).w_auto().child(empty_card_row(
+            Icon::Folder,
+            title,
+            detail.as_deref(),
             tokens,
-        )
+        ))
     } else {
         // Stretched by the column: a percentage width is measured wrongly around wrapped rows.
         let mut list = grouped_card(tokens).w_auto();
@@ -374,29 +426,42 @@ pub(super) fn render_projects_section(
             if idx > 0 {
                 list = list.child(row_divider(tokens));
             }
+            let (tile_bg, tile_fg) = project_tile_colors(&row.name, tokens);
             list = list.child(
-                list_row()
+                list_row(tokens)
                     .child(
                         div()
                             .flex_shrink_0()
-                            .size(px(28.0))
+                            .size(px(30.0))
                             .rounded(px(radius::CONTROL))
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .bg(ThemeTokens::color(tile_bg))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(font_size::BASE))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .text_color(ThemeTokens::color(tile_fg))
                             .child(row.initial.to_string()),
                     )
-                    .child(row_text(
-                        ("project-location", idx),
-                        row.name.clone(),
-                        Some(sanitize_single_line(&row.root)),
-                        project_facts(row, tokens),
-                        tokens,
-                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex_basis(px(MIN_TEXT_WIDTH))
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(font_size::BASE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(elide_end(&row.name, MAX_TITLE_CHARS)),
+                            )
+                            .child(project_subtitle(idx, row, tokens)),
+                    )
                     .child(project_actions(idx, row, tokens, cx)),
             );
         }
@@ -406,13 +471,14 @@ pub(super) fn render_projects_section(
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(section_heading(
+        .gap_2p5()
+        .child(page_header(
             "Projects",
             "Folders your chats work in. Adding or locating a folder does not trust it.",
+            header_controls,
             tokens,
         ))
-        .child(toolbar)
+        .child(group_header)
         .child(list)
 }
 
@@ -430,7 +496,21 @@ pub(super) fn render_archived_section(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
 
-    let mut chips = div().flex().flex_wrap().gap_1p5();
+    let header_controls = div()
+        .w(px(210.0))
+        .flex()
+        .items_center()
+        .child(inline_search_bar(
+            app,
+            "archived-search",
+            &state.projects_page.archive_search,
+            "Find an archived chat",
+            SettingsFocus::ArchiveSearch,
+            tokens,
+            cx,
+        ));
+
+    let mut chips = div().px(px(16.0)).flex().flex_wrap().gap_1p5();
     let all = std::iter::once((None, "All projects".to_string()));
     let each = filters
         .iter()
@@ -451,14 +531,34 @@ pub(super) fn render_archived_section(
 
     let any_archived = state.sessions.iter().any(|s| s.archived);
     let list = if rows.is_empty() {
-        empty_state(
-            if !any_archived {
-                "No archived chats. Archive a chat from its menu in the sidebar.".to_string()
-            } else {
-                format!("No archived chats match “{}”.", sanitize_single_line(query))
-            },
+        let (title, detail) = if !any_archived {
+            (
+                "No archived chats".to_string(),
+                Some(
+                    "Archive a chat from its menu in the sidebar to keep it out of view."
+                        .to_string(),
+                ),
+            )
+        } else if !query.is_empty() {
+            (
+                "No matching archived chats".to_string(),
+                Some(format!(
+                    "No archived chats match “{}”.",
+                    sanitize_single_line(query)
+                )),
+            )
+        } else {
+            (
+                "No archived chats in this project".to_string(),
+                Some("Choose another project filter above to see archived chats.".to_string()),
+            )
+        };
+        grouped_card(tokens).w_auto().child(empty_card_row(
+            Icon::Archive,
+            title,
+            detail.as_deref(),
             tokens,
-        )
+        ))
     } else {
         // Stretched by the column: a percentage width is measured wrongly around wrapped rows.
         let mut list = grouped_card(tokens).w_auto();
@@ -474,20 +574,53 @@ pub(super) fn render_archived_section(
                 .find(|(other, _)| *other == key)
                 .map(|(_, label)| label.clone())
                 .unwrap_or_default();
+            let activity = format_relative_time(session_activity_ts(session), now);
             let restore_id = session.session_id.clone();
             let open_id = session.session_id.clone();
+
+            let mut meta = div()
+                .id(("archived-location", idx))
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x_1()
+                .text_size(px(font_size::TRIGGER))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(project)
+                .child(format!("· {activity}"));
+            if !root.is_empty() {
+                let full_path = sanitize_single_line(root);
+                let elided = elide_middle(&full_path, MAX_LOCATION_CHARS);
+                meta = meta
+                    .child(format!("· {elided}"))
+                    .tooltip(text_tooltip(full_path, tokens));
+            }
+
             list = list.child(
-                list_row()
-                    .child(row_text(
-                        ("archived-location", idx),
-                        sanitize_single_line(&session.title),
-                        (!root.is_empty()).then(|| sanitize_single_line(root)),
-                        facts_line(tokens).child(project).child(format!(
-                            "· {}",
-                            format_relative_time(session_activity_ts(session), now)
-                        )),
-                        tokens,
-                    ))
+                list_row(tokens)
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex_basis(px(MIN_TEXT_WIDTH))
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(font_size::BASE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(elide_end(
+                                        &sanitize_single_line(&session.title),
+                                        MAX_TITLE_CHARS,
+                                    )),
+                            )
+                            .child(meta),
+                    )
                     .child(
                         row_actions()
                             .child(
@@ -499,7 +632,7 @@ pub(super) fn render_archived_section(
                             .child(
                                 option_pill(
                                     ("archived-open", idx),
-                                    "Restore and open",
+                                    "Restore & open",
                                     false,
                                     tokens,
                                 )
@@ -519,20 +652,12 @@ pub(super) fn render_archived_section(
         .flex()
         .flex_col()
         .gap_3()
-        .child(section_heading(
+        .child(page_header(
             "Archived Chats",
             "Chats you took out of the sidebar. Their history and files are kept.",
+            header_controls,
             tokens,
         ))
-        .child(div().flex().child(search_field(
-            app,
-            "archived-search",
-            &state.projects_page.archive_search,
-            "Search archived chats…",
-            SettingsFocus::ArchiveSearch,
-            tokens,
-            cx,
-        )))
         .when(any_archived, |page| page.child(chips))
         .child(list)
 }

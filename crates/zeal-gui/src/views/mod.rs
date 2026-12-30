@@ -4018,6 +4018,10 @@ impl ZealGuiApp {
             }
             SettingsFocus::ProjectSearch => edit(&mut self.state.projects_page.search),
             SettingsFocus::ArchiveSearch => edit(&mut self.state.projects_page.archive_search),
+            SettingsFocus::SkillsSearch => edit(&mut self.state.settings.skills_search),
+            SettingsFocus::PluginsSearch => edit(&mut self.state.settings.plugins_search),
+            SettingsFocus::McpSearch => edit(&mut self.state.settings.mcp_search),
+            SettingsFocus::HooksSearch => edit(&mut self.state.settings.hooks_search),
         }
     }
 
@@ -4186,6 +4190,10 @@ impl ZealGuiApp {
                     SettingsFocus::ArchiveSearch => {
                         Some(&mut self.state.projects_page.archive_search)
                     }
+                    SettingsFocus::SkillsSearch => Some(&mut self.state.settings.skills_search),
+                    SettingsFocus::PluginsSearch => Some(&mut self.state.settings.plugins_search),
+                    SettingsFocus::McpSearch => Some(&mut self.state.settings.mcp_search),
+                    SettingsFocus::HooksSearch => Some(&mut self.state.settings.hooks_search),
                     _ => None,
                 };
                 if let Some(search) = search.filter(|search| !search.is_empty()) {

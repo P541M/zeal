@@ -64,7 +64,6 @@ async fn fetch(
     let base = crate::resolve_base(base_url, default);
     // reqwest keeps `x-api-key` and `x-goog-api-key` across hosts, so never follow.
     let client = crate::http_client_builder(&base)
-        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(transport)?;
     // shortcut: one page. It holds 1000 entries and the list keeps 500.
