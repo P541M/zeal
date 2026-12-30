@@ -616,7 +616,9 @@ impl TaskQueueScheduler {
         let ws_root = task.workspace_root.clone();
         let title = format!("Queue: {}", one_line_short(&task.prompt));
         let model = task.model.clone();
-        let acp_agent = task.acp_agent.clone();
+        let acp_agent = task.acp_agent.clone().or_else(|| {
+            (initial_backend == BackendKind::Acp).then(|| config.acp.default_agent.clone())
+        });
         let mode = task.autonomy_mode;
         let session = tokio::task::spawn_blocking(move || {
             store.create_session_full(

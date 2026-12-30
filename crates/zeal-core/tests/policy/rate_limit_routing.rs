@@ -348,8 +348,9 @@ fn turning_a_provider_off_never_moves_work_to_the_paid_api() {
     routing.record_rate_limit(Codex, Some(500), 100);
     assert_eq!(resolve(&routing, &[Claude], &all), Err(Some(500)));
 
+    // A default of Native does not count when the caller prefers Claude, as the queue does.
     let native_default = tracker(all.to_vec(), Some(Native));
-    assert_eq!(resolve(&native_default, &[Claude, Codex], &all), Ok(Native));
+    assert_eq!(resolve(&native_default, &[Claude, Codex], &all), Err(None));
 
     let native_second = tracker(vec![Claude, Native, Codex], None);
     assert_eq!(resolve(&native_second, &[Claude], &all), Ok(Codex));

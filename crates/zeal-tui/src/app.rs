@@ -1545,7 +1545,27 @@ impl TuiApp {
     ) -> Option<ClientCommand> {
         let sid = self.session_id.clone()?;
         let resolved_model = if backend == BackendKind::Native && model.is_none() {
-            self.resolve_native_model_for_switch()
+            let off = self.off_provider(backend, None, None);
+            let keeps = off.is_some()
+                && self.has_history()
+                && self.active_backend == backend
+                && self.off_provider(backend, self.model.as_deref(), None) == off;
+            match off {
+                Some(off) if !keeps => {
+                    let label = escape_untrusted(&off.label());
+                    let Some(model) = self.resolve_native_model_for_switch() else {
+                        self.push_system(format!(
+                            "{label} is turned off for new chats and no other direct API has a \
+                             key. Set a key, or turn it on in Settings."
+                        ));
+                        return None;
+                    };
+                    self.push_system(format!("{label} is turned off, so this uses {model}."));
+                    Some(model)
+                }
+                Some(_) => None,
+                None => self.resolve_native_model_for_switch(),
+            }
         } else {
             model
         };
@@ -8800,6 +8820,30 @@ mod tests {
             app.switch_backend_command(BackendKind::Codex, None, None, false)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn backend_native_says_which_api_replaces_a_turned_off_default() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let raw = "[providers]\ndisabled = [\"native/anthropic\"]\n";
+        let switch =
+            |app: &mut TuiApp| app.switch_backend_command(BackendKind::Native, None, None, false);
+        app.apply_event(settings_event(raw, "sha", Vec::new(), Vec::new()));
+        assert!(switch(&mut app).is_none());
+        let rendered = render_to_string(&app, 160, 30);
+        assert!(
+            rendered.contains("no other direct API has a key"),
+            "{rendered}"
+        );
+
+        let keys = vec![ProviderKeyStatus {
+            provider: LlmProviderKind::OpenAi,
+            source: ApiKeySource::Keychain,
+        }];
+        app.apply_event(settings_event(raw, "sha", keys, Vec::new()));
+        assert!(switch(&mut app).is_some());
+        let rendered = render_to_string(&app, 160, 30);
+        assert!(rendered.contains("turned off, so this uses"), "{rendered}");
     }
 
     #[test]

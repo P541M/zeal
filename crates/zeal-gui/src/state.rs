@@ -8409,6 +8409,14 @@ impl GuiState {
                 self.blocks.push(ChatBlock::SystemNotice(format!(
                     "Rewound to {checkpoint_id} ({restored_files} restored, {deleted_files} deleted)"
                 )));
+                // Part of the conversation may no longer exist; load what is left.
+                if !self.replaying
+                    && let Some(session_id) = self.active_session_id.clone()
+                {
+                    self.replaying = true;
+                    self.pending_connection_commands
+                        .push(ClientCommand::ResyncSession { session_id });
+                }
             }
             ServerEvent::HookCompleted {
                 stage,

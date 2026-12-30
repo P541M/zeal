@@ -526,6 +526,12 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
         },
     ));
     assert!(state.right_pane.checkpoints.last_restore_report.is_some());
+    // The transcript is loaded again, without the messages that the rewind removed.
+    assert!(matches!(
+        state.take_connection_commands().as_slice(),
+        [.., ClientCommand::ResyncSession { session_id }] if session_id == "s1"
+    ));
+    state.replaying = false;
 
     // Left Pane: tasks, subagents, provider health, workspace grouping
     state.apply_event(global_env(ServerEvent::TaskQueueUpdated {

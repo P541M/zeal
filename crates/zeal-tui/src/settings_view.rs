@@ -346,6 +346,7 @@ pub struct SettingsModalState {
     confirm: Option<Confirm>,
     /// The Config tab shows the provider switches instead of its overview.
     providers_open: bool,
+    provider_cursor: usize,
     storage: Option<DiskUsageReport>,
     cleaned: Option<(u32, Vec<KeptWorktree>)>,
     /// Result of the last action, or why it was refused.
@@ -529,7 +530,10 @@ impl SettingsModalState {
     }
 
     fn move_rows(&mut self, by: isize) {
-        if self.tab == SettingsTab::Skills {
+        if self.tab == SettingsTab::Config && self.providers_open {
+            let last = self.provider_rows().len().saturating_sub(1);
+            self.provider_cursor = self.provider_cursor.saturating_add_signed(by).min(last);
+        } else if self.tab == SettingsTab::Skills {
             let last = self.skills.as_ref().map_or(0, Vec::len).saturating_sub(1);
             self.skill_cursor = self.skill_cursor.saturating_add_signed(by).min(last);
         } else {
@@ -577,9 +581,8 @@ impl SettingsModalState {
     }
 
     /// Turning a provider on saves at once. Turning it off asks first.
-    fn toggle_provider(&mut self, digit: char) -> Option<ClientCommand> {
-        let index = digit.to_digit(10)?.checked_sub(1)?;
-        let row = self.provider_rows().into_iter().nth(index as usize)?;
+    fn toggle_provider(&mut self) -> Option<ClientCommand> {
+        let row = self.provider_rows().into_iter().nth(self.provider_cursor)?;
         if row.enabled {
             self.confirm = Some(Confirm::DisableProvider(row.id));
             return None;
@@ -623,9 +626,10 @@ impl SettingsModalState {
                 return None;
             }
             't' => return self.cycle_tui_theme(),
-            '1'..='9' if self.providers_open => return self.toggle_provider(c),
+            ' ' if self.providers_open => return self.toggle_provider(),
             'p' => {
                 self.providers_open = true;
+                self.provider_cursor = 0;
                 self.scroll = 0;
                 return None;
             }
@@ -844,7 +848,15 @@ impl SettingsModalState {
         let (lines, focus) = match self.tab {
             SettingsTab::Profile => (self.profile_lines(width, theme), None),
             SettingsTab::Skills => self.skill_lines(width, context, theme),
-            SettingsTab::Config => (self.config_lines(theme), None),
+            SettingsTab::Config => {
+                let lines = self.config_lines(theme);
+                // The selected switch, or the warning that asks about it, stays visible.
+                let focus = self.providers_open.then(|| match self.confirm {
+                    Some(_) => lines.len().saturating_sub(1),
+                    None => self.provider_cursor + 1,
+                });
+                (lines, focus)
+            }
             SettingsTab::Storage => (self.storage_lines(context, theme), None),
         };
         let max_scroll = lines.len().saturating_sub(height);
@@ -931,7 +943,9 @@ impl SettingsModalState {
             SettingsTab::Profile => "d: range | r: refresh | Up/Down: scroll",
             SettingsTab::Skills => "Space: enable/disable | r: refresh | Up/Down: select",
             SettingsTab::Config if self.editor.is_some() => "Ctrl+S: save | Esc: cancel",
-            SettingsTab::Config if self.providers_open => "1-9: turn on or off | Esc/p: back",
+            SettingsTab::Config if self.providers_open => {
+                "Up/Down: select | Space: turn on or off | Esc/p: back"
+            }
             SettingsTab::Config => {
                 "e: edit | p: providers | t: theme | R: reset TUI | a/o/g: key | A/O/G: delete"
             }
@@ -1128,18 +1142,15 @@ impl SettingsModalState {
     fn provider_lines(&self, theme: Theme) -> Vec<Line<'static>> {
         let mut lines = vec![heading("Providers for new chats", theme)];
         for (idx, row) in self.provider_rows().iter().enumerate() {
-            let number = if idx < 9 {
-                format!("[{}]", idx + 1)
-            } else {
-                "   ".to_string()
-            };
+            let selected = idx == self.provider_cursor;
+            let mark = if selected { "▶" } else { " " };
             let (state, style) = if row.enabled {
                 ("on ", theme.success())
             } else {
                 ("off", theme.warning())
             };
             lines.push(Line::from(vec![
-                Span::raw(format!("  {number} ")),
+                Span::raw(format!(" {mark} ")),
                 Span::styled(state, style),
                 Span::raw(format!(
                     " {} - {}",
@@ -1147,6 +1158,9 @@ impl SettingsModalState {
                     row.ready_text
                 )),
             ]));
+            if selected && let Some(line) = lines.last_mut() {
+                *line = line.clone().patch_style(theme.selected());
+            }
         }
         if let Some(Confirm::DisableProvider(_)) = &self.confirm {
             lines.push(Line::styled(
@@ -2196,28 +2210,39 @@ mod tests {
     }
 
     #[test]
-    fn a_digit_turns_a_provider_off_only_after_confirming() {
+    fn space_turns_the_selected_provider_off_only_after_confirming() {
         let mut state = with_config("# mine\n");
         assert!(draw(&state, 80, 24).contains("p: providers"));
-        let press = |state: &mut SettingsModalState, c| {
+        let press = |state: &mut SettingsModalState, code| {
             state
                 .handle_key(
-                    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                    KeyEvent::new(code, KeyModifiers::NONE),
                     SettingsContext::default(),
                 )
                 .expect("handled")
         };
-        assert!(press(&mut state, 'p').is_empty());
+        assert!(press(&mut state, KeyCode::Char('p')).is_empty());
         let screen = draw(&state, 80, 24);
-        assert!(screen.contains("[2] on  Codex - Not installed"), "{screen}");
-        assert!(press(&mut state, '2').is_empty());
+        assert!(screen.contains("on  Codex - Not installed"), "{screen}");
+        press(&mut state, KeyCode::Down);
+        assert!(press(&mut state, KeyCode::Char(' ')).is_empty());
         let screen = draw(&state, 80, 24);
         assert!(screen.contains("Turn off Codex?"), "{screen}");
         assert!(screen.contains("No switch to a paid API."), "{screen}");
-        assert!(press(&mut state, 'n').is_empty());
+        assert!(press(&mut state, KeyCode::Char('n')).is_empty());
 
-        press(&mut state, '2');
-        let commands = press(&mut state, 'y');
+        // Every row is reachable, however many agents come before it.
+        for _ in 0..20 {
+            press(&mut state, KeyCode::Down);
+        }
+        let screen = draw(&state, 80, 12);
+        assert!(screen.contains("▶ on  Gemini API"), "{screen}");
+        for _ in 0..20 {
+            press(&mut state, KeyCode::Up);
+        }
+        press(&mut state, KeyCode::Down);
+        press(&mut state, KeyCode::Char(' '));
+        let commands = press(&mut state, KeyCode::Char('y'));
         let [ClientCommand::UpdateSettings { raw_toml, .. }] = commands.as_slice() else {
             panic!("expected one save, got {commands:?}");
         };

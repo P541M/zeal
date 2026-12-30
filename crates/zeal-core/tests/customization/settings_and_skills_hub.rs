@@ -2186,3 +2186,93 @@ async fn a_queued_task_waits_while_its_provider_is_off() {
         .await
         .expect("task");
 }
+
+#[tokio::test]
+async fn auto_tasks_already_queued_do_not_move_to_the_paid_api() {
+    let (codex, _, _) = Gated::new(BackendKind::Codex);
+    let (claude, mut on_claude, claude_gate) = Gated::new(BackendKind::Claude);
+    let (native, mut on_native, native_gate) = Gated::new(BackendKind::Native);
+    let hub = Hub::with(|_, _, _| {
+        let mut registry = BackendRegistry::new();
+        registry.register(codex);
+        registry.register(claude);
+        registry.register(native);
+        registry
+    });
+    let settings = "[routing]\ndefault_backend = \"native\"\n\
+                    [queue]\nmax_concurrent = 1\nmax_per_backend = 1\n";
+    hub.update(settings).await;
+    let workspace = hub.folder("ws");
+    for prompt in ["one", "two"] {
+        hub.direct(task(&workspace, prompt, None)).await;
+    }
+    within("the first task", on_claude.recv())
+        .await
+        .expect("task");
+    hub.update(&format!(
+        "{settings}[providers]\ndisabled = [\"claude\", \"codex\"]\n"
+    ))
+    .await;
+    assert!(
+        hub.reject(task(&workspace, "no", None))
+            .await
+            .contains("--backend native")
+    );
+    hub.direct(task(&workspace, "three", Some(BackendKind::Native)))
+        .await;
+    claude_gate.send(true).expect("open the gate");
+    native_gate.send(true).expect("open the gate");
+    // Tasks are dispatched oldest first, so the waiting one was passed over.
+    let first = within("the explicit task", on_native.recv())
+        .await
+        .expect("task");
+    assert!(first.request.prompt.contains("three"));
+}
+
+#[tokio::test]
+async fn a_new_default_does_not_move_a_chat_onto_a_turned_off_provider() {
+    let (native, _started, gate) = Gated::new(BackendKind::Native);
+    gate.send(true).expect("open the gate");
+    let hub = Hub::with(|_, _, _| {
+        let mut registry = BackendRegistry::new();
+        registry.register(native);
+        registry
+    });
+    let workspace = hub.folder("ws");
+    let mut rx = hub.engine.subscribe_broadcast();
+    let chat = hub.session(&workspace, AutonomyMode::Supervised).await;
+    hub.prompt(&chat, "one").await;
+    event_where(
+        &mut rx,
+        |event| matches!(event, ServerEvent::AgentStateChanged { state } if state == "idle"),
+    )
+    .await;
+
+    // The provider the chat ran on stays usable after it is turned off.
+    hub.update("[providers]\ndisabled = [\"native/anthropic\"]\n")
+        .await;
+    hub.prompt(&chat, "two").await;
+    event_where(
+        &mut rx,
+        |event| matches!(event, ServerEvent::AgentStateChanged { state } if state == "idle"),
+    )
+    .await;
+    hub.update(
+        "[llm]\ndefault_model = \"openai/gpt-5.4\"\n\
+         [providers]\ndisabled = [\"native/openai\"]\n",
+    )
+    .await;
+    let message = ClientCommand::SendMessage {
+        session_id: chat.clone(),
+        content: "three".to_string(),
+    };
+    assert!(hub.reject(message).await.contains("OpenAI API"));
+
+    // An ACP chat without an agent is given the default one, and stays with it.
+    hub.accept(on(&chat, BackendKind::Acp, None)).await;
+    let session = hub.store.get_session(&chat).expect("session");
+    assert_eq!(
+        session.acp_agent,
+        Some(ZealConfig::default().acp.default_agent)
+    );
+}

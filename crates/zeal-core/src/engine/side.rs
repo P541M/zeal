@@ -170,11 +170,7 @@ impl CoreEngine {
                 session.acp_agent.as_deref(),
                 &config,
             );
-            let store = Arc::clone(&self.store);
-            let sid = session_id.clone();
-            if main.as_ref() != Some(&off)
-                || !blocking(move || store.has_user_message(&sid)).await?
-            {
+            if main.as_ref() != Some(&off) || !self.chat_keeps(&session, &off).await? {
                 return Ok(rejected(off.off_reason()));
             }
         }

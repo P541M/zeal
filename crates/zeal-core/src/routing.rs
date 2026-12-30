@@ -127,7 +127,8 @@ impl RateLimitTracker {
     /// [`Self::resolve_available`] among the backends that `enabled` allows.
     ///
     /// Turning a provider off never moves work to Native, which is billed per use: Native
-    /// is taken only when it is the configured default or would have been chosen anyway.
+    /// is taken only when it would have been chosen with every provider on. A configured
+    /// default of Native does not count, because callers may prefer another backend.
     pub fn resolve_enabled(
         &self,
         preferred: Option<BackendKind>,
@@ -138,7 +139,6 @@ impl RateLimitTracker {
         let mut on: Vec<BackendKind> = available.iter().copied().filter(|b| enabled(*b)).collect();
         let chosen = self.resolve_available(preferred, &on, now_unix);
         if chosen != Ok(BackendKind::Native)
-            || self.config.current().routing.default_backend == Some(BackendKind::Native)
             || self.resolve_available(preferred, available, now_unix) == Ok(BackendKind::Native)
         {
             return chosen;

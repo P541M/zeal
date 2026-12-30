@@ -346,7 +346,7 @@ Every agent—native or external—conforms to the same internal Rust trait (`st
 5. **Rate-Limit-Aware Routing (Best-Effort, D14):**
    - Adapters parse rate-limit signals reactively (Codex `app-server` rate-limit snapshots; Claude Code limit errors/messages; HTTP 429s for native providers) and record the reset time.
    - Rate-limited backends show a countdown in the status bar; `auto` routing and queued tasks skip them and fall back along a user-defined order. No predictive quota modeling.
-- A provider listed in `[providers] disabled` takes no new chat, task, review or subagent; existing chats and running work continue, and queued tasks that need it wait. Turning a provider off never moves automatic work to the billed Native API unless Native is the configured default or a cooldown would have led there anyway.
+- A provider listed in `[providers] disabled` takes no new chat, task, review or subagent; existing chats and running work continue, and queued tasks that need it wait. Turning a provider off never moves automatic work to the billed Native API unless a cooldown would have led there with every provider on.
    - **Status (Phase 3B):** Limits are recorded and shown, and `RateLimitTracker::resolve_available` picks a fallback. Nothing switches by itself yet; the task queue (Phase 3C) will.
 
 > **Non-goal (D11):** Swarm / shared message board topologies are cut from v1. Delegation + task queue cover the target workflows; swarms may be revisited later.

@@ -2210,21 +2210,16 @@ impl CoreEngine {
                     .to_string(),
             });
         }
-        if matches!(prompt, TurnPrompt::New(_))
-            && let Some(off) = self.config().off_provider(
-                current.active_backend,
-                current.model.as_deref(),
-                current.acp_agent.as_deref(),
-            )
+        // A chat that already talks to a provider keeps it.
+        if let Some(off) = self.config().off_provider(
+            current.active_backend,
+            current.model.as_deref(),
+            current.acp_agent.as_deref(),
+        ) && !self.chat_keeps(&current, &off).await?
         {
-            let store = Arc::clone(&self.store);
-            let sid = session_id.clone();
-            // A chat that already has messages keeps its provider.
-            if !blocking(move || store.has_user_message(&sid)).await? {
-                return Ok(CommandOutcome::Rejected {
-                    reason: off.off_reason(),
-                });
-            }
+            return Ok(CommandOutcome::Rejected {
+                reason: off.off_reason(),
+            });
         }
         let queue = self.ensure_session_worker(&session_id).await;
         let work_ahead = queue.work_ahead();
@@ -2356,6 +2351,7 @@ impl CoreEngine {
                     autonomy_mode.unwrap_or(self.config().permissions.default_mode),
                     allow_privileged,
                 );
+                let acp_agent = self.named_agent(resolved_backend, acp_agent);
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let (session_id, envelope) = tokio::task::spawn_blocking(move || {
@@ -2685,6 +2681,7 @@ impl CoreEngine {
                 {
                     return Ok(CommandOutcome::Rejected { reason });
                 }
+                let acp_agent = self.named_agent(backend, acp_agent);
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let sid = session_id.clone();
@@ -4354,16 +4351,66 @@ impl CoreEngine {
                 .off_provider(backend, model, acp_agent)
                 .map(|off| off.off_reason());
         }
+        let available = self.backends.kinds();
         let none_left = !config.providers.disabled.is_empty()
             && self.rate_limits.resolve_enabled(
                 Some(self.default_backend),
-                &self.backends.kinds(),
+                &available,
                 |kind| config.route_enabled(kind, model, acp_agent),
                 now_unix_secs(),
             ) == Err(None);
-        none_left.then(|| {
+        if !none_left {
+            return None;
+        }
+        let paid_is_on = available.contains(&BackendKind::Native)
+            && config.route_enabled(BackendKind::Native, model, acp_agent);
+        Some(if paid_is_on {
+            "auto tasks do not use the paid API on their own; pass --backend native, \
+             or turn another provider on in Settings"
+                .to_string()
+        } else {
             "no provider that is turned on can run this task; turn one on in Settings".to_string()
         })
+    }
+
+    /// Whether a chat may go on with the turned-off provider `off`: it has messages, and
+    /// either its route names the provider or its last turn ran there. A native route
+    /// without a model follows the settings, so without this a new default would move
+    /// the chat onto a provider that is off.
+    async fn chat_keeps(
+        &self,
+        session: &SessionRecord,
+        off: &ProviderId,
+    ) -> Result<bool, CoreError> {
+        let backend = session.active_backend;
+        let named = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let pinned = match backend {
+            BackendKind::Native => named(&session.model),
+            BackendKind::Acp => named(&session.acp_agent),
+            _ => true,
+        };
+        let store = Arc::clone(&self.store);
+        let sid = session.id.clone();
+        let (has_messages, ran_on) = blocking(move || {
+            Ok((
+                store.has_user_message(&sid)?,
+                store.last_turn_provider(&sid, backend)?,
+            ))
+        })
+        .await?;
+        let ran_there = matches!(off, ProviderId::Native(provider)
+            if ran_on.as_deref() == Some(provider.as_str()));
+        Ok(has_messages && (pinned || ran_there))
+    }
+
+    /// An ACP route names its agent, so that a chat stays with the one it started on.
+    fn named_agent(&self, backend: BackendKind, acp_agent: Option<String>) -> Option<String> {
+        if backend != BackendKind::Acp {
+            return acp_agent;
+        }
+        acp_agent
+            .filter(|agent| !agent.trim().is_empty())
+            .or_else(|| Some(self.config().acp.default_agent.clone()))
     }
 
     /// Hands an idle session to another agent, with a summary of the conversation so far.
