@@ -118,6 +118,8 @@ pub struct SideChatPanelState {
     pub source_notice: Option<String>,
     /// True between emitting a send command and receiving its question event.
     pub pending_send: bool,
+    /// When the latest question arrived; anchors its thinking animation.
+    pub asked_at: Option<std::time::Instant>,
     /// Preserved scroll position for this tab's transcript.
     pub scroll_offset: u32,
 }
@@ -177,6 +179,7 @@ impl SideChatPanelState {
             self.entries.clear();
         }
         self.pending_send = false;
+        self.asked_at = Some(std::time::Instant::now());
         self.entries.push(SideChatEntry {
             question_seq: seq,
             question: content,

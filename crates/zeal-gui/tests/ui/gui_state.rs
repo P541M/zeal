@@ -3486,3 +3486,59 @@ fn message_action_keyboard_navigation_works_in_standard_preset() {
     assert_eq!(state.focused_message_action, None);
     assert_eq!(state.key_target(), KeyTarget::Composer);
 }
+
+#[test]
+fn thinking_is_live_only_while_the_model_is_thinking() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.select_session("s1".to_string());
+    let think = || ServerEvent::ThinkingDelta {
+        text: "plan".to_string(),
+    };
+
+    state.apply_event(env("s1", 1, think()));
+    assert_eq!(state.live_thinking_block(), Some(0));
+
+    // Awaiting a permission is not thinking.
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::PermissionRequested {
+            request_id: "req-1".to_string(),
+            session_id: "s1".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "Run cargo test".to_string(),
+            detail: String::new(),
+            details: None,
+        },
+    ));
+    assert_eq!(state.live_thinking_block(), None);
+    state.pending_approvals.clear();
+
+    // Nor is answering, although the block still streams.
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::TokenDelta {
+            text: "Answer".to_string(),
+        },
+    ));
+    assert_eq!(state.live_thinking_block(), None);
+
+    state.apply_event(env("s1", 4, think()));
+    assert_eq!(state.live_thinking_block(), Some(0));
+    state.apply_event(env("s1", 5, ServerEvent::TurnCancelled));
+    assert_eq!(state.live_thinking_block(), None);
+
+    // Only the newest unanswered side question waits, and only while connected.
+    let tab = state
+        .right_pane
+        .open_new_tab(zeal_gui::right_pane::RightPaneTab::SideChat);
+    let side = state.right_pane.side_mut(tab).expect("side chat tab");
+    side.push_question(10, "first".to_string(), false);
+    side.push_question(11, "second".to_string(), false);
+    let side = side.clone();
+    assert_eq!(state.side_thinking_since(&side, 10), None);
+    assert!(state.side_thinking_since(&side, 11).is_some());
+    state.disconnect("gone".to_string());
+    assert_eq!(state.side_thinking_since(&side, 11), None);
+}
