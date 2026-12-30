@@ -1154,3 +1154,132 @@ async fn http_401_fails_without_retry_and_redacts_secret() {
         other => panic!("expected ApiStatus(401), got {other:?}"),
     }
 }
+
+fn json_response(status: &str, headers: &[(&str, &str)], body: String) -> MockResponse {
+    MockResponse {
+        status: status.to_string(),
+        headers: headers
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        body,
+    }
+}
+
+#[tokio::test]
+async fn model_lists_parse_each_providers_metadata() {
+    const KEY: &str = "fake-model-list-key";
+    let secret = SecretString::new(KEY.to_string());
+    // A mock is a custom endpoint, so `parse_models` has the name filter test.
+    for (provider, fixture, request_line, auth_header, auth_value, expected) in [
+        (
+            LlmProviderKind::Anthropic,
+            include_str!("fixtures/models_anthropic.json"),
+            "GET /v1/models?limit=1000 HTTP/1.1",
+            "x-api-key",
+            KEY.to_string(),
+            vec![
+                ("claude-opus-9", Some(1_000_000), "low medium high max"),
+                ("claude-haiku-4-5-20251001", Some(200_000), ""),
+            ],
+        ),
+        (
+            LlmProviderKind::OpenAi,
+            include_str!("fixtures/models_openai.json"),
+            "GET /v1/models HTTP/1.1",
+            "authorization",
+            format!("Bearer {KEY}"),
+            // Newest first.
+            vec![
+                ("text-embedding-3-small", None, ""),
+                ("gpt-4o-audio-preview", None, ""),
+                ("gpt-9", None, ""),
+                ("gpt-4o", None, ""),
+            ],
+        ),
+        (
+            LlmProviderKind::Gemini,
+            include_str!("fixtures/models_gemini.json"),
+            "GET /v1beta/models?pageSize=1000 HTTP/1.1",
+            "x-goog-api-key",
+            KEY.to_string(),
+            vec![
+                ("gemini-9-pro", Some(2_000_000), ""),
+                ("gemini-9-flash-tts", None, ""),
+            ],
+        ),
+    ] {
+        let response = json_response("200 OK", &[], fixture.to_string());
+        let (url, captured, _server) = spawn_mock_server(response).await;
+        let models = zeal_llm::list_models(provider, &secret, Some(&url))
+            .await
+            .expect("list");
+        let listed: Vec<_> = models
+            .iter()
+            .map(|m| {
+                (
+                    m.id.as_str(),
+                    m.context_window_tokens,
+                    m.reasoning_efforts.join(" "),
+                )
+            })
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(id, context, efforts)| (id, context, efforts.to_string()))
+            .collect();
+        assert_eq!(listed, expected, "{provider:?}");
+        let (line, headers, _) = captured.lock().unwrap().clone().expect("request");
+        assert_eq!(line, request_line);
+        assert_eq!(headers.get(auth_header), Some(&auth_value), "{provider:?}");
+    }
+}
+
+#[tokio::test]
+async fn model_list_failures_never_carry_the_key_or_follow_redirects() {
+    const KEY: &str = "fake-model-list-key";
+    let secret = SecretString::new(KEY.to_string());
+    let (other, other_captured, _other) =
+        spawn_mock_server(json_response("200 OK", &[], r#"{"data":[]}"#.to_string())).await;
+    let echo = format!("key {KEY} rejected");
+    let location = format!("{other}/v1/models");
+    let oversized = format!(r#"{{"data":[],"pad":"{}"}}"#, "x".repeat(4 * 1024 * 1024));
+    let cases = [
+        (json_response("401 Unauthorized", &[], echo.clone()), 401),
+        (json_response("404 Not Found", &[], echo.clone()), 404),
+        (
+            json_response(
+                "429 Too Many Requests",
+                &[("retry-after", "7")],
+                echo.clone(),
+            ),
+            429,
+        ),
+        (json_response("200 OK", &[], echo.clone()), 0),
+        (json_response("200 OK", &[], oversized), 0),
+        (
+            json_response("302 Found", &[("location", location.as_str())], echo),
+            302,
+        ),
+    ];
+    for (response, expected) in cases {
+        let (url, _, _server) = spawn_mock_server(response).await;
+        let err = zeal_llm::list_models(LlmProviderKind::Anthropic, &secret, Some(&url))
+            .await
+            .expect_err("failure");
+        assert!(!format!("{err} {err:?}").contains(KEY), "{err:?}");
+        match (&err, expected) {
+            (
+                LlmError::RateLimited {
+                    retry_after_secs, ..
+                },
+                429,
+            ) => assert_eq!(*retry_after_secs, Some(7)),
+            (LlmError::ApiStatus { status, .. }, _) => assert_eq!(*status, expected),
+            // The oversized mock can be cut off while it is still writing.
+            (LlmError::StreamParse(_) | LlmError::Http(_), 0) => {}
+            _ => panic!("unexpected error for {expected}: {err:?}"),
+        }
+    }
+    assert!(other_captured.lock().unwrap().is_none());
+}

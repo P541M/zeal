@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_protocol::LlmProviderKind;
 
-const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
 /// Direct Google Gemini streaming provider (`POST /v1beta/models/{model}:streamGenerateContent?alt=sse`).
 pub struct GeminiProvider {
@@ -27,11 +27,7 @@ impl GeminiProvider {
     /// Creates a new [`GeminiProvider`].
     #[must_use]
     pub fn new(api_key: SecretString, base_url: Option<String>) -> Self {
-        let resolved_base = base_url
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
-            .trim_end_matches('/')
-            .to_string();
+        let resolved_base = crate::resolve_base(base_url.as_deref(), DEFAULT_BASE_URL);
         Self {
             client: crate::build_http_client(&resolved_base),
             api_key,

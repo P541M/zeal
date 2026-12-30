@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_protocol::LlmProviderKind;
 
-const DEFAULT_BASE_URL: &str = "https://api.openai.com";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com";
 
 /// Direct OpenAI Chat Completions API provider (`POST /v1/chat/completions`, `stream: true`).
 pub struct OpenAiProvider {
@@ -27,11 +27,7 @@ impl OpenAiProvider {
     /// Creates a new [`OpenAiProvider`].
     #[must_use]
     pub fn new(api_key: SecretString, base_url: Option<String>) -> Self {
-        let resolved_base = base_url
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
-            .trim_end_matches('/')
-            .to_string();
+        let resolved_base = crate::resolve_base(base_url.as_deref(), DEFAULT_BASE_URL);
         Self {
             client: crate::build_http_client(&resolved_base),
             api_key,

@@ -3,11 +3,13 @@
 
 pub mod anthropic;
 pub mod gemini;
+pub mod models;
 pub mod openai;
 pub mod secrets;
 
 pub use anthropic::AnthropicProvider;
 pub use gemini::GeminiProvider;
+pub use models::list_models;
 pub use openai::OpenAiProvider;
 pub use secrets::{
     InMemorySecretStore, KeyringSecretStore, SecretStore, SecretString, provider_env_var,
@@ -324,12 +326,27 @@ pub fn is_loopback_url(base_url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
-pub(crate) fn build_http_client(base_url: &str) -> Client {
+/// The configured base URL, or `default`, without a trailing slash.
+pub(crate) fn resolve_base(base_url: Option<&str>, default: &str) -> String {
+    base_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn http_client_builder(base_url: &str) -> reqwest::ClientBuilder {
     let mut builder = Client::builder().connect_timeout(Duration::from_secs(10));
     if is_loopback_url(base_url) {
         builder = builder.no_proxy();
     }
-    builder.build().unwrap_or_else(|_| Client::new())
+    builder
+}
+
+pub(crate) fn build_http_client(base_url: &str) -> Client {
+    http_client_builder(base_url)
+        .build()
+        .unwrap_or_else(|_| Client::new())
 }
 
 const IDLE: Duration = Duration::from_secs(90);
