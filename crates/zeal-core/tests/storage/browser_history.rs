@@ -66,6 +66,31 @@ fn history_is_per_workspace_searchable_expires_and_survives_a_restart() {
 }
 
 #[test]
+fn a_title_that_repeats_the_address_or_file_name_is_dropped() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = EventStore::open(&dir.path().join("zeal.db")).expect("db");
+    for (url, title, kept) in [
+        (
+            "https://xn--mnchen-3ya.de/reset/abc",
+            "münchen.de/reset/abc",
+            "",
+        ),
+        (
+            "https://a.test/files/my%20id-abc.png?k=1",
+            "my id-abc.png (800×600)",
+            "",
+        ),
+        ("https://a.test/docs/", "Docs (2)", "Docs (2)"),
+        ("https://a.test/", "a.test - Home", "a.test - Home"),
+    ] {
+        store
+            .record_browser_visit("a", url, title, 30, NOW)
+            .expect("record");
+        assert_eq!(titles(&store, "a", "")[0], kept, "{title}");
+    }
+}
+
+#[test]
 fn a_deletion_that_fails_is_an_error_and_keeps_the_history() {
     let dir = TempDir::new().expect("tempdir");
     let db = dir.path().join("zeal.db");

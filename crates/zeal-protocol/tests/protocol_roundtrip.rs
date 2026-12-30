@@ -2201,7 +2201,7 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_37() {
+fn protocol_version_is_39() {
     assert_eq!(PROTOCOL_VERSION, 39);
 }
 

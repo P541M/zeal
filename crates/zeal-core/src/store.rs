@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
 use uuid::Uuid;
 use zeal_browser::url_policy::parse_page_url;
 use zeal_protocol::{
@@ -26,16 +27,23 @@ const SHOWN_HISTORY_ENTRIES: usize = 100;
 const MAX_HISTORY_TITLE_CHARS: usize = 200;
 
 /// The title as the history keeps it. A browser names a page without a title after its
-/// address, which would bring the path and query back, so such a title is dropped.
-fn history_title(title: &str, host: &str) -> String {
+/// address, and an image after its file name, which would bring the path and query back,
+/// so such a title is dropped.
+fn history_title(title: &str, page: &Url) -> String {
     let lower = title.to_lowercase();
-    let host = host.to_lowercase();
+    let host = page.host_str().unwrap_or_default();
     let is_address = lower.contains("://")
         || (!host.is_empty()
             && ['/', '?', '#', ':']
                 .iter()
-                .any(|end| lower.contains(&format!("{host}{end}"))));
-    if is_address {
+                .any(|end| lower.contains(&format!("{host}{end}"))))
+        // Also an international host, which the title shows decoded.
+        || Url::parse(&format!("http://{title}")).is_ok_and(|url| url.host_str() == Some(host));
+    // An image is titled "name.png (800×600)".
+    let name = title.rsplit_once(" (").map_or(title, |(name, _)| name);
+    let is_file_name =
+        !name.is_empty() && page.join(name).is_ok_and(|url| url.path() == page.path());
+    if is_address || is_file_name {
         return String::new();
     }
     redact_secrets(title)
@@ -3636,7 +3644,7 @@ impl EventStore {
             Some(port) => format!("{host}:{port}"),
             None => host.to_string(),
         };
-        let title = history_title(title, page.url.host_str().unwrap_or_default());
+        let title = history_title(title, &page.url);
         let origin = page.origin.as_str();
         let conn = self.lock_conn()?;
         expire_browser_history(&conn, retention_days, now)?;
