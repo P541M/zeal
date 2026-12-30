@@ -118,11 +118,8 @@ impl SettingsSection {
     }
 
     pub(crate) fn entry_row(self) -> Option<&'static str> {
-        match self {
-            Self::History => Some("Profile data"),
-            Self::About => Some("Updates"),
-            _ => None,
-        }
+        let _ = self;
+        None
     }
 
     /// Ordered list of every Settings section shown in the left navigation rail.
@@ -214,25 +211,25 @@ impl SettingsSection {
     #[must_use]
     pub const fn keywords(self) -> &'static str {
         match self {
-            Self::FilesDiffs => "viewer wrap line numbers tab diff",
-            Self::Terminal => "shell cursor scrollback",
-            Self::History => "cookies profile clear site data",
+            Self::FilesDiffs => "viewer wrap line numbers tab diff layout preview",
+            Self::Terminal => "shell cursor scrollback font",
+            Self::History => "cookies profile clear site data history retention",
             Self::GitHub => "github account review token repositories",
-            Self::Privacy => "local storage screen sharing",
-            Self::About => "build version updates release",
+            Self::Privacy => "local storage screen sharing notification previews",
+            Self::About => "build version updates release notes channel check",
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
             Self::General => {
-                "general default backend autonomy workspace logging daemon update version"
+                "general default backend autonomy workspace logging daemon checkpoints setup"
             }
             Self::Appearance => {
                 "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"
             }
             Self::Notifications => "notifications alerts sound desktop toast",
             Self::Models => {
-                "models & keys api keys keychain anthropic openai gemini claude codex provider default model"
+                "models & keys api keys keychain anthropic openai gemini claude codex provider available enable disable"
             }
             Self::Agents => {
-                "agents subagents acp parallel concurrency provider enable disable turn off"
+                "agents subagents acp parallel concurrency default model prompt caching max output tokens max tool loop steps routing fallback"
             }
             Self::SkillsHub => "skills hub skill.md custom prompt new skill",
             Self::Plugins => "plugins extensions marketplace",
@@ -269,7 +266,6 @@ impl SettingsSection {
                 Self::General => &[
                     "Log level",
                     "Daemon idle shutdown",
-                    "Check for new versions",
                     "Shadow Git checkpoints",
                     "Max checkpointed file size",
                     "Run setup",
@@ -295,15 +291,18 @@ impl SettingsSection {
                 ],
                 Self::Models => &[
                     "Provider API keys",
+                    "Subscription & CLI agents",
+                    "Available for new chats",
+                ],
+                Self::Agents => &[
                     "Default model",
                     "Prompt caching",
                     "Max output tokens",
                     "Max tool loop steps",
-                ],
-                Self::Agents => &[
                     "Max concurrent tasks",
                     "Max per backend",
                     "Require pre-merge cross-review",
+                    "Fallback order",
                 ],
                 Self::Permissions => &[
                     "Permission audit log",
@@ -329,6 +328,15 @@ impl SettingsSection {
                     "Base",
                     "Accounts and plugin",
                 ],
+                Self::FilesDiffs => &["Line numbers", "Word wrap", "Diff layout", "Tab width"],
+                Self::Terminal => &[
+                    "Default shell",
+                    "Font size",
+                    "Cursor style",
+                    "Scrollback limit",
+                ],
+                Self::GitHub => &["GitHub accounts", "Write repositories"],
+                Self::Hooks => &["Workspace trust gate", "Lifecycle stages"],
                 Self::BrowserPreview => &[
                     "Open web links in",
                     "Search engine",
@@ -342,8 +350,24 @@ impl SettingsSection {
                     "Allowed origins",
                     "Blocked origins",
                 ],
+                Self::History => &[
+                    "Workspace browser profile",
+                    "Clear browser profile",
+                    "Browsing history",
+                ],
+                Self::Privacy => &[
+                    "Local data storage",
+                    "Privacy mode",
+                    "Notification previews",
+                ],
                 Self::DataStorage => &["Orphan worktree cleanup"],
                 Self::Usage => &["Token & spend breakdown"],
+                Self::About => &[
+                    "Version info",
+                    "Check for updates",
+                    "Update channel",
+                    "Release notes",
+                ],
 
                 _ => &[],
             };
@@ -365,6 +389,8 @@ impl SettingsSection {
                     "Window surface" => "frosted glass solid",
                     "UI density" => "compact comfortable",
                     "Provider API keys" => "openai gemini anthropic keychain",
+                    "Subscription & CLI agents" => "claude codex acp",
+                    "Check for updates" => "check for new versions update",
                     "Permission audit log" => "audit filter",
                     "Token & spend breakdown" => "csv json export",
                     "Orphan worktree cleanup" => "clean unused",
@@ -458,6 +484,10 @@ pub enum SettingsFocus {
     ProjectSearch,
     ArchiveSearch,
     NewTabUrl,
+    SkillsSearch,
+    PluginsSearch,
+    McpSearch,
+    HooksSearch,
 }
 
 /// The zoom steps of the browser's pages, in percent.
@@ -1628,6 +1658,13 @@ pub struct SettingsViewState {
     pub audit_log: Vec<AuditLogEntry>,
     pub audit_filter: String,
 
+    // Extension list searches & progressive disclosure state
+    pub skills_search: String,
+    pub plugins_search: String,
+    pub mcp_search: String,
+    pub hooks_search: String,
+    pub expanded_details: std::collections::HashSet<String>,
+
     // Context & Memory
     pub memories: Vec<MemoryEntry>,
     pub memory_filter: String,
@@ -1737,6 +1774,11 @@ impl Default for SettingsViewState {
             new_skill_form: NewSkillForm::default(),
             audit_log: Vec::new(),
             audit_filter: String::new(),
+            skills_search: String::new(),
+            plugins_search: String::new(),
+            mcp_search: String::new(),
+            hooks_search: String::new(),
+            expanded_details: std::collections::HashSet::new(),
             memories: Vec::new(),
             memory_filter: String::new(),
             browser_info: None,
@@ -1773,6 +1815,19 @@ impl Default for SettingsViewState {
 }
 
 impl SettingsViewState {
+    /// Toggles progressive disclosure state for a settings row keyed by `key`.
+    pub fn toggle_detail(&mut self, key: &str) {
+        if !self.expanded_details.remove(key) {
+            self.expanded_details.insert(key.to_string());
+        }
+    }
+
+    /// Returns `true` when the progressive disclosure section `key` is expanded.
+    #[must_use]
+    pub fn is_detail_expanded(&self, key: &str) -> bool {
+        self.expanded_details.contains(key)
+    }
+
     pub(crate) fn raw_match(&self) -> bool {
         let query = self.section_search.trim();
         !query.is_empty()
@@ -1950,12 +2005,11 @@ impl SettingsViewState {
             | SettingsSection::General
             | SettingsSection::Appearance
             | SettingsSection::Notifications
-            | SettingsSection::Models
             | SettingsSection::Hooks
             | SettingsSection::Keybindings => {
                 cmds.push(ClientCommand::GetSettings);
             }
-            SettingsSection::Agents => {
+            SettingsSection::Models | SettingsSection::Agents => {
                 cmds.push(ClientCommand::GetSettings);
                 cmds.push(ClientCommand::CheckProviderHealth);
             }
