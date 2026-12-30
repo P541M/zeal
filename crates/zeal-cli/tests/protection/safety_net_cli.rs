@@ -174,8 +174,19 @@ fn trust_is_granted_through_the_daemon_for_the_reviewed_hash_only() {
 /// `zeal health` runs a container on Windows, which can take a while. Only guards against
 /// hanging.
 fn health(env: &Env, args: &[&str]) -> String {
+    // Dead loopback ports, so no models are listed from a real provider, even with a
+    // key in the developer's keychain.
+    let path = env.dir.path().join("config").join("config.toml");
+    let mut config = fs::read_to_string(&path).unwrap_or_default();
+    if !config.contains("[llm]") {
+        config.push_str("[llm]\nanthropic_base_url = \"http://127.0.0.1:1\"\nopenai_base_url = \"http://127.0.0.1:1\"\ngemini_base_url = \"http://127.0.0.1:1\"\n");
+        fs::write(&path, config).expect("write");
+    }
     let mut command = env.command(&["health", "--no-daemon"]);
     command.args(args);
+    for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"] {
+        command.env_remove(key);
+    }
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send(command.output()));
     let out = finished

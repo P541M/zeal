@@ -567,6 +567,10 @@ fn fake_cli_path() -> TempDir {
     dir
 }
 
+/// Dead loopback ports, so `zeal health` lists no models from a real provider, even
+/// with a key in the developer's keychain.
+const DEAD_LLM: &str = "[llm]\nanthropic_base_url = \"http://127.0.0.1:1\"\nopenai_base_url = \"http://127.0.0.1:1\"\ngemini_base_url = \"http://127.0.0.1:1\"\n";
+
 #[test]
 fn cli_health_json_reports_providers_and_sandbox_capabilities() {
     let state_dir = TempDir::new().expect("state dir");
@@ -574,7 +578,7 @@ fn cli_health_json_reports_providers_and_sandbox_capabilities() {
     let fake_openai = "sk-proj-health-check-never-leak-55555";
     std::fs::write(
         config_dir.path().join("config.toml"),
-        "[llm]\ndefault_model = \"claude-sonnet-4-6\"\n",
+        format!("{DEAD_LLM}default_model = \"claude-sonnet-4-6\"\n"),
     )
     .expect("write config.toml");
 
@@ -1077,6 +1081,7 @@ fn invalid_config_and_inaccessible_dirs_fail_with_sanitized_diagnostics() {
 fn cli_health_human_output_explains_capabilities_and_default_limits() {
     let state_dir = TempDir::new().expect("create state temp dir");
     let config_dir = TempDir::new().expect("create config temp dir");
+    std::fs::write(config_dir.path().join("config.toml"), DEAD_LLM).expect("write config.toml");
 
     let path_dir = fake_cli_path();
     let output = Command::new(zeal_bin())
@@ -1084,6 +1089,10 @@ fn cli_health_human_output_explains_capabilities_and_default_limits() {
         .env("PATH", path_dir.path())
         .env("ZEAL_STATE_DIR", state_dir.path())
         .env("ZEAL_CONFIG_DIR", config_dir.path())
+        // With a dead endpoint, no key of the developer is used either.
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .output()
         .expect("run zeal health --no-daemon");
 

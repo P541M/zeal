@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use zeal_agents::login::CliProgram;
@@ -86,18 +87,15 @@ impl AgentBackend for EffortBackend {
     }
 }
 
+/// A dead loopback port, so no test lists models from a real provider.
+const DEAD_LLM: &str = "[llm]\nopenai_base_url = \"http://127.0.0.1:1\"\n";
+
 fn build_test_engine(
     dir: &TempDir,
     claude: CliProgram,
     codex: CliProgram,
     registry: BackendRegistry,
 ) -> CoreEngine {
-    let db = dir.path().join("events.db");
-    let config_dir = dir.path().join("config");
-    let state_dir = dir.path().join("state");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let store = EventStore::open(&db).expect("open store");
     let secrets = Arc::new(InMemorySecretStore::default());
     secrets
         .set_api_key(
@@ -105,9 +103,28 @@ fn build_test_engine(
             &SecretString::new("fake-key".to_string()),
         )
         .unwrap();
+    engine_with(dir, claude, codex, registry, DEAD_LLM, secrets)
+}
+
+fn engine_with(
+    dir: &TempDir,
+    claude: CliProgram,
+    codex: CliProgram,
+    registry: BackendRegistry,
+    llm_toml: &str,
+    secrets: Arc<InMemorySecretStore>,
+) -> CoreEngine {
+    let db = dir.path().join("events.db");
+    let config_dir = dir.path().join("config");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let store = EventStore::open(&db).expect("open store");
+    std::fs::write(config_dir.join("config.toml"), llm_toml).unwrap();
+    let config = ZealConfig::parse(&config_dir.join("config.toml"), llm_toml).unwrap();
     CoreEngine::with_shared_store(
         Arc::new(store),
-        ZealConfig::default(),
+        config,
         state_dir,
         registry,
         BackendKind::Codex,
@@ -1093,7 +1110,7 @@ async fn codex_model_discovery_account_switch_and_settings_invalidation() {
     else {
         panic!("expected SettingsSnapshot");
     };
-    let updated_toml = "[codex]\nextra_args = [\"--profile\", \"alt\"]\n".to_string();
+    let updated_toml = format!("{DEAD_LLM}[codex]\nextra_args = [\"--profile\", \"alt\"]\n");
     let _ = engine
         .handle_command_from_caller(
             ClientCommand::UpdateSettings {
@@ -1354,6 +1371,136 @@ async fn claude_model_discovery_follows_the_account() {
         !all_broadcasts.contains("other@example.test"),
         "account B email leaked into broadcast!"
     );
+
+    engine.shutdown().await;
+}
+
+/// An OpenAI model list that names the bearer key of each request.
+async fn fake_model_list() -> (String, mpsc::UnboundedReceiver<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut headers).await.expect("read header") == 0 {
+                    break;
+                }
+            }
+            let key = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("authorization: Bearer "))
+                .unwrap_or_default()
+                .to_string();
+            let body = format!(r#"{{"data":[{{"id":"from-{}"}}]}}"#, &key["sk-".len()..]);
+            let _ = tx.send(key);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    (url, rx)
+}
+
+/// The IDs of the OpenAI API list, if `env` is a model event with that list and Codex's.
+fn api_and_codex_models(env: &EventEnvelope) -> Option<Vec<String>> {
+    let ServerEvent::ProviderModelsUpdated { providers } = &env.event else {
+        return None;
+    };
+    providers.iter().find(|p| p.backend == BackendKind::Codex)?;
+    let ids = providers
+        .iter()
+        .find(|p| p.llm_provider == Some(LlmProviderKind::OpenAi))
+        .and_then(|p| match &p.catalog {
+            ModelCatalog::Live { models } => Some(models.iter().map(|m| m.id.clone()).collect()),
+            _ => None,
+        });
+    Some(ids.unwrap_or_default())
+}
+
+#[tokio::test]
+async fn api_model_lists_follow_the_key_and_stay_apart_from_cli_accounts() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let codex_state = dir.path().join("codex.state");
+    std::fs::write(&codex_state, "signed_in").unwrap();
+    let (url, mut keys) = fake_model_list().await;
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let key = |name: &str| SecretString::new(format!("sk-{name}"));
+    secrets
+        .set_api_key(LlmProviderKind::OpenAi, &key("key-a"))
+        .unwrap();
+    let engine = engine_with(
+        &dir,
+        claude_program("claude_signed_out", &log, &[]),
+        codex_program(
+            "codex_ok",
+            &log,
+            &[("state", codex_state.display().to_string())],
+        ),
+        BackendRegistry::new(),
+        &format!("[llm]\nopenai_base_url = \"{url}\"\n"),
+        Arc::clone(&secrets),
+    );
+    let caller = engine.register_caller();
+    let mut broadcasts = Vec::new();
+    let mut rx = engine.subscribe_broadcast();
+    engine
+        .handle_command_from_caller(ClientCommand::CheckProviderHealth, true, caller.id())
+        .await
+        .expect("check health");
+    recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        api_and_codex_models(env).is_some_and(|ids| ids == ["openai/from-key-a"])
+    })
+    .await;
+    assert_eq!(keys.recv().await.as_deref(), Some("sk-key-a"));
+
+    // A client without privileges starts no request, even after the key changed.
+    secrets
+        .set_api_key(LlmProviderKind::OpenAi, &key("key-b"))
+        .unwrap();
+    let outcome = engine
+        .handle_command_from_caller(ClientCommand::CheckProviderHealth, false, caller.id())
+        .await
+        .expect("check health");
+    let CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated { providers }) = outcome else {
+        panic!("expected health, got {outcome:?}");
+    };
+    assert!(
+        providers
+            .iter()
+            .all(|p| p.llm_provider.is_none() || !p.sign_in_checking)
+    );
+    assert!(keys.try_recv().is_err());
+
+    let mut rx = engine.subscribe_broadcast();
+    engine
+        .handle_command_from_caller(
+            ClientCommand::SetProviderApiKey {
+                provider: LlmProviderKind::OpenAi,
+                api_key: "sk-key-b".into(),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("set key");
+    let mut lists = Vec::new();
+    recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        lists.extend(api_and_codex_models(env));
+        lists.last().is_some_and(|ids| !ids.is_empty())
+    })
+    .await;
+    assert_eq!(lists, [vec![], vec!["openai/from-key-b".to_string()]]);
+    assert!(!broadcasts.join("\n").contains("sk-key-"));
 
     engine.shutdown().await;
 }

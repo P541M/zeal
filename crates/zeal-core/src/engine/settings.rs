@@ -333,6 +333,10 @@ impl SettingsChange {
         self.backends.set_plugin_skills(plugin_skill_dirs(&catalog));
         let codex_changed = self.live.current().codex != config.codex;
         self.live.replace(config.clone());
+        // Compares connections, so this finds a changed base URL or an on/off switch.
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.refresh_api_models(self, false);
+        }
         if codex_changed && let Some(sign_in) = &self.sign_in {
             sign_in.codex_changed(Some(self.clone()));
         }
@@ -376,6 +380,9 @@ impl SettingsChange {
             None => secrets.delete_api_key(provider),
         }
         .map_err(|err| err.to_string())?;
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.refresh_api_models(self, false);
+        }
         let state = self.sync(&mut applied).map_err(|err| {
             format!("the API key was changed, but the settings cannot be shown: {err}")
         })?;
