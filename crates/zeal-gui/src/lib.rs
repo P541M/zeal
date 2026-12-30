@@ -100,13 +100,11 @@ pub struct GuiLaunchOptions {
     pub autonomy_mode: Option<AutonomyMode>,
     pub theme_mode: ThemeMode,
     pub surface_style: SurfaceStyle,
+    pub reduced_motion: bool,
+    pub log_path: Option<PathBuf>,
 }
 
-/// Runs the native GPUI desktop application on the calling (main) OS thread.
-///
-/// Must be called outside any `#[tokio::main]` runtime because GPUI owns the
-/// native UI event loop and [`GuiBridge`] owns its own background `tokio` runtime.
-pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
+fn connect(opts: &GuiLaunchOptions) -> Result<GuiBridge, GuiError> {
     let bridge = if opts.no_daemon {
         let engine = opts.in_process_engine.clone().ok_or_else(|| {
             GuiError::Bridge("missing in-process engine for --no-daemon mode".to_string())
@@ -116,24 +114,50 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
         GuiBridge::connect_daemon(opts.paths.clone(), opts.exe_path.clone())?
     };
 
+    Ok(bridge)
+}
+
+struct Connecting(ThemeTokens, bool);
+
+impl gpui::Render for Connecting {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::prelude::*;
+        gpui::div()
+            .size_full()
+            .bg(ThemeTokens::color(self.0.surface_canvas))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(views::Loading::new(
+                "Connecting to Zeal…",
+                74.,
+                &self.0,
+                self.1,
+            ))
+    }
+}
+
+/// Runs the native GPUI desktop application on the calling (main) OS thread.
+///
+/// Must be called outside any `#[tokio::main]` runtime because GPUI owns the
+/// native UI event loop and [`GuiBridge`] owns its own background `tokio` runtime.
+pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
     let open_err: Arc<std::sync::Mutex<Option<GuiError>>> = Arc::new(std::sync::Mutex::new(None));
     let open_err_cb = Arc::clone(&open_err);
-    let mut bridge_slot = Some(bridge);
-    let opts = Arc::new(opts);
-    let opts_cb = Arc::clone(&opts);
 
     Application::new()
         .with_assets(icons::LucideAssets)
         .run(move |cx: &mut App| {
             fonts::register_bundled_fonts(cx);
-            let Some(bridge) = bridge_slot.take() else {
-                return;
-            };
             let bounds = Bounds::centered(None, size(px(1080.0), px(760.0)), cx);
             let result = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_background: ThemeTokens::window_background(opts_cb.surface_style),
+                    window_background: ThemeTokens::window_background(opts.surface_style),
                     app_id: Some("zeal".into()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Zeal".into()),
@@ -142,7 +166,46 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
                     }),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| views::ZealGuiApp::new(bridge, &opts_cb, window, cx)),
+                |window, cx| {
+                    let tokens = ThemeTokens::for_mode(opts.theme_mode, opts.surface_style);
+                    let reduced = opts.reduced_motion;
+                    let error = open_err_cb.clone();
+                    let task = cx
+                        .background_executor()
+                        .spawn(async move { (connect(&opts), opts) });
+                    window
+                        .spawn(cx, async move |cx| {
+                            let (result, opts) = task.await;
+                            let _ = cx.update(|window, cx| match result {
+                                Ok(bridge) => {
+                                    window.replace_root(cx, |window, cx| {
+                                        views::ZealGuiApp::new(bridge, &opts, window, cx)
+                                    });
+                                }
+                                Err(err) => {
+                                    // Windows cannot start another GPUI event loop after this one exits.
+                                    let report = StartupErrorReport::from_gui_error(
+                                        &err,
+                                        Some(&opts.paths),
+                                        opts.log_path,
+                                    );
+                                    window.replace_root(cx, |window, cx| {
+                                        startup_error::StartupErrorView::new(
+                                            report,
+                                            Some(opts.paths),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                    if let Ok(mut guard) = error.lock() {
+                                        *guard = Some(err);
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    cx.new(|_| Connecting(tokens, reduced))
+                },
             );
             if let Err(err) = result {
                 if let Ok(mut guard) = open_err_cb.lock() {
