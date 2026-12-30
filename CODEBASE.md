@@ -1782,8 +1782,6 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `.gitignore` | Local state and build exclusions | — | — |
 | `AGENTS.md` | Engineering contract and required context | — | — |
 | `CODEBASE.md` | Orientation, execution traces and generated atlas | — | — |
-| `CODEBASE.md` | Orientation, execution traces and generated atlas | — | — |
-| `CODEBASE.md` | Orientation, execution traces and generated atlas | — | — |
 | `CONTRIBUTING.md` | Contributor setup, verification commands and pull request expectations | — | — |
 | `Cargo.lock` | Workspace dependency resolution | — | — |
 | `Cargo.toml` | Workspace members, package defaults, versions and profiles | — | — |
