@@ -11,13 +11,13 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::warn;
-use zeal_protocol::{EventEnvelope, SandboxMode, ServerEvent};
+use zeal_protocol::{DetectedShell, EventEnvelope, SandboxMode, ServerEvent};
 use zeal_sandbox::{SandboxPolicy, SandboxRunner};
 
 /// Minimum allowed terminal columns or rows.
@@ -322,6 +322,7 @@ impl TerminalManager {
         cwd: &Path,
         cols: u16,
         rows: u16,
+        shell: Option<&str>,
         policy: &SandboxPolicy,
         on_spawn: TerminalPidCallback,
         on_pid_exit: TerminalPidCallback,
@@ -343,6 +344,10 @@ impl TerminalManager {
                 cwd.display()
             ));
         }
+
+        // Resolve the requested shell against trusted detected paths before creating any
+        // temp directory or PTY. Running terminals are unaffected by config changes.
+        let resolved_shell = resolve_shell_program(shell)?;
 
         // The shell would be started first and contained afterwards, and it is not known
         // whether it can use a pseudo console in a container. So nothing is started.
@@ -372,7 +377,12 @@ impl TerminalManager {
             })
             .map_err(|err| format!("failed to open PTY: {err}"))?;
 
-        let cmd = build_interactive_shell_command(cwd, policy, std::env::vars_os().collect());
+        let cmd = build_interactive_shell_command(
+            cwd,
+            policy,
+            std::env::vars_os().collect(),
+            &resolved_shell,
+        );
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -700,27 +710,242 @@ impl Drop for TerminalManager {
     }
 }
 
-fn build_interactive_shell_command(
-    cwd: &Path,
-    policy: &SandboxPolicy,
-    vars: Vec<(OsString, OsString)>,
-) -> CommandBuilder {
+/// Returns a human-readable label for the platform default shell without executing any binary.
+#[must_use]
+pub fn default_shell_label() -> String {
     #[cfg(windows)]
-    let mut cmd = {
-        let shell = std::env::var("COMSPEC")
+    {
+        let comspec = std::env::var("COMSPEC")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "cmd.exe".to_string());
-        CommandBuilder::new(shell)
-    };
+        let name = Path::new(&comspec)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cmd.exe");
+        if name.eq_ignore_ascii_case("cmd.exe") {
+            "Command Prompt (cmd.exe)".to_string()
+        } else {
+            name.to_string()
+        }
+    }
     #[cfg(not(windows))]
-    let mut cmd = {
+    {
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/bin/sh".to_string());
-        let (prog, argv) = SandboxRunner::wrap_command_argv(policy, &shell, &[])
-            .unwrap_or_else(|| (shell, Vec::new()));
+        Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sh")
+            .to_string()
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_in_absolute_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(binary_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Detects trusted interactive shells installed on this machine using only filesystem
+/// checks and absolute `PATH` entries. Never spawns a shell or runs untrusted binaries.
+#[must_use]
+pub fn detect_shells() -> Vec<DetectedShell> {
+    let mut found = Vec::new();
+    let mut push_first = |id: &str, label: &str, candidates: Vec<PathBuf>| {
+        if let Some(path) = candidates
+            .into_iter()
+            .find(|p| p.is_absolute() && is_executable_file(p))
+        {
+            found.push(DetectedShell {
+                id: id.to_string(),
+                label: label.to_string(),
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let pf = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let pf86 = std::env::var_os("ProgramFiles(x86)")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+
+        let mut pwsh_candidates = Vec::new();
+        if let Some(dir) = pf.as_ref() {
+            pwsh_candidates.push(dir.join("PowerShell").join("7").join("pwsh.exe"));
+        }
+        if let Some(path) = find_in_absolute_path("pwsh.exe") {
+            pwsh_candidates.push(path);
+        }
+        push_first("pwsh", "PowerShell 7", pwsh_candidates);
+
+        let mut winps_candidates = vec![
+            sys_root
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        ];
+        if let Some(path) = find_in_absolute_path("powershell.exe") {
+            winps_candidates.push(path);
+        }
+        push_first("powershell", "Windows PowerShell", winps_candidates);
+
+        let mut cmd_candidates = Vec::new();
+        if let Some(comspec) = std::env::var_os("COMSPEC").map(PathBuf::from)
+            && comspec.is_absolute()
+        {
+            cmd_candidates.push(comspec);
+        }
+        cmd_candidates.push(sys_root.join("System32").join("cmd.exe"));
+        push_first("cmd", "Command Prompt", cmd_candidates);
+
+        let mut git_bash_candidates = Vec::new();
+        if let Some(dir) = pf.as_ref() {
+            git_bash_candidates.push(dir.join("Git").join("bin").join("bash.exe"));
+        }
+        if let Some(dir) = pf86.as_ref() {
+            git_bash_candidates.push(dir.join("Git").join("bin").join("bash.exe"));
+        }
+        push_first("git_bash", "Git Bash", git_bash_candidates);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut candidates = |bin: &str, static_paths: &[&str]| -> Vec<PathBuf> {
+            let mut list: Vec<PathBuf> = static_paths.iter().map(PathBuf::from).collect();
+            if let Some(p) = find_in_absolute_path(bin) {
+                list.push(p);
+            }
+            list
+        };
+        push_first(
+            "zsh",
+            "Zsh",
+            candidates("zsh", &["/bin/zsh", "/usr/bin/zsh"]),
+        );
+        push_first(
+            "bash",
+            "Bash",
+            candidates("bash", &["/bin/bash", "/usr/bin/bash"]),
+        );
+        push_first(
+            "fish",
+            "Fish",
+            candidates(
+                "fish",
+                &[
+                    "/usr/bin/fish",
+                    "/usr/local/bin/fish",
+                    "/opt/homebrew/bin/fish",
+                ],
+            ),
+        );
+        push_first(
+            "sh",
+            "POSIX sh",
+            candidates("sh", &["/bin/sh", "/usr/bin/sh"]),
+        );
+    }
+
+    found
+}
+
+/// Resolves the executable path for a new interactive terminal session against
+/// trusted detected shells (or preserves the platform default when `configured` is `None`).
+pub fn resolve_shell_program(configured: Option<&str>) -> Result<PathBuf, String> {
+    resolve_shell_program_with(configured, &detect_shells())
+}
+
+pub(crate) fn resolve_shell_program_with(
+    configured: Option<&str>,
+    detected: &[DetectedShell],
+) -> Result<PathBuf, String> {
+    let Some(requested) = configured.map(str::trim).filter(|s| !s.is_empty()) else {
+        #[cfg(windows)]
+        {
+            let shell = std::env::var("COMSPEC")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "cmd.exe".to_string());
+            return Ok(PathBuf::from(shell));
+        }
+        #[cfg(not(windows))]
+        {
+            let shell = std::env::var("SHELL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/bin/sh".to_string());
+            return Ok(PathBuf::from(shell));
+        }
+    };
+
+    if let Some(matched) = detected.iter().find(|shell| {
+        shell.id.eq_ignore_ascii_case(requested)
+            || if cfg!(windows) {
+                shell.path.eq_ignore_ascii_case(requested)
+            } else {
+                shell.path == requested
+            }
+    }) {
+        return Ok(PathBuf::from(&matched.path));
+    }
+
+    Err(format!(
+        "configured terminal shell '{requested}' is not available on this system; choose a \
+         detected shell or System default in Settings -> Terminal"
+    ))
+}
+
+fn build_interactive_shell_command(
+    cwd: &Path,
+    policy: &SandboxPolicy,
+    vars: Vec<(OsString, OsString)>,
+    shell_program: &Path,
+) -> CommandBuilder {
+    #[cfg(windows)]
+    let mut cmd = CommandBuilder::new(shell_program);
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let shell_str = shell_program.to_string_lossy().into_owned();
+        let (prog, argv) = SandboxRunner::wrap_command_argv(policy, &shell_str, &[])
+            .unwrap_or_else(|| (shell_str, Vec::new()));
         let mut c = CommandBuilder::new(prog);
         for arg in argv {
             c.arg(arg);
@@ -902,6 +1127,7 @@ mod tests {
                 dir.path(),
                 80,
                 24,
+                None,
                 &policy,
                 on_spawn,
                 Arc::new(|_| {}),
@@ -973,7 +1199,9 @@ mod tests {
             ("KEPT".into(), "yes".into()),
             ("TERM".into(), "dumb".into()),
         ];
-        let cmd = build_interactive_shell_command(Path::new("."), &SandboxPolicy::off(), vars);
+        let shell = resolve_shell_program(None).expect("default shell");
+        let cmd =
+            build_interactive_shell_command(Path::new("."), &SandboxPolicy::off(), vars, &shell);
         assert!(cmd.get_env("ZEAL_CONTROL_TOKEN").is_none());
         assert!(cmd.get_env("ANTHROPIC_API_KEY").is_none());
         assert!(cmd.get_env("openai_api_key").is_none());

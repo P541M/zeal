@@ -344,7 +344,7 @@ fn opening_settings_sections_dispatches_expected_commands() {
         (
             "task errors",
             SettingsSection::Notifications,
-            Some("Background task failed"),
+            Some("Errors and failures"),
         ),
         (
             "idle timeout",
@@ -2986,5 +2986,187 @@ fn provider_account_and_quota_formatting_distinguishes_routes_and_freshness() {
     assert_eq!(
         provider_model_summary(&ProviderId::Codex, &ZealConfig::default(), &models).as_deref(),
         Some("GPT-5.4 · 1 model · Stale")
+    );
+}
+
+#[test]
+fn terminal_and_desktop_preferences_update_live_and_preserve_safety() {
+    use zeal_core::{SendShortcut, SidebarGrouping, TerminalCursorStyle};
+    use zeal_gui::actions::{ComposerEnterAction, classify_composer_enter};
+    use zeal_gui::terminal_model::TerminalScreen;
+    use zeal_protocol::{DetectedShell, SessionSummary};
+
+    // 1. Composer & Side Chat Enter / Ctrl+Enter / Shift+Enter / IME safety.
+    assert_eq!(
+        classify_composer_enter(SendShortcut::Enter, false, false, false, false, false),
+        ComposerEnterAction::Submit
+    );
+    assert_eq!(
+        classify_composer_enter(SendShortcut::Enter, true, false, false, false, false),
+        ComposerEnterAction::Newline
+    );
+    assert_eq!(
+        classify_composer_enter(SendShortcut::Enter, false, false, false, true, false),
+        ComposerEnterAction::Ignore
+    );
+    assert_eq!(
+        classify_composer_enter(SendShortcut::CtrlEnter, false, false, false, false, false),
+        ComposerEnterAction::Newline
+    );
+    assert_eq!(
+        classify_composer_enter(SendShortcut::CtrlEnter, true, false, false, false, false),
+        ComposerEnterAction::Newline
+    );
+    assert_eq!(
+        classify_composer_enter(SendShortcut::CtrlEnter, false, true, false, false, false),
+        ComposerEnterAction::Submit
+    );
+    assert_eq!(
+        classify_composer_enter(SendShortcut::CtrlEnter, false, true, false, true, false),
+        ComposerEnterAction::Ignore
+    );
+
+    // 2. Terminal scrollback limit clamps live without dropping screen content.
+    let mut screen = TerminalScreen::with_scrollback(4, 20, 50);
+    for i in 0..30 {
+        screen.process_bytes(format!("line {i}\r\n").as_bytes());
+    }
+    assert!(screen.scrollback_len() > 10);
+    screen.scroll_up(100);
+    assert!(screen.scroll_offset() > 5);
+    screen.set_scrollback_limit(5);
+    assert_eq!(screen.scrollback_limit(), 5);
+    assert!(screen.scrollback_len() <= 5);
+    assert!(screen.scroll_offset() <= 5);
+
+    // 3. SettingsReloaded applies live terminal font size, cursor style, scrollback,
+    //    and unavailable-shell detection without dropping open terminals.
+    let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
+    state.right_pane.open_terminal("sess-1", 24, 80);
+    state.apply_event(global_env(ServerEvent::TerminalInfo {
+        detected_shells: vec![DetectedShell {
+            id: "powershell".to_string(),
+            label: "Windows PowerShell".to_string(),
+            path: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+        }],
+        default_shell_label: "Command Prompt (cmd.exe)".to_string(),
+    }));
+    let raw = r#"
+[terminal]
+shell = "missing-shell"
+font_size = 16
+cursor_style = "bar"
+scrollback_lines = 500
+
+[desktop]
+send_shortcut = "ctrl_enter"
+compact_tool_summaries = true
+close_right_pane_on_last_tab = false
+sidebar_grouping = "recent_activity"
+hide_completed_chats = true
+
+[notifications]
+only_when_unfocused = true
+"#;
+    state.apply_event(global_env(ServerEvent::SettingsReloaded {
+        raw_toml: SecretText::new(raw),
+        sha256: "abc".to_string(),
+        provider_keys: Vec::new(),
+        available_backends: Vec::new(),
+        restart_required: Vec::new(),
+        problem: None,
+        sandbox_support: Default::default(),
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
+    }));
+    assert_eq!(state.terminal_mono_px(), 16.0);
+    assert_eq!(
+        state.settings.parsed_config.terminal.cursor_style,
+        TerminalCursorStyle::Bar
+    );
+    assert_eq!(
+        state
+            .right_pane
+            .terminal_for_session("sess-1")
+            .expect("term")
+            .scrollback_limit(),
+        500
+    );
+    assert_eq!(
+        state.settings.unavailable_configured_shell(),
+        Some("missing-shell")
+    );
+    assert_eq!(
+        state.settings.parsed_config.desktop.sidebar_grouping,
+        SidebarGrouping::RecentActivity
+    );
+    assert!(
+        !state
+            .settings
+            .parsed_config
+            .desktop
+            .close_right_pane_on_last_tab
+    );
+
+    // 4. Hide completed chats keeps pinned, active, running, failed, and approval-waiting chats.
+    let mk_session = |id: &str, pinned: bool, ts: i64| SessionSummary {
+        session_id: id.to_string(),
+        title: id.to_string(),
+        workspace_root: "E:\\workspace\\zeal".to_string(),
+        autonomy_mode: AutonomyMode::Supervised,
+        active_backend: BackendKind::Echo,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: None,
+        pinned,
+        archived: false,
+        last_message_at: ts,
+        created_at: ts,
+    };
+    state.active_session_id = Some("active".to_string());
+    state.running_sessions.insert("running".to_string());
+    state.failed_sessions.insert("failed".to_string());
+    state.approval_sessions.insert("approval".to_string());
+
+    let sessions = vec![
+        mk_session("completed", false, 100),
+        mk_session("pinned", true, 90),
+        mk_session("active", false, 80),
+        mk_session("running", false, 70),
+        mk_session("failed", false, 60),
+        mk_session("approval", false, 50),
+    ];
+    assert!(!state.session_visible_when_hiding_completed(&sessions[0]));
+    for s in &sessions[1..] {
+        assert!(
+            state.session_visible_when_hiding_completed(s),
+            "expected {} to remain reachable",
+            s.session_id
+        );
+    }
+    let recent = state
+        .left_pane
+        .unpinned_sessions_by_recent_activity(&sessions, |s| {
+            state.session_visible_when_hiding_completed(s)
+        });
+    let recent_ids: Vec<&str> = recent.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(recent_ids, vec!["active", "running", "failed", "approval"]);
+
+    // 5. New Settings rows are searchable.
+    assert!(
+        SettingsSection::results("scrollback")
+            .iter()
+            .any(|(sec, _)| *sec == SettingsSection::Terminal)
+    );
+    assert!(
+        SettingsSection::results("background")
+            .iter()
+            .any(|(sec, _)| *sec == SettingsSection::Notifications)
+    );
+    assert!(
+        SettingsSection::results("compact tool")
+            .iter()
+            .any(|(sec, _)| *sec == SettingsSection::General)
     );
 }

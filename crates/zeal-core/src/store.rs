@@ -3754,6 +3754,7 @@ fn insert_event(
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::TerminalInfo { .. }
             | ServerEvent::BrowserHistory { .. }
             | ServerEvent::UpdateStatus { .. }
             | ServerEvent::SessionChanges { .. }
@@ -4728,6 +4729,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::BrowserFrame { .. } => "browser_frame",
         ServerEvent::BrowserConsoleEvent { .. } => "browser_console_event",
         ServerEvent::BrowserInfo { .. } => "browser_info",
+        ServerEvent::TerminalInfo { .. } => "terminal_info",
         ServerEvent::BrowserHistory { .. } => "browser_history",
         ServerEvent::UpdateStatus { .. } => "update_status",
         ServerEvent::DaemonStopping { .. } => "daemon_stopping",

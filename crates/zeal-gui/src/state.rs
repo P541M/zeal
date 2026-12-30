@@ -25,8 +25,7 @@ use crate::terminal_model::TerminalScreen;
 use crate::theme::{
     GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
 };
-use std::collections::VecDeque;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use unicode_segmentation::GraphemeCursor;
 use zeal_core::config::{
@@ -2359,6 +2358,12 @@ pub struct GuiState {
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
     pub pending_approvals: VecDeque<PendingApproval>,
+    /// Sessions currently observed as running a turn (for sidebar activity filtering).
+    pub running_sessions: HashSet<String>,
+    /// Sessions whose latest observed turn failed (kept visible when hiding completed chats).
+    pub failed_sessions: HashSet<String>,
+    /// Sessions with at least one pending permission request (kept visible when hiding completed chats).
+    pub approval_sessions: HashSet<String>,
     pub latest_verification: Option<ActivityVerification>,
     pub session_plan: SessionPlanState,
     pub session_subagents: Vec<zeal_protocol::SubagentSummary>,
@@ -2573,6 +2578,9 @@ impl GuiState {
             turn_started_at: None,
             thinking_started_at: None,
             pending_approvals: VecDeque::new(),
+            running_sessions: HashSet::new(),
+            failed_sessions: HashSet::new(),
+            approval_sessions: HashSet::new(),
             latest_verification: None,
             session_plan: SessionPlanState::default(),
             session_subagents: Vec::new(),
@@ -9025,11 +9033,121 @@ impl GuiState {
         true
     }
 
+    /// Returns the active terminal font size in logical pixels, honoring `[terminal] font_size`
+    /// override when set or falling back to `[appearance] mono_font_size`.
+    #[must_use]
+    pub fn terminal_mono_px(&self) -> f32 {
+        let px_size = self
+            .settings
+            .parsed_config
+            .terminal
+            .font_size
+            .unwrap_or(self.appearance.mono_font_size)
+            .clamp(8, 32);
+        f32::from(px_size)
+    }
+
+    /// Returns the active terminal row height in logical pixels, scaled to `terminal_mono_px`
+    /// and the current UI density.
+    #[must_use]
+    pub fn terminal_row_height_px(&self) -> f32 {
+        let scale = if self.appearance.density.is_compact() {
+            1.35
+        } else {
+            1.55
+        };
+        (self.terminal_mono_px() * scale).round().max(14.0)
+    }
+
+    /// Returns `true` if `session` must remain visible in the sidebar even when
+    /// `[desktop] hide_completed_chats` is enabled (pinned, active, running, failed,
+    /// or waiting on permission approval).
+    #[must_use]
+    pub fn session_visible_when_hiding_completed(&self, session: &SessionSummary) -> bool {
+        if !self.settings.parsed_config.desktop.hide_completed_chats {
+            return true;
+        }
+        let sid = session.session_id.as_str();
+        if session.pinned || self.active_session_id.as_deref() == Some(sid) {
+            return true;
+        }
+        if self.running_sessions.contains(sid)
+            || self.failed_sessions.contains(sid)
+            || self.approval_sessions.contains(sid)
+        {
+            return true;
+        }
+        if self.active_session_id.as_deref() == Some(sid)
+            && (self.streaming
+                || !self.pending_approvals.is_empty()
+                || matches!(self.turn_outcome, SessionTurnOutcome::Failed { .. }))
+        {
+            return true;
+        }
+        self.left_pane.tasks.iter().any(|t| {
+            t.session_id.as_deref() == Some(sid)
+                && matches!(
+                    t.status,
+                    zeal_protocol::TaskStatus::Queued
+                        | zeal_protocol::TaskStatus::Running
+                        | zeal_protocol::TaskStatus::Parked
+                        | zeal_protocol::TaskStatus::Failed
+                )
+        })
+    }
+
     /// Deterministic event reducer shared across live streaming and session replay.
     pub fn apply_event(&mut self, envelope: EventEnvelope) {
+        // Track per-session activity status across all sessions so sidebar filters
+        // keep running, failed, and approval-waiting chats reachable.
+        if !envelope.session_id.is_empty() {
+            match &envelope.event {
+                ServerEvent::AgentStateChanged { state } => {
+                    if state == "idle" {
+                        self.running_sessions.remove(&envelope.session_id);
+                    } else {
+                        self.running_sessions.insert(envelope.session_id.clone());
+                        self.failed_sessions.remove(&envelope.session_id);
+                    }
+                }
+                ServerEvent::PermissionRequested { .. } => {
+                    self.approval_sessions.insert(envelope.session_id.clone());
+                }
+                ServerEvent::PermissionResolved { .. } => {
+                    if self.active_session_id.as_deref() != Some(envelope.session_id.as_str())
+                        || self.pending_approvals.len() <= 1
+                    {
+                        self.approval_sessions.remove(&envelope.session_id);
+                    }
+                }
+                ServerEvent::TurnCompleted | ServerEvent::TurnCancelled => {
+                    self.running_sessions.remove(&envelope.session_id);
+                }
+                ServerEvent::TurnSummary { summary } => {
+                    self.running_sessions.remove(&envelope.session_id);
+                    if summary.outcome == zeal_protocol::TurnOutcome::Failed {
+                        self.failed_sessions.insert(envelope.session_id.clone());
+                    } else {
+                        self.failed_sessions.remove(&envelope.session_id);
+                    }
+                }
+                ServerEvent::Error { .. } => {
+                    self.failed_sessions.insert(envelope.session_id.clone());
+                }
+                _ => {}
+            }
+        }
         // Live only: these are not part of the history of a session and have no place
         // in it.
         match &envelope.event {
+            ServerEvent::TerminalInfo {
+                detected_shells,
+                default_shell_label,
+            } => {
+                self.settings
+                    .apply_terminal_info(detected_shells, default_shell_label.clone());
+                return;
+            }
             ServerEvent::BrowserStatus { session_id, .. }
             | ServerEvent::BrowserFrame { session_id, .. }
             | ServerEvent::BrowserConsoleEvent { session_id, .. } => {
@@ -10396,6 +10514,8 @@ impl GuiState {
                     if has_appearance_section {
                         self.apply_appearance_config(&cfg.appearance);
                     }
+                    self.right_pane
+                        .apply_terminal_scrollback_limit(cfg.terminal.scrollback_lines);
                     if self.setup.status.is_none() {
                         self.setup.status = cfg.desktop.setup_status;
                     }
@@ -10445,6 +10565,8 @@ impl GuiState {
                         &cfg.keybindings.bindings,
                     );
                     self.apply_appearance_config(&cfg.appearance);
+                    self.right_pane
+                        .apply_terminal_scrollback_limit(cfg.terminal.scrollback_lines);
                     if self.setup.status.is_none() {
                         self.setup.status = cfg.desktop.setup_status;
                     }
@@ -10907,7 +11029,9 @@ impl GuiState {
                 self.apply_pull_mutation_result(preview_id, request_id, outcome);
             }
             ServerEvent::DaemonStopping { reason } => self.daemon_stopping = Some(reason),
-            ServerEvent::BrowserInfo { .. } | ServerEvent::BrowserHistory { .. } => {}
+            ServerEvent::BrowserInfo { .. }
+            | ServerEvent::TerminalInfo { .. }
+            | ServerEvent::BrowserHistory { .. } => {}
         }
         if self.blocks.len() < self.block_seqs.len() {
             self.block_seqs.truncate(self.blocks.len());

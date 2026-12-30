@@ -1035,66 +1035,6 @@ pub(super) fn status_badge(label: impl Into<String>, fg: u32, bg: u32) -> gpui::
         .child(label.into())
 }
 
-/// Non-interactive setting row for genuinely unavailable preferences.
-/// Never pretends to toggle, edit, or save.
-pub(super) fn disabled_setting_row(
-    app: &ZealGuiApp,
-    title: impl Into<String>,
-    description: Option<&str>,
-    unavailable_note: &str,
-    control_preview: impl IntoElement,
-    tokens: &ThemeTokens,
-) -> gpui::Div {
-    let title = title.into();
-    let row = search_row(app, &title, tokens);
-    let mut left = div()
-        .flex_1()
-        .min_w(px(174.))
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            div()
-                .text_size(px(font_size::BASE))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(title),
-        );
-    if let Some(desc) = description {
-        left = left.child(
-            div()
-                .text_size(px(font_size::TRIGGER))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(desc.to_string()),
-        );
-    }
-    left = left.child(
-        div()
-            .text_size(px(11.0))
-            .text_color(ThemeTokens::color(tokens.text_muted))
-            .child(unavailable_note.to_string()),
-    );
-    row.w_full()
-        .px(px(11.0))
-        .min_h(px(50.))
-        .py(px(if app.state.appearance.density.is_compact() {
-            6.
-        } else {
-            10.
-        }))
-        .rounded(px(radius::ROW))
-        .cursor_default()
-        .opacity(0.65)
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_x_3()
-        .gap_y_2()
-        .child(left)
-        .child(div().flex_shrink_0().child(control_preview))
-}
-
 /// Expandable row header with a leading chevron for progressive disclosure.
 pub(super) fn disclosure_row(
     id: (&'static str, usize),
@@ -2057,26 +1997,39 @@ fn render_notifications_section(
             tokens,
         ))
         .child(group_label("Delivery", tokens))
-        .child(grouped_card(tokens).child(toggle_row(
-            ("notif-master", 0),
-            "Desktop notifications",
-            if master {
-                "Your system notification settings also apply."
-            } else {
-                "Delivery is off. Your choices below are kept for later."
-            },
-            "queue",
-            "notifications_enabled",
-            master,
-            cx,
-        )))
+        .child(
+            grouped_card(tokens)
+                .child(toggle_row(
+                    ("notif-master", 0),
+                    "Desktop notifications",
+                    if master {
+                        "Your system notification settings also apply."
+                    } else {
+                        "Delivery is off. Your choices below are kept for later."
+                    },
+                    "queue",
+                    "notifications_enabled",
+                    master,
+                    cx,
+                ))
+                .child(row_divider(tokens))
+                .child(toggle_row(
+                    ("notif-unfocused", 4),
+                    "Only when Zeal is in the background",
+                    "Mute desktop alerts while a Zeal window is focused.",
+                    "notifications",
+                    "only_when_unfocused",
+                    n.only_when_unfocused,
+                    cx,
+                )),
+        )
         .child(group_label("Notify me when", tokens))
         .child(
             grouped_card(tokens)
                 .child(toggle_row(
                     ("notif-done", 1),
-                    "Background task completed",
-                    "A queued task finishes successfully.",
+                    "Task and turn completed",
+                    "A chat turn or background task finishes.",
                     "notifications",
                     "task_completed",
                     n.task_completed,
@@ -2085,8 +2038,8 @@ fn render_notifications_section(
                 .child(row_divider(tokens))
                 .child(toggle_row(
                     ("notif-fail", 2),
-                    "Background task failed",
-                    "A task stops with an error.",
+                    "Errors and failures",
+                    "A chat turn or background task stops with an error.",
                     "notifications",
                     "task_failed",
                     n.task_failed,

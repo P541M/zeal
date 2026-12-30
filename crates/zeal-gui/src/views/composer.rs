@@ -825,10 +825,30 @@ pub(crate) fn render_composer(
                                                 },
                                             ))
                                             .tooltip(text_tooltip(
-                                                if running {
-                                                    "Queue message for after this turn (Enter)"
-                                                } else {
-                                                    "Send message (Enter)"
+                                                match (
+                                                    running,
+                                                    state.settings.parsed_config.desktop.send_shortcut,
+                                                ) {
+                                                    (true, zeal_core::SendShortcut::Enter) => {
+                                                        "Queue message for after this turn (Enter)"
+                                                    }
+                                                    (true, zeal_core::SendShortcut::CtrlEnter) => {
+                                                        if cfg!(target_os = "macos") {
+                                                            "Queue message for after this turn (Cmd+Enter)"
+                                                        } else {
+                                                            "Queue message for after this turn (Ctrl+Enter)"
+                                                        }
+                                                    }
+                                                    (false, zeal_core::SendShortcut::Enter) => {
+                                                        "Send message (Enter)"
+                                                    }
+                                                    (false, zeal_core::SendShortcut::CtrlEnter) => {
+                                                        if cfg!(target_os = "macos") {
+                                                            "Send message (Cmd+Enter)"
+                                                        } else {
+                                                            "Send message (Ctrl+Enter)"
+                                                        }
+                                                    }
                                                 },
                                                 tokens,
                                             ))

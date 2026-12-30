@@ -1609,10 +1609,12 @@ impl CoreEngine {
             let previews = Arc::clone(&feedback_previews);
             let mutations = Arc::clone(&pull_mutations);
             let clients = Arc::clone(&clients);
+            let queue_for_hook = Arc::clone(&queue);
             let hook: CallerRevokeHook = Arc::new(move |caller_id| {
                 previews.clear_caller(caller_id);
                 mutations.clear_caller(caller_id);
                 lock_clients(&clients).remove(&caller_id);
+                queue_for_hook.clear_caller_focus(caller_id.0);
             });
             match caller_revocation_hooks.lock() {
                 Ok(mut guard) => guard.push(hook),
@@ -4371,12 +4373,14 @@ impl CoreEngine {
                 let terminals = Arc::clone(&self.terminals);
                 let runtime = tokio::runtime::Handle::current();
                 let sid_start = session_id.clone();
+                let configured_shell = self.config.current().terminal.shell.clone();
                 let started = blocking(move || {
                     Ok(terminals.start(
                         &sid_start,
                         &cwd,
                         cols,
                         rows,
+                        configured_shell.as_deref(),
                         &policy,
                         on_spawn,
                         on_pid_exit,
@@ -4388,6 +4392,25 @@ impl CoreEngine {
                     Ok(snapshot) => Ok(CommandOutcome::Direct(snapshot.into_event(session_id))),
                     Err(reason) => Ok(CommandOutcome::Rejected { reason }),
                 }
+            }
+
+            ClientCommand::GetTerminalInfo => {
+                let (detected_shells, default_shell_label) = blocking(move || {
+                    Ok((
+                        crate::terminal::detect_shells(),
+                        crate::terminal::default_shell_label(),
+                    ))
+                })
+                .await?;
+                Ok(CommandOutcome::Direct(ServerEvent::TerminalInfo {
+                    detected_shells,
+                    default_shell_label,
+                }))
+            }
+
+            ClientCommand::SetWindowFocus { focused } => {
+                self.queue.set_caller_focus(caller_id.0, focused);
+                Ok(CommandOutcome::Accepted { session_id: None })
             }
 
             ClientCommand::RunTerminalInput { session_id, data } => {
@@ -6438,6 +6461,11 @@ async fn run_single_turn(
                 )
                 .await;
             shared.emit(sid_task, ServerEvent::TurnCompleted).await;
+            if !shared.queue.is_task_session(sid_task).await {
+                shared
+                    .queue
+                    .notify_turn_completed("Your chat turn finished.");
+            }
         }
         TurnEnd::Cancelled => {
             shared
@@ -6451,11 +6479,12 @@ async fn run_single_turn(
             shared.emit(sid_task, ServerEvent::TurnCancelled).await;
         }
         TurnEnd::Failed(message) => {
+            let redacted = redact_secrets(&message);
             shared
                 .emit(
                     sid_task,
                     ServerEvent::Error {
-                        message: redact_secrets(&message),
+                        message: redacted.clone(),
                     },
                 )
                 .await;
@@ -6467,6 +6496,9 @@ async fn run_single_turn(
                     },
                 )
                 .await;
+            if !shared.queue.is_task_session(sid_task).await {
+                shared.queue.notify_turn_failed(&redacted);
+            }
         }
     }
 
