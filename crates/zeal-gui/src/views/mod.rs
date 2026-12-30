@@ -278,6 +278,9 @@ pub struct ZealGuiApp {
     pub(crate) last_caret_activity: Instant,
     pub(crate) caret_visible: bool,
     pub(crate) composer_layout: Rc<RefCell<Option<TextLayout>>>,
+    pub(crate) composer_scroll: ScrollHandle,
+    pub(crate) composer_chips_scroll: ScrollHandle,
+    pub(crate) composer_reveal_caret: bool,
     pub(crate) composer_selecting: bool,
     browser_surface: browser::BrowserSurface,
     _poller: gpui::Task<()>,
@@ -471,6 +474,9 @@ impl ZealGuiApp {
             last_caret_activity: Instant::now(),
             caret_visible: true,
             composer_layout: Rc::new(RefCell::new(None)),
+            composer_scroll: ScrollHandle::new(),
+            composer_chips_scroll: ScrollHandle::new(),
+            composer_reveal_caret: false,
             composer_selecting: false,
             browser_surface: browser::BrowserSurface::default(),
             _poller: poller,
@@ -1871,6 +1877,10 @@ impl ZealGuiApp {
             &mut self.state.composer_selection,
             replacement,
         );
+        self.composer_reveal_caret = true;
+        if self.state.composer_text.is_empty() {
+            self.composer_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
         self.schedule_mention_refresh();
         true
     }
@@ -1882,6 +1892,7 @@ impl ZealGuiApp {
             &mut self.state.composer_selection,
             inserted,
         );
+        self.composer_reveal_caret = true;
         self.schedule_mention_refresh();
     }
 
@@ -1890,6 +1901,10 @@ impl ZealGuiApp {
             &mut self.state.composer_text,
             &mut self.state.composer_selection,
         );
+        self.composer_reveal_caret = true;
+        if self.state.composer_text.is_empty() {
+            self.composer_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
         self.schedule_mention_refresh();
     }
 
@@ -1898,6 +1913,10 @@ impl ZealGuiApp {
             &mut self.state.composer_text,
             &mut self.state.composer_selection,
         );
+        self.composer_reveal_caret = true;
+        if self.state.composer_text.is_empty() {
+            self.composer_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
         self.schedule_mention_refresh();
     }
 
@@ -1908,6 +1927,7 @@ impl ZealGuiApp {
             step,
             extend,
         );
+        self.composer_reveal_caret = true;
     }
 
     pub(crate) fn open_attach_file_picker(&mut self, cx: &mut Context<Self>) {
@@ -5330,6 +5350,7 @@ impl ZealGuiApp {
                         if self.state.accept_mention(&insert) {
                             let len = self.state.composer_text.len();
                             self.state.composer_selection = Some((len, len));
+                            self.composer_reveal_caret = true;
                         }
                     }
                 }
@@ -5840,9 +5861,11 @@ impl Render for ZealGuiApp {
                 ))
                 .into_any_element()
         } else if self.state.is_launchpad() {
-            launchpad::render_launchpad(self, &tokens, cx).into_any_element()
+            launchpad::render_launchpad(self, conversation_w, conversation_h, &tokens, cx)
+                .into_any_element()
         } else {
-            chat::render_chat_canvas(self, conversation_w, &tokens, cx).into_any_element()
+            chat::render_chat_canvas(self, conversation_w, conversation_h, &tokens, cx)
+                .into_any_element()
         };
 
         div()
@@ -5925,6 +5948,7 @@ impl Render for ZealGuiApp {
                     } else if let Some((anchor, _)) = app.state.composer_selection {
                         let head = app.composer_index_for_position(ev.position);
                         app.state.composer_selection = Some((anchor, head));
+                        app.composer_reveal_caret = true;
                     }
                     cx.notify();
                     return;

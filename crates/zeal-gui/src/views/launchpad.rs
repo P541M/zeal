@@ -12,6 +12,8 @@ use zeal_protocol::ClientCommand;
 
 pub(crate) fn render_launchpad(
     app: &ZealGuiApp,
+    conversation_w: f32,
+    conversation_h: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -24,14 +26,28 @@ pub(crate) fn render_launchpad(
         &app.state.settings.provider_keys,
         &app.state.available_backends,
     );
+    let composer_budget = composer::compute_composer_viewport(&composer::ComposerViewportInput {
+        conversation_w,
+        conversation_h,
+        rem_size_px: app.state.appearance.rem_size_px(),
+        compact: app.state.appearance.density.is_compact(),
+        is_launchpad: true,
+        has_launchpad_pills: show_starter || needs_agent,
+        has_pending_approval: false,
+        has_session_plan: false,
+        has_provider_off_notice: app.state.provider_off_notice().is_some(),
+        has_attachments: !app.state.attached_files.is_empty(),
+    });
 
     div()
         .size_full()
+        .min_h_0()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .px_6()
+        .py_4()
         .child(
             div()
                 .w_full()
@@ -40,7 +56,7 @@ pub(crate) fn render_launchpad(
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(composer::render_composer(app, tokens, cx))
+                .child(composer::render_composer(app, composer_budget, tokens, cx))
                 .when(show_starter || needs_agent, |col| {
                     col.child(
                         div()
@@ -65,6 +81,7 @@ pub(crate) fn render_launchpad(
                                         .child(ONBOARDING_STARTER_PROMPT)
                                         .on_click(cx.listener(|app, _ev, _w, cx| {
                                             app.state.apply_starter_prompt_suggestion();
+                                            app.composer_reveal_caret = true;
                                             cx.notify();
                                         })),
                                 )
