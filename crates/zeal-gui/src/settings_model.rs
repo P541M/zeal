@@ -216,7 +216,7 @@ impl SettingsSection {
             Self::History => "cookies profile clear site data history retention",
             Self::GitHub => "github account review token repositories",
             Self::Privacy => "local storage screen sharing notification previews",
-            Self::About => "build version updates release notes channel check",
+            Self::About => "about build version updates update channel release notes check",
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
             Self::General => {
                 "general default backend autonomy workspace logging daemon checkpoints setup"
@@ -365,6 +365,7 @@ impl SettingsSection {
                 Self::About => &[
                     "Version info",
                     "Check for updates",
+                    "Check for new versions",
                     "Update channel",
                     "Release notes",
                 ],
@@ -379,6 +380,7 @@ impl SettingsSection {
                     "Background task failed" => "errors failure",
                     "Daemon idle shutdown" => "timeout",
                     "Browser window" => "headless visible",
+                    "Check for new versions" => "updates channel",
                     "Attach page errors" => "capture console",
                     "Reduced motion" => "reduce animations",
                     "Interface font size" => "ui text size",

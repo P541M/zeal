@@ -1,5 +1,5 @@
-//! About & Updates settings section: build identity, clipboard version info,
-//! manual update check, channel selection, and project links.
+//! About & Updates settings section: real build identity (#206), clipboard
+//! summary copy, manual update check, channel selection, and project links.
 
 use super::{
     group_label, grouped_card, option_pill, row_divider, section_heading, segment_pill,
@@ -14,20 +14,212 @@ use gpui::{
 };
 use zeal_core::config::UpdateChannel;
 
-const RELEASES_URL: &str = "https://github.com/P541M/zeal/releases";
 const REPOSITORY_URL: &str = "https://github.com/P541M/zeal";
 
-fn link_row(
-    id: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-    url: &'static str,
+pub(super) fn render_about_section(
     app: &ZealGuiApp,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
-) -> gpui::Stateful<gpui::Div> {
-    super::search_row(app, title, tokens)
-        .id(id)
+) -> impl IntoElement {
+    let build = &app.state.build;
+
+    let copy_label = if app.state.build_copied {
+        "Copied"
+    } else {
+        "Copy summary"
+    };
+    let copy_btn = option_pill(("about-copy", 0), copy_label, false, tokens).on_click(cx.listener(
+        |app, _ev, _w, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(app.state.build.summary()));
+            app.state.build_copied = true;
+            cx.notify();
+        },
+    ));
+
+    let mut identity_card = grouped_card(tokens).child(
+        div()
+            .w_full()
+            .px(px(11.0))
+            .min_h(px(54.0))
+            .py(px(if app.state.appearance.density.is_compact() {
+                6.0
+            } else {
+                10.0
+            }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .child(brand_mark(20.0, tokens.text_primary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(font_size::BASE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child("Zeal"),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_size(px(font_size::TRIGGER))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("{} · {}", build.channel.label(), build.target)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(MONO_FONT)
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(build.version.clone()),
+            ),
+    );
+
+    if let Some(metadata) = build.metadata() {
+        identity_card = identity_card.child(row_divider(tokens)).child(setting_row(
+            app,
+            "Build",
+            Some(&metadata),
+            div(),
+            tokens,
+        ));
+    }
+    if let Some((name, command)) = &build.package_manager {
+        identity_card = identity_card.child(row_divider(tokens)).child(setting_row(
+            app,
+            format!("Installed with {name}"),
+            Some(&format!(
+                "Zeal does not replace itself here. Upgrade with `{command}`."
+            )),
+            div(),
+            tokens,
+        ));
+    }
+    identity_card = identity_card.child(row_divider(tokens)).child(setting_row(
+        app,
+        "Version info",
+        Some("For a bug report: version, channel, target, and build details."),
+        copy_btn,
+        tokens,
+    ));
+
+    let channel = app.state.settings.parsed_config.updates.channel;
+    let mut channel_row = segmented_group(tokens);
+    for (idx, (label, value, wanted)) in [
+        ("Off", "\"off\"", UpdateChannel::Off),
+        ("Stable", "\"stable\"", UpdateChannel::Stable),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        channel_row = channel_row.child(
+            segment_pill(("update-channel", idx), label, channel == wanted, tokens).on_click(
+                cx.listener(move |app, _ev, _w, cx| {
+                    app.set_config_value("updates", "channel", value, cx);
+                }),
+            ),
+        );
+    }
+
+    let checking = app.state.update_check_pending;
+    let disconnected = app.state.disconnected.is_some();
+    let can_check = !checking && !disconnected;
+    let check_label = if checking { "Checking…" } else { "Check now" };
+    let check_now = option_pill(("update-check", 0), check_label, false, tokens)
+        .when(!can_check, |el| el.opacity(0.5).cursor_default())
+        .when(can_check, |el| {
+            el.on_click(cx.listener(|app, _ev, _w, cx| {
+                if let Some(command) = app.state.check_for_update()
+                    && !app.send(command)
+                {
+                    app.state.update_check_pending = false;
+                }
+                cx.notify();
+            }))
+        });
+    let detail = if disconnected {
+        Some("Reconnect to check for updates.".to_string())
+    } else if checking {
+        None
+    } else {
+        app.state.update_result.as_deref().map(sanitize_single_line)
+    };
+
+    let updates_card = grouped_card(tokens)
+        .child(
+            super::search_row(app, "Check for updates", tokens).child(
+                super::search_row(app, "Check for new versions", tokens).child(
+                    div()
+                        .w_full()
+                        .px(px(11.0))
+                        .min_h(px(50.0))
+                        .py(px(if app.state.appearance.density.is_compact() {
+                            6.0
+                        } else {
+                            10.0
+                        }))
+                        .rounded(px(radius::ROW))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_x_3()
+                        .gap_y_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(174.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(font_size::BASE))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .child(app.state.update_title()),
+                                )
+                                .when_some(detail, |el, desc| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(font_size::TRIGGER))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(desc),
+                                    )
+                                }),
+                        )
+                        .child(div().flex_shrink_0().child(check_now)),
+                ),
+            ),
+        )
+        .child(row_divider(tokens))
+        .child(setting_row(
+            app,
+            "Update channel",
+            Some("Choose whether Zeal checks Stable releases once a day."),
+            channel_row,
+            tokens,
+        ));
+
+    let notes_row = super::search_row(app, "Release notes", tokens)
+        .id("about-notes")
         .tab_index(0)
         .focus(super::super::provider_login::focus_style(tokens))
         .cursor_pointer()
@@ -57,235 +249,65 @@ fn link_row(
                         .text_size(px(font_size::BASE))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(title),
+                        .child("Release notes"),
                 )
                 .child(
                     div()
                         .text_size(px(font_size::TRIGGER))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(subtitle),
+                        .child("Opens GitHub in your browser."),
                 ),
         )
         .child(lucide_icon(Icon::ChevronRight, 14.0, tokens.text_muted))
-        .on_click(cx.listener(move |_app, _ev, _w, cx| {
-            cx.open_url(url);
+        .on_click(cx.listener(|app, _ev, _w, cx| {
+            let latest = app.state.update_latest.as_deref();
+            cx.open_url(&app.state.build.release_notes_url(latest));
+        }));
+
+    let repo_row = super::search_row(app, "Repository", tokens)
+        .id("about-repository")
+        .tab_index(0)
+        .focus(super::super::provider_login::focus_style(tokens))
+        .cursor_pointer()
+        .w_full()
+        .px(px(11.0))
+        .min_h(px(50.0))
+        .py(px(if app.state.appearance.density.is_compact() {
+            6.0
+        } else {
+            10.0
         }))
-}
-
-pub(super) fn render_about_section(
-    app: &ZealGuiApp,
-    tokens: &ThemeTokens,
-    cx: &mut Context<ZealGuiApp>,
-) -> impl IntoElement {
-    let version = env!("CARGO_PKG_VERSION");
-    let checking = app.state.update_check_pending;
-    let disconnected = app.state.disconnected.is_some();
-    let can_check = !checking && !disconnected;
-    let check_label = if checking {
-        "Checking…"
-    } else {
-        "Check for updates"
-    };
-
-    let status_title = if checking {
-        "Checking for updates…".to_string()
-    } else if disconnected {
-        "Disconnected".to_string()
-    } else if let Some(result) = app.state.update_result.as_deref() {
-        sanitize_single_line(result)
-    } else {
-        "Ready to check".to_string()
-    };
-    let status_desc = if disconnected {
-        "Reconnect to check for updates.".to_string()
-    } else {
-        format!("Current version {version}. Fuller updater metadata is tracked in #206.")
-    };
-
-    let check_btn = option_pill(("update-check", 0), check_label, false, tokens)
-        .when(!can_check, |btn| btn.opacity(0.5).cursor_default())
-        .when(can_check, |btn| {
-            btn.on_click(cx.listener(|app, _ev, _w, cx| {
-                if let Some(command) = app.state.check_for_update()
-                    && !app.send(command)
-                {
-                    app.state.update_check_pending = false;
-                }
-                cx.notify();
-            }))
-        });
-
-    let channel = app.state.settings.parsed_config.updates.channel;
-    let mut channel_row = segmented_group(tokens);
-    for (idx, (label, value, wanted)) in [
-        ("Off", "\"off\"", UpdateChannel::Off),
-        ("Stable", "\"stable\"", UpdateChannel::Stable),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        channel_row = channel_row.child(
-            segment_pill(("update-channel", idx), label, channel == wanted, tokens).on_click(
-                cx.listener(move |app, _ev, _w, cx| {
-                    app.set_config_value("updates", "channel", value, cx);
-                }),
-            ),
-        );
-    }
-
-    let copy_info_btn = option_pill(("about-copy-version", 0), "Copy", false, tokens).on_click(
-        cx.listener(|app, _ev, _w, cx| {
-            let info = sanitize_single_line(&format!(
-                "Zeal {} ({}/{})",
-                env!("CARGO_PKG_VERSION"),
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            ));
-            cx.write_to_clipboard(ClipboardItem::new_string(info));
-            app.state.settings.feedback_message =
-                Some("Copied version info to clipboard.".to_string());
-            app.state.settings.feedback_is_error = false;
-            cx.notify();
-        }),
-    );
-
-    let identity_card = grouped_card(tokens)
+        .rounded(px(radius::ROW))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
         .child(
             div()
-                .w_full()
-                .px(px(11.0))
-                .min_h(px(54.0))
-                .py(px(if app.state.appearance.density.is_compact() {
-                    6.0
-                } else {
-                    10.0
-                }))
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
+                .flex_col()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .min_w_0()
-                        .child(brand_mark(20.0, tokens.text_primary))
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(font_size::BASE))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child("Zeal"),
-                                )
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .text_size(px(font_size::TRIGGER))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("Pure Rust coding workspace"),
-                                ),
-                        ),
+                        .text_size(px(font_size::BASE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child("Repository"),
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .font_family(MONO_FONT)
                         .text_size(px(font_size::TRIGGER))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(version),
+                        .child("github.com/P541M/zeal"),
                 ),
         )
-        .child(row_divider(tokens))
-        .child(setting_row(
-            app,
-            "Version info",
-            Some("For a bug report: version, OS, and architecture."),
-            copy_info_btn,
-            tokens,
-        ));
-
-    let updates_card = grouped_card(tokens)
-        .child(
-            super::search_row(app, "Check for updates", tokens).child(
-                div()
-                    .w_full()
-                    .px(px(11.0))
-                    .min_h(px(50.0))
-                    .py(px(if app.state.appearance.density.is_compact() {
-                        6.0
-                    } else {
-                        10.0
-                    }))
-                    .rounded(px(radius::ROW))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_x_3()
-                    .gap_y_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(174.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(font_size::BASE))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.text_primary))
-                                    .child(status_title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(font_size::TRIGGER))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(status_desc),
-                            ),
-                    )
-                    .child(div().flex_shrink_0().child(check_btn)),
-            ),
-        )
-        .child(row_divider(tokens))
-        .child(setting_row(
-            app,
-            "Update channel",
-            Some("Choose whether Zeal checks Stable releases once a day."),
-            channel_row,
-            tokens,
-        ));
-
-    let links_card = grouped_card(tokens)
-        .child(link_row(
-            "about-releases",
-            "Release notes",
-            "github.com/P541M/zeal/releases",
-            RELEASES_URL,
-            app,
-            tokens,
-            cx,
-        ))
-        .child(row_divider(tokens))
-        .child(link_row(
-            "about-repository",
-            "Repository",
-            "github.com/P541M/zeal",
-            REPOSITORY_URL,
-            app,
-            tokens,
-            cx,
-        ));
+        .child(lucide_icon(Icon::ChevronRight, 14.0, tokens.text_muted))
+        .on_click(cx.listener(|_app, _ev, _w, cx| {
+            cx.open_url(REPOSITORY_URL);
+        }));
 
     div()
         .flex()
@@ -314,5 +336,5 @@ pub(super) fn render_about_section(
         )
         .child(updates_card)
         .child(group_label("Links", tokens))
-        .child(links_card)
+        .child(grouped_card(tokens).child(notes_row).child(row_divider(tokens)).child(repo_row))
 }

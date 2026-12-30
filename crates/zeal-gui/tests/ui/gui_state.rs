@@ -1,8 +1,9 @@
+use zeal_gui::about::BuildInfo;
 use zeal_gui::settings_model::SettingsSection;
 use zeal_gui::state::{ChatBlock, GuiState, ToolRowKind};
 use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreset, ThemeTokens, contrast_ratio};
 use zeal_protocol::{
-    ClientCommand, EventEnvelope, PermissionDecision, ServerEvent, WorkspaceTrustState,
+    ClientCommand, EventEnvelope, PermissionDecision, ServerEvent, UpdateState, WorkspaceTrustState,
 };
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
@@ -225,13 +226,28 @@ fn thread_history_back_and_forward_navigation_and_pane_toggles() {
     assert_eq!(state.navigate_forward().as_deref(), Some("s3"));
     assert_eq!(state.navigate_forward(), None);
 
-    // Pane toggles.
+    // Pane toggles. An empty closed right pane opens the compact tool chooser
+    // instead of expanding an empty inspector pane.
     let left_before = state.left_pane_open;
-    let right_before = state.right_pane_open;
     state.toggle_left_pane();
-    state.toggle_right_pane();
     assert_eq!(state.left_pane_open, !left_before);
-    assert_eq!(state.right_pane_open, !right_before);
+    assert!(!state.right_pane_open);
+    state.toggle_right_pane();
+    assert!(!state.right_pane_open);
+    assert!(state.right_pane.tool_chooser.open);
+    state.toggle_right_pane();
+    assert!(!state.right_pane.tool_chooser.open);
+    assert!(!state.right_pane_open);
+
+    // Once a tool tab exists, toggling opens and closes the right pane directly.
+    state.select_tool_from_chooser(zeal_gui::right_pane::RightPaneTab::Files);
+    assert!(state.right_pane_open);
+    state.toggle_right_pane();
+    assert!(!state.right_pane_open);
+    assert!(!state.right_pane.tool_chooser.open);
+    state.toggle_right_pane();
+    assert!(state.right_pane_open);
+    assert!(!state.right_pane.tool_chooser.open);
 }
 
 #[test]
@@ -662,6 +678,11 @@ fn update_status(latest: Option<&str>, message: &str) -> EventEnvelope {
             current_version: "0.1.0".to_string(),
             latest_version: latest.map(str::to_string),
             message: message.to_string(),
+            state: if latest.is_some() {
+                UpdateState::Available
+            } else {
+                UpdateState::Current
+            },
         },
     )
 }
@@ -4380,6 +4401,80 @@ fn a_reported_context_limit_stays_with_its_model() {
     state.active_backend = BackendKind::Claude;
     state.sync_context_window_for_active_model();
     assert_eq!(state.context_gauge.window_tokens, 300_000);
+}
+
+#[test]
+fn about_describes_the_build_and_links_its_release_notes() {
+    const RELEASES: &str = "https://github.com/P541M/zeal/releases";
+    let build = |channel: &str, has_key| {
+        BuildInfo::new(
+            "0.1.0",
+            channel,
+            Some("abc1234\n/secret"),
+            None,
+            has_key,
+            "x86_64-pc-windows-msvc",
+            Some(("winget", "winget upgrade P541M.Zeal")),
+        )
+    };
+    let nightly = build("nightly", false);
+    assert_eq!(
+        nightly.summary(),
+        "Zeal 0.1.0\nChannel: Nightly\nBuild: abc1234secret\n\
+         Platform: x86_64-pc-windows-msvc\nInstall: winget"
+    );
+    assert_eq!(
+        nightly.release_notes_url(None),
+        format!("{RELEASES}/tag/nightly")
+    );
+
+    let stable = build("stable", true);
+    assert_eq!(stable.channel.label(), "Stable");
+    assert_eq!(
+        stable.release_notes_url(None),
+        format!("{RELEASES}/tag/v0.1.0")
+    );
+    assert_eq!(
+        stable.release_notes_url(Some("0.2.0")),
+        format!("{RELEASES}/tag/v0.2.0")
+    );
+    assert_eq!(
+        stable.release_notes_url(Some("../x")),
+        format!("{RELEASES}/tag/v0.1.0")
+    );
+
+    let source = build("stable", false);
+    assert_eq!(source.channel.label(), "Source build");
+    assert_eq!(source.release_notes_url(None), RELEASES);
+}
+
+#[test]
+fn about_titles_each_update_state() {
+    let mut state = GuiState::new("ws".to_string());
+    assert_eq!(state.update_title(), "No check result yet");
+    assert!(state.check_for_update().is_some());
+    assert_eq!(state.update_title(), "Checking…");
+
+    for (found, title) in [
+        (UpdateState::Current, "No newer stable release"),
+        (UpdateState::NoRelease, "No release published yet"),
+        (UpdateState::Offline, "Release server unavailable"),
+        (UpdateState::Unsupported, "Updates not supported"),
+        (UpdateState::Failed, "Update check failed"),
+        (UpdateState::Available, "Update available"),
+    ] {
+        state.apply_event(env(
+            "",
+            0,
+            ServerEvent::UpdateStatus {
+                current_version: "0.1.0".to_string(),
+                latest_version: (found == UpdateState::Available).then(|| "9.9.9".to_string()),
+                message: String::new(),
+                state: found,
+            },
+        ));
+        assert_eq!(state.update_title(), title);
+    }
 }
 
 #[test]

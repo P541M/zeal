@@ -1,5 +1,6 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
+use crate::about::BuildInfo;
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_untrusted_text};
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
@@ -42,7 +43,7 @@ use zeal_protocol::{
     HookStage, LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind,
     PermissionDecision, ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus,
     RepoPullDiscovery, ServerEvent, SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus,
-    WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    UpdateState, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -2156,6 +2157,8 @@ pub struct GuiState {
     pub right_pane_open: bool,
     pub saved_panes_before_focus: Option<(bool, bool)>,
     pub input_focus: InputFocus,
+    /// Focus target saved when opening the transient right-pane tool chooser.
+    pub tool_chooser_return_focus: Option<InputFocus>,
     /// Open keyboard-accessible message actions menu target `(seq, display_text)`.
     pub message_menu: Option<(u64, String)>,
     pub focused_message_action: Option<MessageActionFocus>,
@@ -2204,6 +2207,11 @@ pub struct GuiState {
     /// The last thing the daemon said about new versions.
     pub update_result: Option<String>,
     pub update_check_pending: bool,
+    update_state: Option<UpdateState>,
+    /// The newer version of the last result.
+    pub update_latest: Option<String>,
+    pub build: BuildInfo,
+    pub build_copied: bool,
     /// The version of the last notice, which is not shown a second time.
     announced_update: Option<String>,
     /// Last `(session_id, reason)` shown for `CheckpointFailed` to avoid repeating identical notices.
@@ -2350,6 +2358,7 @@ impl GuiState {
             right_pane_open: false,
             saved_panes_before_focus: None,
             input_focus: InputFocus::Composer,
+            tool_chooser_return_focus: None,
             message_menu: None,
             focused_message_action: None,
             copied_message: None,
@@ -2393,6 +2402,10 @@ impl GuiState {
             update: None,
             update_result: None,
             update_check_pending: false,
+            update_state: None,
+            update_latest: None,
+            build: BuildInfo::default(),
+            build_copied: false,
             announced_update: None,
             last_checkpoint_failure: None,
             changes_generation: 0,
@@ -3446,6 +3459,9 @@ impl GuiState {
         if self.model_menu_open {
             return KeyTarget::ModelSearch;
         }
+        if self.right_pane.tool_chooser.open {
+            return KeyTarget::RightToolChooser;
+        }
         match self.input_focus {
             InputFocus::Terminal if shows(RightPaneTab::Terminal) => KeyTarget::Terminal,
             InputFocus::BrowserAddress if shows(RightPaneTab::Browser) => KeyTarget::BrowserAddress,
@@ -3917,12 +3933,32 @@ impl GuiState {
         Some(ClientCommand::CheckForUpdate)
     }
 
+    /// The one line that says where updates stand.
+    #[must_use]
+    pub fn update_title(&self) -> &'static str {
+        if self.update_check_pending {
+            return "Checking…";
+        }
+        match self.update_state {
+            None => "No check result yet",
+            Some(UpdateState::Current) => "No newer stable release",
+            // The message below names the version and how to install it.
+            Some(UpdateState::Available) => "Update available",
+            Some(UpdateState::NoRelease) => "No release published yet",
+            Some(UpdateState::Offline) => "Release server unavailable",
+            Some(UpdateState::Unsupported) => "Updates not supported",
+            Some(UpdateState::Failed) => "Update check failed",
+        }
+    }
+
     pub fn dismiss_update(&mut self) {
         self.update = None;
     }
 
-    fn apply_update_status(&mut self, latest: Option<String>, message: String) {
+    fn apply_update_status(&mut self, latest: Option<String>, message: String, state: UpdateState) {
         self.update_check_pending = false;
+        self.update_state = Some(state);
+        self.update_latest.clone_from(&latest);
         self.update_result = Some(message.clone());
         if latest.is_some() && self.announced_update != latest {
             self.announced_update.clone_from(&latest);
@@ -6564,6 +6600,7 @@ impl GuiState {
         let was_expanded = self.activity.is_expanded();
         self.activity.toggle();
         if self.activity.is_expanded() {
+            let _ = self.dismiss_tool_chooser(false);
             self.input_focus = InputFocus::ActivityPanel;
             self.request_summary_refresh()
         } else {
@@ -6637,6 +6674,7 @@ impl GuiState {
         term_cols: u16,
     ) -> Option<ClientCommand> {
         self.close_activity();
+        let _ = self.dismiss_tool_chooser(false);
         if self.pull_review.is_some() && !self.close_pull_review() {
             return None;
         }
@@ -6951,13 +6989,125 @@ impl GuiState {
         }
     }
 
-    /// Toggles the right inspector pane state.
+    /// Returns `true` if `focus` can still validly receive keyboard input right now.
+    fn is_input_focus_valid(&self, focus: InputFocus) -> bool {
+        let shows = |tab| self.right_pane_open && self.right_pane.is_showing_tab(tab);
+        match focus {
+            InputFocus::Composer | InputFocus::ActivityTrigger => true,
+            InputFocus::Conversation => self.can_focus_conversation(),
+            InputFocus::SideChatInput => shows(RightPaneTab::SideChat),
+            InputFocus::Terminal => shows(RightPaneTab::Terminal),
+            InputFocus::BrowserAddress => shows(RightPaneTab::Browser),
+            InputFocus::BrowserPage => {
+                shows(RightPaneTab::Browser) && self.right_pane.browser.taken_over
+            }
+            InputFocus::Search => self.search_open,
+            InputFocus::ThreadFilter => self.left_pane_open,
+            InputFocus::ThreadRename => {
+                (self.left_pane_open || self.titlebar_renaming)
+                    && self.left_pane.renaming_session_id.is_some()
+            }
+            InputFocus::ProjectRename => {
+                self.left_pane_open && self.left_pane.renaming_project_workspace.is_some()
+            }
+            InputFocus::LinkPrInput => self.link_pr_open,
+            InputFocus::ActivityPanel => self.activity.is_expanded(),
+            InputFocus::PullReview => self.pull_review.is_some(),
+            InputFocus::MessageAction => {
+                !self.is_launchpad()
+                    && self
+                        .focused_message_action
+                        .is_some_and(|f| self.copyable_message_text(f.block_idx).is_some())
+            }
+        }
+    }
+
+    /// Opens the compact right-pane tool chooser anchored to `anchor`, saving
+    /// the current focus so cancelling returns to the user's prior target.
+    pub fn open_tool_chooser(&mut self, anchor: crate::right_pane::ToolChooserAnchor) {
+        self.tool_chooser_return_focus
+            .get_or_insert(self.input_focus);
+        self.autonomy_menu_open = false;
+        self.model_menu_open = false;
+        self.model_search_query.clear();
+        let _ = self.close_message_menu();
+        let _ = self.dismiss_transient_activity();
+        self.right_pane.open_tool_chooser(anchor);
+    }
+
+    /// Closes the right-pane tool chooser, optionally restoring the prior focus
+    /// target if it is still valid.
+    pub fn dismiss_tool_chooser(&mut self, restore_focus: bool) -> bool {
+        let was_open = self.right_pane.close_tool_chooser();
+        let saved = self.tool_chooser_return_focus.take();
+        if was_open && restore_focus {
+            self.input_focus = saved
+                .filter(|&f| self.is_input_focus_valid(f))
+                .unwrap_or(InputFocus::Composer);
+        }
+        was_open
+    }
+
+    /// Chooses `tab` from the right-pane tool chooser, opening the right pane
+    /// directly into that tool (or adding a new tab when opened from `+`).
+    pub fn select_tool_from_chooser(
+        &mut self,
+        tab: RightPaneTab,
+    ) -> Option<crate::right_pane::ToolChooserAnchor> {
+        let anchor = self.right_pane.tool_chooser.anchor;
+        let _ = self.right_pane.close_tool_chooser();
+        self.tool_chooser_return_focus = None;
+        self.right_pane_open = true;
+        self.saved_panes_before_focus = None;
+        if anchor == Some(crate::right_pane::ToolChooserAnchor::RightPanePlusButton) {
+            self.right_pane.open_new_tab(tab);
+        } else {
+            self.right_pane.open_tab(tab);
+        }
+        match tab {
+            RightPaneTab::Terminal => self.input_focus = InputFocus::Terminal,
+            RightPaneTab::SideChat => self.input_focus = InputFocus::SideChatInput,
+            RightPaneTab::Browser => {
+                if self.input_focus.is_in_right_pane()
+                    && !matches!(
+                        self.input_focus,
+                        InputFocus::BrowserAddress | InputFocus::BrowserPage
+                    )
+                {
+                    self.input_focus = InputFocus::Composer;
+                }
+            }
+            _ => {
+                if self.input_focus.is_in_right_pane() {
+                    self.input_focus = InputFocus::Composer;
+                }
+            }
+        }
+        anchor
+    }
+
+    /// Toggles the right inspector pane state. When closed with no restorable
+    /// tool content, toggles the compact tool chooser instead of expanding an
+    /// empty inspector pane.
     pub fn toggle_right_pane(&mut self) {
-        self.right_pane_open = !self.right_pane_open;
         if self.right_pane_open {
+            self.right_pane_open = false;
+            let _ = self.dismiss_tool_chooser(false);
+            if self.input_focus.is_in_right_pane() {
+                self.input_focus = InputFocus::Composer;
+            }
+        } else if self.right_pane.has_restorable_content() || self.active_review().is_some() {
+            let _ = self.dismiss_tool_chooser(false);
+            self.right_pane.launcher_open = false;
+            self.right_pane_open = true;
             self.saved_panes_before_focus = None;
-        } else if self.input_focus.is_in_right_pane() {
-            self.input_focus = InputFocus::Composer;
+        } else if self.right_pane.tool_chooser.open
+            && self.right_pane.tool_chooser.anchor
+                == Some(crate::right_pane::ToolChooserAnchor::TitlebarButton)
+        {
+            let _ = self.dismiss_tool_chooser(true);
+        } else {
+            self.open_tool_chooser(crate::right_pane::ToolChooserAnchor::TitlebarButton);
         }
     }
 
@@ -6971,6 +7121,7 @@ impl GuiState {
     /// or restores the previously open panes when already in Focus Mode.
     pub fn toggle_focus_mode(&mut self) {
         if self.left_pane_open || self.right_pane_open {
+            let _ = self.dismiss_tool_chooser(false);
             self.saved_panes_before_focus = Some((self.left_pane_open, self.right_pane_open));
             self.left_pane_open = false;
             self.right_pane_open = false;
@@ -6978,12 +7129,15 @@ impl GuiState {
                 self.input_focus = InputFocus::Composer;
             }
         } else {
+            let _ = self.dismiss_tool_chooser(false);
             let (left, right) = self.saved_panes_before_focus.take().unwrap_or((true, true));
-            if !left && !right {
+            let restore_right = right
+                && (self.right_pane.has_restorable_content() || self.active_review().is_some());
+            if !left && !restore_right {
                 self.left_pane_open = true;
             } else {
                 self.left_pane_open = left;
-                self.right_pane_open = right;
+                self.right_pane_open = restore_right;
             }
         }
     }
@@ -7026,6 +7180,14 @@ impl GuiState {
             }
             PendingConfirmation::CloseRunningSideChat { tab_id, .. } => {
                 self.right_pane.close_tab_id(*tab_id);
+                if self.right_pane.tab_entries.is_empty() && self.active_review().is_none() {
+                    self.right_pane_open = false;
+                    let _ = self.right_pane.close_tool_chooser();
+                    self.tool_chooser_return_focus = None;
+                    if self.input_focus.is_in_right_pane() {
+                        self.input_focus = InputFocus::Composer;
+                    }
+                }
             }
             PendingConfirmation::DiscardSettingsChanges => {
                 self.close_settings_force();
@@ -7785,6 +7947,7 @@ impl GuiState {
         let quote = fallback_text
             .map(|q| q.trim().to_string())
             .filter(|q| !q.is_empty());
+        let _ = self.dismiss_tool_chooser(false);
         self.message_menu = None;
         self.focused_message_action = None;
         self.right_pane_open = true;
@@ -8070,6 +8233,7 @@ impl GuiState {
             self.connections.return_focus = self.input_focus;
         }
         self.palette.close();
+        let _ = self.dismiss_tool_chooser(false);
         self.search_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
@@ -8144,6 +8308,7 @@ impl GuiState {
     #[must_use]
     pub fn open_settings(&mut self, section: SettingsSection) -> Vec<ClientCommand> {
         self.palette.close();
+        let _ = self.dismiss_tool_chooser(false);
         self.search_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
@@ -8166,6 +8331,7 @@ impl GuiState {
     pub fn select_settings_section(&mut self, section: SettingsSection) -> Vec<ClientCommand> {
         let sid = self.active_session_id.clone();
         let ws = self.workspace_root.clone();
+        self.build_copied = false;
         let mut cmds = self
             .settings
             .commands_for_section(section, sid.as_deref(), &ws);
@@ -9063,6 +9229,7 @@ impl GuiState {
                 }
                 if std::mem::take(&mut self.update_check_pending) {
                     self.update_result = Some(format!("Rejected: {reason}"));
+                    self.update_state = Some(UpdateState::Failed);
                 }
                 if failed_worktree {
                     if let Some(pending) = self.pending_worktree_prompt.take() {
@@ -9807,8 +9974,9 @@ impl GuiState {
             ServerEvent::UpdateStatus {
                 latest_version,
                 message,
+                state,
                 ..
-            } => self.apply_update_status(latest_version, message),
+            } => self.apply_update_status(latest_version, message, state),
             ServerEvent::CheckpointFailed { kind, reason } => {
                 let label = match kind {
                     CheckpointKind::Turn => "Checkpoint",

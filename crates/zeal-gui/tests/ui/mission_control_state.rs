@@ -1535,7 +1535,8 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         .iter()
         .map(|t| t.id.as_str())
         .collect();
-    assert_eq!(order, ["running", "queued", "done-new", "done-old"]);
+    // Failed tasks sort ahead of queued work so failures needing attention stay visible.
+    assert_eq!(order, ["running", "done-new", "queued", "done-old"]);
 
     for (id, status) in [
         ("a", zeal_protocol::SubagentStatus::Completed),
@@ -1598,6 +1599,222 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         .map(|(_, sessions)| sessions.len())
         .sum();
     assert_eq!(found, 2);
+}
+
+#[test]
+fn left_pane_sidebar_work_priority_counts_and_pagination() {
+    use zeal_gui::right_pane::{DEFAULT_SIDEBAR_TASK_ROWS, SidebarWorkCounts};
+    use zeal_protocol::SubagentStatus;
+
+    let task = |id: &str, status, created_at| TaskSummary {
+        id: id.to_string(),
+        workspace_root: "E:\\repo".to_string(),
+        prompt: id.to_string(),
+        backend: None,
+        acp_agent: None,
+        isolation: TaskIsolation::Worktree,
+        autonomy_mode: AutonomyMode::Supervised,
+        status,
+        session_id: None,
+        worktree_id: None,
+        error: None,
+        created_at,
+        finished_at: None,
+    };
+    let subagent = |id: &str, status| SubagentSummary {
+        agent_id: id.to_string(),
+        parent_agent_id: None,
+        session_id: id.to_string(),
+        backend: BackendKind::Claude,
+        model: None,
+        acp_agent: None,
+        worktree_id: None,
+        branch: None,
+        autonomy_mode: AutonomyMode::Supervised,
+        status,
+        prompt: format!("agent {id}"),
+        summary: None,
+        error: None,
+        diff_stat: None,
+        plan: Vec::new(),
+        recent_activity: Vec::new(),
+        created_at: 1,
+        finished_at: None,
+    };
+
+    // Empty state: hidden section and zeroed counts.
+    let mut state = session_state();
+    assert!(!state.left_pane.has_tasks_or_subagents());
+    assert_eq!(
+        state.left_pane.task_status_counts(),
+        SidebarWorkCounts::default()
+    );
+    assert_eq!(
+        state.left_pane.visible_task_limit(),
+        DEFAULT_SIDEBAR_TASK_ROWS
+    );
+    assert_eq!(
+        state.left_pane.visible_subagent_limit(),
+        DEFAULT_SIDEBAR_TASK_ROWS
+    );
+
+    // Single running task.
+    state
+        .left_pane
+        .set_tasks(vec![task("solo", TaskStatus::Running, 1)]);
+    assert!(state.left_pane.has_tasks_or_subagents());
+    assert_eq!(
+        state.left_pane.task_status_counts(),
+        SidebarWorkCounts {
+            attention: 0,
+            running: 1,
+            tasks: 1,
+            subagents: 0,
+        }
+    );
+
+    // Mixed task states: Parked > Running > Failed > Queued > Done/Cancelled, newest first per tier.
+    state.left_pane.set_tasks(vec![
+        task("cancelled-new", TaskStatus::Cancelled, 99),
+        task("done-old", TaskStatus::Done, 1),
+        task("done-new", TaskStatus::Done, 50),
+        task("queued-old", TaskStatus::Queued, 2),
+        task("queued-new", TaskStatus::Queued, 20),
+        task("failed-old", TaskStatus::Failed, 3),
+        task("failed-new", TaskStatus::Failed, 30),
+        task("running-old", TaskStatus::Running, 4),
+        task("running-new", TaskStatus::Running, 40),
+        task("parked-old", TaskStatus::Parked, 5),
+        task("parked-new", TaskStatus::Parked, 15),
+    ]);
+    let task_order: Vec<&str> = state
+        .left_pane
+        .ordered_tasks()
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(
+        task_order,
+        [
+            "parked-new",
+            "parked-old",
+            "running-new",
+            "running-old",
+            "failed-new",
+            "failed-old",
+            "queued-new",
+            "queued-old",
+            "cancelled-new",
+            "done-new",
+            "done-old",
+        ]
+    );
+
+    // Mixed subagents: Running > Failed > Completed/Cancelled, reverse-insertion order per tier.
+    for (id, status) in [
+        ("done-1", SubagentStatus::Completed),
+        ("fail-1", SubagentStatus::Failed),
+        ("run-1", SubagentStatus::Running),
+        ("cancel-1", SubagentStatus::Cancelled),
+        ("fail-2", SubagentStatus::Failed),
+        ("run-2", SubagentStatus::Running),
+    ] {
+        state.left_pane.upsert_subagent(subagent(id, status));
+    }
+    let agent_order: Vec<&str> = state
+        .left_pane
+        .ordered_subagents()
+        .iter()
+        .map(|a| a.agent_id.as_str())
+        .collect();
+    assert_eq!(
+        agent_order,
+        ["run-2", "run-1", "fail-2", "fail-1", "cancel-1", "done-1"]
+    );
+    assert_eq!(
+        state.left_pane.task_status_counts(),
+        SidebarWorkCounts {
+            attention: 6, // 2 parked + 2 failed tasks + 2 failed subagents
+            running: 4,   // 2 running tasks + 2 running subagents
+            tasks: 11,
+            subagents: 6,
+        }
+    );
+
+    // 51 tasks: reveal_more exposes the 51st entry without dropping data; reset returns to 50.
+    state.left_pane.subagents.clear();
+    let mut many_tasks: Vec<TaskSummary> = (0..51)
+        .map(|i| task(&format!("task-{i:02}"), TaskStatus::Done, i as i64))
+        .collect();
+    state.left_pane.set_tasks(many_tasks.clone());
+    assert_eq!(state.left_pane.tasks.len(), 51);
+    let initial_limit = state.left_pane.visible_task_limit();
+    assert_eq!(initial_limit, DEFAULT_SIDEBAR_TASK_ROWS);
+    let ordered = state.left_pane.ordered_tasks();
+    assert_eq!(ordered.len() - initial_limit, 1);
+    assert_eq!(ordered[50].id, "task-00");
+    state.left_pane.reveal_more_tasks();
+    assert!(state.left_pane.visible_task_limit() >= 51);
+    let revealed_ids: Vec<&str> = state
+        .left_pane
+        .ordered_tasks()
+        .into_iter()
+        .take(state.left_pane.visible_task_limit())
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(revealed_ids.len(), 51);
+    assert!(revealed_ids.contains(&"task-00"));
+
+    // Live status change from Queued -> Parked increments attention, promotes task, and keeps limit.
+    let saved_limit = state.left_pane.tasks_display_limit;
+    many_tasks[0].status = TaskStatus::Queued;
+    state.left_pane.set_tasks(many_tasks.clone());
+    assert_eq!(state.left_pane.task_status_counts().attention, 0);
+    many_tasks[0].status = TaskStatus::Parked;
+    state.left_pane.set_tasks(many_tasks);
+    assert_eq!(state.left_pane.task_status_counts().attention, 1);
+    assert_eq!(state.left_pane.ordered_tasks()[0].id, "task-00");
+    assert_eq!(state.left_pane.tasks_display_limit, saved_limit);
+    assert_eq!(state.left_pane.tasks.len(), 51);
+
+    state.left_pane.reset_task_limit();
+    assert_eq!(
+        state.left_pane.visible_task_limit(),
+        DEFAULT_SIDEBAR_TASK_ROWS
+    );
+
+    // 51 subagents: reveal_more exposes the 51st entry without dropping data; reset returns to 50.
+    state.left_pane.subagents.clear();
+    for i in 0..51 {
+        state.left_pane.upsert_subagent(subagent(
+            &format!("agent-{i:02}"),
+            SubagentStatus::Completed,
+        ));
+    }
+    assert_eq!(state.left_pane.subagents.len(), 51);
+    let initial_agent_limit = state.left_pane.visible_subagent_limit();
+    assert_eq!(initial_agent_limit, DEFAULT_SIDEBAR_TASK_ROWS);
+    let ordered_agents = state.left_pane.ordered_subagents();
+    assert_eq!(ordered_agents.len() - initial_agent_limit, 1);
+    assert_eq!(ordered_agents[50].agent_id, "agent-00");
+    state.left_pane.reveal_more_subagents();
+    assert!(state.left_pane.visible_subagent_limit() >= 51);
+    let revealed_agents: Vec<&str> = state
+        .left_pane
+        .ordered_subagents()
+        .into_iter()
+        .take(state.left_pane.visible_subagent_limit())
+        .map(|a| a.agent_id.as_str())
+        .collect();
+    assert_eq!(revealed_agents.len(), 51);
+    assert!(revealed_agents.contains(&"agent-00"));
+    assert_eq!(state.left_pane.subagents.len(), 51);
+
+    state.left_pane.reset_subagent_limit();
+    assert_eq!(
+        state.left_pane.visible_subagent_limit(),
+        DEFAULT_SIDEBAR_TASK_ROWS
+    );
 }
 
 #[test]
@@ -4760,6 +4977,120 @@ fn review_defaults_give_way_from_global_to_project_to_the_tab() {
     let branch = &mut state.right_pane.diffs_mut(tab_id).expect("diffs").branch;
     branch.choose_mode(false);
     assert!(state.request_branch_refresh().is_none());
+}
+
+#[test]
+fn tool_chooser_lifecycle_preserves_draft_focus_and_populated_tabs() {
+    use zeal_gui::actions::{InputFocus, KeyTarget, PendingConfirmation};
+    use zeal_gui::palette::build_palette_items;
+    use zeal_gui::right_pane::{RIGHT_PANE_TOOL_ORDER, ToolChooserAnchor};
+    use zeal_gui::settings_model::SettingsSection;
+
+    let mut state = session_state();
+    state.left_pane_open = true;
+    state.composer_text = "Keep this long draft intact while browsing tools.".to_string();
+    state.input_focus = InputFocus::ThreadFilter;
+
+    // Empty closed right pane opens the anchored chooser instead of shrinking chat.
+    state.toggle_right_pane();
+    assert!(!state.right_pane_open);
+    assert!(state.right_pane.tool_chooser.open);
+    assert_eq!(
+        state.right_pane.tool_chooser.anchor,
+        Some(ToolChooserAnchor::TitlebarButton)
+    );
+    assert_eq!(state.key_target(), KeyTarget::RightToolChooser);
+
+    // Dismissing restores prior valid focus and keeps the active composer draft.
+    assert!(state.dismiss_tool_chooser(true));
+    assert!(!state.right_pane.tool_chooser.open);
+    assert_eq!(state.input_focus, InputFocus::ThreadFilter);
+    assert_eq!(
+        state.composer_text,
+        "Keep this long draft intact while browsing tools."
+    );
+
+    // Dismissing when prior focus became invalid falls back cleanly to Composer.
+    state.toggle_right_pane();
+    state.left_pane_open = false;
+    assert!(state.dismiss_tool_chooser(true));
+    assert_eq!(state.input_focus, InputFocus::Composer);
+
+    // Selecting every tool from the chooser opens the right pane directly to it.
+    for tool in RIGHT_PANE_TOOL_ORDER {
+        state.right_pane_open = false;
+        state.right_pane.tab_entries.clear();
+        state.right_pane.open_tabs.clear();
+        state.right_pane.active_tab_id = None;
+        state.right_pane.launcher_open = true;
+        state.open_tool_chooser(ToolChooserAnchor::TitlebarButton);
+        state.select_tool_from_chooser(tool);
+        assert!(state.right_pane_open);
+        assert!(!state.right_pane.tool_chooser.open);
+        assert_eq!(state.right_pane.visible_tab(), Some(tool));
+        match tool {
+            RightPaneTab::Terminal => assert_eq!(state.input_focus, InputFocus::Terminal),
+            RightPaneTab::SideChat => assert_eq!(state.input_focus, InputFocus::SideChatInput),
+            _ => assert_eq!(state.input_focus, InputFocus::Composer),
+        }
+    }
+
+    // Focus isolation: palette, settings, and activity supersede/dismiss the chooser.
+    state.right_pane_open = false;
+    state.right_pane.tab_entries.clear();
+    state.right_pane.open_tabs.clear();
+    state.right_pane.active_tab_id = None;
+    state.open_tool_chooser(ToolChooserAnchor::TitlebarButton);
+    state.palette.open(build_palette_items(&[], &[]));
+    assert_eq!(state.key_target(), KeyTarget::Palette);
+    state.palette.close();
+    assert_eq!(state.key_target(), KeyTarget::RightToolChooser);
+    let _ = state.open_settings(SettingsSection::General);
+    assert!(!state.right_pane.tool_chooser.open);
+    state.settings.open = false;
+
+    state.open_tool_chooser(ToolChooserAnchor::TitlebarButton);
+    let _ = state.toggle_activity();
+    assert!(!state.right_pane.tool_chooser.open);
+    assert!(state.activity.is_expanded());
+    assert_eq!(state.input_focus, InputFocus::ActivityPanel);
+    state.close_activity();
+
+    // Closing a running side chat (last tab) collapses the right pane cleanly.
+    state.select_tool_from_chooser(RightPaneTab::SideChat);
+    let side_id = state.right_pane.active_tab_id.expect("side tab");
+    state.right_pane.side_mut(side_id).expect("side").draft = "side draft".to_string();
+    state.request_confirmation(PendingConfirmation::CloseRunningSideChat {
+        session_id: "s1".to_string(),
+        tab_id: side_id,
+        question_seq: 1,
+    });
+    let _ = state.confirm_pending_action();
+    assert!(!state.right_pane_open);
+    assert!(!state.right_pane.has_restorable_content());
+    assert_eq!(state.input_focus, InputFocus::Composer);
+
+    // Focus mode does not reopen an empty right pane.
+    state.left_pane_open = false;
+    state.right_pane_open = false;
+    state.saved_panes_before_focus = Some((false, true));
+    state.toggle_focus_mode();
+    assert!(state.left_pane_open);
+    assert!(!state.right_pane_open);
+
+    // Preserves populated terminal/browser/side-chat state across collapse & reopen.
+    state.select_tool_from_chooser(RightPaneTab::SideChat);
+    state.right_pane.active_side_mut().draft = "saved side draft".to_string();
+    state.toggle_right_pane();
+    assert!(!state.right_pane_open);
+    state.toggle_right_pane();
+    assert!(state.right_pane_open);
+    assert!(!state.right_pane.tool_chooser.open);
+    assert_eq!(state.right_pane.active_side().draft, "saved side draft");
+    assert_eq!(
+        state.composer_text,
+        "Keep this long draft intact while browsing tools."
+    );
 }
 
 #[test]
