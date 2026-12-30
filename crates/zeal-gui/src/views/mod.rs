@@ -897,6 +897,19 @@ impl ZealGuiApp {
         }
         self.model_selected_provider = Some(self.picker_spec().provider);
         self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+        let codex_available = self
+            .state
+            .available_backends
+            .iter()
+            .any(|b| b.backend == BackendKind::Codex && b.available);
+        let codex_checked = self
+            .state
+            .provider_models
+            .iter()
+            .any(|p| p.backend == BackendKind::Codex);
+        if codex_available && !codex_checked && !self.checking_providers {
+            self.check_agents();
+        }
     }
 
     pub(crate) fn picker_groups(&self) -> Vec<crate::models::ProviderGroup> {

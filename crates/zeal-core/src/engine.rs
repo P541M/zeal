@@ -3400,6 +3400,7 @@ impl CoreEngine {
                 if let Some(sign_in) = &self.sign_in {
                     sign_in.apply_cached_sign_in(&mut providers);
                     if allow_privileged {
+                        sign_in.announce_models();
                         sign_in.spawn_probes(self.settings_change());
                     }
                 }

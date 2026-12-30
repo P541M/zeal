@@ -3772,6 +3772,89 @@ fn thinking_is_live_only_while_the_model_is_thinking() {
 }
 
 #[test]
+fn provider_models_updated_drives_codex_notice_and_clears_on_missing_entry() {
+    use zeal_protocol::{
+        AdvertisedModel, BackendAvailability, BackendKind, ModelCatalog, ProviderModels,
+    };
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    // Codex not visible yet -> no notice.
+    assert_eq!(state.codex_catalog_notice(), None);
+
+    state.available_backends = vec![BackendAvailability {
+        backend: BackendKind::Codex,
+        acp_agent: None,
+        available: true,
+    }];
+    assert_eq!(
+        state.codex_catalog_notice(),
+        Some("Suggested Codex models. Not checked yet.")
+    );
+
+    let model = AdvertisedModel {
+        id: "gpt-9-future".to_string(),
+        display_name: "GPT-9 Future".to_string(),
+        description: String::new(),
+        is_default: true,
+        reasoning_efforts: vec!["high".to_string()],
+        default_reasoning_effort: Some("high".to_string()),
+        input_modalities: vec!["text".to_string()],
+    };
+
+    let states = [
+        (
+            ModelCatalog::Live {
+                models: vec![model.clone()],
+            },
+            None,
+        ),
+        (
+            ModelCatalog::Stale {
+                models: vec![model],
+            },
+            Some("Codex list may be out of date."),
+        ),
+        (ModelCatalog::Empty, Some("Codex reported no models.")),
+        (
+            ModelCatalog::Unsupported,
+            Some("Suggested Codex models. This CLI can't list yours."),
+        ),
+        (
+            ModelCatalog::Failed,
+            Some("Suggested Codex models. Couldn't load yours."),
+        ),
+    ];
+
+    for (catalog, expected) in states {
+        state.apply_event(env(
+            "",
+            0,
+            ServerEvent::ProviderModelsUpdated {
+                providers: vec![ProviderModels {
+                    backend: BackendKind::Codex,
+                    catalog,
+                }],
+            },
+        ));
+        assert_eq!(state.codex_catalog_notice(), expected);
+    }
+
+    // A later event without Codex clears the list back to unchecked suggestions.
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::ProviderModelsUpdated {
+            providers: Vec::new(),
+        },
+    ));
+    assert!(state.provider_models.is_empty());
+    assert_eq!(
+        state.codex_catalog_notice(),
+        Some("Suggested Codex models. Not checked yet.")
+    );
+}
+
+#[test]
 fn long_completed_replay_and_deliberate_scroll_discipline() {
     use zeal_gui::state::ChatScrollState;
 

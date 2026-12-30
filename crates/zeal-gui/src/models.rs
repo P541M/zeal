@@ -1,7 +1,8 @@
 //! Curated model catalog, connected-provider filtering, and adaptive reasoning-level clamping.
 
 use zeal_protocol::{
-    ApiKeySource, BackendAvailability, BackendKind, LlmProviderKind, ProviderKeyStatus,
+    AdvertisedModel, ApiKeySource, BackendAvailability, BackendKind, LlmProviderKind, ModelCatalog,
+    ProviderKeyStatus, ProviderModels,
 };
 
 /// Visual provider brand shown in the chat-pane pill and model selector headers.
@@ -186,12 +187,11 @@ impl ModelSpec {
 
 /// Returns the provider-default selectable row for a CLI backend (`Claude` or `Codex`).
 ///
-/// Its `supported_reasoning` is the intersection of stops supported by every curated
+/// Its `supported_reasoning` is the intersection of stops supported by every
 /// catalog entry of that backend, keeping effort controls usable while leaving
 /// `default_reasoning` and `unset_display_reasoning` unset (`None`).
 #[must_use]
-pub fn provider_default_spec(backend: BackendKind) -> ModelSpec {
-    let catalog = curated_catalog(&[]);
+pub fn provider_default_spec(backend: BackendKind, catalog: &[ModelSpec]) -> ModelSpec {
     let mut common_reasoning: Option<Vec<ReasoningLevel>> = None;
     for entry in catalog.iter().filter(|m| m.backend == backend) {
         match &mut common_reasoning {
@@ -228,9 +228,78 @@ pub struct ProviderGroup {
     pub models: Vec<ModelSpec>,
 }
 
-/// Returns the full curated model catalog including any available ACP agents.
+fn exact_wire_level(s: &str) -> Option<ReasoningLevel> {
+    [
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::Medium,
+        ReasoningLevel::High,
+        ReasoningLevel::XHigh,
+    ]
+    .into_iter()
+    .find(|lvl| lvl.as_wire_str() == s)
+}
+
+fn advertised_to_spec(backend: BackendKind, m: &AdvertisedModel) -> ModelSpec {
+    let provider = match backend {
+        BackendKind::Codex => ProviderBrand::Codex,
+        BackendKind::Claude => ProviderBrand::ClaudeCode,
+        BackendKind::Native => ProviderBrand::Anthropic,
+        BackendKind::Acp | BackendKind::Echo => ProviderBrand::Acp,
+    };
+    let (supported_reasoning, default_reasoning, unset_display_reasoning) =
+        match m.default_reasoning_effort.as_deref() {
+            Some(raw) => match exact_wire_level(raw) {
+                Some(default_lvl) => {
+                    let mut supported: Vec<ReasoningLevel> = m
+                        .reasoning_efforts
+                        .iter()
+                        .filter_map(|s| exact_wire_level(s))
+                        .collect();
+                    supported.sort();
+                    supported.dedup();
+                    let default_in_supported =
+                        supported.contains(&default_lvl).then_some(default_lvl);
+                    (supported, default_in_supported, Some(default_lvl))
+                }
+                // Unknown default effort: hide the slider and send no effort, so
+                // `clamp_reasoning_for_switch` never fabricates an unchosen level.
+                None => (Vec::new(), None, None),
+            },
+            None => {
+                let mut supported: Vec<ReasoningLevel> = m
+                    .reasoning_efforts
+                    .iter()
+                    .filter_map(|s| exact_wire_level(s))
+                    .collect();
+                supported.sort();
+                supported.dedup();
+                (supported, None, None)
+            }
+        };
+    ModelSpec {
+        id: m.id.clone(),
+        display_name: m.display_name.clone(),
+        description: m.description.clone(),
+        provider,
+        backend,
+        acp_agent: None,
+        supported_reasoning,
+        default_reasoning,
+        unset_display_reasoning,
+        context_window_tokens: 0,
+        speed: 0,
+        intelligence: 0,
+    }
+}
+
+/// Returns the full curated model catalog including any available ACP agents and
+/// live/stale/empty discovered provider catalogs.
 #[must_use]
-pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelSpec> {
+pub fn curated_catalog(
+    available_backends: &[BackendAvailability],
+    provider_models: &[ProviderModels],
+) -> Vec<ModelSpec> {
     use ReasoningLevel as R;
 
     let mut models = vec![
@@ -465,6 +534,28 @@ pub fn curated_catalog(available_backends: &[BackendAvailability]) -> Vec<ModelS
         },
     ];
 
+    // Replace curated Codex suggestions when a live, stale, or empty catalog was reported.
+    if let Some(codex) = provider_models
+        .iter()
+        .find(|p| p.backend == BackendKind::Codex)
+    {
+        match &codex.catalog {
+            ModelCatalog::Live { models: discovered }
+            | ModelCatalog::Stale { models: discovered } => {
+                models.retain(|m| m.backend != BackendKind::Codex);
+                models.extend(
+                    discovered
+                        .iter()
+                        .map(|m| advertised_to_spec(BackendKind::Codex, m)),
+                );
+            }
+            ModelCatalog::Empty => {
+                models.retain(|m| m.backend != BackendKind::Codex);
+            }
+            ModelCatalog::Unsupported | ModelCatalog::Failed => {}
+        }
+    }
+
     // Dynamic ACP entries for installed/available ACP agents.
     for entry in available_backends {
         if entry.backend == BackendKind::Acp
@@ -556,11 +647,12 @@ fn synthesize_fallback_spec(
     active_backend: BackendKind,
     active_model: Option<&str>,
     active_acp_agent: Option<&str>,
+    catalog: &[ModelSpec],
 ) -> ModelSpec {
     let trimmed_model = active_model.map(str::trim).filter(|s| !s.is_empty());
     if trimmed_model.is_none() && matches!(active_backend, BackendKind::Claude | BackendKind::Codex)
     {
-        return provider_default_spec(active_backend);
+        return provider_default_spec(active_backend, catalog);
     }
     let (provider, display_name, id) = match active_backend {
         BackendKind::Native => match trimmed_model {
@@ -646,12 +738,15 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
         .split_whitespace()
         .map(|tok| tok.to_ascii_lowercase())
         .collect();
+    let allow_manual_codex = !trimmed.chars().any(char::is_whitespace);
 
-    groups
+    // Kept for the end, so that Enter picks a real match of a later provider first.
+    let mut manual_only = None;
+    let mut filtered: Vec<ProviderGroup> = groups
         .iter()
         .filter_map(|group| {
             let provider_lower = group.brand.label().to_ascii_lowercase();
-            let models: Vec<ModelSpec> = group
+            let mut models: Vec<ModelSpec> = group
                 .models
                 .iter()
                 .filter(|m| {
@@ -665,16 +760,42 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
                 })
                 .cloned()
                 .collect();
-            if models.is_empty() {
-                None
-            } else {
-                Some(ProviderGroup {
-                    brand: group.brand,
-                    models,
-                })
+            let no_match = models.is_empty();
+            if group.brand == ProviderBrand::Codex
+                && allow_manual_codex
+                && !group.models.iter().any(|m| m.id == trimmed)
+            {
+                models.push(ModelSpec {
+                    id: trimmed.to_string(),
+                    display_name: format!("Use \"{trimmed}\" with Codex"),
+                    description: "Send this model ID directly to Codex.".to_string(),
+                    provider: ProviderBrand::Codex,
+                    backend: BackendKind::Codex,
+                    acp_agent: None,
+                    supported_reasoning: Vec::new(),
+                    default_reasoning: None,
+                    unset_display_reasoning: None,
+                    context_window_tokens: 0,
+                    speed: 0,
+                    intelligence: 0,
+                });
             }
+            if models.is_empty() {
+                return None;
+            }
+            let found = ProviderGroup {
+                brand: group.brand,
+                models,
+            };
+            if no_match {
+                manual_only = Some(found);
+                return None;
+            }
+            Some(found)
         })
-        .collect()
+        .collect();
+    filtered.extend(manual_only);
+    filtered
 }
 
 /// Filters the curated catalog to connected providers and synthesizes a fallback entry
@@ -683,11 +804,12 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
 pub fn visible_provider_groups(
     provider_keys: &[ProviderKeyStatus],
     available_backends: &[BackendAvailability],
+    provider_models: &[ProviderModels],
     active_backend: BackendKind,
     active_model: Option<&str>,
     active_acp_agent: Option<&str>,
 ) -> Vec<ProviderGroup> {
-    let catalog = curated_catalog(available_backends);
+    let catalog = curated_catalog(available_backends, provider_models);
     let mut groups: Vec<ProviderGroup> = Vec::new();
 
     for brand in ProviderBrand::ORDER {
@@ -713,9 +835,11 @@ pub fn visible_provider_groups(
             .collect();
         match brand {
             ProviderBrand::ClaudeCode => {
-                models.insert(0, provider_default_spec(BackendKind::Claude))
+                models.insert(0, provider_default_spec(BackendKind::Claude, &catalog))
             }
-            ProviderBrand::Codex => models.insert(0, provider_default_spec(BackendKind::Codex)),
+            ProviderBrand::Codex => {
+                models.insert(0, provider_default_spec(BackendKind::Codex, &catalog))
+            }
             _ => {}
         }
         if !models.is_empty() {
@@ -737,7 +861,7 @@ pub fn visible_provider_groups(
             .find(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
             .cloned()
             .unwrap_or_else(|| {
-                synthesize_fallback_spec(active_backend, active_model, active_acp_agent)
+                synthesize_fallback_spec(active_backend, active_model, active_acp_agent, &catalog)
             });
         if let Some(group) = groups.iter_mut().find(|g| g.brand == fallback.provider) {
             group.models.insert(0, fallback);
@@ -762,6 +886,7 @@ pub fn resolve_active_model(
     active_backend: BackendKind,
     active_model: Option<&str>,
     active_acp_agent: Option<&str>,
+    catalog: &[ModelSpec],
 ) -> ModelSpec {
     for group in groups {
         if let Some(found) = group
@@ -772,7 +897,7 @@ pub fn resolve_active_model(
             return found.clone();
         }
     }
-    synthesize_fallback_spec(active_backend, active_model, active_acp_agent)
+    synthesize_fallback_spec(active_backend, active_model, active_acp_agent, catalog)
 }
 
 /// Returns `true` when picking `spec` would change nothing about the session.
@@ -863,7 +988,7 @@ mod tests {
     fn configured_default_is_a_curated_native_anthropic_model() {
         let default = zeal_core::config::ZealConfig::default().llm.default_model;
         assert!(
-            curated_catalog(&[]).iter().any(|spec| {
+            curated_catalog(&[], &[]).iter().any(|spec| {
                 spec.provider == ProviderBrand::Anthropic
                     && model_matches_active(spec, BackendKind::Native, Some(&default), None)
             }),
@@ -873,7 +998,7 @@ mod tests {
 
     #[test]
     fn native_gpt_54_hides_reasoning_but_codex_keeps_it() {
-        let models = curated_catalog(&[]);
+        let models = curated_catalog(&[], &[]);
         let native = models
             .iter()
             .find(|spec| spec.id == "openai/gpt-5.4")
@@ -914,6 +1039,7 @@ mod tests {
         let groups = visible_provider_groups(
             &keys,
             &clis,
+            &[],
             BackendKind::Native,
             Some("anthropic/claude-opus-4-6"),
             None,
@@ -934,15 +1060,16 @@ mod tests {
             cli(BackendKind::Codex, None, false),
         ];
         assert!(!has_any_connected_provider(&keys, &clis));
-        let groups = visible_provider_groups(&keys, &clis, BackendKind::Claude, None, None);
+        let groups = visible_provider_groups(&keys, &clis, &[], BackendKind::Claude, None, None);
         assert!(!groups.is_empty(), "popup must never be empty");
-        let active = resolve_active_model(&groups, BackendKind::Claude, None, None);
+        let catalog = curated_catalog(&clis, &[]);
+        let active = resolve_active_model(&groups, BackendKind::Claude, None, None, &catalog);
         assert_eq!(active.provider, ProviderBrand::ClaudeCode);
     }
 
     #[test]
     fn clamps_xhigh_down_to_high_and_clears_for_gpt4o() {
-        let catalog = curated_catalog(&[]);
+        let catalog = curated_catalog(&[], &[]);
         let flash = catalog
             .iter()
             .find(|m| m.id == "gemini/gemini-2.5-flash")
@@ -972,7 +1099,7 @@ mod tests {
 
     #[test]
     fn effective_reasoning_respects_unset_provider_defaults() {
-        let catalog = curated_catalog(&[]);
+        let catalog = curated_catalog(&[], &[]);
         let opus = catalog
             .iter()
             .find(|m| m.id == "anthropic/claude-opus-4-6")
@@ -1003,7 +1130,7 @@ mod tests {
             cli(BackendKind::Acp, Some("my-agent"), true),
             cli(BackendKind::Acp, Some("opencode"), false),
         ];
-        let groups = visible_provider_groups(&[], &clis, BackendKind::Acp, None, Some("agy"));
+        let groups = visible_provider_groups(&[], &clis, &[], BackendKind::Acp, None, Some("agy"));
         let acp_group = groups
             .iter()
             .find(|g| g.brand == ProviderBrand::Acp)
@@ -1027,7 +1154,7 @@ mod tests {
             cli(BackendKind::Acp, Some("agy"), true),
         ];
         let exp_groups =
-            visible_provider_groups(&[], &exp_clis, BackendKind::Acp, None, Some("gemini"));
+            visible_provider_groups(&[], &exp_clis, &[], BackendKind::Acp, None, Some("gemini"));
         let exp_models = &exp_groups
             .iter()
             .find(|g| g.brand == ProviderBrand::Acp)
@@ -1058,7 +1185,8 @@ mod tests {
         ] {
             for connected in [true, false] {
                 let clis = vec![cli(backend, None, connected)];
-                let groups = visible_provider_groups(&[], &clis, backend, None, None);
+                let catalog = curated_catalog(&clis, &[]);
+                let groups = visible_provider_groups(&[], &clis, &[], backend, None, None);
                 let group = groups
                     .iter()
                     .find(|g| g.brand == brand)
@@ -1070,7 +1198,7 @@ mod tests {
                     .collect();
                 assert_eq!(default_rows.len(), 1, "exactly one default row");
 
-                let active = resolve_active_model(&groups, backend, None, None);
+                let active = resolve_active_model(&groups, backend, None, None, &catalog);
                 assert!(active.is_provider_default());
                 assert_eq!(active.id, "");
                 assert_eq!(active.context_window_label(), "");
@@ -1098,16 +1226,18 @@ mod tests {
                         g
                     })
                     .collect();
-                let active_rev = resolve_active_model(&reversed, backend, None, None);
+                let active_rev = resolve_active_model(&reversed, backend, None, None, &catalog);
                 assert_eq!(active_rev, active);
                 reversed.clear();
             }
 
             // Custom unknown ID gives one synthesized active row with the ID unchanged.
             let clis = vec![cli(backend, None, true)];
+            let catalog = curated_catalog(&clis, &[]);
             let groups =
-                visible_provider_groups(&[], &clis, backend, Some("my-org/custom-id"), None);
-            let active = resolve_active_model(&groups, backend, Some("my-org/custom-id"), None);
+                visible_provider_groups(&[], &clis, &[], backend, Some("my-org/custom-id"), None);
+            let active =
+                resolve_active_model(&groups, backend, Some("my-org/custom-id"), None, &catalog);
             assert_eq!(active.id, "my-org/custom-id");
             assert_eq!(active.context_window_label(), "");
             assert!(!active.is_provider_default());
@@ -1121,7 +1251,7 @@ mod tests {
             key(LlmProviderKind::Gemini, ApiKeySource::Keychain),
             key(LlmProviderKind::OpenAi, ApiKeySource::Keychain),
         ];
-        let groups = visible_provider_groups(&keys, &[], BackendKind::Native, None, None);
+        let groups = visible_provider_groups(&keys, &[], &[], BackendKind::Native, None, None);
 
         let by_provider = filter_provider_groups(&groups, "gemini");
         assert_eq!(by_provider.len(), 1);
@@ -1135,5 +1265,118 @@ mod tests {
 
         let empty = filter_provider_groups(&groups, "nonexistent-xyz");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn discovered_codex_catalog_replaces_suggestions_and_handles_efforts_and_manual_entry() {
+        let clis = vec![cli(BackendKind::Codex, None, true)];
+        let live = vec![ProviderModels {
+            backend: BackendKind::Codex,
+            catalog: ModelCatalog::Live {
+                models: vec![
+                    AdvertisedModel {
+                        id: "gpt-9-future".to_string(),
+                        display_name: "GPT-9 Future".to_string(),
+                        description: "Discovered model".to_string(),
+                        is_default: true,
+                        reasoning_efforts: vec![
+                            "low".to_string(),
+                            "high".to_string(),
+                            "max".to_string(),
+                            "none".to_string(),
+                        ],
+                        default_reasoning_effort: Some("high".to_string()),
+                        input_modalities: vec!["text".to_string()],
+                    },
+                    AdvertisedModel {
+                        id: "gpt-9-ultra".to_string(),
+                        display_name: "GPT-9 Ultra".to_string(),
+                        description: "Unknown default effort".to_string(),
+                        is_default: false,
+                        reasoning_efforts: vec!["low".to_string(), "ultra".to_string()],
+                        default_reasoning_effort: Some("ultra".to_string()),
+                        input_modalities: vec!["text".to_string()],
+                    },
+                ],
+            },
+        }];
+
+        let groups = visible_provider_groups(&[], &clis, &live, BackendKind::Codex, None, None);
+        let codex = groups
+            .iter()
+            .find(|g| g.brand == ProviderBrand::Codex)
+            .expect("Codex group");
+        let ids: Vec<&str> = codex.models.iter().map(|m| m.id.as_str()).collect();
+        // One default row + discovered rows only; curated rows like gpt-5.3-codex are gone.
+        assert_eq!(ids, vec!["", "gpt-9-future", "gpt-9-ultra"]);
+        assert!(!ids.contains(&"gpt-5.3-codex"));
+        assert_eq!(
+            codex
+                .models
+                .iter()
+                .filter(|m| m.is_provider_default())
+                .count(),
+            1
+        );
+
+        // `max` and `none` must not be mapped to XHigh / Off.
+        let future = &codex.models[1];
+        assert_eq!(
+            future.supported_reasoning,
+            vec![ReasoningLevel::Low, ReasoningLevel::High]
+        );
+        assert_eq!(future.unset_display_reasoning, Some(ReasoningLevel::High));
+        assert_eq!(future.context_window_tokens, 0);
+
+        // Unknown default effort hides the slider completely.
+        let ultra = &codex.models[2];
+        assert!(ultra.supported_reasoning.is_empty());
+        assert_eq!(ultra.default_reasoning, None);
+        assert_eq!(ultra.unset_display_reasoning, None);
+
+        // Failed keeps curated suggestions.
+        let failed = vec![ProviderModels {
+            backend: BackendKind::Codex,
+            catalog: ModelCatalog::Failed,
+        }];
+        let failed_groups =
+            visible_provider_groups(&[], &clis, &failed, BackendKind::Codex, None, None);
+        let failed_codex = failed_groups
+            .iter()
+            .find(|g| g.brand == ProviderBrand::Codex)
+            .expect("Codex group on Failed");
+        assert!(failed_codex.models.iter().any(|m| m.id == "gpt-5.3-codex"));
+
+        // Manual entry appears for an unknown single-token query and not for an exact match.
+        let manual = filter_provider_groups(&groups, "custom-codex-1");
+        let manual_codex = manual
+            .iter()
+            .find(|g| g.brand == ProviderBrand::Codex)
+            .expect("Codex group kept for manual entry");
+        assert_eq!(manual_codex.models.len(), 1);
+        assert_eq!(manual_codex.models[0].id, "custom-codex-1");
+        assert_eq!(
+            manual_codex.models[0].display_name,
+            "Use \"custom-codex-1\" with Codex"
+        );
+        assert!(manual_codex.models[0].supported_reasoning.is_empty());
+
+        // A real match of a later provider stays ahead of the manual row.
+        let with_acp = [clis[0].clone(), cli(BackendKind::Acp, Some("agy"), true)];
+        let acp_groups =
+            visible_provider_groups(&[], &with_acp, &live, BackendKind::Codex, None, None);
+        let brands: Vec<_> = filter_provider_groups(&acp_groups, "agy")
+            .iter()
+            .map(|g| g.brand)
+            .collect();
+        assert_eq!(brands, [ProviderBrand::Acp, ProviderBrand::Codex]);
+
+        let exact = filter_provider_groups(&groups, "gpt-9-future");
+        let exact_codex = exact
+            .iter()
+            .find(|g| g.brand == ProviderBrand::Codex)
+            .expect("Codex group for exact match");
+        assert_eq!(exact_codex.models.len(), 1);
+        assert_eq!(exact_codex.models[0].display_name, "GPT-9 Future");
     }
 }

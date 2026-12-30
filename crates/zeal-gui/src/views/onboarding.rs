@@ -1011,7 +1011,7 @@ fn render_api_key_choices(
     let masked = app.state.settings.masked_api_key();
     let saving = app.state.settings.saving_api_key;
     let key_error = app.state.setup.api_key_error.clone();
-    let models = curated_catalog(&app.state.available_backends);
+    let models = curated_catalog(&app.state.available_backends, &[]);
     let compatible_models: Vec<_> = models
         .into_iter()
         .filter(|m| m.backend == BackendKind::Native && m.provider == provider_brand(selected))

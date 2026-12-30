@@ -4047,7 +4047,7 @@ fn side_model_choices_stay_in_their_thread() {
     let tab1 = state.right_pane.open_new_tab(RightPaneTab::SideChat);
     let tab2 = state.right_pane.open_new_tab(RightPaneTab::SideChat);
 
-    let catalog = zeal_gui::models::curated_catalog(&state.available_backends);
+    let catalog = zeal_gui::models::curated_catalog(&state.available_backends, &[]);
     let model_b = catalog
         .iter()
         .find(|s| s.backend == BackendKind::Native && s.id.contains("gpt-5"))
@@ -4141,7 +4141,7 @@ fn side_model_choices_stay_in_their_thread() {
     );
 
     // Selecting a CLI backend for a side chat is rejected and changes nothing.
-    let claude_spec = zeal_gui::models::provider_default_spec(BackendKind::Claude);
+    let claude_spec = zeal_gui::models::provider_default_spec(BackendKind::Claude, &catalog);
     let err = state
         .select_side_model(tab1, &claude_spec)
         .expect_err("CLI route must be rejected");

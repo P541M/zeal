@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1893,6 +1893,49 @@ pub struct ProviderHealthEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<CliSignIn>,
     pub last_checked_at: i64,
+}
+
+/// One model that a provider's CLI lists, with the provider's own strings unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvertisedModel {
+    /// The value to send to the provider.
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    /// The provider's recommended model. The user's CLI may be set to another one.
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+}
+
+/// What is known about the models of a provider's active account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModelCatalog {
+    Live {
+        models: Vec<AdvertisedModel>,
+    },
+    /// Listed earlier for this account. The last refresh failed or the sign-in expired.
+    Stale {
+        models: Vec<AdvertisedModel>,
+    },
+    Empty,
+    /// The CLI cannot list models.
+    Unsupported,
+    Failed,
+}
+
+/// Discovered model catalog for one provider backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModels {
+    pub backend: BackendKind,
+    pub catalog: ModelCatalog,
 }
 
 /// Availability of an external CLI or ACP backend detected on this machine.
@@ -3799,6 +3842,11 @@ pub enum ServerEvent {
     ProviderLoginUpdated {
         status: ProviderLoginStatus,
     },
+    /// Complete replacement. A provider that is missing has not been checked, or is signed out.
+    /// Never stored.
+    ProviderModelsUpdated {
+        providers: Vec<ProviderModels>,
+    },
     /// Private sign-in URL and optional device code delivered only to the initiating client.
     ProviderLoginPrompt {
         login_id: String,
@@ -3850,7 +3898,8 @@ impl ServerEvent {
             | Self::ConnectionUpdated { .. }
             | Self::ConnectionActionFailed { .. }
             | Self::ProviderLoginUpdated { .. }
-            | Self::ProviderLoginPrompt { .. } => true,
+            | Self::ProviderLoginPrompt { .. }
+            | Self::ProviderModelsUpdated { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }
