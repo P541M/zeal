@@ -930,7 +930,7 @@ fn format_context_tokens(tokens: u64, compact: bool) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (idx, ch) in digits.chars().enumerate() {
         let remaining = digits.len() - idx;
-        if idx > 0 && remaining.is_multiple_of(3) {
+        if idx > 0 && remaining % 3 == 0 {
             out.push(',');
         }
         out.push(ch);
@@ -974,9 +974,7 @@ impl ContextRingState {
     pub fn set_hovered(&mut self, hovered: bool) -> bool {
         let prev = *self;
         self.hovered = hovered;
-        if hovered && !prev.hovered {
-            self.dismissed_by_escape = false;
-        } else if !hovered && !self.focused {
+        if (hovered && !prev.hovered) || (!hovered && !self.focused) {
             self.dismissed_by_escape = false;
         }
         *self != prev
@@ -986,9 +984,7 @@ impl ContextRingState {
     pub fn set_focused(&mut self, focused: bool) -> bool {
         let prev = *self;
         self.focused = focused;
-        if focused && !prev.focused {
-            self.dismissed_by_escape = false;
-        } else if !focused && !self.hovered {
+        if (focused && !prev.focused) || (!focused && !self.hovered) {
             self.dismissed_by_escape = false;
         }
         *self != prev
@@ -9506,10 +9502,12 @@ impl GuiState {
                 cost_micros,
                 context_window_tokens,
             } => {
-                if let Some(limit) = context_window_tokens
-                    && let Some(report) = &self.model_report
-                {
-                    self.reported_window = Some((report.backend, report.requested.clone(), limit));
+                if let Some(limit) = context_window_tokens.filter(|&n| n > 0) {
+                    let (backend, requested) = match &self.model_report {
+                        Some(report) => (report.backend, report.requested.clone()),
+                        None => (self.active_backend, self.model.clone()),
+                    };
+                    self.reported_window = Some((backend, requested, limit));
                     self.sync_context_window_for_active_model();
                 }
                 if input_tokens.is_some() || output_tokens.is_some() {
@@ -9517,6 +9515,11 @@ impl GuiState {
                 }
                 if let Some(v) = input_tokens {
                     self.context_gauge.input_tokens = v;
+                    if output_tokens.is_none() {
+                        // A new turn's prompt count already includes prior turn output;
+                        // clear stale output_tokens so we don't double-count.
+                        self.context_gauge.output_tokens = 0;
+                    }
                 }
                 if let Some(v) = cached_tokens {
                     self.context_gauge.cached_tokens = v;

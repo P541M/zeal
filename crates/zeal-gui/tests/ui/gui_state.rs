@@ -4663,8 +4663,8 @@ fn context_ring_breakdown_handles_measured_estimated_unknown_clamped_and_large_c
     assert_eq!(unknown_est.remaining_tokens, None);
     assert!(unknown_est.remaining_label.contains("Estimated"));
 
-    // Known capacity + authoritative UsageUpdated clears the estimate flag.
-    state.context_gauge.window_tokens = 1_048_576;
+    // Known capacity reported directly by UsageUpdated (even without ModelReported) +
+    // authoritative UsageUpdated clears the estimate flag.
     state.apply_event(env(
         "s1",
         3,
@@ -4673,7 +4673,7 @@ fn context_ring_breakdown_handles_measured_estimated_unknown_clamped_and_large_c
             cached_tokens: Some(4_000),
             output_tokens: Some(996),
             cost_micros: None,
-            context_window_tokens: None,
+            context_window_tokens: Some(1_048_576),
         },
     ));
     let measured = state.context_breakdown();
@@ -4686,19 +4686,34 @@ fn context_ring_breakdown_handles_measured_estimated_unknown_clamped_and_large_c
     assert_eq!(measured.usage_label, "20,996 / 1,048,576 tokens");
     assert_eq!(measured.remaining_label, "1,027,580 tokens remaining");
 
-    // Streaming more tokens on top of measured usage marks the total estimated again.
+    // Next turn's input_tokens-only report reflects current session context (replacing prior
+    // turn's stale output_tokens rather than accumulating billed totals).
     state.apply_event(env(
         "s1",
         4,
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(21_000),
+            cached_tokens: None,
+            output_tokens: None,
+            cost_micros: None,
+            context_window_tokens: None,
+        },
+    ));
+    assert_eq!(state.context_breakdown().used_tokens, 21_000);
+
+    // Streaming more tokens on top of measured usage marks the total estimated again.
+    state.apply_event(env(
+        "s1",
+        5,
         ServerEvent::TokenDelta {
             text: "c".repeat(3_000),
         },
     ));
     let streaming_est = state.context_breakdown();
     assert!(streaming_est.is_estimated);
-    assert_eq!(streaming_est.used_tokens, 21_996);
+    assert_eq!(streaming_est.used_tokens, 22_000);
     assert!(streaming_est.percent_label.starts_with('~'));
-    assert_eq!(streaming_est.usage_label, "~21,996 / 1,048,576 tokens");
+    assert_eq!(streaming_est.usage_label, "~22,000 / 1,048,576 tokens");
     assert!(streaming_est.remaining_label.contains("estimated"));
 
     // Compaction updates used tokens honestly as an estimate until next UsageUpdated.

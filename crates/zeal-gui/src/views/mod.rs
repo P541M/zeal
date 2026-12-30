@@ -4879,11 +4879,9 @@ impl ZealGuiApp {
             if let Some(focused) = self.state.focused_message_action {
                 match key {
                     "tab" if !primary_mod && !ks.modifiers.alt => {
-                        if !self.state.step_message_action_focus(shift)
-                            && !shift
-                            && self.review_takes_tab()
-                        {
-                            window.focus_next();
+                        if !self.state.step_message_action_focus(shift) && !shift {
+                            self.context_ring_focus.focus(window);
+                            self.state.set_context_ring_focused(true);
                         }
                         cx.notify();
                         return;
