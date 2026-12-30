@@ -1226,6 +1226,22 @@ async fn clear_profile_refuses_while_running_and_stays_in_the_browser_folder() {
     std::fs::create_dir_all(&outside).expect("outside");
     std::fs::write(outside.join("keep"), "keep").expect("write");
     std::fs::write(profile.join("cookies"), "12345").expect("write");
+    // A file that another program holds open makes the deletion fail, and say so.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(profile.join("cookies"))
+            .expect("lock");
+        let err = timeout(WAIT, f.manager.clear_profile(&ws))
+            .await
+            .expect("timeout")
+            .expect_err("locked");
+        assert!(matches!(err, BrowserError::Refused(_)), "{err}");
+        drop(held);
+    }
     link_dir(&profile.join("link"), &outside);
     assert_eq!(f.manager.profile_bytes(&ws), Some(5));
     let freed = timeout(WAIT, f.manager.clear_profile(&ws))

@@ -8648,6 +8648,13 @@ impl GuiState {
                 }
                 return;
             }
+            ServerEvent::BrowserHistory {
+                workspace_root,
+                entries,
+            } => {
+                self.settings.apply_browser_history(workspace_root, entries);
+                return;
+            }
             ServerEvent::BrowserInfo {
                 detected,
                 profile_bytes,
@@ -10465,7 +10472,7 @@ impl GuiState {
                 self.apply_pull_mutation_result(preview_id, request_id, outcome);
             }
             ServerEvent::DaemonStopping { reason } => self.daemon_stopping = Some(reason),
-            ServerEvent::BrowserInfo { .. } => {}
+            ServerEvent::BrowserInfo { .. } | ServerEvent::BrowserHistory { .. } => {}
         }
         if self.blocks.len() < self.block_seqs.len() {
             self.block_seqs.truncate(self.blocks.len());
