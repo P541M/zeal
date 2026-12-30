@@ -793,6 +793,9 @@ impl ZealGuiApp {
         if merged && let Some(session_id) = active {
             self.send(ClientCommand::ListWorktrees { session_id });
         }
+        if is_session_changes && let Some(cmd) = self.state.take_detail_refresh() {
+            self.send(cmd);
+        }
         if is_session_changes && let Some(cmd) = self.state.take_trailing_changes_refresh() {
             self.send(cmd);
         } else if refresh_changes
@@ -4151,6 +4154,13 @@ impl ZealGuiApp {
         }
     }
 
+    /// Whether Tab moves on from the composer to the buttons of a visible Review tab.
+    fn review_takes_tab(&self) -> bool {
+        self.state.key_target() == KeyTarget::Composer
+            && self.state.right_pane_open
+            && self.state.right_pane.is_showing_tab(RightPaneTab::Diffs)
+    }
+
     /// Keyboard focus for the sign-in buttons. Returns `true` if the key is used up.
     fn handle_button_focus_key(
         &mut self,
@@ -4165,6 +4175,9 @@ impl ZealGuiApp {
         }
         let ks = &event.keystroke;
         let settings = &self.state.settings;
+        let button_focused = window
+            .focused(cx)
+            .is_some_and(|focused| focused != self.focus_handle);
         let tab_cycles = (self.state.setup.open && self.state.setup.step == SetupStep::Agent)
             || (settings.open
                 && !settings.raw_editor_open
@@ -4174,10 +4187,8 @@ impl ZealGuiApp {
                         | SettingsFocus::SkillEditor
                         | SettingsFocus::NewSkillBody
                 ))
-            || (!settings.open && self.state.input_focus == InputFocus::Conversation);
-        let button_focused = window
-            .focused(cx)
-            .is_some_and(|focused| focused != self.focus_handle);
+            || (!settings.open && self.state.input_focus == InputFocus::Conversation)
+            || (button_focused && self.review_takes_tab());
         let modified = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
         match focus_key(
             &ks.key,
@@ -4198,6 +4209,15 @@ impl ZealGuiApp {
         }
         cx.notify();
         true
+    }
+
+    /// Closes the overflow menu of every Review tab. Returns `true` if one was open.
+    fn close_review_menus(&mut self) -> bool {
+        let mut closed = false;
+        for diffs in self.state.right_pane.iter_diffs_mut() {
+            closed |= std::mem::take(&mut diffs.header_menu);
+        }
+        closed
     }
 
     fn handle_key_down(
@@ -4469,6 +4489,11 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
+        if key == "escape" && self.close_review_menus() {
+            self.focus_handle.focus(window);
+            cx.notify();
+            return;
+        }
         if ks.modifiers.alt
             && matches!(key, "[" | "]")
             && self.state.right_pane_open
@@ -4622,7 +4647,12 @@ impl ZealGuiApp {
             if let Some(focused) = self.state.focused_message_action {
                 match key {
                     "tab" if !primary_mod && !ks.modifiers.alt => {
-                        self.state.step_message_action_focus(shift);
+                        if !self.state.step_message_action_focus(shift)
+                            && !shift
+                            && self.review_takes_tab()
+                        {
+                            window.focus_next();
+                        }
                         cx.notify();
                         return;
                     }
@@ -4794,10 +4824,16 @@ impl ZealGuiApp {
             && !self.state.slash_open
             && self.state.mention_suggestions.is_empty()
             && !self.state.is_launchpad()
-            && self.state.step_message_action_focus(shift)
         {
-            cx.notify();
-            return;
+            if self.state.step_message_action_focus(shift) {
+                cx.notify();
+                return;
+            }
+            if self.review_takes_tab() {
+                window.focus_next();
+                cx.notify();
+                return;
+            }
         }
         match key {
             "escape" => {
@@ -5606,6 +5642,7 @@ impl Render for ZealGuiApp {
                     if app.state.right_pane.close_tab_overflow() {
                         changed = true;
                     }
+                    changed |= app.close_review_menus();
                     for diffs in app.state.right_pane.iter_diffs_mut() {
                         if diffs.branch.menu.take().is_some() {
                             changed = true;

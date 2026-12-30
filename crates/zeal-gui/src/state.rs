@@ -2216,7 +2216,10 @@ pub struct GuiState {
     last_checkpoint_failure: Option<(String, String)>,
     changes_generation: u64,
     changes_expected_summary: Option<(String, u64)>,
-    changes_expected_detail: Option<(String, u64, String)>,
+    /// Requested working-tree file diffs, as session, generation and path.
+    changes_expected_detail: Vec<(String, u64, String)>,
+    /// Open files whose diff is older than the last working-tree summary.
+    changes_stale_details: Vec<String>,
     changes_trailing_refresh: bool,
     pub block_seqs: Vec<u64>,
     pub pulls: Vec<zeal_protocol::PullRecord>,
@@ -2404,7 +2407,8 @@ impl GuiState {
             last_checkpoint_failure: None,
             changes_generation: 0,
             changes_expected_summary: None,
-            changes_expected_detail: None,
+            changes_expected_detail: Vec::new(),
+            changes_stale_details: Vec::new(),
             changes_trailing_refresh: false,
             block_seqs: Vec::new(),
             pulls: Vec::new(),
@@ -5862,7 +5866,8 @@ impl GuiState {
     fn invalidate_changes(&mut self) {
         self.changes_generation = self.changes_generation.wrapping_add(1);
         self.changes_expected_summary = None;
-        self.changes_expected_detail = None;
+        self.changes_expected_detail.clear();
+        self.changes_stale_details.clear();
         self.changes_trailing_refresh = false;
         for diffs in self.right_pane.iter_diffs_mut() {
             diffs.branch.clear_awaited();
@@ -5876,7 +5881,9 @@ impl GuiState {
         self.changes_generation = self.changes_generation.wrapping_add(1);
         let generation = self.changes_generation;
         if let Some(ref p) = path {
-            self.changes_expected_detail = Some((session_id.clone(), generation, p.clone()));
+            self.changes_expected_detail.retain(|(.., path)| path != p);
+            self.changes_expected_detail
+                .push((session_id.clone(), generation, p.clone()));
         } else {
             self.changes_expected_summary = Some((session_id.clone(), generation));
             self.changes_trailing_refresh = false;
@@ -5911,6 +5918,24 @@ impl GuiState {
         None
     }
 
+    /// Requests the next open diff that is older than the last summary. The shown diff stays
+    /// until the answer arrives. One at a time, because the daemon answers in order and each
+    /// diff runs Git: a cancel or an approval must not wait for all of them.
+    pub fn take_detail_refresh(&mut self) -> Option<ClientCommand> {
+        while !self.changes_stale_details.is_empty() {
+            let path = self.changes_stale_details.remove(0);
+            // A request in flight answers for this file; replacing it each time could starve it.
+            let awaited = self
+                .changes_expected_detail
+                .iter()
+                .any(|(.., awaited)| *awaited == path);
+            if !awaited && self.right_pane.active_diffs().changes.is_expanded(&path) {
+                return Some(self.request_changes(Some(path)));
+            }
+        }
+        None
+    }
+
     /// Requests a branch comparison summary (`path: None`) or file detail (`path: Some(p)`)
     /// for a specific Review tab, tagging the tab with the awaited generation.
     pub fn request_branch_changes(
@@ -5924,7 +5949,7 @@ impl GuiState {
         let diffs = self.right_pane.diffs_mut(tab_id)?;
         let cmd = if let Some(p) = path {
             let revisions = diffs.branch.comparison.as_ref()?.revisions.clone()?;
-            diffs.branch.expect_detail(next_gen);
+            diffs.branch.expect_detail(next_gen, p.clone());
             ClientCommand::GetBranchChanges {
                 session_id,
                 generation: next_gen,
@@ -9889,23 +9914,24 @@ impl GuiState {
                 }
                 match &status {
                     zeal_protocol::SessionChangesStatus::Detail { file, .. } => {
-                        let matches = self.changes_expected_detail.as_ref().is_some_and(
+                        let Some(index) = self.changes_expected_detail.iter().position(
                             |(sid, expected_gen, path)| {
                                 sid == &session_id
                                     && *expected_gen == generation
                                     && path == &file.path
                             },
-                        );
-                        if !matches {
+                        ) else {
                             return;
+                        };
+                        self.changes_expected_detail.remove(index);
+                        // The row can be open in a Review tab that is not the active one.
+                        for diffs in self.right_pane.iter_diffs_mut() {
+                            diffs.changes.apply_status(status.clone());
                         }
-                        self.changes_expected_detail = None;
-                        self.right_pane
-                            .active_diffs_mut()
-                            .apply_session_changes(checkout, status);
+                        self.right_pane.active_diffs_mut().checkout = Some(checkout);
                     }
                     zeal_protocol::SessionChangesStatus::Unavailable { reason } => {
-                        let matches_detail = self.changes_expected_detail.as_ref().is_some_and(
+                        let detail = self.changes_expected_detail.iter().position(
                             |(sid, expected_gen, _)| {
                                 sid == &session_id && *expected_gen == generation
                             },
@@ -9913,10 +9939,11 @@ impl GuiState {
                         let matches_summary = self.changes_expected_summary.as_ref().is_some_and(
                             |(sid, expected_gen)| sid == &session_id && *expected_gen == generation,
                         );
-                        if matches_detail {
-                            self.changes_expected_detail = None;
-                            self.right_pane.active_diffs_mut().changes.detail_error =
-                                Some(reason.clone());
+                        if let Some(index) = detail {
+                            let (.., path) = self.changes_expected_detail.remove(index);
+                            for diffs in self.right_pane.iter_diffs_mut() {
+                                diffs.changes.fail(&path, reason.clone());
+                            }
                         } else if matches_summary {
                             self.changes_expected_summary = None;
                             self.right_pane
@@ -9933,9 +9960,14 @@ impl GuiState {
                             return;
                         }
                         self.changes_expected_summary = None;
-                        self.right_pane
-                            .active_diffs_mut()
-                            .apply_session_changes(checkout, status);
+                        let diffs = self.right_pane.active_diffs_mut();
+                        diffs.apply_session_changes(checkout, status);
+                        // Files that already wait keep their place, so each one gets its turn.
+                        for path in diffs.changes.expanded.keys() {
+                            if !self.changes_stale_details.contains(path) {
+                                self.changes_stale_details.push(path.clone());
+                            }
+                        }
                     }
                 }
             }
