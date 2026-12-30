@@ -3317,7 +3317,7 @@ pub enum UpdateState {
     Available,
     /// The release server answered that nothing is published.
     NoRelease,
-    /// The release server could not be reached.
+    /// The release server could not be reached, or answered with an error status.
     Offline,
     /// This build or platform cannot use signed updates.
     Unsupported,

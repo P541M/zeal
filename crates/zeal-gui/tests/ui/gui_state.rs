@@ -4445,7 +4445,7 @@ fn about_titles_each_update_state() {
     for (found, title) in [
         (UpdateState::Current, "No newer stable release"),
         (UpdateState::NoRelease, "No release published yet"),
-        (UpdateState::Offline, "Release server unreachable"),
+        (UpdateState::Offline, "Release server unavailable"),
         (UpdateState::Unsupported, "Updates not supported"),
         (UpdateState::Failed, "Update check failed"),
         (UpdateState::Available, "Update available"),

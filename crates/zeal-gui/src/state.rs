@@ -3917,7 +3917,7 @@ impl GuiState {
             // The message below names the version and how to install it.
             Some(UpdateState::Available) => "Update available",
             Some(UpdateState::NoRelease) => "No release published yet",
-            Some(UpdateState::Offline) => "Release server unreachable",
+            Some(UpdateState::Offline) => "Release server unavailable",
             Some(UpdateState::Unsupported) => "Updates not supported",
             Some(UpdateState::Failed) => "Update check failed",
         }
