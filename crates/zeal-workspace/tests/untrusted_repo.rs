@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use zeal_workspace::{WorkspaceFileDiffStatus, WorktreeManager, compute_worktree_diff, find_git};
+use zeal_workspace::{
+    WorkspaceFileDiffStatus, WorktreeManager, compare_summary, compute_worktree_diff, find_git,
+    resolve_comparison,
+};
 
 #[path = "support/git.rs"]
 mod git_support;
@@ -68,6 +71,15 @@ fn set_filter(dir: &Path, scope: &[&str], command: &str) {
 #[test]
 fn filters_in_the_repository_config_never_run() {
     let repo = Repo::new();
+    let base_branch = run_git(&repo.root, &["symbolic-ref", "--short", "HEAD"])
+        .trim()
+        .to_string();
+    run_git(&repo.root, &["checkout", "-qb", "feat"]);
+    std::fs::write(repo.root.join("a.txt"), "branch-edit\n").expect("write");
+    run_git(&repo.root, &["add", "a.txt"]);
+    run_git(&repo.root, &["commit", "-qm", "feat edit"]);
+    run_git(&repo.root, &["checkout", "-q", &base_branch]);
+
     set_filter(&repo.root, &[], &repo.command());
     let mgr = repo.manager();
 
@@ -83,6 +95,17 @@ fn filters_in_the_repository_config_never_run() {
     let files = compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
     assert_eq!(files.len(), 1);
     repo.assert_nothing_ran("diff");
+
+    let revs = resolve_comparison(
+        &git,
+        &repo.root,
+        Some("refs/heads/feat"),
+        &format!("refs/heads/{base_branch}"),
+    )
+    .expect("resolve");
+    let summary = compare_summary(&git, &repo.root, &revs, &[]).expect("compare_summary");
+    assert_eq!(summary.files.len(), 1);
+    repo.assert_nothing_ran("compare_summary");
 
     std::fs::write(wt.path.join("a.txt"), "one\n").expect("write");
     mgr.remove("wt", &wt.path, false).expect("remove");

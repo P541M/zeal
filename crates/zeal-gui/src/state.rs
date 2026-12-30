@@ -5653,6 +5653,9 @@ impl GuiState {
         self.changes_expected_summary = None;
         self.changes_expected_detail = None;
         self.changes_trailing_refresh = false;
+        for diffs in self.right_pane.iter_diffs_mut() {
+            diffs.branch.clear_awaited();
+        }
     }
 
     /// Requests a checkout change summary (`path: None`) or inline detail (`path: Some(p)`),
@@ -5695,6 +5698,51 @@ impl GuiState {
             return Some(self.request_changes(None));
         }
         None
+    }
+
+    /// Requests a branch comparison summary (`path: None`) or file detail (`path: Some(p)`)
+    /// for a specific Review tab, tagging the tab with the awaited generation.
+    pub fn request_branch_changes(
+        &mut self,
+        tab_id: u64,
+        path: Option<String>,
+    ) -> Option<ClientCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let next_gen = self.changes_generation.wrapping_add(1);
+        let diffs = self.right_pane.diffs_mut(tab_id)?;
+        let cmd = if let Some(p) = path {
+            let revisions = diffs.branch.comparison.as_ref()?.revisions.clone()?;
+            diffs.branch.expect_detail(next_gen);
+            ClientCommand::GetBranchChanges {
+                session_id,
+                generation: next_gen,
+                branch: None,
+                base: None,
+                file: Some(zeal_protocol::BranchFileRequest { path: p, revisions }),
+            }
+        } else {
+            let branch = diffs.branch.branch.clone();
+            let base = diffs.branch.base.clone();
+            diffs.branch.expect_summary(next_gen);
+            ClientCommand::GetBranchChanges {
+                session_id,
+                generation: next_gen,
+                branch,
+                base,
+                file: None,
+            }
+        };
+        self.changes_generation = next_gen;
+        Some(cmd)
+    }
+
+    /// Requests a branch comparison summary if the active Review tab is in Branch mode.
+    pub fn request_branch_refresh(&mut self) -> Option<ClientCommand> {
+        let tab_id = self.right_pane.active_diffs_tab_id()?;
+        if !self.right_pane.diffs(tab_id)?.branch.active {
+            return None;
+        }
+        self.request_branch_changes(tab_id, None)
     }
 
     /// Pops any queued follow-up connection commands (such as post-save refreshes).
@@ -6377,6 +6425,9 @@ impl GuiState {
                 self.right_pane_open = true;
                 self.saved_panes_before_focus = None;
                 self.right_pane.open_tab(RightPaneTab::Diffs);
+                let diffs = self.right_pane.active_diffs_mut();
+                diffs.branch.active = false;
+                diffs.branch.menu = None;
                 self.request_summary_refresh()
             }
             ActivityAction::OpenTerminal => self.open_terminal_from_activity(24, 80),
@@ -8031,6 +8082,7 @@ impl GuiState {
                 | ServerEvent::ConnectionActionFailed { .. }
                 | ServerEvent::DiffUpdated { .. }
                 | ServerEvent::SessionChanges { .. }
+                | ServerEvent::BranchChanges { .. }
                 | ServerEvent::SessionPulls { .. }
                 | ServerEvent::SessionPullsUpdated { .. }
                 | ServerEvent::GitHubAccounts { .. }
@@ -9538,7 +9590,8 @@ impl GuiState {
                         );
                         if matches_detail {
                             self.changes_expected_detail = None;
-                            self.right_pane.active_diffs_mut().detail_error = Some(reason.clone());
+                            self.right_pane.active_diffs_mut().changes.detail_error =
+                                Some(reason.clone());
                         } else if matches_summary {
                             self.changes_expected_summary = None;
                             self.right_pane
@@ -9559,6 +9612,23 @@ impl GuiState {
                             .active_diffs_mut()
                             .apply_session_changes(checkout, status);
                     }
+                }
+            }
+            ServerEvent::BranchChanges {
+                session_id,
+                generation,
+                comparison,
+                status,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                if let Some(diffs) = self
+                    .right_pane
+                    .iter_diffs_mut()
+                    .find(|d| d.branch.awaits_generation(generation))
+                {
+                    diffs.branch.apply_reply(generation, comparison, status);
                 }
             }
             ServerEvent::SessionPulls {
