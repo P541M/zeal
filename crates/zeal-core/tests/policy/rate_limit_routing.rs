@@ -322,3 +322,35 @@ async fn create_session_honors_routing_default_backend_and_explicit_override() {
         BackendKind::Native
     );
 }
+
+#[test]
+fn turning_a_provider_off_never_moves_work_to_the_paid_api() {
+    use BackendKind::{Claude, Codex, Native};
+    let tracker = |fallback_order: Vec<BackendKind>, default_backend| {
+        RateLimitTracker::new(RoutingConfig {
+            default_backend,
+            fallback_order,
+            default_cooldown_secs: 300,
+        })
+    };
+    let resolve = |tracker: &RateLimitTracker, off: &[BackendKind], available: &[BackendKind]| {
+        tracker.resolve_enabled(Some(Claude), available, |b| !off.contains(&b), 100)
+    };
+    let all = [Claude, Codex, Native];
+
+    let routing = tracker(all.to_vec(), None);
+    assert_eq!(resolve(&routing, &[Claude], &all), Ok(Codex));
+    assert_eq!(resolve(&routing, &[Claude, Codex], &all), Err(None));
+    // Native is still taken when a cooldown would have led there with everything on.
+    let cooling = tracker(all.to_vec(), None);
+    cooling.record_rate_limit(Claude, Some(500), 100);
+    assert_eq!(resolve(&cooling, &[Codex], &[Claude, Native]), Ok(Native));
+    routing.record_rate_limit(Codex, Some(500), 100);
+    assert_eq!(resolve(&routing, &[Claude], &all), Err(Some(500)));
+
+    let native_default = tracker(all.to_vec(), Some(Native));
+    assert_eq!(resolve(&native_default, &[Claude, Codex], &all), Ok(Native));
+
+    let native_second = tracker(vec![Claude, Native, Codex], None);
+    assert_eq!(resolve(&native_second, &[Claude], &all), Ok(Codex));
+}

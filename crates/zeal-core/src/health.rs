@@ -423,6 +423,15 @@ pub fn evaluate_health_report(
         }
     }
 
+    if let Some(off) = config.off_provider(default_backend, None, None) {
+        warnings.push(format!(
+            "default provider {} is turned off for new chats",
+            off.label()
+        ));
+        recommendations
+            .push("turn it on in Settings or choose another default".to_string());
+    }
+
     let default_entry = providers.iter().find(|entry| match default_backend {
         BackendKind::Acp => {
             entry.backend == BackendKind::Acp

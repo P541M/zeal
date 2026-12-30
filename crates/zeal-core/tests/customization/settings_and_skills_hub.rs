@@ -58,19 +58,37 @@ impl Hub {
         backends: impl FnOnce(&Arc<EventStore>, &LiveConfig, &Path) -> BackendRegistry,
     ) -> Self {
         let dir = TempDir::new().expect("temp dir");
+        Self::open(dir, Arc::new(InMemorySecretStore::new()), backends)
+    }
+
+    /// A new engine on the same directories, as after a daemon restart.
+    fn reopen(
+        self,
+        backends: impl FnOnce(&Arc<EventStore>, &LiveConfig, &Path) -> BackendRegistry,
+    ) -> Self {
+        let Self { dir, secrets, .. } = self;
+        Self::open(dir, secrets, backends)
+    }
+
+    fn open(
+        dir: TempDir,
+        secrets: Arc<InMemorySecretStore>,
+        backends: impl FnOnce(&Arc<EventStore>, &LiveConfig, &Path) -> BackendRegistry,
+    ) -> Self {
         let config_dir = dir.path().join("config");
         let state_dir = dir.path().join("state");
         std::fs::create_dir_all(&config_dir).expect("config dir");
         std::fs::create_dir_all(&state_dir).expect("state dir");
         let store = Arc::new(EventStore::open(&state_dir.join("zeal.db")).expect("open store"));
-        let config = LiveConfig::new(ZealConfig::default());
+        let config = LiveConfig::new(
+            ZealConfig::load_or_default(&config_dir.join("config.toml")).expect("config"),
+        );
         let registry = backends(&store, &config, &config_dir);
         let default = if registry.get(BackendKind::Claude).is_some() {
             BackendKind::Claude
         } else {
             registry.kinds()[0]
         };
-        let secrets = Arc::new(InMemorySecretStore::new());
         let engine = CoreEngine::with_shared_store(
             Arc::clone(&store),
             config,
@@ -1999,4 +2017,136 @@ async fn hub_edit_conflict() {
     assert!(!removed_text.contains("drop-me"));
     assert!(!removed_text.contains("X-Test"));
     assert!(removed_text.contains("[plugins.github]"));
+}
+
+const CODEX_OFF: &str = "[providers]\ndisabled = [\"codex\"]\n";
+
+fn gated_codex() -> (
+    impl FnOnce(&Arc<EventStore>, &LiveConfig, &Path) -> BackendRegistry,
+    mpsc::UnboundedReceiver<Started>,
+    watch::Sender<bool>,
+) {
+    let (codex, started, gate) = Gated::new(BackendKind::Codex);
+    let (claude, _, _) = Gated::new(BackendKind::Claude);
+    let registry = |_: &Arc<EventStore>, _: &LiveConfig, _: &Path| {
+        let mut registry = BackendRegistry::new();
+        registry.register(codex);
+        registry.register(claude);
+        registry
+    };
+    (registry, started, gate)
+}
+
+fn on(session_id: &str, backend: BackendKind, effort: Option<&str>) -> ClientCommand {
+    ClientCommand::SetSessionBackend {
+        session_id: session_id.to_string(),
+        backend,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: effort.map(str::to_string),
+    }
+}
+
+fn task(workspace: &Path, prompt: &str, backend: Option<BackendKind>) -> ClientCommand {
+    ClientCommand::EnqueueTask {
+        workspace_root: text(workspace),
+        prompt: prompt.to_string(),
+        backend,
+        model: None,
+        acp_agent: None,
+        isolation: TaskIsolation::Local,
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        verification_gate: None,
+    }
+}
+
+#[tokio::test]
+async fn a_turned_off_provider_takes_no_new_chat_but_keeps_existing_ones() {
+    let (registry, mut started, gate) = gated_codex();
+    gate.send(true).expect("open the gate");
+    let hub = Hub::with(registry);
+    let workspace = hub.folder("ws");
+    let mut rx = hub.engine.subscribe_broadcast();
+    let existing = hub.session(&workspace, AutonomyMode::Supervised).await;
+    hub.accept(on(&existing, BackendKind::Codex, None)).await;
+    hub.prompt(&existing, "one").await;
+    event_where(&mut rx, |event| {
+        matches!(event, ServerEvent::TurnSummary { .. })
+    })
+    .await;
+
+    let fresh = hub.session(&workspace, AutonomyMode::Supervised).await;
+    hub.accept(on(&fresh, BackendKind::Codex, None)).await;
+    hub.update(CODEX_OFF).await;
+    let message = |session_id: &str| ClientCommand::SendMessage {
+        session_id: session_id.to_string(),
+        content: "hello".to_string(),
+    };
+    assert!(hub.reject(message(&fresh)).await.contains("turned off"));
+    assert!(!hub.store.has_user_message(&fresh).expect("events"));
+    // Changing effort on the current provider is allowed, moving to it is not.
+    hub.accept(on(&fresh, BackendKind::Codex, Some("high"))).await;
+    hub.accept(on(&fresh, BackendKind::Claude, None)).await;
+    assert!(
+        hub.reject(on(&fresh, BackendKind::Codex, None))
+            .await
+            .contains("turned off")
+    );
+    hub.accept(on(&existing, BackendKind::Codex, Some("low"))).await;
+
+    let (registry, mut restarted, gate) = gated_codex();
+    gate.send(true).expect("open the gate");
+    let hub = hub.reopen(registry);
+    let other = hub.session(&workspace, AutonomyMode::Supervised).await;
+    assert!(
+        hub.reject(on(&other, BackendKind::Codex, None))
+            .await
+            .contains("turned off")
+    );
+    hub.prompt(&existing, "two").await;
+    within("the existing chat", restarted.recv())
+        .await
+        .expect("turn");
+    assert!(started.try_recv().is_ok(), "only the first turn ran before");
+    hub.update("").await;
+    hub.accept(on(&other, BackendKind::Codex, None)).await;
+    hub.prompt(&other, "three").await;
+}
+
+#[tokio::test]
+async fn a_queued_task_waits_while_its_provider_is_off() {
+    let (registry, mut started, gate) = gated_codex();
+    let hub = Hub::with(registry);
+    hub.update("[queue]\nmax_concurrent = 1\nmax_per_backend = 1\n")
+        .await;
+    let workspace = hub.folder("ws");
+    let mut rx = hub.engine.subscribe_broadcast();
+    for prompt in ["one", "two"] {
+        hub.direct(task(&workspace, prompt, Some(BackendKind::Codex)))
+            .await;
+    }
+    within("the first task", started.recv())
+        .await
+        .expect("task");
+    hub.update(CODEX_OFF).await;
+    assert!(
+        hub.reject(task(&workspace, "three", Some(BackendKind::Codex)))
+            .await
+            .contains("turned off")
+    );
+    assert_eq!(hub.store.list_tasks().expect("tasks").len(), 2);
+
+    // The running task finishes and the waiting one stays queued.
+    gate.send(true).expect("open the gate");
+    let status = |tasks: &ServerEvent, done: usize| {
+        matches!(tasks, ServerEvent::TaskQueueUpdated { tasks }
+            if tasks.iter().filter(|t| t.status == TaskStatus::Done).count() == done)
+    };
+    event_where(&mut rx, |event| status(event, 1)).await;
+    assert!(started.try_recv().is_err(), "the second task must wait");
+
+    hub.update("").await;
+    within("the second task", started.recv())
+        .await
+        .expect("task");
 }

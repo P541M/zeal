@@ -1206,6 +1206,18 @@ impl EventStore {
         Ok(exists != 0)
     }
 
+    /// Whether the user has sent a message in this session.
+    pub fn has_user_message(&self, session_id: &str) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events
+             WHERE session_id = ?1 AND event_type = 'user_message')",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// Lists all persisted sessions ordered by creation time.
     pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, CoreError> {
         let conn = self.lock_conn()?;

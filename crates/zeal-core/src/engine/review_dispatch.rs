@@ -218,9 +218,29 @@ impl CoreEngine {
 
         let available = self.backends.kinds();
         let configured = reviewer_backend.or(config.review.default_reviewer);
-        let Some(chosen_kind) =
-            select_reviewer_backend(session.active_backend, configured, &available)
-        else {
+        let off =
+            |kind| config.off_provider(kind, reviewer_model.as_deref(), None);
+        if let Some(off) = configured.and_then(off) {
+            return Ok(CommandOutcome::Rejected {
+                reason: off.off_reason(),
+            });
+        }
+        let on: Vec<BackendKind> = available
+            .iter()
+            .copied()
+            .filter(|kind| off(*kind).is_none())
+            .collect();
+        let choice = select_reviewer_backend(session.active_backend, configured, &on);
+        // Turning reviewers off never silently leaves the paid API or Echo to review.
+        if configured.is_none_or(|kind| !on.contains(&kind))
+            && matches!(choice, None | Some(BackendKind::Native | BackendKind::Echo))
+            && choice != select_reviewer_backend(session.active_backend, configured, &available)
+        {
+            return Ok(CommandOutcome::Rejected {
+                reason: "no enabled reviewer; turn one on in Settings".to_string(),
+            });
+        }
+        let Some(chosen_kind) = choice else {
             return Ok(CommandOutcome::Rejected {
                 reason: "no reviewer backend is registered".to_string(),
             });

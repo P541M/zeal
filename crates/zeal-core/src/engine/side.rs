@@ -7,6 +7,7 @@ use super::{
 };
 use crate::CoreError;
 use crate::permissions::redact_secrets;
+use crate::providers::ProviderId;
 use crate::side_chat::promotable;
 use crate::store::SessionRecord;
 use crate::trust::WorkspaceTrust;
@@ -148,13 +149,41 @@ impl CoreEngine {
             Ok(root_use) => root_use,
             Err(reason) => return Ok(rejected(reason)),
         };
+        let shared = self.shared();
+        let model = shared
+            .config
+            .side_chat
+            .model
+            .clone()
+            .filter(|model| !model.trim().is_empty())
+            .or_else(|| {
+                (session.active_backend == BackendKind::Native)
+                    .then(|| session.model.clone())
+                    .flatten()
+            });
+        let config = self.config();
+        if let Some(off) = config.off_provider(BackendKind::Native, model.as_deref(), None) {
+            // A chat that already talks to this provider may also ask it on the side.
+            let main = ProviderId::for_route(
+                session.active_backend,
+                session.model.as_deref(),
+                session.acp_agent.as_deref(),
+                &config,
+            );
+            let store = Arc::clone(&self.store);
+            let sid = session_id.clone();
+            if main.as_ref() != Some(&off)
+                || !blocking(move || store.has_user_message(&sid)).await?
+            {
+                return Ok(rejected(off.off_reason()));
+            }
+        }
         let Some(claim) = SideClaim::new(&self.side_chats, &session_id, thread_id.clone()) else {
             return Ok(rejected(
                 "a side question is still running; cancel it or wait for its answer",
             ));
         };
 
-        let shared = self.shared();
         let question = ServerEvent::SideChatQuestion {
             content: content.clone(),
             fresh,
@@ -171,17 +200,6 @@ impl CoreEngine {
             .ok_or_else(|| CoreError::Internal("side question was not stored".to_string()))?;
         claim.set_question_seq(question_seq);
 
-        let model = shared
-            .config
-            .side_chat
-            .model
-            .clone()
-            .filter(|model| !model.trim().is_empty())
-            .or_else(|| {
-                (session.active_backend == BackendKind::Native)
-                    .then(|| session.model.clone())
-                    .flatten()
-            });
         let mut tasks = self
             .side_tasks
             .lock()

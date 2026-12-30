@@ -36,6 +36,7 @@ use crate::permissions::{
     canonicalize_with_ancestors, cap_autonomy_for_caller, redact_secrets,
 };
 use crate::pins;
+use crate::providers::ProviderId;
 use crate::questions::{self, LiveQuestion, LiveQuestions, Question};
 use crate::queue::{EnqueueTaskRequest, NoopNotifier, Notifier, QueueDeps, TaskQueueScheduler};
 use crate::recovery::{
@@ -2209,6 +2210,22 @@ impl CoreEngine {
                     .to_string(),
             });
         }
+        if matches!(prompt, TurnPrompt::New(_))
+            && let Some(off) = self.config().off_provider(
+                current.active_backend,
+                current.model.as_deref(),
+                current.acp_agent.as_deref(),
+            )
+        {
+            let store = Arc::clone(&self.store);
+            let sid = session_id.clone();
+            // A chat that already has messages keeps its provider.
+            if !blocking(move || store.has_user_message(&sid)).await? {
+                return Ok(CommandOutcome::Rejected {
+                    reason: off.off_reason(),
+                });
+            }
+        }
         let queue = self.ensure_session_worker(&session_id).await;
         let work_ahead = queue.work_ahead();
         let (content, user_seq) = match prompt {
@@ -2661,6 +2678,12 @@ impl CoreEngine {
                     return Ok(CommandOutcome::Rejected {
                         reason: "cannot change model or reasoning while a turn is active; cancel the turn first".to_string(),
                     });
+                }
+                if let Some(reason) = self
+                    .refuse_switch(&session_id, backend, model.as_deref(), acp_agent.as_deref())
+                    .await?
+                {
+                    return Ok(CommandOutcome::Rejected { reason });
                 }
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
@@ -3833,6 +3856,11 @@ impl CoreEngine {
                 autonomy_mode,
                 verification_gate,
             } => {
+                if let Some(reason) =
+                    self.refuse_task(backend, model.as_deref(), acp_agent.as_deref())
+                {
+                    return Ok(CommandOutcome::Rejected { reason });
+                }
                 if matches!(
                     backend,
                     Some(BackendKind::Claude | BackendKind::Codex | BackendKind::Acp)
@@ -4289,6 +4317,55 @@ impl CoreEngine {
         .await
     }
 
+    /// Why a chat cannot move to this route. A chat may stay on the provider it has.
+    async fn refuse_switch(
+        &self,
+        session_id: &str,
+        backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+    ) -> Result<Option<String>, CoreError> {
+        let config = self.config();
+        let Some(off) = config.off_provider(backend, model, acp_agent) else {
+            return Ok(None);
+        };
+        let store = Arc::clone(&self.store);
+        let sid = session_id.to_string();
+        let session = blocking(move || store.get_session(&sid)).await?;
+        let current = ProviderId::for_route(
+            session.active_backend,
+            session.model.as_deref(),
+            session.acp_agent.as_deref(),
+            &config,
+        );
+        Ok((current.as_ref() != Some(&off)).then(|| off.off_reason()))
+    }
+
+    /// Why a task cannot be queued: no provider that is on could ever run it.
+    fn refuse_task(
+        &self,
+        backend: Option<BackendKind>,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+    ) -> Option<String> {
+        let config = self.config();
+        if let Some(backend) = backend {
+            return config
+                .off_provider(backend, model, acp_agent)
+                .map(|off| off.off_reason());
+        }
+        let none_left = !config.providers.disabled.is_empty()
+            && self.rate_limits.resolve_enabled(
+                Some(self.default_backend),
+                &self.backends.kinds(),
+                |kind| config.route_enabled(kind, model, acp_agent),
+                now_unix_secs(),
+            ) == Err(None);
+        none_left.then(|| {
+            "no provider that is turned on can run this task; turn one on in Settings".to_string()
+        })
+    }
+
     /// Hands an idle session to another agent, with a summary of the conversation so far.
     async fn switch_backend(
         &self,
@@ -4356,6 +4433,13 @@ impl CoreEngine {
             return rejected(
                 "cannot switch backend while a turn is active; cancel the turn first".to_string(),
             );
+        }
+
+        if let Some(reason) = self
+            .refuse_switch(&session_id, to_backend, model.as_deref(), acp_agent.as_deref())
+            .await?
+        {
+            return rejected(reason);
         }
 
         let _write_guard = self.write_lock.lock().await;
