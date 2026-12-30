@@ -16,7 +16,7 @@ use crate::right_pane::{
     tab_strip_viewport_width, tool_min_width,
 };
 use crate::syntax::{SyntaxLang, highlight_code_line};
-use crate::terminal_model::TerminalCell;
+use crate::terminal_model::{TermColor, TerminalCell};
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::browser::render_browser_tab;
 use crate::views::{
@@ -25,8 +25,8 @@ use crate::views::{
 use crate::zeal_mark::ZealMark;
 use gpui::{
     Animation, AnimationExt, BoxShadow, Context, CursorStyle, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, ScrollDelta, Styled, StyledText, canvas, div, point, prelude::*,
-    px, rgba, uniform_list,
+    MouseDownEvent, ParentElement, ScrollDelta, Styled, StyledText, canvas, deferred, div, point,
+    prelude::*, px, rgba, uniform_list,
 };
 use zeal_protocol::{
     ChangeAttribution, ChangeFileKind, ChangeUnavailableReason, CheckoutMode, CheckpointKind,
@@ -90,8 +90,10 @@ fn tab_meta(tab: RightPaneTab) -> &'static RightPaneOptionMeta {
         .unwrap_or(&RIGHT_PANE_OPTIONS[0])
 }
 
-fn dynamic_tab_title(app: &ZealGuiApp, entry: RightPaneTabEntry) -> String {
-    app.state.right_pane.tab_display_label(entry)
+fn tab_titles(app: &ZealGuiApp, entry: RightPaneTabEntry) -> (String, String) {
+    app.state
+        .right_pane
+        .tab_titles(app.state.active_session_id.as_deref(), entry)
 }
 
 pub(crate) fn render_right_pane(
@@ -125,17 +127,12 @@ pub(crate) fn render_right_pane(
 
     let tab_bar = if has_tabs {
         let terminal_active = visible_tab == Some(RightPaneTab::Terminal);
-        let term_scroll_offset = if terminal_active {
-            app.state.active_terminal().map_or(0, |s| s.scroll_offset())
-        } else {
-            0
-        };
         let term_running = terminal_active && app.is_shell_running();
         let strip_viewport = tab_strip_viewport_width(width, terminal_active);
         let estimated_widths: Vec<f32> = tab_entries
             .iter()
             .map(|e| {
-                let len = app.state.right_pane.tab_display_label(*e).chars().count() as f32;
+                let len = tab_titles(app, *e).0.chars().count() as f32;
                 (len * 7.2 + 52.0).clamp(100.0, 152.0)
             })
             .collect();
@@ -150,14 +147,33 @@ pub(crate) fn render_right_pane(
             .flex_1()
             .min_w_0()
             .overflow_x_scroll()
+            .track_scroll(&app.tab_strip_scroll)
             .flex()
             .items_center()
             .gap_1();
 
+        // Only when one of these changes, so the user can still scroll the strip. GPUI scrolls
+        // with the previous frame's strip bounds, so a second frame is needed.
+        if let Some(id) = active_tab_id
+            && let Some(index) = tab_entries.iter().position(|e| e.id == id)
+        {
+            let key = (id, strip_viewport as u32);
+            let again = app
+                .tab_strip_revealed
+                .is_some_and(|(id, width, _)| (id, width) == key);
+            if !again || app.tab_strip_revealed.is_some_and(|(_, _, done)| !done) {
+                app.tab_strip_revealed = Some((key.0, key.1, again));
+                app.tab_strip_scroll.scroll_to_item(index);
+                if !again {
+                    let entity = cx.entity();
+                    cx.defer(move |cx| entity.update(cx, |_, cx| cx.notify()));
+                }
+            }
+        }
+
         for (idx, entry) in tab_entries.iter().copied().enumerate() {
             let meta = tab_meta(entry.kind);
-            let title = dynamic_tab_title(app, entry);
-            let full_tip = app.state.right_pane.tab_full_tooltip(entry);
+            let (title, full_tip) = tab_titles(app, entry);
             let is_active = !launcher_open && active_tab_id == Some(entry.id);
             let is_partner = !launcher_open
                 && !is_active
@@ -341,7 +357,7 @@ pub(crate) fn render_right_pane(
                 .gap_0p5();
             for (idx, entry) in tab_entries.iter().copied().enumerate() {
                 let tid = entry.id;
-                let label = app.state.right_pane.tab_display_label(entry);
+                let (label, full_tip) = tab_titles(app, entry);
                 let is_active = !launcher_open && active_tab_id == Some(tid);
                 let is_sel = idx == overflow_selected;
                 menu = menu.child(
@@ -364,10 +380,7 @@ pub(crate) fn render_right_pane(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .tooltip(text_tooltip(
-                            app.state.right_pane.tab_full_tooltip(entry),
-                            tokens,
-                        ))
+                        .tooltip(text_tooltip(full_tip, tokens))
                         .child(
                             div()
                                 .flex_1()
@@ -518,7 +531,7 @@ pub(crate) fn render_right_pane(
             if let Some(active) = active_entry {
                 for entry in tab_entries.iter().copied().filter(|e| e.id != active.id) {
                     let partner_id = entry.id;
-                    let label = app.state.right_pane.tab_display_label(entry);
+                    let label = tab_titles(app, entry).0;
                     let needed =
                         tool_min_width(active.kind) + tool_min_width(entry.kind) + SPLIT_GUTTER_PX;
                     let fits = can_show_split(active.kind, entry.kind, width, vis_right.is_some());
@@ -584,31 +597,8 @@ pub(crate) fn render_right_pane(
                     .flex()
                     .items_center()
                     .gap_0p5()
-                    .child(split_btn)
-                    .child(overflow_btn)
-                    .child(new_tab_btn)
                     .when(terminal_active, |row| {
-                        row.when(term_scroll_offset > 0, |actions| {
-                            actions.child(
-                                div()
-                                    .id("term-bottom")
-                                    .cursor_pointer()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(radius::TRIGGER))
-                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                    .text_size(px(font_size::CAPTION))
-                                    .text_color(ThemeTokens::color(tokens.accent_text))
-                                    .child("Bottom")
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        if let Some(screen) = app.state.active_terminal_mut() {
-                                            screen.scroll_to_bottom();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
-                        .child(
+                        row.child(
                             div()
                                 .id("term-restart")
                                 .cursor_pointer()
@@ -644,10 +634,14 @@ pub(crate) fn render_right_pane(
                                     })),
                             )
                         })
-                    }),
+                    })
+                    .child(split_btn)
+                    .child(overflow_btn)
+                    .child(new_tab_btn),
             )
-            .when_some(split_menu, |bar, menu| bar.child(menu))
-            .when_some(overflow_menu, |bar, menu| bar.child(menu));
+            // Painted after the pane body, which would otherwise cover the menus.
+            .when_some(split_menu, |bar, menu| bar.child(deferred(menu)))
+            .when_some(overflow_menu, |bar, menu| bar.child(deferred(menu)));
         Some(bar)
     } else {
         None
@@ -4053,7 +4047,8 @@ fn render_terminal_tab(
     if let Some(screen) = screen_opt {
         let grid = screen.cells();
         let cursor = screen.cursor_position();
-        let show_cursor = focused_cell && !screen.cursor_hidden() && scroll_offset == 0;
+        let show_cursor =
+            focused_cell && !is_exited && !screen.cursor_hidden() && scroll_offset == 0;
 
         for (r_idx, row_cells) in grid.iter().enumerate() {
             let row_u16 = r_idx as u16;
@@ -4071,7 +4066,27 @@ fn render_terminal_tab(
             div()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("Starting terminal…"),
+                .child(if term_key.is_some() {
+                    "Starting terminal…"
+                } else {
+                    "The terminal starts with the chat's first message."
+                }),
+        );
+    }
+
+    // Floats over the grid, so the tab bar's controls never move.
+    if scroll_offset > 0 {
+        grid_el = grid_el.child(
+            action_pill("term-bottom", "Bottom", true, tokens.text_primary, tokens)
+                .absolute()
+                .right(px(TERM_PADDING_PX))
+                .bottom(px(TERM_PADDING_PX))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    if let Some(screen) = app.state.active_terminal_mut() {
+                        screen.scroll_to_bottom();
+                        cx.notify();
+                    }
+                })),
         );
     }
 
@@ -4121,7 +4136,8 @@ fn render_terminal_tab(
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RunStyle {
     fg: u32,
-    bg: u32,
+    /// `None` shows the pane behind the text.
+    bg: Option<u32>,
     bold: bool,
     italic: bool,
     underline: bool,
@@ -4134,7 +4150,12 @@ fn render_terminal_row(
     row_height_px: f32,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let mut row = div().flex().flex_row().h(px(row_height_px)).items_center();
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .h(px(row_height_px))
+        .items_center();
     let mut current_style: Option<RunStyle> = None;
     let mut current_text = String::new();
 
@@ -4142,9 +4163,11 @@ fn render_terminal_row(
         let mut span = div()
             .text_size(px(mono_px))
             .text_color(ThemeTokens::color(style.fg))
-            .bg(ThemeTokens::color(style.bg))
             .whitespace_nowrap()
             .child(text);
+        if let Some(bg) = style.bg {
+            span = span.bg(ThemeTokens::color(bg));
+        }
         if style.bold {
             span = span.font_weight(FontWeight::BOLD);
         }
@@ -4162,13 +4185,15 @@ fn render_terminal_row(
             continue;
         }
         let mut fg = term_color_packed(cell.fg, true, tokens);
-        let mut bg = term_color_packed(cell.bg, false, tokens);
-        let is_cursor = cursor_col == Some(col_idx);
-        if is_cursor {
-            fg = tokens.surface_canvas;
-            bg = tokens.accent;
+        let cell_bg = term_color_packed(cell.bg, false, tokens);
+        let mut bg = (cell.bg != TermColor::Default).then_some(cell_bg);
+        if cursor_col == Some(col_idx) {
+            // Opaque, also when the frosted pane is not.
+            fg = tokens.surface_chrome | 0xFF;
+            bg = Some(tokens.accent);
         } else if cell.inverse {
-            std::mem::swap(&mut fg, &mut bg);
+            bg = Some(fg);
+            fg = cell_bg | 0xFF;
         }
         let style = RunStyle {
             fg,

@@ -79,7 +79,7 @@ const DRAIN_BUDGET: Duration = Duration::from_millis(8);
 const DRAIN_PAUSE: Duration = Duration::from_millis(4);
 /// Terminal output that is processed between two looks at the clock.
 const TERMINAL_SLICE_BYTES: usize = 2048;
-pub(crate) const TERM_PADDING_PX: f32 = 14.0;
+pub(crate) const TERM_PADDING_PX: f32 = 12.0;
 /// Files that the palette shows for a query.
 const PALETTE_FILE_LIMIT: u32 = 50;
 const DEFAULT_TERMINAL_GRID: (u16, u16) = (24, 80);
@@ -204,6 +204,11 @@ pub struct ZealGuiApp {
     pending_file_query: Option<(String, Instant)>,
     /// Space for the terminal, once it was laid out.
     terminal_areas: HashMap<u64, Size<Pixels>>,
+    /// Scroll position of the right pane's tab strip.
+    pub(crate) tab_strip_scroll: gpui::ScrollHandle,
+    /// Active tab and strip width that the strip was last scrolled for, and whether it was
+    /// scrolled again with the strip's new bounds.
+    pub(crate) tab_strip_revealed: Option<(u64, u32, bool)>,
     /// Width of one column of code.
     pub(crate) code_cell_width: f32,
     /// Scroll position of the text editor in Settings.
@@ -381,6 +386,8 @@ impl ZealGuiApp {
             initial_list_requested,
             pending_file_query: None,
             terminal_areas: HashMap::new(),
+            tab_strip_scroll: gpui::ScrollHandle::new(),
+            tab_strip_revealed: None,
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
@@ -4809,6 +4816,9 @@ impl ZealGuiApp {
             .map(|screen| screen.input_modes())
             .unwrap_or_default();
         if paste {
+            if let Some(screen) = self.state.active_terminal_mut() {
+                screen.scroll_to_bottom();
+            }
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let bracketed = self
                     .state
@@ -4826,7 +4836,12 @@ impl ZealGuiApp {
         if let TerminalKeyDecision::Send(command) =
             route_terminal_key(key, modifiers, ks.key_char.as_deref(), &session_id, modes)
         {
+            // Typing returns to the prompt, also after reading scrollback.
+            if let Some(screen) = self.state.active_terminal_mut() {
+                screen.scroll_to_bottom();
+            }
             self.send(command);
+            cx.notify();
         }
         true
     }
