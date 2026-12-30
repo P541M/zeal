@@ -1467,6 +1467,7 @@ fn render_side_chat_tab(
                                 "side-answer-md",
                                 tab_id.saturating_mul(10_000).saturating_add(idx as u64),
                             ),
+                            chat::LinkUi::new(app, None, cx),
                         ),
                     ))
                     .child(
@@ -4288,7 +4289,10 @@ mod tests {
             blocks[2],
             MarkdownBlock::BulletItem(vec![
                 InlineSpan::Text("See ".to_string()),
-                InlineSpan::Text("docs (https://example.com)".to_string()),
+                InlineSpan::Link {
+                    label: "docs".to_string(),
+                    url: "https://example.com/".to_string(),
+                },
                 InlineSpan::Text(" and ".to_string()),
                 InlineSpan::Text("bad".to_string()),
             ])
