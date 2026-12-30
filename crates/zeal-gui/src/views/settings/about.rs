@@ -35,6 +35,7 @@ pub(super) fn render_about_section(
     ));
 
     let mut build_card = grouped_card(tokens).child(setting_row(
+        app,
         format!("Zeal {}", build.version),
         Some(&format!("{} · {}", build.channel.label(), build.target)),
         copy,
@@ -42,6 +43,7 @@ pub(super) fn render_about_section(
     ));
     if let Some(metadata) = build.metadata() {
         build_card = build_card.child(row_divider(tokens)).child(setting_row(
+            app,
             "Build",
             Some(&metadata),
             div(),
@@ -50,6 +52,7 @@ pub(super) fn render_about_section(
     }
     if let Some((name, command)) = &build.package_manager {
         build_card = build_card.child(row_divider(tokens)).child(setting_row(
+            app,
             format!("Installed with {name}"),
             Some(&format!(
                 "Zeal does not replace itself here. Upgrade with `{command}`."
@@ -59,6 +62,7 @@ pub(super) fn render_about_section(
         ));
     }
     build_card = build_card.child(row_divider(tokens)).child(setting_row(
+        app,
         "Release notes",
         Some("Opens GitHub in your browser."),
         notes,
@@ -122,6 +126,7 @@ pub(super) fn render_about_section(
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Check for new versions",
                     Some("Once a day with Stable. Zeal never installs by itself."),
                     channel_row,
@@ -129,6 +134,7 @@ pub(super) fn render_about_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     app.state.update_title(),
                     detail.as_deref(),
                     check_now,

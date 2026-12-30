@@ -334,11 +334,37 @@ fn opening_settings_sections_dispatches_expected_commands() {
     let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
     state.select_session("sess-1".to_string());
 
-    // All 20 sections exist, including BrowserPreview placeholder.
-    assert_eq!(SettingsSection::ALL.len(), 20);
+    for (query, page, row) in [
+        ("Models & Keys", SettingsSection::Models, None),
+        ("keybindings", SettingsSection::Keybindings, None),
+        ("browser", SettingsSection::BrowserPreview, None),
+        ("agents", SettingsSection::Agents, None),
+        ("profile", SettingsSection::Profile, None),
+        ("history", SettingsSection::History, None),
+        ("git", SettingsSection::GitWorktrees, None),
+        ("data", SettingsSection::DataStorage, None),
+        (
+            "reduce motion",
+            SettingsSection::Appearance,
+            Some("Reduced motion"),
+        ),
+        (
+            "headless",
+            SettingsSection::BrowserPreview,
+            Some("Browser window"),
+        ),
+    ] {
+        assert_eq!(SettingsSection::results(query)[0], (page, row));
+    }
+    assert!(SettingsSection::results("secret-value-123").is_empty());
+    assert_eq!(SettingsSection::ALL.len(), 25);
+    assert_eq!(SettingsSection::BrowserPreview.label(), "Browsing");
     assert!(SettingsSection::About.matches_query("update version"));
     assert!(!SettingsSection::General.matches_query("update"));
-    assert_eq!(SettingsSection::BrowserPreview.label(), "Browser");
+    assert_eq!(
+        SettingsSection::results("check for new versions")[0],
+        (SettingsSection::About, Some("Check for new versions"))
+    );
 
     let profile_cmds = state.open_settings(SettingsSection::Profile);
     assert!(state.settings.open);
@@ -784,13 +810,28 @@ fn settings_key_routing_and_escape_confirmation() {
     state.right_pane_open = true;
     state.input_focus = InputFocus::Terminal;
 
+    state.select_session("streaming".into());
+    state.composer_text = "unsent draft".into();
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    state.right_pane.open_tab(RightPaneTab::Terminal);
+    state.input_focus = InputFocus::Terminal;
+    state.chat_scroll_state.pinned_to_bottom = false;
+
     // Opening Settings captures keys so terminal/side-chat/composer never receive them.
     let _ = state.open_settings(SettingsSection::Appearance);
     assert_eq!(state.key_target(), KeyTarget::Settings);
 
+    state.settings.section_search = "headless".into();
+    let _ = state.select_settings_section(SettingsSection::BrowserPreview);
+    assert!(state.settings.section_search.is_empty());
     // Clean Settings closes immediately on request_close_settings().
     assert!(state.request_close_settings());
     assert!(!state.settings.open);
+
+    assert_eq!(state.active_session_id.as_deref(), Some("streaming"));
+    assert_eq!(state.composer_text, "unsent draft");
+    assert!(!state.chat_scroll_state.pinned_to_bottom);
+    assert_eq!(state.key_target(), KeyTarget::Terminal);
 
     // Dirty raw TOML editor asks for confirmation before closing.
     let _ = state.open_settings(SettingsSection::General);

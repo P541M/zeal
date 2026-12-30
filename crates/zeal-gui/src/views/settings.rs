@@ -1,4 +1,4 @@
-//! Full GPUI Settings overlay (`Ctrl/Cmd+,`) with 20-section left navigation rail,
+//! Full GPUI Settings workspace (`Ctrl/Cmd+,`) with grouped navigation,
 //! live Appearance controls, masked Keychain API key entry, Skills Hub (`SKILL.md`
 //! viewer/editor + New Skill wizard), Audit Log, Memory Browser, Usage export,
 //! Data & Storage cleanup, and comment-preserving raw `config.toml` editor.
@@ -18,10 +18,9 @@ use crate::fonts::{MonoFontPreset, UiFontPreset};
 use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
 use crate::models::ProviderBrand;
 use crate::settings_model::{
-    PROFILE_RANGES, SettingsFocus, SettingsGroup, SettingsSection, api_key_source_label,
-    can_edit_skill, editor_lines, export_usage_csv, export_usage_json, format_bytes,
-    format_compact_number, format_cost_micros, provider_label, step_value, usage_query_days,
-    validate_skill_markdown,
+    PROFILE_RANGES, SettingsFocus, SettingsSection, api_key_source_label, can_edit_skill,
+    editor_lines, export_usage_csv, export_usage_json, format_bytes, format_compact_number,
+    format_cost_micros, provider_label, step_value, usage_query_days, validate_skill_markdown,
 };
 use crate::theme::{
     SurfaceStyle, ThemePreference, ThemePreset, ThemeTokens, UiDensity, font_size, parse_hex_rgb,
@@ -50,6 +49,12 @@ const ACCENT_PRESETS: [(&str, &str, u32); 6] = [
 
 fn section_icon(section: SettingsSection) -> Icon {
     match section {
+        SettingsSection::FilesDiffs => Icon::FileDiff,
+        SettingsSection::Terminal => Icon::Terminal,
+        SettingsSection::History => Icon::Clock,
+        SettingsSection::Privacy => Icon::Lock,
+        SettingsSection::About => Icon::Info,
+        SettingsSection::GitHub => Icon::GitBranch,
         SettingsSection::Profile => Icon::Activity,
         SettingsSection::General => Icon::SlidersHorizontal,
         SettingsSection::Appearance => Icon::Palette,
@@ -69,11 +74,11 @@ fn section_icon(section: SettingsSection) -> Icon {
         SettingsSection::DataStorage => Icon::HardDrive,
         SettingsSection::Projects => Icon::Folder,
         SettingsSection::ArchivedChats => Icon::Archive,
-        SettingsSection::About => Icon::Info,
     }
 }
 
-pub(crate) fn render_settings_overlay(
+pub(crate) fn render_settings_workspace(
+    width: f32,
     app: &ZealGuiApp,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -84,15 +89,8 @@ pub(crate) fn render_settings_overlay(
     let search_query = &settings.section_search;
     let search_focused = settings.focus == SettingsFocus::SectionSearch;
     let search_trimmed = search_query.trim();
-    let matching_sections: Vec<SettingsSection> = SettingsSection::ALL
-        .into_iter()
-        .filter(|section| section.matches_query(search_query))
-        .collect();
-    let show_raw_match = !search_trimmed.is_empty()
-        && ("raw config.toml toml editor configuration".contains(&search_trimmed.to_lowercase())
-            || search_trimmed
-                .split_whitespace()
-                .all(|t| "raw config.toml editor configuration".contains(&t.to_lowercase())));
+    let matches = SettingsSection::results(search_query);
+    let show_raw_match = settings.raw_match();
 
     let any_saving = settings.saving_config
         || settings.saving_skill
@@ -102,8 +100,9 @@ pub(crate) fn render_settings_overlay(
     let search_box = div()
         .id("settings-section-search")
         .cursor_text()
-        .mx_2p5()
+        .mx_3()
         .mb_2()
+        .flex_shrink_0()
         .px_2p5()
         .py_1p5()
         .rounded(px(radius::CONTROL))
@@ -160,17 +159,22 @@ pub(crate) fn render_settings_overlay(
                     .on_click(cx.listener(|app, _ev, _w, cx| {
                         cx.stop_propagation();
                         app.state.settings.section_search.clear();
+                        app.state.settings.search_index = 0;
                         cx.notify();
                     })),
             )
         })
         .on_click(cx.listener(|app, _ev, _w, cx| {
+            if app.state.settings.section_search.is_empty() {
+                app.state.settings.search_index = app.state.settings.section.index();
+            }
             app.state.settings.focus = SettingsFocus::SectionSearch;
             cx.notify();
         }));
 
     let mut rail_list = div()
         .id("settings-nav-rail")
+        .track_scroll(&app.settings_nav)
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
@@ -180,120 +184,83 @@ pub(crate) fn render_settings_overlay(
         .flex_col()
         .gap_0p5();
 
-    let mut nav_uid = 0usize;
-    let is_searching = !search_trimmed.is_empty();
-    if is_searching {
-        for section in matching_sections.iter().copied() {
-            let selected = !settings.raw_editor_open && settings.section == section;
-            let icon_color = if selected {
-                tokens.text_primary
-            } else {
-                tokens.text_muted
-            };
-            let idx = nav_uid;
-            nav_uid += 1;
-            rail_list = rail_list.child(
-                div()
-                    .id(("settings-nav", idx))
-                    .cursor_pointer()
-                    .px_2p5()
-                    .py(px(if compact { 5.0 } else { 6.5 }))
-                    .rounded(px(radius::ROW))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(font_size::BASE))
-                    .font_weight(if selected {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .when(selected, |el| {
-                        el.bg(ThemeTokens::color(tokens.surface_active_item))
-                    })
-                    .when(!selected, |el| {
-                        el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                    })
-                    .text_color(ThemeTokens::color(if selected {
-                        tokens.text_primary
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .child(lucide_icon(section_icon(section), 14.0, icon_color))
-                    .child(div().min_w_0().truncate().child(section.label()))
-                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        app.select_settings_section(section, cx);
-                    })),
-            );
-        }
-    } else {
-        for (g_idx, group) in SettingsGroup::ALL.into_iter().enumerate() {
-            let group_sections: Vec<SettingsSection> = matching_sections
-                .iter()
-                .copied()
-                .filter(|s| s.group() == group)
-                .collect();
-            if group_sections.is_empty() {
-                continue;
-            }
+    let searching = !search_trimmed.is_empty();
+    let mut last_group = None;
+    for (idx, &(page, target)) in matches.iter().enumerate() {
+        if !searching && last_group != Some(page.group()) {
+            last_group = Some(page.group());
             rail_list = rail_list.child(
                 div()
                     .px_2p5()
-                    .pt(px(if g_idx == 0 { 4.0 } else { 12.0 }))
+                    .pt(px(if idx == 0 { 4. } else { 12. }))
                     .pb_1()
+                    .flex_shrink_0()
                     .text_size(px(font_size::SECTION_HEADER))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(group.label()),
+                    .child(page.group().label()),
             );
-            for section in group_sections {
-                let selected = !settings.raw_editor_open && settings.section == section;
-                let icon_color = if selected {
+        }
+        let selected = if searching || search_focused {
+            settings.search_index == idx
+        } else {
+            !settings.raw_editor_open && settings.section == page
+        };
+        rail_list = rail_list.child(
+            div()
+                .id(("settings-nav", idx))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px_2p5()
+                .py(px(if compact { 4. } else { 5. }))
+                .rounded(px(radius::ROW))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(font_size::BASE))
+                .when(selected, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!selected, |el| {
+                    el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                })
+                .text_color(ThemeTokens::color(if selected {
                     tokens.text_primary
                 } else {
-                    tokens.text_muted
-                };
-                let idx = nav_uid;
-                nav_uid += 1;
-                rail_list = rail_list.child(
+                    tokens.text_secondary
+                }))
+                .child(lucide_icon(
+                    section_icon(page),
+                    14.,
+                    if selected {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_muted
+                    },
+                ))
+                .child(
                     div()
-                        .id(("settings-nav", idx))
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py(px(if compact { 5.0 } else { 6.5 }))
-                        .rounded(px(radius::ROW))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(font_size::BASE))
-                        .font_weight(if selected {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .when(selected, |el| {
-                            el.bg(ThemeTokens::color(tokens.surface_active_item))
-                        })
-                        .when(!selected, |el| {
-                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        })
-                        .text_color(ThemeTokens::color(if selected {
-                            tokens.text_primary
-                        } else {
-                            tokens.text_secondary
-                        }))
-                        .child(lucide_icon(section_icon(section), 14.0, icon_color))
-                        .child(div().min_w_0().truncate().child(section.label()))
-                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                            app.select_settings_section(section, cx);
-                        })),
-                );
-            }
-        }
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().child(target.unwrap_or(page.label())))
+                        .when(target.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(page.label()),
+                            )
+                        }),
+                )
+                .on_click(
+                    cx.listener(move |app, _, _, cx| app.navigate_settings(page, target, cx)),
+                ),
+        );
     }
 
     if show_raw_match {
-        let selected = settings.raw_editor_open;
+        let selected = settings.search_index == matches.len();
         rail_list = rail_list.child(
             div()
                 .id("settings-nav-raw-match")
@@ -327,13 +294,13 @@ pub(crate) fn render_settings_overlay(
                 ))
                 .child(div().min_w_0().truncate().child("Raw config.toml"))
                 .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.state.settings.open_raw_editor();
+                    app.open_settings_raw();
                     cx.notify();
                 })),
         );
     }
 
-    if matching_sections.is_empty() && !show_raw_match {
+    if matches.is_empty() && !show_raw_match {
         rail_list = rail_list.child(
             div()
                 .px_2p5()
@@ -345,44 +312,43 @@ pub(crate) fn render_settings_overlay(
     }
 
     let rail = div()
-        .w(px(224.0))
+        .w(px((width * 0.24).clamp(186., 280.)))
         .flex_shrink_0()
         .min_h_0()
-        .pt_4()
+        .pt_2()
         .pb_3()
-        .rounded_l(px(radius::MODAL))
         .bg(ThemeTokens::color(tokens.surface_chrome))
         .flex()
         .flex_col()
-        .child(
-            div()
-                .px_4()
-                .pb_3()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Settings"),
-                )
-                .when(any_saving, |row| {
-                    row.child(
-                        div()
-                            .px_2()
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .text_size(px(10.5))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("Saving…"),
-                    )
-                }),
-        )
         .child(search_box)
+        .when(!app.state.pending_approvals.is_empty(), |el| {
+            el.child(
+                div()
+                    .id("settings-review")
+                    .mx_3()
+                    .mb_2()
+                    .p_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .text_sm()
+                    .text_color(ThemeTokens::color(tokens.accent_text))
+                    .cursor_pointer()
+                    .child("Review permission request")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.state.open_permission_review();
+                        cx.notify();
+                    })),
+            )
+        })
+        .when(any_saving, |el| {
+            el.child(
+                div()
+                    .px_4()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("Saving…"),
+            )
+        })
         .child(rail_list)
         .child(
             div().px_2().pt_3().child(
@@ -431,7 +397,7 @@ pub(crate) fn render_settings_overlay(
                             app.state.settings.raw_editor_open = false;
                             app.state.settings.focus = SettingsFocus::None;
                         } else {
-                            app.state.settings.open_raw_editor();
+                            app.open_settings_raw();
                         }
                         cx.notify();
                     })),
@@ -442,6 +408,20 @@ pub(crate) fn render_settings_overlay(
         render_raw_toml_editor(app, tokens, cx).into_any_element()
     } else {
         match settings.section {
+            SettingsSection::GitHub => {
+                render_github_accounts_section(app, tokens, cx).into_any_element()
+            }
+            SettingsSection::History => {
+                browser::render_browser_section(app, tokens, cx).into_any_element()
+            }
+            page @ (SettingsSection::FilesDiffs
+            | SettingsSection::Terminal
+            | SettingsSection::Privacy) => section_heading(
+                page.label(),
+                "Preferences for this page are not available in this build.",
+                tokens,
+            )
+            .into_any_element(),
             SettingsSection::Profile => {
                 profile::render_profile_section(app, tokens, cx).into_any_element()
             }
@@ -496,199 +476,138 @@ pub(crate) fn render_settings_overlay(
     let dur = popup_duration(app.state.appearance.reduced_motion);
 
     div()
-        .id("settings-backdrop")
-        .occlude()
-        .absolute()
-        .top_0()
-        .left_0()
+        .id("settings-workspace")
+        .relative()
         .size_full()
-        .bg(ThemeTokens::color(tokens.modal_backdrop))
         .flex()
-        .items_center()
-        .justify_center()
-        .p_6()
+        .overflow_hidden()
         .on_click(cx.listener(|app, _ev, _w, cx| {
-            app.request_close_settings(cx);
+            cx.stop_propagation();
+            if app.dismiss_settings_menus() {
+                cx.notify();
+            }
         }))
+        .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _w, cx| {
+            if app.opacity_dragging {
+                if !ev.dragging() {
+                    app.finish_opacity_drag(cx);
+                } else {
+                    app.update_opacity_drag(ev.position.x, cx);
+                }
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|app, _ev, _w, cx| {
+                if app.opacity_dragging {
+                    app.finish_opacity_drag(cx);
+                }
+            }),
+        )
+        .child(rail)
+        // Right content pane: subtle tonal separation, zero harsh divider lines
         .child(
             div()
-                .id("settings-modal")
                 .relative()
-                .w_full()
-                .max_w(px(1060.0))
-                .h_full()
-                .max_h(px(720.0))
-                .rounded(px(radius::MODAL))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .bg(ThemeTokens::color(tokens.surface_chrome))
-                .shadow_lg()
-                .overflow_hidden()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .bg(ThemeTokens::color(tokens.surface_canvas))
                 .flex()
-                .flex_row()
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    cx.stop_propagation();
-                    if app.theme_preset_menu_open
-                        || app.ui_font_menu_open
-                        || app.mono_font_menu_open
-                    {
-                        app.theme_preset_menu_open = false;
-                        app.ui_font_menu_open = false;
-                        app.mono_font_menu_open = false;
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _w, cx| {
-                    if app.opacity_dragging {
-                        if !ev.dragging() {
-                            app.finish_opacity_drag(cx);
-                        } else {
-                            app.update_opacity_drag(ev.position.x, cx);
-                        }
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|app, _ev, _w, cx| {
-                        if app.opacity_dragging {
-                            app.finish_opacity_drag(cx);
-                        }
-                    }),
-                )
-                .child(rail)
-                // Right content pane: subtle tonal separation, zero harsh divider lines
+                .flex_col()
+                // Restart-required banner
+                .when(!settings.restart_required.is_empty(), |el| {
+                    let keys = sanitize_single_line(&settings.restart_required.join(", "));
+                    el.child(
+                        div()
+                            .mx_6()
+                            .mt_4()
+                            .rounded(px(radius::CONTROL))
+                            .px_3()
+                            .py_1p5()
+                            .bg(ThemeTokens::color(tokens.surface_raised))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .child(format!("Takes effect after restarting Zeal: {keys}")),
+                    )
+                })
+                .when_some(settings.config_problem.as_deref(), |el, problem| {
+                    el.child(
+                        div()
+                            .mx_6()
+                            .mt_4()
+                            .rounded(px(radius::CONTROL))
+                            .px_3()
+                            .py_1p5()
+                            .bg(ThemeTokens::color(tokens.surface_raised))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child(format!("config.toml: {}", sanitize_single_line(problem))),
+                    )
+                })
+                // Feedback banner
+                .when_some(settings.feedback_message.clone(), |el, msg| {
+                    let is_err = settings.feedback_is_error;
+                    el.child(
+                        div()
+                            .mx_6()
+                            .mt_4()
+                            .rounded(px(radius::CONTROL))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_1p5()
+                            .bg(ThemeTokens::color(tokens.surface_raised))
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(ThemeTokens::color(if is_err {
+                                        tokens.danger
+                                    } else {
+                                        tokens.accent_text
+                                    }))
+                                    .child(sanitize_single_line(&msg)),
+                            )
+                            .child(
+                                div()
+                                    .id("dismiss-settings-feedback")
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .flex()
+                                    .items_center()
+                                    .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        app.state.settings.feedback_message = None;
+                                        app.state.settings.feedback_is_error = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
                 .child(
                     div()
-                        .relative()
+                        .id("settings-content-scroll")
+                        .track_scroll(app.page_scroll())
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .rounded_r(px(radius::MODAL))
-                        .bg(ThemeTokens::color(tokens.surface_canvas))
-                        .flex()
-                        .flex_col()
-                        // Restart-required banner
-                        .when(!settings.restart_required.is_empty(), |el| {
-                            let keys = sanitize_single_line(&settings.restart_required.join(", "));
-                            el.child(
-                                div()
-                                    .mx_6()
-                                    .mt_4()
-                                    .rounded(px(radius::CONTROL))
-                                    .px_3()
-                                    .py_1p5()
-                                    .bg(ThemeTokens::color(tokens.surface_raised))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.warning))
-                                    .child(format!("Takes effect after restarting Zeal: {keys}")),
-                            )
-                        })
-                        .when_some(settings.config_problem.as_deref(), |el, problem| {
-                            el.child(
-                                div()
-                                    .mx_6()
-                                    .mt_4()
-                                    .rounded(px(radius::CONTROL))
-                                    .px_3()
-                                    .py_1p5()
-                                    .bg(ThemeTokens::color(tokens.surface_raised))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(format!(
-                                        "config.toml: {}",
-                                        sanitize_single_line(problem)
-                                    )),
-                            )
-                        })
-                        // Feedback banner
-                        .when_some(settings.feedback_message.clone(), |el, msg| {
-                            let is_err = settings.feedback_is_error;
-                            el.child(
-                                div()
-                                    .mx_6()
-                                    .mt_4()
-                                    .rounded(px(radius::CONTROL))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_3()
-                                    .py_1p5()
-                                    .bg(ThemeTokens::color(tokens.surface_raised))
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_color(ThemeTokens::color(if is_err {
-                                                tokens.danger
-                                            } else {
-                                                tokens.accent_text
-                                            }))
-                                            .child(sanitize_single_line(&msg)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("dismiss-settings-feedback")
-                                            .cursor_pointer()
-                                            .px_1p5()
-                                            .flex()
-                                            .items_center()
-                                            .child(lucide_icon(Icon::X, 13.0, tokens.text_muted))
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                                app.state.settings.feedback_message = None;
-                                                app.state.settings.feedback_is_error = false;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                        })
+                        .overflow_y_scroll()
+                        .px(px(if width < 900. { 16. } else { 36. }))
+                        .py(px(32.0))
                         .child(
                             div()
-                                .id("settings-content-scroll")
-                                .track_scroll(&app.settings_scroll)
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .px(px(36.0))
-                                .py(px(32.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .max_w(px(660.0))
-                                        .mx_auto()
-                                        .child(body_content),
-                                ),
-                        )
-                        // Floating top-right close button
-                        .child(
-                            div()
-                                .id("close-settings-btn")
-                                .cursor_pointer()
-                                .absolute()
-                                .top(px(14.0))
-                                .right(px(16.0))
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(radius::CONTROL))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(lucide_icon(Icon::X, 14.5, tokens.text_muted))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.request_close_settings(cx);
-                                })),
+                                .w_full()
+                                .max_w(px(660.0))
+                                .mx_auto()
+                                .child(body_content),
                         ),
-                )
-                .with_animation(
-                    "settings-modal-enter",
-                    Animation::new(dur).with_easing(ease_out_cubic),
-                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 12.0)),
                 ),
         )
         .with_animation(
-            "settings-backdrop-enter",
+            "settings-enter",
             Animation::new(dur).with_easing(ease_out_cubic),
             |el, delta| el.opacity(delta),
         )
@@ -749,14 +668,36 @@ pub(super) fn row_divider(_tokens: &ThemeTokens) -> gpui::Div {
     div().w_full().h(px(2.0))
 }
 
+fn search_row(app: &ZealGuiApp, title: &str, tokens: &ThemeTokens) -> gpui::Div {
+    match &app.settings_target {
+        Some((label, anchor)) if *label == title => div()
+            .relative()
+            .child(
+                div()
+                    .id("settings-match")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .anchor_scroll(Some(anchor.clone())),
+            )
+            .rounded(px(radius::ROW))
+            .bg(ThemeTokens::color(tokens.accent_soft)),
+        _ => div(),
+    }
+}
+
 /// Standard horizontal setting row inside a [`grouped_card`]: title + optional
 /// muted description on the left, right-aligned control on the right.
 pub(super) fn setting_row(
+    app: &ZealGuiApp,
     title: impl Into<String>,
     description: Option<&str>,
     control: impl IntoElement,
     tokens: &ThemeTokens,
 ) -> gpui::Div {
+    let title = title.into();
+    let row = search_row(app, &title, tokens);
     let mut left = div()
         .flex_1()
         .min_w_0()
@@ -768,7 +709,7 @@ pub(super) fn setting_row(
                 .text_size(px(font_size::BASE))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ThemeTokens::color(tokens.text_primary))
-                .child(title.into()),
+                .child(title),
         );
     if let Some(desc) = description {
         left = left.child(
@@ -778,8 +719,7 @@ pub(super) fn setting_row(
                 .child(desc.to_string()),
         );
     }
-    div()
-        .w_full()
+    row.w_full()
         .px(px(14.0))
         .py(px(12.0))
         .rounded(px(radius::ROW))
@@ -1342,6 +1282,7 @@ fn render_appearance_section(
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Theme mode",
                     Some("Follow your OS appearance or lock to dark or light."),
                     theme_row,
@@ -1349,6 +1290,7 @@ fn render_appearance_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Theme preset",
                     Some("Built-in dark and light color palettes."),
                     preset_trigger,
@@ -1356,6 +1298,7 @@ fn render_appearance_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Window surface",
                     Some("Choose solid opacity or native frosted glass blur."),
                     surface_row,
@@ -1363,6 +1306,7 @@ fn render_appearance_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Window opacity",
                     Some("Fine-tune window translucency (35%–100%)."),
                     opacity_control,
@@ -1370,7 +1314,7 @@ fn render_appearance_section(
                 ))
                 .child(row_divider(tokens))
                 .child(
-                    div()
+                    search_row(app,"Accent color",tokens)
                         .w_full()
                         .px(px(14.0))
                         .py(px(12.0))
@@ -1775,6 +1719,7 @@ fn render_appearance_section(
 
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Interface font",
                     Some("Bundled sans-serif typeface for the UI."),
                     ui_font_trigger,
@@ -1782,6 +1727,7 @@ fn render_appearance_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Code & terminal font",
                     Some("Monospace typeface for code, diffs, and terminal."),
                     mono_font_trigger,
@@ -1789,6 +1735,7 @@ fn render_appearance_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Interface font size",
                     Some("Menus, controls, and conversations."),
                     stepper_pill(
@@ -1825,6 +1772,7 @@ fn render_appearance_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Monospace font size",
                     Some("Code blocks, diffs, and integrated terminal."),
                     stepper_pill(
@@ -1861,6 +1809,7 @@ fn render_appearance_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "UI density",
                     Some("Adjust spacing across sidebars and controls."),
                     segmented_group(tokens)
@@ -1905,6 +1854,7 @@ fn render_appearance_section(
         })
         .child(group_label("Motion", tokens))
         .child(grouped_card(tokens).child(setting_row(
+                    app,
             "Reduced motion",
             Some("Disable panel slides, popup entrances, and slider animations."),
             toggle_switch(("reduced-motion", 0), reduced, tokens).on_click(cx.listener(
@@ -1934,6 +1884,7 @@ fn render_notifications_section(
                       value: bool,
                       cx: &mut Context<ZealGuiApp>| {
         setting_row(
+            app,
             label,
             Some(desc),
             toggle_switch(id, value, tokens).on_click(cx.listener(move |app, _ev, _w, cx| {
@@ -2236,12 +2187,16 @@ fn render_models_section(
             "Keys are stored in the OS keychain and never written to config.toml.",
             tokens,
         ))
-        .child(group_label("Provider API keys", tokens))
+        .child(
+            search_row(app, "Provider API keys", tokens)
+                .child(group_label("Provider API keys", tokens)),
+        )
         .child(keys_card)
         .child(group_label("Native agent defaults", tokens))
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Default model",
                     Some("Used for new sessions on the native backend."),
                     div()
@@ -2294,6 +2249,7 @@ fn render_models_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Prompt caching",
                     Some("Cache repeated system and context prefixes when supported."),
                     toggle_switch(("llm-cache", 0), caching, tokens).on_click(cx.listener(
@@ -2306,6 +2262,7 @@ fn render_models_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Max output tokens",
                     Some("Upper limit on tokens generated per assistant turn."),
                     tokens_row,
@@ -2313,6 +2270,7 @@ fn render_models_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Max tool loop steps",
                     Some("Maximum sequential tool calls per turn."),
                     stepper_pill(
@@ -2610,6 +2568,7 @@ fn render_agents_section(
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Max concurrent tasks",
                     Some("Total parallel agent tasks running across all backends."),
                     stepper_pill(
@@ -2646,6 +2605,7 @@ fn render_agents_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Max per backend",
                     Some("Concurrency cap for any single model provider or CLI."),
                     stepper_pill(
@@ -2682,6 +2642,7 @@ fn render_agents_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Require pre-merge cross-review",
                     Some("Gate worktree merges behind an automated cross-backend review."),
                     toggle_switch(("pre-merge-rev", 0), pre_merge, tokens).on_click(cx.listener(
@@ -4368,6 +4329,7 @@ fn render_context_memory_section(
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Auto-compaction",
                     Some("Automatically summarize older turns before hitting the context limit."),
                     toggle_switch(("ctx-compact", 0), auto_compact, tokens).on_click(cx.listener(
@@ -4380,6 +4342,7 @@ fn render_context_memory_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Compaction threshold",
                     Some("Trigger auto-compaction when context utilization reaches this level."),
                     stepper_pill(
@@ -4416,6 +4379,7 @@ fn render_context_memory_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Persistent memory",
                     Some("Remember project conventions and user preferences across sessions."),
                     toggle_switch(("mem-enabled", 0), mem_enabled, tokens).on_click(cx.listener(
@@ -4428,6 +4392,7 @@ fn render_context_memory_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Tree-sitter repo map",
                     Some("Index workspace symbols for fast structural code navigation."),
                     toggle_switch(("repo-map", 0), repo_map, tokens).on_click(cx.listener(
@@ -4440,6 +4405,7 @@ fn render_context_memory_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "LSP diagnostics",
                     Some("Surface language server errors and warnings to the agent."),
                     toggle_switch(("lsp-en", 0), lsp_enabled, tokens).on_click(cx.listener(
@@ -4451,7 +4417,9 @@ fn render_context_memory_section(
                     tokens,
                 )),
         )
-        .child(group_label("Memory browser", tokens))
+        .child(
+            search_row(app, "Memory browser", tokens).child(group_label("Memory browser", tokens)),
+        )
         .child(mem_card)
 }
 
@@ -4584,7 +4552,7 @@ fn render_usage_section(
             "Inspect local token and cost totals and copy RFC 4180 CSV or JSON directly to your clipboard.",
             tokens,
         ))
-        .child(group_label("Token & spend breakdown", tokens))
+        .child(search_row(app,"Token & spend breakdown",tokens).child(group_label("Token & spend breakdown",tokens)))
         .child(table)
 }
 
@@ -4599,6 +4567,7 @@ fn render_data_storage_section(
     let usage_card = match &settings.disk_usage {
         Some(report) => grouped_card(tokens)
             .child(setting_row(
+                app,
                 "SQLite database",
                 Some("Sessions, events, memories, and audit history."),
                 div()
@@ -4610,6 +4579,7 @@ fn render_data_storage_section(
             ))
             .child(row_divider(tokens))
             .child(setting_row(
+                app,
                 "Shadow Git checkpoints",
                 Some("Local workspace snapshots for instant rewind."),
                 div()
@@ -4621,6 +4591,7 @@ fn render_data_storage_section(
             ))
             .child(row_divider(tokens))
             .child(setting_row(
+                app,
                 "Managed worktrees",
                 Some("Active and retained isolated Git worktrees."),
                 div()
@@ -4643,6 +4614,7 @@ fn render_data_storage_section(
     let ws_for_cleanup = ws.clone();
     let cleanup_card = grouped_card(tokens)
         .child(setting_row(
+            app,
             "Orphan worktree cleanup",
             Some("Removes clean, unused Zeal worktrees; dirty or active worktrees are preserved."),
             div()
