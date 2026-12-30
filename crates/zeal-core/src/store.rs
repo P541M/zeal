@@ -3584,6 +3584,7 @@ fn insert_event(
             | ServerEvent::BrowserInfo { .. }
             | ServerEvent::UpdateStatus { .. }
             | ServerEvent::SessionChanges { .. }
+            | ServerEvent::BranchChanges { .. }
             | ServerEvent::SessionPulls { .. }
             | ServerEvent::SessionPullsUpdated { .. }
             | ServerEvent::GitHubAccounts { .. }
@@ -4485,6 +4486,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::WorktreeList { .. } => "worktree_list",
         ServerEvent::DiffUpdated { .. } => "diff_updated",
         ServerEvent::SessionChanges { .. } => "session_changes",
+        ServerEvent::BranchChanges { .. } => "branch_changes",
         ServerEvent::SessionPulls { .. } => "session_pulls",
         ServerEvent::SessionPullsUpdated { .. } => "session_pulls_updated",
         ServerEvent::GitHubAccounts { .. } => "github_accounts",

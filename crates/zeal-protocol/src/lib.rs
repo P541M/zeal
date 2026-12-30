@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 32;
+pub const PROTOCOL_VERSION: u32 = 33;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -655,7 +655,7 @@ pub struct SessionChangeEntry {
     pub attribution: ChangeAttribution,
 }
 
-/// Payload state returned by [`ServerEvent::SessionChanges`].
+/// Payload state returned by [`ServerEvent::SessionChanges`] and [`ServerEvent::BranchChanges`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionChangesStatus {
@@ -679,6 +679,40 @@ pub enum SessionChangesStatus {
         index_only: bool,
         attribution: ChangeAttribution,
     },
+}
+
+/// The two commits that a branch comparison was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionPair {
+    pub merge_base_oid: String,
+    pub tip_oid: String,
+}
+
+/// What a branch comparison compares, and what else can be chosen. Refs are full names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchComparison {
+    /// Absent when the checkout has a detached `HEAD`.
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Absent when the comparison could not be made.
+    #[serde(default)]
+    pub revisions: Option<RevisionPair>,
+    #[serde(default)]
+    pub default_base: Option<String>,
+    /// Local branches.
+    #[serde(default)]
+    pub branches: Vec<String>,
+    #[serde(default)]
+    pub branches_partial: bool,
+}
+
+/// One file of an earlier comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchFileRequest {
+    pub path: String,
+    pub revisions: RevisionPair,
 }
 
 /// Canonical identifier for a GitHub pull request (`owner/repo#number`).
@@ -2622,6 +2656,20 @@ pub enum ClientCommand {
         #[serde(default)]
         path: Option<String>,
     },
+    /// Compares committed work of a branch with its base. Reads local Git data only.
+    GetBranchChanges {
+        session_id: String,
+        generation: u64,
+        /// Full ref. The branch of the checkout when absent.
+        #[serde(default)]
+        branch: Option<String>,
+        /// Full ref. The default branch when absent.
+        #[serde(default)]
+        base: Option<String>,
+        /// Asks for the hunks of one file. `branch` and `base` are then ignored.
+        #[serde(default)]
+        file: Option<BranchFileRequest>,
+    },
     /// Links or unlinks a validated GitHub pull request on a session.
     SetSessionPull {
         session_id: String,
@@ -3174,6 +3222,7 @@ impl ClientCommand {
                 | Self::ApplyWorktreeHunks { .. }
                 | Self::RemoveWorktree { .. }
                 | Self::GetSessionChanges { .. }
+                | Self::GetBranchChanges { .. }
                 | Self::SetSessionPull { .. }
                 | Self::GetSessionPulls { .. }
                 | Self::SetPullDiscovery { .. }
@@ -3470,6 +3519,13 @@ pub enum ServerEvent {
         session_id: String,
         generation: u64,
         checkout: SessionCheckoutIdentity,
+        status: SessionChangesStatus,
+    },
+    /// Direct reply to [`ClientCommand::GetBranchChanges`] (never persisted).
+    BranchChanges {
+        session_id: String,
+        generation: u64,
+        comparison: BranchComparison,
         status: SessionChangesStatus,
     },
     /// Direct reply to [`ClientCommand::GetSessionPulls`] (never persisted).
@@ -3918,6 +3974,7 @@ impl ServerEvent {
             | Self::BrowserInfo { .. }
             | Self::UpdateStatus { .. }
             | Self::SessionChanges { .. }
+            | Self::BranchChanges { .. }
             | Self::SessionPulls { .. }
             | Self::SessionPullsUpdated { .. }
             | Self::GitHubAccounts { .. }

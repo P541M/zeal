@@ -220,6 +220,7 @@ pub struct ZealGuiApp {
     pub(crate) model_picker_origin: ModelPickerOrigin,
     pub(crate) model_picker_notice: Option<String>,
     pub(crate) model_list_scroll: ScrollHandle,
+    pub(crate) branch_menu_scroll: ScrollHandle,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
@@ -391,6 +392,7 @@ impl ZealGuiApp {
             model_picker_origin: ModelPickerOrigin::Main,
             model_picker_notice: None,
             model_list_scroll: ScrollHandle::new(),
+            branch_menu_scroll: ScrollHandle::new(),
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
             project_expand_anims: HashMap::new(),
@@ -762,6 +764,12 @@ impl ZealGuiApp {
         } else if refresh_changes
             && self.state.active_session_id.is_some()
             && let Some(cmd) = self.state.request_summary_refresh()
+        {
+            self.send(cmd);
+        }
+        if refresh_changes
+            && self.state.active_session_id.is_some()
+            && let Some(cmd) = self.state.request_branch_refresh()
         {
             self.send(cmd);
         }
@@ -3388,16 +3396,20 @@ impl ZealGuiApp {
         cx: &mut Context<Self>,
     ) {
         self.select_right_tab(RightPaneTab::Diffs, cx);
-        if let Some(path) = target_path {
-            if let Some(tab_id) = self.state.right_pane.active_diffs_tab_id()
-                && let Some(diffs) = self.state.right_pane.diffs_mut(tab_id)
-            {
-                diffs.focus_change_path(&path);
+        if let Some(tab_id) = self.state.right_pane.active_diffs_tab_id()
+            && let Some(diffs) = self.state.right_pane.diffs_mut(tab_id)
+        {
+            diffs.branch.active = false;
+            diffs.branch.menu = None;
+            if let Some(ref path) = target_path {
+                diffs.focus_change_path(path);
             }
-            if self.state.active_session_id.is_some() {
-                let cmd = self.state.request_changes(Some(path));
-                self.send(cmd);
-            }
+        }
+        if let Some(path) = target_path
+            && self.state.active_session_id.is_some()
+        {
+            let cmd = self.state.request_changes(Some(path));
+            self.send(cmd);
         }
         cx.notify();
     }
@@ -4357,6 +4369,74 @@ impl ZealGuiApp {
                 _ => {}
             }
         }
+        if self.state.right_pane_open
+            && let Some(diff_tab_id) = self.state.right_pane.active_diffs_tab_id()
+            && let Some(menu) = self
+                .state
+                .right_pane
+                .diffs(diff_tab_id)
+                .and_then(|d| d.branch.menu)
+        {
+            let options = self
+                .state
+                .right_pane
+                .diffs(diff_tab_id)
+                .map(|d| d.branch.menu_options(menu.side))
+                .unwrap_or_default();
+            let count = options.len();
+            match key {
+                "escape" => {
+                    if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id) {
+                        d.branch.menu = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                "up" if count > 0 => {
+                    if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id)
+                        && let Some(m) = d.branch.menu.as_mut()
+                    {
+                        m.selected_index = if m.selected_index == 0 {
+                            count - 1
+                        } else {
+                            m.selected_index - 1
+                        };
+                        self.branch_menu_scroll.scroll_to_item(m.selected_index);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "down" if count > 0 => {
+                    if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id)
+                        && let Some(m) = d.branch.menu.as_mut()
+                    {
+                        m.selected_index = (m.selected_index + 1) % count;
+                        self.branch_menu_scroll.scroll_to_item(m.selected_index);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "enter" if count > 0 => {
+                    let choice = options.get(menu.selected_index).cloned().flatten();
+                    if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id) {
+                        match menu.side {
+                            crate::right_pane::BranchMenuSide::Branch => {
+                                d.branch.select_branch(choice);
+                            }
+                            crate::right_pane::BranchMenuSide::Base => {
+                                d.branch.select_base(choice);
+                            }
+                        }
+                    }
+                    if let Some(cmd) = self.state.request_branch_changes(diff_tab_id, None) {
+                        self.send(cmd);
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key == "escape" && self.state.handle_activity_escape() {
             cx.notify();
             return;
@@ -5246,6 +5326,11 @@ impl Render for ZealGuiApp {
                     }
                     if app.state.right_pane.close_tab_overflow() {
                         changed = true;
+                    }
+                    for diffs in app.state.right_pane.iter_diffs_mut() {
+                        if diffs.branch.menu.take().is_some() {
+                            changed = true;
+                        }
                     }
                     if app.state.dismiss_transient_activity() {
                         changed = true;

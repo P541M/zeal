@@ -12,12 +12,14 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use zeal_protocol::{
-    ChangeAttribution, ChangeFileKind, ChangeUnavailableReason, CheckoutMode, ServerEvent,
-    SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity, TurnChangedFile,
-    TurnChangesScope, TurnChangesSummary, WorktreeStatus,
+    BranchComparison, BranchFileRequest, ChangeAttribution, ChangeFileKind,
+    ChangeUnavailableReason, CheckoutMode, RevisionPair, ServerEvent, SessionChangeEntry,
+    SessionChangesStatus, SessionCheckoutIdentity, TurnChangedFile, TurnChangesScope,
+    TurnChangesSummary, WorktreeStatus,
 };
 use zeal_workspace::{
-    ReviewFile, ReviewFileKind, ReviewUnavailableReason, Snapshot, find_git,
+    ComparedRevisions, ReviewFile, ReviewFileKind, ReviewUnavailableReason, Snapshot,
+    WorkspaceError, branch_choices, compare_detail, compare_summary, find_git, resolve_comparison,
     review_changes_summary, review_detail, workspace_git_info,
 };
 
@@ -86,6 +88,25 @@ fn compute_attribution(
         ChangeAttribution::AlreadyChanged
     } else {
         ChangeAttribution::ChangedDuringSession
+    }
+}
+
+fn resolved_protected_globs(
+    store: &crate::store::EventStore,
+    broker: &crate::permissions::PermissionBroker,
+    session_root: &str,
+) -> Vec<String> {
+    let trust = WorkspaceTrust::evaluate(store, session_root);
+    let latest_globs = store
+        .latest_workspace_protected_globs(session_root)
+        .unwrap_or_default();
+    workspace_globs(broker, &trust, latest_globs)
+}
+
+fn branch_error_reason(err: WorkspaceError) -> String {
+    match err {
+        WorkspaceError::Unsupported(msg) => msg,
+        other => other.to_string(),
     }
 }
 
@@ -250,11 +271,7 @@ pub(super) async fn handle_get_session_changes(
         }
 
         let current_branch = git_branch.or(worktree_branch);
-        let trust = WorkspaceTrust::evaluate(&store, &session_root);
-        let latest_globs = store
-            .latest_workspace_protected_globs(&session_root)
-            .unwrap_or_default();
-        let protected = workspace_globs(&broker, &trust, latest_globs);
+        let protected = resolved_protected_globs(&store, &broker, &session_root);
 
         let summary =
             match review_changes_summary(&git, &target_root, base_arg.as_deref(), &protected) {
@@ -369,6 +386,228 @@ pub(super) async fn handle_get_session_changes(
             session_id: sid,
             generation,
             checkout,
+            status,
+        })
+    })
+    .await?;
+
+    Ok(CommandOutcome::Direct(event))
+}
+
+pub(super) async fn handle_get_branch_changes(
+    engine: &CoreEngine,
+    session_id: String,
+    generation: u64,
+    branch: Option<String>,
+    base: Option<String>,
+    file: Option<BranchFileRequest>,
+) -> Result<CommandOutcome, CoreError> {
+    let store = Arc::clone(&engine.store);
+    let sid_lookup = session_id.clone();
+    let session = blocking(move || store.get_session(&sid_lookup)).await?;
+
+    let creation_state = engine
+        .checkout_states
+        .lock()
+        .await
+        .get(&session.id)
+        .cloned();
+    match creation_state {
+        Some(WorktreeCreationState::Pending) => {
+            return Ok(CommandOutcome::Direct(ServerEvent::BranchChanges {
+                session_id,
+                generation,
+                comparison: BranchComparison::default(),
+                status: SessionChangesStatus::Pending {
+                    message: Some("Creating isolated worktree…".to_string()),
+                },
+            }));
+        }
+        Some(WorktreeCreationState::Failed(reason)) => {
+            return Ok(CommandOutcome::Direct(ServerEvent::BranchChanges {
+                session_id,
+                generation,
+                comparison: BranchComparison::default(),
+                status: SessionChangesStatus::Unavailable { reason },
+            }));
+        }
+        None => {}
+    }
+
+    let (target_root, wt_guard) = match engine.resolve_session_worktree(&session).await {
+        Ok(Some((dir, guard))) => (dir, Some(guard)),
+        Ok(None) => (PathBuf::from(&session.workspace_root), None),
+        Err(reason) => {
+            return Ok(CommandOutcome::Direct(ServerEvent::BranchChanges {
+                session_id,
+                generation,
+                comparison: BranchComparison::default(),
+                status: SessionChangesStatus::Unavailable { reason },
+            }));
+        }
+    };
+
+    let store = Arc::clone(&engine.store);
+    let broker = Arc::clone(&engine.broker);
+    let git_bin = engine.config().checkpoints.git_binary.clone();
+    let session_root = session.workspace_root.clone();
+    let sid = session_id.clone();
+
+    let event = blocking(move || {
+        let _wt_guard = wt_guard;
+
+        if !target_root.is_dir() {
+            return Ok(ServerEvent::BranchChanges {
+                session_id: sid,
+                generation,
+                comparison: BranchComparison::default(),
+                status: SessionChangesStatus::Unavailable {
+                    reason: "Checkout directory does not exist or is inaccessible.".to_string(),
+                },
+            });
+        }
+
+        let git = match find_git(git_bin.as_deref(), &target_root) {
+            Ok(g) => g,
+            Err(err) => {
+                return Ok(ServerEvent::BranchChanges {
+                    session_id: sid,
+                    generation,
+                    comparison: BranchComparison::default(),
+                    status: SessionChangesStatus::Unavailable {
+                        reason: err.to_string(),
+                    },
+                });
+            }
+        };
+
+        let (is_git_repo, _) = workspace_git_info(&git, &target_root);
+        if !is_git_repo {
+            return Ok(ServerEvent::BranchChanges {
+                session_id: sid,
+                generation,
+                comparison: BranchComparison::default(),
+                status: SessionChangesStatus::Unavailable {
+                    reason: "This folder is not a Git repository.".to_string(),
+                },
+            });
+        }
+
+        let protected = resolved_protected_globs(&store, &broker, &session_root);
+
+        if let Some(req) = file {
+            let revs = ComparedRevisions {
+                merge_base: req.revisions.merge_base_oid.clone(),
+                tip: req.revisions.tip_oid.clone(),
+            };
+            let comparison = BranchComparison {
+                revisions: Some(req.revisions),
+                ..BranchComparison::default()
+            };
+            let status = match compare_detail(&git, &target_root, &revs, &protected, &req.path) {
+                Ok((detail, old_path)) => SessionChangesStatus::Detail {
+                    file: to_protocol_file_diff(detail),
+                    old_path,
+                    index_only: false,
+                    attribution: ChangeAttribution::OriginUnknown,
+                },
+                Err(err) => SessionChangesStatus::Unavailable {
+                    reason: branch_error_reason(err),
+                },
+            };
+            return Ok(ServerEvent::BranchChanges {
+                session_id: sid,
+                generation,
+                comparison,
+                status,
+            });
+        }
+
+        let choices = match branch_choices(&git, &target_root) {
+            Ok(c) => c,
+            Err(err) => {
+                return Ok(ServerEvent::BranchChanges {
+                    session_id: sid,
+                    generation,
+                    comparison: BranchComparison::default(),
+                    status: SessionChangesStatus::Unavailable {
+                        reason: branch_error_reason(err),
+                    },
+                });
+            }
+        };
+
+        let effective_base = base.clone().or_else(|| choices.default_base.clone());
+        let mut comparison = BranchComparison {
+            branch: branch.clone().or_else(|| choices.current.clone()),
+            base: effective_base.clone(),
+            revisions: None,
+            default_base: choices.default_base,
+            branches: choices.branches,
+            branches_partial: choices.partial,
+        };
+
+        let Some(base_ref) = effective_base else {
+            return Ok(ServerEvent::BranchChanges {
+                session_id: sid,
+                generation,
+                comparison,
+                status: SessionChangesStatus::Unavailable {
+                    reason: "No default branch was found. Choose a base.".to_string(),
+                },
+            });
+        };
+
+        let revs = match resolve_comparison(&git, &target_root, branch.as_deref(), &base_ref) {
+            Ok(r) => r,
+            Err(err) => {
+                return Ok(ServerEvent::BranchChanges {
+                    session_id: sid,
+                    generation,
+                    comparison,
+                    status: SessionChangesStatus::Unavailable {
+                        reason: branch_error_reason(err),
+                    },
+                });
+            }
+        };
+
+        comparison.revisions = Some(RevisionPair {
+            merge_base_oid: revs.merge_base.clone(),
+            tip_oid: revs.tip.clone(),
+        });
+
+        let status = match compare_summary(&git, &target_root, &revs, &protected) {
+            Ok(summary) => {
+                let files = summary
+                    .files
+                    .iter()
+                    .map(|f| SessionChangeEntry {
+                        path: f.path.clone(),
+                        old_path: f.old_path.clone(),
+                        kind: map_kind(f.kind),
+                        untracked: false,
+                        index_only: false,
+                        added_lines: f.added_lines,
+                        removed_lines: f.removed_lines,
+                        unavailable: f.unavailable.map(map_unavailable),
+                        attribution: ChangeAttribution::OriginUnknown,
+                    })
+                    .collect();
+                SessionChangesStatus::Summary {
+                    files,
+                    partial: summary.partial,
+                }
+            }
+            Err(err) => SessionChangesStatus::Unavailable {
+                reason: branch_error_reason(err),
+            },
+        };
+
+        Ok(ServerEvent::BranchChanges {
+            session_id: sid,
+            generation,
+            comparison,
             status,
         })
     })
