@@ -1427,6 +1427,14 @@ fn setup_keyboard_and_motion() {
     state.setup.step = SetupStep::Pending;
     assert!(!state.setup_continue_enabled());
 
+    state.awaiting_session_create = true;
+    state.disconnect("offline".into());
+    assert_eq!(state.setup.step, SetupStep::Project);
+    assert!(!state.awaiting_session_create);
+    assert!(state.setup.session_create_error.is_some());
+    state.connection_restored();
+    assert_eq!(state.setup.step, SetupStep::Project);
+
     // Closing manual reopen returns focus to Settings.
     state.close_setup_preserving_session();
     assert!(!state.setup.open);
