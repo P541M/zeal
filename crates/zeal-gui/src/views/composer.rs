@@ -759,6 +759,7 @@ pub(crate) fn render_composer(
                                     MouseButton::Left,
                                     cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
                                         cx.stop_propagation();
+                                        let _ = app.state.dismiss_transient_activity();
                                         app.state.autonomy_menu_open =
                                             !app.state.autonomy_menu_open;
                                         if app.state.autonomy_menu_open {

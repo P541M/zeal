@@ -2402,6 +2402,145 @@ fn activity_keyboard_toggle_pin_collapse_escape_and_close_transitions() {
 }
 
 #[test]
+fn activity_trigger_label_compact_width_and_terminal_shortcut() {
+    use zeal_gui::state::{
+        ACTIVITY_PREFERRED_WIDTH_PX, ActivityAction, ActivityRow, ActivityState, ActivityStatusKind,
+    };
+
+    // Compact popover width is strictly narrower than the old 320px width and fits at 1080px.
+    let (left_w, right_w) = compute_pane_widths(1080.0, true, true);
+    let conversation_w = 1080.0 - left_w - right_w - 16.0;
+    let pop_w = ActivityState::popover_width(conversation_w);
+    assert_eq!(pop_w, ACTIVITY_PREFERRED_WIDTH_PX);
+    assert!(pop_w < 300.0 && pop_w < conversation_w);
+
+    let mut state = session_state();
+    let t0 = std::time::Instant::now();
+
+    // Accessible label includes state and elapsed time across idle, working, failed, and cancelled.
+    assert_eq!(state.activity_status().0, ActivityStatusKind::Idle);
+    let idle_label = state.activity_trigger_label_at(t0);
+    assert!(idle_label.contains("Activity") && idle_label.contains("Idle"));
+
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::UserMessage {
+            content: "check build".to_string(),
+        },
+    ));
+    state.turn_started_at = Some(t0);
+    let working_label = state.activity_trigger_label_at(t0 + std::time::Duration::from_secs(134));
+    assert!(working_label.contains("Working"));
+    assert!(working_label.contains("2m 14s"));
+
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::VerificationFailed {
+            hook: "cargo-test".to_string(),
+            attempt: 1,
+            max_attempts: 2,
+            feedback: "1 failed".to_string(),
+        },
+    ));
+    let failed_label = state.activity_trigger_label_at(t0 + std::time::Duration::from_secs(140));
+    assert!(failed_label.contains("Failed"));
+    state.latest_verification = None;
+
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::UserMessage {
+            content: "retry".to_string(),
+        },
+    ));
+    state.apply_event(env("s1", 4, ServerEvent::TurnCancelled));
+    let cancelled_label = state.activity_trigger_label_at(t0 + std::time::Duration::from_secs(150));
+    assert!(cancelled_label.contains("Cancelled"));
+
+    // Toggle open and closed with the right pane closed and open.
+    state.right_pane_open = false;
+    let _ = state.toggle_activity();
+    assert!(state.activity.is_expanded());
+    let _ = state.toggle_activity();
+    assert!(!state.activity.is_expanded());
+
+    state.right_pane_open = true;
+    let _ = state.toggle_activity();
+    assert!(state.activity.is_expanded());
+    let _ = state.toggle_activity();
+    assert!(!state.activity.is_expanded());
+
+    // Outside click dismisses transient Activity without stealing focus moved to Composer.
+    let _ = state.toggle_activity();
+    assert!(state.activity.is_expanded());
+    state.focus_composer();
+    assert!(state.dismiss_transient_activity());
+    assert!(!state.activity.open);
+    assert_eq!(state.input_focus, InputFocus::Composer);
+
+    // Terminal row appears for an active workspace, initially not running.
+    assert!(
+        state
+            .activity_rows()
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Terminal { running: false }))
+    );
+
+    // First activation closes Activity (even when pinned), expands right pane, focuses Terminal,
+    // preserves composer draft & existing tabs, and emits one StartTerminal command.
+    state.composer_text = "keep this draft".to_string();
+    state.right_pane.open_tab(RightPaneTab::Files);
+    state.right_pane_open = false;
+    state.toggle_activity_pin();
+    assert!(state.activity.is_expanded() && state.activity.pinned);
+
+    let first_cmd = state.open_terminal_from_activity(30, 100);
+    assert!(!state.activity.open && !state.activity.pinned);
+    assert!(state.right_pane_open);
+    assert_eq!(state.right_pane.active_tab, RightPaneTab::Terminal);
+    assert_eq!(state.input_focus, InputFocus::Terminal);
+    assert_eq!(state.key_target(), KeyTarget::Terminal);
+    assert_eq!(state.composer_text, "keep this draft");
+    assert_eq!(state.right_pane.count_tabs_of_kind(RightPaneTab::Files), 1);
+    assert_eq!(
+        state.right_pane.count_tabs_of_kind(RightPaneTab::Terminal),
+        1
+    );
+    assert!(matches!(
+        first_cmd,
+        Some(ClientCommand::StartTerminal {
+            ref session_id,
+            cols: 100,
+            rows: 30,
+        }) if session_id == "s1"
+    ));
+    assert!(
+        state
+            .activity_rows()
+            .iter()
+            .any(|r| matches!(r, ActivityRow::Terminal { running: true }))
+    );
+
+    // Repeated activation (even from another tab with right pane collapsed) focuses the existing
+    // terminal without spawning extra tabs or extra StartTerminal commands.
+    state.right_pane.open_tab(RightPaneTab::Files);
+    state.right_pane_open = false;
+    state.open_activity();
+    let second_cmd = state.apply_activity_action(ActivityAction::OpenTerminal);
+    assert!(second_cmd.is_none());
+    assert!(!state.activity.open);
+    assert!(state.right_pane_open);
+    assert_eq!(state.right_pane.active_tab, RightPaneTab::Terminal);
+    assert_eq!(state.input_focus, InputFocus::Terminal);
+    assert_eq!(
+        state.right_pane.count_tabs_of_kind(RightPaneTab::Terminal),
+        1
+    );
+}
+
+#[test]
 fn drafts_follow_tab_ids() {
     let mut state = GuiState::new("E:\\repo".to_string());
     state.select_session("s1".to_string());
