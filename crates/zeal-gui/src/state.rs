@@ -26,6 +26,7 @@ use crate::theme::{
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+use unicode_segmentation::GraphemeCursor;
 use zeal_core::config::{
     LinkTarget, ReviewComparison, set_default_backend_toml, set_setup_status_toml,
 };
@@ -538,6 +539,21 @@ impl Default for ChatScrollState {
         }
     }
 }
+
+/// How much of the streaming reply is on screen. Its block keeps all received text.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplyReveal {
+    seq: u64,
+    shown: usize,
+    at: Instant,
+}
+
+/// Time constant of the catch-up: each burst is mostly on screen after three of these.
+const REVEAL_CATCH_UP_SECS: f32 = 0.1;
+/// Slowest reveal, so the last few characters do not crawl.
+const REVEAL_MIN_BYTES_PER_SEC: f32 = 240.0;
+/// Longest step one frame may stand for, so text after a pause still arrives smoothly.
+const REVEAL_MAX_STEP_SECS: f32 = 0.05;
 
 impl ChatScrollState {
     /// GPUI `ScrollHandle` uses `0.0` at the top and `-max_offset_height` at the bottom.
@@ -2081,6 +2097,7 @@ pub struct GuiState {
     /// Timestamp when `highlighted_source_seq` started (used for ease-out fade).
     pub highlighted_source_at: Option<Instant>,
     pub streaming: bool,
+    pub reply_reveal: Option<ReplyReveal>,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
     pub pending_approvals: VecDeque<PendingApproval>,
@@ -2195,7 +2212,10 @@ pub struct GuiState {
     last_checkpoint_failure: Option<(String, String)>,
     changes_generation: u64,
     changes_expected_summary: Option<(String, u64)>,
-    changes_expected_detail: Option<(String, u64, String)>,
+    /// Requested working-tree file diffs, as session, generation and path.
+    changes_expected_detail: Vec<(String, u64, String)>,
+    /// Open files whose diff is older than the last working-tree summary.
+    changes_stale_details: Vec<String>,
     changes_trailing_refresh: bool,
     pub block_seqs: Vec<u64>,
     pub pulls: Vec<zeal_protocol::PullRecord>,
@@ -2280,6 +2300,7 @@ impl GuiState {
             highlighted_source_seq: None,
             highlighted_source_at: None,
             streaming: false,
+            reply_reveal: None,
             turn_started_at: None,
             thinking_started_at: None,
             pending_approvals: VecDeque::new(),
@@ -2379,7 +2400,8 @@ impl GuiState {
             last_checkpoint_failure: None,
             changes_generation: 0,
             changes_expected_summary: None,
-            changes_expected_detail: None,
+            changes_expected_detail: Vec::new(),
+            changes_stale_details: Vec::new(),
             changes_trailing_refresh: false,
             block_seqs: Vec::new(),
             pulls: Vec::new(),
@@ -5783,7 +5805,8 @@ impl GuiState {
     fn invalidate_changes(&mut self) {
         self.changes_generation = self.changes_generation.wrapping_add(1);
         self.changes_expected_summary = None;
-        self.changes_expected_detail = None;
+        self.changes_expected_detail.clear();
+        self.changes_stale_details.clear();
         self.changes_trailing_refresh = false;
         for diffs in self.right_pane.iter_diffs_mut() {
             diffs.branch.clear_awaited();
@@ -5797,7 +5820,9 @@ impl GuiState {
         self.changes_generation = self.changes_generation.wrapping_add(1);
         let generation = self.changes_generation;
         if let Some(ref p) = path {
-            self.changes_expected_detail = Some((session_id.clone(), generation, p.clone()));
+            self.changes_expected_detail.retain(|(.., path)| path != p);
+            self.changes_expected_detail
+                .push((session_id.clone(), generation, p.clone()));
         } else {
             self.changes_expected_summary = Some((session_id.clone(), generation));
             self.changes_trailing_refresh = false;
@@ -5832,6 +5857,24 @@ impl GuiState {
         None
     }
 
+    /// Requests the next open diff that is older than the last summary. The shown diff stays
+    /// until the answer arrives. One at a time, because the daemon answers in order and each
+    /// diff runs Git: a cancel or an approval must not wait for all of them.
+    pub fn take_detail_refresh(&mut self) -> Option<ClientCommand> {
+        while !self.changes_stale_details.is_empty() {
+            let path = self.changes_stale_details.remove(0);
+            // A request in flight answers for this file; replacing it each time could starve it.
+            let awaited = self
+                .changes_expected_detail
+                .iter()
+                .any(|(.., awaited)| *awaited == path);
+            if !awaited && self.right_pane.active_diffs().changes.is_expanded(&path) {
+                return Some(self.request_changes(Some(path)));
+            }
+        }
+        None
+    }
+
     /// Requests a branch comparison summary (`path: None`) or file detail (`path: Some(p)`)
     /// for a specific Review tab, tagging the tab with the awaited generation.
     pub fn request_branch_changes(
@@ -5845,7 +5888,7 @@ impl GuiState {
         let diffs = self.right_pane.diffs_mut(tab_id)?;
         let cmd = if let Some(p) = path {
             let revisions = diffs.branch.comparison.as_ref()?.revisions.clone()?;
-            diffs.branch.expect_detail(next_gen);
+            diffs.branch.expect_detail(next_gen, p.clone());
             ClientCommand::GetBranchChanges {
                 session_id,
                 generation: next_gen,
@@ -8628,6 +8671,12 @@ impl GuiState {
             ServerEvent::ReplayComplete { last_seq, .. } => {
                 self.replaying = false;
                 self.session_switch_failed = false;
+                // What the history holds is shown at once. Only later text is paced.
+                self.reply_reveal = self.live_reply().map(|(seq, markdown)| ReplyReveal {
+                    seq,
+                    shown: markdown.len(),
+                    at: Instant::now(),
+                });
                 if last_seq > self.last_seq {
                     self.last_seq = last_seq;
                 }
@@ -9930,23 +9979,24 @@ impl GuiState {
                 }
                 match &status {
                     zeal_protocol::SessionChangesStatus::Detail { file, .. } => {
-                        let matches = self.changes_expected_detail.as_ref().is_some_and(
+                        let Some(index) = self.changes_expected_detail.iter().position(
                             |(sid, expected_gen, path)| {
                                 sid == &session_id
                                     && *expected_gen == generation
                                     && path == &file.path
                             },
-                        );
-                        if !matches {
+                        ) else {
                             return;
+                        };
+                        self.changes_expected_detail.remove(index);
+                        // The row can be open in a Review tab that is not the active one.
+                        for diffs in self.right_pane.iter_diffs_mut() {
+                            diffs.changes.apply_status(status.clone());
                         }
-                        self.changes_expected_detail = None;
-                        self.right_pane
-                            .active_diffs_mut()
-                            .apply_session_changes(checkout, status);
+                        self.right_pane.active_diffs_mut().checkout = Some(checkout);
                     }
                     zeal_protocol::SessionChangesStatus::Unavailable { reason } => {
-                        let matches_detail = self.changes_expected_detail.as_ref().is_some_and(
+                        let detail = self.changes_expected_detail.iter().position(
                             |(sid, expected_gen, _)| {
                                 sid == &session_id && *expected_gen == generation
                             },
@@ -9954,10 +10004,11 @@ impl GuiState {
                         let matches_summary = self.changes_expected_summary.as_ref().is_some_and(
                             |(sid, expected_gen)| sid == &session_id && *expected_gen == generation,
                         );
-                        if matches_detail {
-                            self.changes_expected_detail = None;
-                            self.right_pane.active_diffs_mut().changes.detail_error =
-                                Some(reason.clone());
+                        if let Some(index) = detail {
+                            let (.., path) = self.changes_expected_detail.remove(index);
+                            for diffs in self.right_pane.iter_diffs_mut() {
+                                diffs.changes.fail(&path, reason.clone());
+                            }
                         } else if matches_summary {
                             self.changes_expected_summary = None;
                             self.right_pane
@@ -9974,9 +10025,14 @@ impl GuiState {
                             return;
                         }
                         self.changes_expected_summary = None;
-                        self.right_pane
-                            .active_diffs_mut()
-                            .apply_session_changes(checkout, status);
+                        let diffs = self.right_pane.active_diffs_mut();
+                        diffs.apply_session_changes(checkout, status);
+                        // Files that already wait keep their place, so each one gets its turn.
+                        for path in diffs.changes.expanded.keys() {
+                            if !self.changes_stale_details.contains(path) {
+                                self.changes_stale_details.push(path.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -10196,6 +10252,82 @@ impl GuiState {
         }
         if blocks_before == 0 && self.blocks.is_empty() && self.block_seqs.is_empty() {
             // Keeps invariants clean when non-transcript events arrive.
+        }
+    }
+
+    /// The sequence and text of the reply that is still arriving.
+    fn live_reply(&self) -> Option<(u64, &str)> {
+        match self.blocks.last() {
+            Some(ChatBlock::Assistant {
+                markdown,
+                streaming: true,
+                ..
+            }) if self.streaming => Some((
+                self.block_seqs.last().copied().unwrap_or(0),
+                markdown.as_str(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Reveals more of the streaming reply. Returns `true` while received text is
+    /// still hidden, so the view asks for another frame.
+    pub fn advance_reply_reveal(&mut self, now: Instant) -> bool {
+        let instant = self.replaying || self.appearance.reduced_motion;
+        let next = self.live_reply().map(|(seq, markdown)| {
+            let len = markdown.len();
+            let (shown, at) = match self.reply_reveal {
+                Some(reveal) if reveal.seq == seq => (reveal.shown.min(len), reveal.at),
+                _ => (0, now),
+            };
+            // A reply's first frame counts as one display refresh.
+            let dt = match now.saturating_duration_since(at).as_secs_f32() {
+                dt if dt > 0.0 => dt.min(REVEAL_MAX_STEP_SECS),
+                _ => 0.016,
+            };
+            let backlog = (len - shown) as f32;
+            let step = (backlog * (1.0 - (-dt / REVEAL_CATCH_UP_SECS).exp()))
+                .max(REVEAL_MIN_BYTES_PER_SEC * dt)
+                .ceil() as usize;
+            let mut end = if instant { len } else { len.min(shown + step) };
+            // Never split a grapheme cluster.
+            while !markdown.is_char_boundary(end) {
+                end += 1;
+            }
+            let mut cursor = GraphemeCursor::new(end, len, true);
+            if !matches!(cursor.is_boundary(markdown, 0), Ok(true)) {
+                end = cursor
+                    .next_boundary(markdown, 0)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(len);
+            }
+            (
+                ReplyReveal {
+                    seq,
+                    shown: end,
+                    at: now,
+                },
+                end < len,
+            )
+        });
+        self.reply_reveal = next.map(|(reveal, _)| reveal);
+        next.is_some_and(|(_, pending)| pending)
+    }
+
+    /// The part of the assistant text at `idx` to draw. Every reply that is not
+    /// arriving right now is shown in full.
+    #[must_use]
+    pub fn shown_reply<'a>(&self, idx: usize, markdown: &'a str) -> &'a str {
+        match (self.reply_reveal, self.live_reply()) {
+            (Some(reveal), Some((seq, _)))
+                if idx + 1 == self.blocks.len()
+                    && reveal.seq == seq
+                    && !self.appearance.reduced_motion =>
+            {
+                markdown.get(..reveal.shown).unwrap_or(markdown)
+            }
+            _ => markdown,
         }
     }
 

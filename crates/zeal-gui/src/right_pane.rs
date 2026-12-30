@@ -3,12 +3,12 @@
 use crate::actions::{reveal_hidden_characters, sanitize_single_line, wrap_columns};
 use crate::browser_model::BrowserView;
 use crate::terminal_model::TerminalScreen;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use zeal_protocol::{
-    BranchComparison, ChangeAttribution, CheckoutMode, CheckpointSummary, ClientCommand,
-    CrossReviewSummary, DiffHunk, DiffLineKind, FileDiff, FileDiffStatus, ProviderHealthEntry,
-    ReviewFinding, ReviewSeverity, SessionChangeEntry, SessionChangesStatus,
+    BranchComparison, ChangeAttribution, ChangeFileKind, CheckoutMode, CheckpointSummary,
+    ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus,
+    ProviderHealthEntry, ReviewFinding, ReviewSeverity, SessionChangeEntry, SessionChangesStatus,
     SessionCheckoutIdentity, SessionSummary, SideChatTarget, SubagentSummary, TaskStatus,
     TaskSummary, WorkspaceFileEntry,
 };
@@ -489,45 +489,90 @@ pub struct ExpandedChangeDetail {
     pub attribution: ChangeAttribution,
 }
 
-/// A list of changed files, and the one that is open.
+/// Inline diff of one expanded file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileDetail {
+    Loading,
+    Ready(Box<ExpandedChangeDetail>),
+    Failed(String),
+}
+
+/// A list of changed files, and the ones that are open.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ChangesList {
     pub state: Option<ChangesViewState>,
-    pub expanded_path: Option<String>,
-    pub expanded_detail: Option<ExpandedChangeDetail>,
-    pub detail_error: Option<String>,
+    pub expanded: BTreeMap<String, FileDetail>,
+    /// Selected diff lines: path, anchor row and end row.
+    selected: Option<(String, usize, usize)>,
 }
 
 impl ChangesList {
     /// Clears summary state and any expanded detail.
     pub fn clear(&mut self) {
         self.state = None;
-        self.collapse();
+        self.collapse_all();
     }
 
-    /// Collapses the currently expanded file, if any.
-    pub fn collapse(&mut self) {
-        self.expanded_path = None;
-        self.expanded_detail = None;
-        self.detail_error = None;
+    /// Collapses every expanded file.
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.selected = None;
     }
 
-    /// Focuses and expands `path`, clearing any prior detail payload.
+    /// Expands `path`. A detail that already arrived stays.
     pub fn focus_path(&mut self, path: &str) {
-        self.expanded_path = Some(path.to_string());
-        self.expanded_detail = None;
-        self.detail_error = None;
+        self.expanded
+            .entry(path.to_string())
+            .or_insert(FileDetail::Loading);
     }
 
     /// Toggles expansion for `path`. Returns `true` when now expanded and detail should be fetched.
     pub fn toggle_expand(&mut self, path: &str) -> bool {
-        if self.expanded_path.as_deref() == Some(path) {
-            self.collapse();
+        if self.expanded.remove(path).is_some() {
+            self.selected.take_if(|(selected, ..)| selected == path);
             false
         } else {
             self.focus_path(path);
             true
         }
+    }
+
+    #[must_use]
+    pub fn is_expanded(&self, path: &str) -> bool {
+        self.expanded.contains_key(path)
+    }
+
+    /// The loaded diff of an expanded file.
+    #[must_use]
+    pub fn detail(&self, path: &str) -> Option<&ExpandedChangeDetail> {
+        match self.expanded.get(path) {
+            Some(FileDetail::Ready(detail)) => Some(detail),
+            _ => None,
+        }
+    }
+
+    /// Records why the diff of an expanded file could not be loaded.
+    pub fn fail(&mut self, path: &str, reason: String) {
+        if let Some(detail) = self.expanded.get_mut(path) {
+            *detail = FileDetail::Failed(reason);
+        }
+    }
+
+    /// Selects a diff line of `path`, or extends the selection to it.
+    pub fn select_line(&mut self, path: &str, row: usize, extend: bool) {
+        let anchor = self
+            .selected
+            .as_ref()
+            .filter(|(selected, ..)| extend && selected == path)
+            .map_or(row, |(_, anchor, _)| *anchor);
+        self.selected = Some((path.to_string(), anchor, row));
+    }
+
+    #[must_use]
+    pub fn is_line_selected(&self, path: &str, row: usize) -> bool {
+        self.selected.as_ref().is_some_and(|(selected, a, b)| {
+            selected == path && row >= *a.min(b) && row <= *a.max(b)
+        })
     }
 
     /// Returns `(file_count, added_lines, removed_lines)` for non-index-only entries.
@@ -564,24 +609,18 @@ impl ChangesList {
         match status {
             SessionChangesStatus::Pending { message } => {
                 self.state = Some(ChangesViewState::Pending { message });
-                self.collapse();
+                self.collapse_all();
             }
             SessionChangesStatus::Unavailable { reason } => {
-                if self.expanded_path.is_some()
-                    && matches!(self.state, Some(ChangesViewState::Summary { .. }))
-                {
-                    self.detail_error = Some(reason);
-                } else {
-                    self.state = Some(ChangesViewState::Unavailable { reason });
-                    self.collapse();
-                }
+                self.state = Some(ChangesViewState::Unavailable { reason });
+                self.collapse_all();
             }
             SessionChangesStatus::Summary { files, partial } => {
-                if let Some(ref exp) = self.expanded_path
-                    && !files.iter().any(|f| &f.path == exp)
-                {
-                    self.collapse();
-                }
+                self.expanded
+                    .retain(|path, _| files.iter().any(|f| &f.path == path && has_inline_diff(f)));
+                let expanded = &self.expanded;
+                self.selected
+                    .take_if(|(path, ..)| !expanded.contains_key(path));
                 self.state = Some(ChangesViewState::Summary { files, partial });
             }
             SessionChangesStatus::Detail {
@@ -591,19 +630,67 @@ impl ChangesList {
                 attribution,
             } => {
                 let path = file.path.clone();
-                if self.expanded_path.as_deref() == Some(path.as_str()) {
-                    self.detail_error = None;
-                    self.expanded_detail = Some(ExpandedChangeDetail {
+                if let Some(detail) = self.expanded.get_mut(&path) {
+                    // A refresh of an unchanged file keeps the selected lines.
+                    if !matches!(detail, FileDetail::Ready(shown) if shown.file == file) {
+                        self.selected.take_if(|(selected, ..)| *selected == path);
+                    }
+                    *detail = FileDetail::Ready(Box::new(ExpandedChangeDetail {
                         path,
                         file,
                         old_path,
                         index_only,
                         attribution,
-                    });
+                    }));
                 }
             }
         }
     }
+}
+
+/// Whether a changed file can be opened in the list.
+#[must_use]
+pub fn has_inline_diff(file: &SessionChangeEntry) -> bool {
+    file.unavailable.is_none() && file.kind != ChangeFileKind::Conflicted
+}
+
+/// Diff lines that all open files of a Review list show together.
+// shortcut: open diffs are laid out whole on each frame, virtualize them when 1000 lines are too few.
+pub const MAX_INLINE_DIFF_LINES: usize = 1000;
+const MAX_INLINE_LINE_CHARS: usize = 500;
+
+/// Takes the lines of `file` from `budget`. Returns how many it shows and how many it hides.
+pub fn take_inline_lines(file: &FileDiff, budget: &mut usize) -> (usize, usize) {
+    let total: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+    let shown = total.min(*budget);
+    *budget -= shown;
+    (shown, total - shown)
+}
+
+/// One diff line as shown: hidden characters written out, and a very long line cut.
+#[must_use]
+pub fn inline_diff_text(content: &str) -> String {
+    let line = content.trim_end_matches(['\r', '\n']);
+    match line.char_indices().nth(MAX_INLINE_LINE_CHARS) {
+        Some((end, _)) => format!("{}…", reveal_hidden_characters(&line[..end])),
+        None => reveal_hidden_characters(line),
+    }
+}
+
+/// The lines of a hunk with their line numbers in the old and the new file.
+pub fn numbered_lines(
+    hunk: &DiffHunk,
+) -> impl Iterator<Item = (Option<usize>, Option<usize>, &DiffLine)> {
+    let (mut old, mut new) = (hunk.old_start, hunk.new_start);
+    hunk.lines.iter().map(move |line| {
+        let numbers = (
+            (line.kind != DiffLineKind::Add).then_some(old),
+            (line.kind != DiffLineKind::Remove).then_some(new),
+        );
+        old += usize::from(numbers.0.is_some());
+        new += usize::from(numbers.1.is_some());
+        (numbers.0, numbers.1, line)
+    })
 }
 
 /// Which ref picker menu is open in Branch review mode.
@@ -634,28 +721,30 @@ pub struct BranchReview {
     pub list: ChangesList,
     pub menu: Option<BranchMenu>,
     awaiting_summary: Option<u64>,
-    awaiting_detail: Option<u64>,
+    /// Requested file diffs, by generation.
+    awaiting_detail: HashMap<u64, String>,
 }
 
 impl BranchReview {
     /// Clears awaited request generations without discarding displayed results.
     pub fn clear_awaited(&mut self) {
         self.awaiting_summary = None;
-        self.awaiting_detail = None;
+        self.awaiting_detail.clear();
     }
 
     pub(crate) fn expect_summary(&mut self, generation: u64) {
         self.awaiting_summary = Some(generation);
     }
 
-    pub(crate) fn expect_detail(&mut self, generation: u64) {
-        self.awaiting_detail = Some(generation);
+    pub(crate) fn expect_detail(&mut self, generation: u64, path: String) {
+        self.awaiting_detail.retain(|_, awaited| *awaited != path);
+        self.awaiting_detail.insert(generation, path);
     }
 
     /// Returns whether this tab is waiting for `generation` (summary or detail).
     #[must_use]
     pub(crate) fn awaits_generation(&self, generation: u64) -> bool {
-        self.awaiting_summary == Some(generation) || self.awaiting_detail == Some(generation)
+        self.awaiting_summary == Some(generation) || self.awaiting_detail.contains_key(&generation)
     }
 
     /// Picks Branch or Working tree mode for this tab.
@@ -670,7 +759,7 @@ impl BranchReview {
         self.branch = branch;
         self.menu = None;
         self.list.clear();
-        self.awaiting_detail = None;
+        self.awaiting_detail.clear();
     }
 
     /// Selects a base ref (`None` = repository default), clearing the current file list.
@@ -678,7 +767,7 @@ impl BranchReview {
         self.base = base;
         self.menu = None;
         self.list.clear();
-        self.awaiting_detail = None;
+        self.awaiting_detail.clear();
     }
 
     /// Returns the selectable ref options for `side`, starting with `None` (current/default).
@@ -700,14 +789,13 @@ impl BranchReview {
         comparison: BranchComparison,
         status: SessionChangesStatus,
     ) -> bool {
-        if self.awaiting_detail == Some(generation) {
-            self.awaiting_detail = None;
+        if let Some(path) = self.awaiting_detail.remove(&generation) {
             match status {
                 SessionChangesStatus::Detail { .. } => {
                     self.list.apply_status(status);
                 }
                 SessionChangesStatus::Unavailable { reason } => {
-                    self.list.detail_error = Some(reason);
+                    self.list.fail(&path, reason);
                 }
                 _ => {}
             }
@@ -717,19 +805,11 @@ impl BranchReview {
             self.awaiting_summary = None;
             let prev_revisions = self.comparison.as_ref().and_then(|c| c.revisions.as_ref());
             if prev_revisions != comparison.revisions.as_ref() {
-                self.list.collapse();
-                self.awaiting_detail = None;
+                self.list.collapse_all();
+                self.awaiting_detail.clear();
             }
             self.comparison = Some(comparison);
-            match status {
-                SessionChangesStatus::Unavailable { reason } => {
-                    self.list.state = Some(ChangesViewState::Unavailable { reason });
-                    self.list.collapse();
-                }
-                other => {
-                    self.list.apply_status(other);
-                }
-            }
+            self.list.apply_status(status);
             return true;
         }
         false
@@ -751,6 +831,8 @@ pub struct DiffPanelState {
     pub changes: ChangesList,
     /// Committed branch comparison state from `ServerEvent::BranchChanges`.
     pub branch: BranchReview,
+    /// The overflow menu of the Review header is open.
+    pub header_menu: bool,
     /// Hunks that were merged, for each worktree. A diff still contains them, because it
     /// always starts at the commit that the worktree was made from.
     merged_hunks: HashMap<String, HashSet<String>>,
@@ -770,6 +852,7 @@ impl DiffPanelState {
         self.review = None;
         self.last_merge_report = None;
         self.branch = BranchReview::default();
+        self.header_menu = false;
         self.reset_session_changes();
     }
 
