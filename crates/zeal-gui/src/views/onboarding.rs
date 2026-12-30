@@ -819,19 +819,21 @@ fn render_cli_choices(
     let selected_launchable = app
         .state
         .cli_backend_launchable(selected_backend, selected_acp.as_deref());
+    let health = app
+        .state
+        .setup
+        .cli_health(selected_backend, selected_acp.as_deref());
     let billing = app
         .state
         .setup
         .offline_notice
         .as_deref()
-        .unwrap_or("Your CLI manages sign-in and billing.")
+        .unwrap_or_else(|| {
+            crate::provider_login::cli_billing_note(health.and_then(|entry| entry.sign_in))
+        })
         .to_owned();
     let install_hint =
         (!selected_launchable && selected_backend == BackendKind::Acp).then_some(ACP_INSTALL_HINT);
-    let health = app
-        .state
-        .setup
-        .cli_health(selected_backend, selected_acp.as_deref());
     let docs_url = install_hint
         .and_then(|_| health?.setup.as_ref())
         .map(|setup| setup.docs_url.clone());

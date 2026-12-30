@@ -138,6 +138,7 @@ fn probe_native_providers(
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: now_unix,
         });
     }
@@ -177,6 +178,7 @@ fn probe_native_providers(
         cli_version: None,
         sign_in_checking: false,
         setup: None,
+        accounts: Vec::new(),
         last_checked_at: now_unix,
     });
     entries.extend(per_provider_entries);
@@ -312,6 +314,7 @@ fn probe_cli_entry(
         cli_version: None,
         sign_in_checking: false,
         setup,
+        accounts: Vec::new(),
         last_checked_at: now_unix,
     }
 }
@@ -410,6 +413,7 @@ fn probe_cli_providers(
                     cli_version: None,
                     sign_in_checking: false,
                     setup: None,
+                    accounts: Vec::new(),
                     last_checked_at: now_unix,
                 });
             } else {
@@ -627,6 +631,7 @@ pub fn overlay_runtime_health(
                 entry.setup.clone_from(&runtime.setup);
             }
             entry.sign_in_checking = runtime.sign_in_checking;
+            entry.accounts.clone_from(&runtime.accounts);
         }
         // An installed CLI always reports a state, also when the daemon has none.
         if matches!(entry.backend, BackendKind::Claude | BackendKind::Codex)
@@ -1021,6 +1026,7 @@ mod tests {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         }];
         overlay_runtime_health(&mut report, &runtime, None);
