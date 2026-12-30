@@ -525,6 +525,47 @@ pub struct ReviewConfig {
     pub default_reviewer: Option<BackendKind>,
     /// Block `ApplyWorktreeHunks` unless a completed cross-review exists with no Critical findings.
     pub require_pre_merge_review: bool,
+    /// What the Review tab shows first.
+    pub comparison: ReviewComparison,
+    /// Full ref that branches are compared against. Absent: the repository's default branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Overrides of the two settings above, keyed by project folder.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ReviewDefaults>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewComparison {
+    /// Uncommitted changes.
+    #[default]
+    WorkingTree,
+    /// Committed changes of a branch against its base.
+    Branch,
+}
+
+/// The Review defaults of one project. An absent field takes the value of `[review]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<ReviewComparison>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+impl ReviewConfig {
+    fn validate(&self) -> Result<(), String> {
+        let projects = self.projects.values().map(|project| &project.base);
+        for base in std::iter::once(&self.base).chain(projects).flatten() {
+            let full_ref = base.starts_with("refs/heads/") || base.starts_with("refs/remotes/");
+            if !full_ref || base.chars().any(char::is_control) {
+                return Err("base must start with refs/heads/ or refs/remotes/".to_string());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Look of the graphical client (`[appearance]`, global config only).
@@ -1085,6 +1126,7 @@ impl ZealConfig {
             .map_err(section("keybindings"))?;
         self.tui.validate().map_err(section("tui"))?;
         self.worktrees.validate().map_err(section("worktrees"))?;
+        self.review.validate().map_err(section("review"))?;
         self.tool_output.validate().map_err(section("tool_output"))
     }
 }
