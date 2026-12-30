@@ -12,6 +12,7 @@ use crate::anim::{
 use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
 use crate::settings_model::{SettingsSection, format_compact_number};
+use crate::text_cursor::caret_index;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
@@ -93,6 +94,7 @@ pub(crate) fn render_composer(
     };
     let ring_fill = app.context_ring_fill;
     let has_content = !state.composer_text.trim().is_empty() || !state.attached_files.is_empty();
+    let can_send = state.can_submit_composer();
 
     let running = state.streaming;
     let waiting = state.queued_messages.len();
@@ -250,17 +252,40 @@ pub(crate) fn render_composer(
                         } else {
                             StyledText::new(text_display)
                         };
-                        *app.composer_layout.borrow_mut() = Some(styled.layout().clone());
+                        let layout = styled.layout().clone();
+                        *app.composer_layout.borrow_mut() = Some(layout.clone());
+                        let show_caret = focused && selection.is_none() && app.caret_visible;
+                        let caret_idx = caret_index(&state.composer_text, state.composer_selection);
+                        let caret_color = ThemeTokens::color(tokens.accent);
                         div()
+                            .relative()
                             .w_full()
                             .min_w_0()
                             .pl(px(2.0))
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .child(div().min_w_0().max_w_full().child(styled))
-                            .when(focused && selection.is_none(), |row| {
-                                row.child(caret_bar(app.caret_visible, 16.0, tokens))
+                            .child(styled)
+                            .when(show_caret, |el| {
+                                el.child(
+                                    canvas(
+                                        |_bounds, _window, _cx| (),
+                                        move |_bounds, (), window, _cx| {
+                                            if let Some(pos) = layout.position_for_index(caret_idx)
+                                            {
+                                                let height = layout.line_height();
+                                                window.paint_quad(quad(
+                                                    Bounds::new(pos, size(px(1.5), height)),
+                                                    Corners::default(),
+                                                    caret_color,
+                                                    Edges::default(),
+                                                    gpui::transparent_black(),
+                                                    gpui::BorderStyle::default(),
+                                                ));
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full(),
+                                )
                             })
                             .into_any_element()
                     };
@@ -279,20 +304,20 @@ pub(crate) fn render_composer(
                                 app.caret_visible = true;
                                 let len = app.state.composer_text.len();
                                 if len == 0 {
-                                    app.composer_selection = None;
+                                    app.state.composer_selection = None;
                                     app.composer_selecting = false;
                                 } else if ev.click_count >= 3 {
-                                    app.composer_selection = Some((0, len));
+                                    app.state.composer_selection = Some((0, len));
                                     app.composer_selecting = false;
                                 } else {
                                     let idx = app.composer_index_for_position(ev.position);
                                     if ev.click_count == 2 {
                                         let (start, end) =
                                             word_bounds_at(&app.state.composer_text, idx);
-                                        app.composer_selection = Some((start, end));
+                                        app.state.composer_selection = Some((start, end));
                                         app.composer_selecting = false;
                                     } else {
-                                        app.composer_selection = Some((idx, idx));
+                                        app.state.composer_selection = Some((idx, idx));
                                         app.composer_selecting = true;
                                     }
                                 }
@@ -358,11 +383,11 @@ pub(crate) fn render_composer(
                                     row.child(
                                         div()
                                             .id("send-btn")
-                                            .when(has_content, |el| el.cursor_pointer())
+                                            .when(can_send, |el| el.cursor_pointer())
                                             .flex_shrink_0()
                                             .size(px(28.0))
                                             .rounded_full()
-                                            .bg(ThemeTokens::color(if has_content {
+                                            .bg(ThemeTokens::color(if can_send {
                                                 tokens.accent
                                             } else {
                                                 tokens.send_disabled_bg
@@ -373,7 +398,7 @@ pub(crate) fn render_composer(
                                             .child(lucide_icon(
                                                 Icon::ArrowUp,
                                                 14.0,
-                                                if has_content {
+                                                if can_send {
                                                     tokens.surface_canvas
                                                 } else {
                                                     tokens.send_disabled_fg
@@ -460,9 +485,11 @@ pub(crate) fn render_composer(
                         .child({
                             let inline_reasoning =
                                 active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
-                            let model_tooltip = format_model_selector_tooltip(
-                                &active_spec.display_name,
-                                active_reasoning,
+                            let trigger = state.model_trigger();
+                            let model_tooltip = format!(
+                                "{}\n{}",
+                                format_model_selector_tooltip(&trigger.name, active_reasoning),
+                                sanitize_single_line(&trigger.tooltip),
                             );
                             div()
                                 .id("model-selector-btn")
@@ -496,13 +523,36 @@ pub(crate) fn render_composer(
                                     13.0,
                                     tokens.text_secondary,
                                 ))
-                                .child(
+                                .child({
+                                    let trigger = state.model_trigger();
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(sanitize_single_line(&active_spec.display_name)),
-                                )
+                                        .max_w(px(220.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w(px(160.0))
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(sanitize_single_line(&trigger.name)),
+                                        )
+                                        .when_some(trigger.note, |row, note| {
+                                            row.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(font_size::TRIGGER))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_muted,
+                                                    ))
+                                                    .child(sanitize_single_line(&note)),
+                                            )
+                                        })
+                                })
                                 .when_some(inline_reasoning, |btn, lvl| {
                                     btn.child(
                                         div()
@@ -930,12 +980,14 @@ pub(crate) fn render_model_popover_anchored(
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child(ctx_label),
-                                )
+                                .when(!ctx_label.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(ctx_label),
+                                    )
+                                })
                                 .when(selected, |right| {
                                     right.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
                                 }),
@@ -1124,14 +1176,22 @@ fn render_thermal_matrix_slider(
     }
 
     let thumb_frac = app.reasoning_thumb_fraction.clamp(0.0, 1.0);
-    let active_lvl = display_level.unwrap_or(stops[0]);
-    let live_color = thermal_color_at_fraction(stops, thumb_frac, theme_mode, tokens);
-    let label_color = if active_lvl == ReasoningLevel::Off {
-        tokens.text_primary
+    let live_color = if display_level.is_some() {
+        thermal_color_at_fraction(stops, thumb_frac, theme_mode, tokens)
     } else {
-        thermal_text_color(active_lvl, theme_mode, tokens)
+        tokens.text_muted
     };
-    let intensity = active_lvl.thermal_intensity();
+    let (header_label, label_color, intensity) = match display_level {
+        Some(active_lvl) => {
+            let color = if active_lvl == ReasoningLevel::Off {
+                tokens.text_primary
+            } else {
+                thermal_text_color(active_lvl, theme_mode, tokens)
+            };
+            (active_lvl.label(), color, active_lvl.thermal_intensity())
+        }
+        None => ("Default", tokens.text_secondary, 0.0),
+    };
     let wave_phase = app.reasoning_wave_phase;
     let hover_stop = if app.reasoning_dragging {
         None
@@ -1158,7 +1218,7 @@ fn render_thermal_matrix_slider(
     // Compact clickable stop labels tucked under the groove
     let mut stop_labels = div().w_full().flex().items_center().justify_between();
     for (idx, &stop) in stops.iter().enumerate() {
-        let is_active = stop == active_lvl;
+        let is_active = display_level == Some(stop);
         let is_hovered = hover_stop == Some(idx);
         let stop_col = if is_active {
             label_color
@@ -1218,7 +1278,7 @@ fn render_thermal_matrix_slider(
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(label_color))
-                        .child(active_lvl.label()),
+                        .child(header_label),
                 ),
         )
         // Compact 20px Recessed OLED Compute-Core Dot-Matrix Groove
@@ -1821,6 +1881,7 @@ fn render_slash_popover(
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.composer_text = format!("{cmd_owned} ");
+                    app.state.composer_selection = None;
                     app.state.slash_open = false;
                     cx.notify();
                 }))

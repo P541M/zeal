@@ -1,5 +1,5 @@
 {"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.40.0"}}
-{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_123"}}}
+{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_123"},"model":"gpt-5.4"}}
 {"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn_1","status":"inProgress"}}}
 {"jsonrpc":"2.0","method":"item/reasoning/summaryTextDelta","params":{"delta":"Inspecting repo layout"}}
 {"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"cmd_1","type":"commandExecution","command":"cargo test"}}}

@@ -157,6 +157,7 @@ impl AgentBackend for ParkFirstThenRunSecondBackend {
             } else {
                 for event in [
                     BackendEvent::ExternalSessionId("cli-two".to_string()),
+                    BackendEvent::ModelReported("claude-sonnet-4-6".to_string()),
                     BackendEvent::ToolCallStarted {
                         call_id: "call-1".to_string(),
                         tool_name: "Bash".to_string(),
@@ -559,9 +560,23 @@ tools = ["read_file"]
         .find(|t| t.prompt.contains("TASK_TWO"))
         .and_then(|t| t.session_id.clone())
         .expect("session of task 2");
-    let calls = store
-        .events_since(&second, 0)
-        .expect("events")
+    let second_events = store.events_since(&second, 0).expect("events");
+    let user_msg_seq = second_events
+        .iter()
+        .find(|env| matches!(env.event, ServerEvent::UserMessage { .. }))
+        .expect("user message")
+        .seq;
+    let model_report = second_events
+        .iter()
+        .find_map(|env| match &env.event {
+            ServerEvent::ModelReported { report } => Some(report.clone()),
+            _ => None,
+        })
+        .expect("expected ModelReported from queued task");
+    assert_eq!(model_report.turn_seq, user_msg_seq);
+    assert_eq!(model_report.requested.as_deref(), Some("large"));
+    assert_eq!(model_report.model, "claude-sonnet-4-6");
+    let calls = second_events
         .into_iter()
         .filter(|env| {
             matches!(

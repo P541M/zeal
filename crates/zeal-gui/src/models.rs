@@ -161,16 +161,63 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
-    /// Compact human-readable context window label (e.g. `"1M"`, `"200K"`, `"128K"`).
+    /// Returns `true` when this row represents the provider's own default model
+    /// (empty ID on a non-ACP backend).
+    #[must_use]
+    pub fn is_provider_default(&self) -> bool {
+        self.id.is_empty() && self.backend != BackendKind::Acp
+    }
+
+    /// Compact human-readable context window label (e.g. `"1M"`, `"200K"`, `"128K"`),
+    /// or empty when the context window is unknown (`0`).
     #[must_use]
     pub fn context_window_label(&self) -> String {
-        if self.context_window_tokens >= 1_000_000 {
+        if self.context_window_tokens == 0 {
+            String::new()
+        } else if self.context_window_tokens >= 1_000_000 {
             format!("{}M", self.context_window_tokens / 1_000_000)
         } else if self.context_window_tokens >= 1_000 {
             format!("{}K", self.context_window_tokens / 1_000)
         } else {
             self.context_window_tokens.to_string()
         }
+    }
+}
+
+/// Returns the provider-default selectable row for a CLI backend (`Claude` or `Codex`).
+///
+/// Its `supported_reasoning` is the intersection of stops supported by every curated
+/// catalog entry of that backend, keeping effort controls usable while leaving
+/// `default_reasoning` and `unset_display_reasoning` unset (`None`).
+#[must_use]
+pub fn provider_default_spec(backend: BackendKind) -> ModelSpec {
+    let catalog = curated_catalog(&[]);
+    let mut common_reasoning: Option<Vec<ReasoningLevel>> = None;
+    for entry in catalog.iter().filter(|m| m.backend == backend) {
+        match &mut common_reasoning {
+            None => common_reasoning = Some(entry.supported_reasoning.clone()),
+            Some(stops) => stops.retain(|lvl| entry.supported_reasoning.contains(lvl)),
+        }
+    }
+    let (provider, display_name) = match backend {
+        BackendKind::Claude => (ProviderBrand::ClaudeCode, "Claude (default)"),
+        BackendKind::Codex => (ProviderBrand::Codex, "Codex (default)"),
+        BackendKind::Native => (ProviderBrand::Anthropic, "Default model"),
+        BackendKind::Acp | BackendKind::Echo => (ProviderBrand::Acp, "Default"),
+    };
+    ModelSpec {
+        id: String::new(),
+        display_name: display_name.to_string(),
+        description: "The model your CLI is set to use.".to_string(),
+        provider,
+        backend,
+        acp_agent: None,
+        supported_reasoning: common_reasoning.unwrap_or_default(),
+        default_reasoning: None,
+        unset_display_reasoning: None,
+        context_window_tokens: 0,
+        speed: 0,
+        intelligence: 0,
     }
 }
 
@@ -494,7 +541,7 @@ fn model_matches_active(
         return spec.acp_agent.as_deref() == active_acp_agent;
     }
     let Some(raw) = active_model.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
+        return spec.is_provider_default();
     };
     if spec.id.eq_ignore_ascii_case(raw) {
         return true;
@@ -511,28 +558,36 @@ fn synthesize_fallback_spec(
     active_acp_agent: Option<&str>,
 ) -> ModelSpec {
     let trimmed_model = active_model.map(str::trim).filter(|s| !s.is_empty());
+    if trimmed_model.is_none() && matches!(active_backend, BackendKind::Claude | BackendKind::Codex)
+    {
+        return provider_default_spec(active_backend);
+    }
     let (provider, display_name, id) = match active_backend {
-        BackendKind::Native => {
-            let model_id = trimmed_model.unwrap_or("default").to_string();
-            let lower = model_id.to_ascii_lowercase();
-            let brand = if lower.starts_with("gemini") || lower.starts_with("gemini/") {
-                ProviderBrand::Gemini
-            } else if lower.starts_with("openai/")
-                || lower.starts_with("gpt")
-                || lower.starts_with("o1")
-                || lower.starts_with("o3")
-                || lower.starts_with("o4")
-                || lower.starts_with("codex")
-            {
-                ProviderBrand::OpenAi
-            } else {
-                ProviderBrand::Anthropic
-            };
-            let bare = model_id
-                .split_once('/')
-                .map_or(model_id.as_str(), |(_, rest)| rest);
-            (brand, bare.to_string(), model_id)
-        }
+        BackendKind::Native => match trimmed_model {
+            Some(model_id) => {
+                let lower = model_id.to_ascii_lowercase();
+                let brand = if lower.starts_with("gemini") || lower.starts_with("gemini/") {
+                    ProviderBrand::Gemini
+                } else if lower.starts_with("openai/")
+                    || lower.starts_with("gpt")
+                    || lower.starts_with("o1")
+                    || lower.starts_with("o3")
+                    || lower.starts_with("o4")
+                    || lower.starts_with("codex")
+                {
+                    ProviderBrand::OpenAi
+                } else {
+                    ProviderBrand::Anthropic
+                };
+                let bare = model_id.split_once('/').map_or(model_id, |(_, rest)| rest);
+                (brand, bare.to_string(), model_id.to_string())
+            }
+            None => (
+                ProviderBrand::Anthropic,
+                "Default model".to_string(),
+                String::new(),
+            ),
+        },
         BackendKind::Claude => (
             ProviderBrand::ClaudeCode,
             trimmed_model
@@ -574,7 +629,7 @@ fn synthesize_fallback_spec(
         supported_reasoning: Vec::new(),
         default_reasoning: None,
         unset_display_reasoning: None,
-        context_window_tokens: 200_000,
+        context_window_tokens: 0,
         speed: 3,
         intelligence: 4,
     }
@@ -651,25 +706,27 @@ pub fn visible_provider_groups(
         if !connected {
             continue;
         }
-        let models: Vec<ModelSpec> = catalog
+        let mut models: Vec<ModelSpec> = catalog
             .iter()
             .filter(|m| m.provider == brand)
             .cloned()
             .collect();
+        match brand {
+            ProviderBrand::ClaudeCode => {
+                models.insert(0, provider_default_spec(BackendKind::Claude))
+            }
+            ProviderBrand::Codex => models.insert(0, provider_default_spec(BackendKind::Codex)),
+            _ => {}
+        }
         if !models.is_empty() {
             groups.push(ProviderGroup { brand, models });
         }
     }
 
-    let active_model_empty = active_model.is_none_or(|s| s.trim().is_empty());
     let active_present = groups.iter().any(|g| {
-        g.models.iter().any(|m| {
-            model_matches_active(m, active_backend, active_model, active_acp_agent)
-                || (active_model_empty
-                    && m.backend == active_backend
-                    && (active_backend != BackendKind::Acp
-                        || m.acp_agent.as_deref() == active_acp_agent))
-        })
+        g.models
+            .iter()
+            .any(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
     });
 
     if !active_present {
@@ -715,19 +772,41 @@ pub fn resolve_active_model(
             return found.clone();
         }
     }
-    // If active_model is None on a known CLI backend, match its first visible entry if present.
-    if active_model.is_none_or(|s| s.trim().is_empty()) {
-        for group in groups {
-            if let Some(first) = group.models.iter().find(|m| {
-                m.backend == active_backend
-                    && (active_backend != BackendKind::Acp
-                        || m.acp_agent.as_deref() == active_acp_agent)
-            }) {
-                return first.clone();
-            }
-        }
-    }
     synthesize_fallback_spec(active_backend, active_model, active_acp_agent)
+}
+
+/// Returns `true` when picking `spec` would change nothing about the session.
+///
+/// A provider default row also stands for the default effort, so it still applies
+/// while an explicit effort is set.
+#[must_use]
+pub fn is_current_selection(
+    spec: &ModelSpec,
+    backend: BackendKind,
+    model: Option<&str>,
+    acp_agent: Option<&str>,
+    effort: Option<&str>,
+) -> bool {
+    spec.backend == backend
+        && spec.id == zeal_protocol::explicit_model(model).unwrap_or("")
+        && spec.acp_agent.as_deref() == acp_agent
+        && !(spec.is_provider_default() && effort.is_some())
+}
+
+/// Returns the reasoning effort to send when selecting `target` from `current`.
+///
+/// Selecting a provider default row always sends `None` so Zeal never fabricates an
+/// explicit effort level for an unknown default model.
+#[must_use]
+pub fn reasoning_for_selection(
+    target: &ModelSpec,
+    current: Option<ReasoningLevel>,
+) -> Option<ReasoningLevel> {
+    if target.is_provider_default() {
+        None
+    } else {
+        clamp_reasoning_for_switch(target, current)
+    }
 }
 
 /// Returns the effective [`ReasoningLevel`] to display for `spec` given the session's wire `effort`.
@@ -972,25 +1051,67 @@ mod tests {
     }
 
     #[test]
-    fn available_cli_with_none_model_uses_curated_model_without_duplicate_default_row() {
-        let clis = vec![
-            cli(BackendKind::Claude, None, true),
-            cli(BackendKind::Codex, None, false),
-        ];
-        let groups = visible_provider_groups(&[], &clis, BackendKind::Claude, None, None);
-        let claude_group = groups
-            .iter()
-            .find(|g| g.brand == ProviderBrand::ClaudeCode)
-            .expect("Claude Code group");
-        assert_eq!(
-            claude_group.models.len(),
-            3,
-            "must not inject duplicate Claude (default) row: {:?}",
-            claude_group.models
-        );
-        let active = resolve_active_model(&groups, BackendKind::Claude, None, None);
-        assert_eq!(active.id, "claude-opus-4-6");
-        assert!(!active.supported_reasoning.is_empty());
+    fn no_selection_is_the_provider_default_and_never_a_catalog_entry() {
+        for (backend, brand) in [
+            (BackendKind::Claude, ProviderBrand::ClaudeCode),
+            (BackendKind::Codex, ProviderBrand::Codex),
+        ] {
+            for connected in [true, false] {
+                let clis = vec![cli(backend, None, connected)];
+                let groups = visible_provider_groups(&[], &clis, backend, None, None);
+                let group = groups
+                    .iter()
+                    .find(|g| g.brand == brand)
+                    .expect("backend group");
+                let default_rows: Vec<_> = group
+                    .models
+                    .iter()
+                    .filter(|m| m.is_provider_default())
+                    .collect();
+                assert_eq!(default_rows.len(), 1, "exactly one default row");
+
+                let active = resolve_active_model(&groups, backend, None, None);
+                assert!(active.is_provider_default());
+                assert_eq!(active.id, "");
+                assert_eq!(active.context_window_label(), "");
+                assert_eq!(
+                    reasoning_for_selection(&active, Some(ReasoningLevel::High)),
+                    None
+                );
+                // Clicking the selected default row again clears a picked effort.
+                assert!(is_current_selection(&active, backend, None, None, None));
+                assert!(!is_current_selection(
+                    &active,
+                    backend,
+                    None,
+                    None,
+                    Some("high")
+                ));
+
+                // Reversing group and model order must yield the exact same default row.
+                let mut reversed: Vec<ProviderGroup> = groups
+                    .iter()
+                    .rev()
+                    .cloned()
+                    .map(|mut g| {
+                        g.models.reverse();
+                        g
+                    })
+                    .collect();
+                let active_rev = resolve_active_model(&reversed, backend, None, None);
+                assert_eq!(active_rev, active);
+                reversed.clear();
+            }
+
+            // Custom unknown ID gives one synthesized active row with the ID unchanged.
+            let clis = vec![cli(backend, None, true)];
+            let groups =
+                visible_provider_groups(&[], &clis, backend, Some("my-org/custom-id"), None);
+            let active = resolve_active_model(&groups, backend, Some("my-org/custom-id"), None);
+            assert_eq!(active.id, "my-org/custom-id");
+            assert_eq!(active.context_window_label(), "");
+            assert!(!active.is_provider_default());
+        }
     }
 
     #[test]
