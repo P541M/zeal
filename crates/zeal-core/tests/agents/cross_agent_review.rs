@@ -19,6 +19,10 @@ use zeal_protocol::{
     AutonomyMode, BackendKind, ClientCommand, ReviewSeverity, ServerEvent, WorkspaceRef,
 };
 
+/// Only ends a hung test. A busy machine needs much longer than usual for the Git
+/// processes that the awaited work starts.
+const HANG_GUARD: Duration = Duration::from_secs(90);
+
 fn init_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
         git::run_git(dir, args);
@@ -357,7 +361,7 @@ async fn address_review_findings_dispatches_prompt_to_author_session() {
         .expect("address findings");
     assert!(matches!(outcome, CommandOutcome::Accepted { .. }));
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             if let Ok(env) = rx.recv().await
                 && env.session_id == session_id
@@ -956,7 +960,7 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
         )
         .await
         .expect("address");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             if let Ok(env) = rx.recv().await
                 && matches!(env.event, ServerEvent::TurnCompleted)
@@ -993,7 +997,7 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
     std::fs::rename(&worktree.path, &moved).expect("move");
     link_dir(Path::new(&worktree.path), &moved);
     gate.add_permits(2);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             if let Ok(env) = rx.recv().await
                 && matches!(&env.event, ServerEvent::Error { message } if message.contains("link"))

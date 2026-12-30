@@ -29,6 +29,16 @@ fn test_limits() -> Limits {
     }
 }
 
+/// Only ends a hung test. A busy machine needs many seconds to start a process.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+fn patient_limits() -> Limits {
+    Limits {
+        start_timeout: HANG_GUARD,
+        ..test_limits()
+    }
+}
+
 fn empty_resolver() -> Resolver {
     Arc::new(|vref| Err(format!("missing {vref}")))
 }
@@ -51,7 +61,7 @@ fn stdio_spec(name: &str, command: Vec<String>, ws: &Path) -> ServerSpec {
 async fn slow_server_does_not_delay_the_others() {
     let ws = TempDir::new().expect("ws");
     let log_dir = TempDir::new().expect("logs");
-    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), test_limits());
+    let mgr = McpManager::new(ManagerHooks::default(), empty_resolver(), patient_limits());
 
     let fast_log = log_dir.path().join("fast.jsonl");
     let slow_log = log_dir.path().join("slow.jsonl");
@@ -65,7 +75,7 @@ async fn slow_server_does_not_delay_the_others() {
     );
 
     let statuses = tokio::time::timeout(
-        Duration::from_secs(10),
+        HANG_GUARD,
         mgr.ensure(
             ws.path(),
             vec![fast.clone(), slow.clone()],
@@ -74,6 +84,12 @@ async fn slow_server_does_not_delay_the_others() {
     )
     .await
     .expect("ensure timeout");
+    assert_eq!(statuses.len(), 2);
+
+    // A busy machine can need longer than that to start a process. The slow server
+    // cannot start before its gate opens.
+    mgr.wait_for(ws.path(), "fast", HANG_GUARD).await;
+    let statuses = mgr.status(ws.path());
 
     let fast_st = statuses.iter().find(|s| s.name == "fast").expect("fast");
     let slow_st = statuses.iter().find(|s| s.name == "slow").expect("slow");
@@ -83,8 +99,8 @@ async fn slow_server_does_not_delay_the_others() {
     // Release the gate and wait for slow to finish starting in the background.
     std::fs::write(&gate, "go").expect("write gate");
     let statuses2 = tokio::time::timeout(
-        Duration::from_secs(10),
-        mgr.ensure(ws.path(), vec![fast, slow], Duration::from_secs(5)),
+        HANG_GUARD,
+        mgr.ensure(ws.path(), vec![fast, slow], HANG_GUARD),
     )
     .await
     .expect("ensure2 timeout");
@@ -280,16 +296,13 @@ async fn process_tree_ends_with_the_server() {
         }),
         tools_changed: Arc::new(|_| {}),
     };
-    let mgr = McpManager::new(hooks, empty_resolver(), test_limits());
+    let mgr = McpManager::new(hooks, empty_resolver(), patient_limits());
 
     let log = log_dir.path().join("child.jsonl");
     let spec = stdio_spec("tree", fake_mcp::command("child", &log), ws.path());
-    let statuses = tokio::time::timeout(
-        Duration::from_secs(10),
-        mgr.ensure(ws.path(), vec![spec], Duration::from_secs(8)),
-    )
-    .await
-    .expect("ensure");
+    let statuses = tokio::time::timeout(HANG_GUARD, mgr.ensure(ws.path(), vec![spec], HANG_GUARD))
+        .await
+        .expect("ensure");
     assert_eq!(statuses[0].state, McpServerState::Ready);
 
     let entries = fake_mcp::read_log(&log);

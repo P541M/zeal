@@ -36,6 +36,8 @@ pub struct JobObjectGuard(HANDLE);
 
 // SAFETY: Windows Job Object handles are kernel handles safe to close from any thread.
 unsafe impl Send for JobObjectGuard {}
+// SAFETY: the kernel allows any thread to use a job object handle at any time.
+unsafe impl Sync for JobObjectGuard {}
 
 impl Drop for JobObjectGuard {
     fn drop(&mut self) {
@@ -45,6 +47,37 @@ impl Drop for JobObjectGuard {
                 CloseHandle(self.0);
             }
         }
+    }
+}
+
+/// Ends the processes of the job and waits until none is left, for 2 seconds at most.
+pub(crate) async fn end_job(job: &JobObjectGuard) {
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject, TerminateJobObject,
+    };
+
+    // SAFETY: `job.0` is a live job handle.
+    if unsafe { TerminateJobObject(job.0, 1) } == 0 {
+        return;
+    }
+    for _ in 0..200 {
+        // SAFETY: plain C data structure.
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `job.0` is a live job handle and `info` has the size that is passed.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.0,
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || info.ActiveProcesses == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 

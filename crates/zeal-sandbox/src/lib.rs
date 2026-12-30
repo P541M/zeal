@@ -121,6 +121,16 @@ impl SandboxedChild {
         }
     }
 
+    /// Like [`Self::kill_tree`], but on Windows first waits until the processes of the tree
+    /// have ended. Closing a job only starts to end them.
+    pub async fn kill_tree_and_wait(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            windows::end_job(job).await;
+        }
+        self.kill_tree();
+    }
+
     /// Waits for the root child process to exit.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         self.child.wait().await

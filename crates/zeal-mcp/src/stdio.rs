@@ -390,13 +390,13 @@ impl StdioClient {
                     let exited = tokio::time::timeout(shutdown_timeout, child.wait()).await;
                     // Always kill the process tree (even after graceful root exit) BEFORE on_exit
                     // so no grandchild can outlive the exit notification.
-                    child.kill_tree();
+                    child.kill_tree_and_wait().await;
                     if exited.is_err() {
                         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                     }
                 }
                 _ = child.wait() => {
-                    child.kill_tree();
+                    child.kill_tree_and_wait().await;
                 }
             }
             if let Some(t) = stderr_task {

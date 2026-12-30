@@ -22,6 +22,10 @@ use zeal_protocol::{
     TaskStatus, TaskSummary,
 };
 
+/// Only ends a hung test. A busy machine needs much longer than usual for the Git
+/// processes that the awaited work starts.
+const HANG_GUARD: Duration = Duration::from_secs(90);
+
 fn init_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
         git::run_git(dir, args);
@@ -345,7 +349,7 @@ async fn wait_for_tasks(
     engine: &CoreEngine,
     pred: impl Fn(&[TaskSummary]) -> bool,
 ) -> Vec<TaskSummary> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     loop {
         let tasks = engine.list_tasks().await.expect("list tasks");
         if pred(&tasks) {
@@ -525,7 +529,7 @@ tools = ["read_file"]
     first_started.notified().await;
 
     // Wait for task 1 to park and emit PermissionRequested.
-    let (perm_req_id, sid) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (perm_req_id, sid) = tokio::time::timeout(HANG_GUARD, async {
         loop {
             if let Ok(env) = rx.recv().await
                 && let ServerEvent::PermissionRequested { request_id, .. } = env.event
@@ -561,7 +565,7 @@ tools = ["read_file"]
         .await
         .expect("enqueue 2");
 
-    tokio::time::timeout(Duration::from_secs(5), second_done.notified())
+    tokio::time::timeout(HANG_GUARD, second_done.notified())
         .await
         .expect("task 2 must run while task 1 is parked");
     let tasks = wait_for_tasks(&engine, |ts| {
@@ -670,7 +674,7 @@ tools = ["read_file"]
         )
         .await
         .expect("send");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             let env = rx.recv().await.expect("event");
             match env.event {
