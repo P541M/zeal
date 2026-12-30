@@ -351,6 +351,9 @@ impl SettingsSection {
             for &row in rows {
                 let alias = match row {
                     "Location" => "worktree root",
+                    "Accent color" => "custom hex colour",
+                    "Background task failed" => "errors failure",
+                    "Daemon idle shutdown" => "timeout",
                     "Browser window" => "headless visible",
                     "Attach page errors" => "capture console",
                     "Reduced motion" => "reduce animations",

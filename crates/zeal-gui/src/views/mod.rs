@@ -219,6 +219,7 @@ pub struct ZealGuiApp {
     /// Scroll position of the text editor in Settings.
     pub(crate) editor_scroll: ScrollHandle,
     pub(crate) chat_scroll: ScrollHandle,
+    pub(crate) palette_scroll: gpui::UniformListScrollHandle,
     settings_scroll: HashMap<Option<SettingsSection>, ScrollHandle>,
     settings_nav: ScrollHandle,
     settings_jump: Option<&'static str>,
@@ -229,9 +230,7 @@ pub struct ZealGuiApp {
     last_applied_theme_mode: ThemeMode,
     last_applied_window_opacity: u8,
     last_applied_rem_size: f32,
-    pub(crate) theme_preset_menu_open: bool,
-    pub(crate) ui_font_menu_open: bool,
-    pub(crate) mono_font_menu_open: bool,
+    appearance_menu: Option<&'static str>,
     /// Side chat tab whose inline model picker popover is open, if any.
     pub(crate) side_model_menu_tab: Option<u64>,
     pub(crate) model_picker_selected: usize,
@@ -248,6 +247,10 @@ pub struct ZealGuiApp {
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
     activity_anim: SmoothValue,
+    tool_chooser_anim: SmoothValue,
+    pub(crate) right_pane_trigger_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) right_pane_plus_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    last_tool_chooser_layout: Option<(crate::right_pane::ToolChooserLayout, bool)>,
     intro: onboarding::Intro,
     setup_failed: bool,
     checking_providers: bool,
@@ -402,6 +405,7 @@ impl ZealGuiApp {
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
+            palette_scroll: gpui::UniformListScrollHandle::new(),
             settings_scroll: SettingsSection::ALL
                 .into_iter()
                 .map(Some)
@@ -417,9 +421,7 @@ impl ZealGuiApp {
             last_applied_theme_mode,
             last_applied_window_opacity,
             last_applied_rem_size,
-            theme_preset_menu_open: false,
-            ui_font_menu_open: false,
-            mono_font_menu_open: false,
+            appearance_menu: None,
             side_model_menu_tab: None,
             model_picker_selected: 0,
             model_picker_origin: ModelPickerOrigin::Main,
@@ -435,6 +437,10 @@ impl ZealGuiApp {
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             activity_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            tool_chooser_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            right_pane_trigger_bounds: Rc::new(RefCell::new(None)),
+            right_pane_plus_bounds: Rc::new(RefCell::new(None)),
+            last_tool_chooser_layout: None,
             intro: Default::default(),
             setup_failed: false,
             checking_providers: false,
@@ -927,6 +933,7 @@ impl ZealGuiApp {
 
     /// Opens the main or side model picker with clean highlight, search, and notice state.
     pub(crate) fn open_model_picker(&mut self, origin: ModelPickerOrigin) {
+        let _ = self.state.dismiss_tool_chooser(false);
         self.model_picker_origin = origin;
         self.model_picker_selected = 0;
         self.model_picker_notice = None;
@@ -2705,6 +2712,7 @@ impl ZealGuiApp {
     }
 
     fn open_settings_raw(&mut self) {
+        self.dismiss_settings_menus();
         self.state.settings.section_search.clear();
         self.state.settings.search_index = 0;
         self.state.settings.open_raw_editor();
@@ -2721,12 +2729,7 @@ impl ZealGuiApp {
     }
 
     fn dismiss_settings_menus(&mut self) -> bool {
-        let open =
-            self.theme_preset_menu_open || self.ui_font_menu_open || self.mono_font_menu_open;
-        self.theme_preset_menu_open = false;
-        self.ui_font_menu_open = false;
-        self.mono_font_menu_open = false;
-        open
+        self.appearance_menu.take().is_some()
     }
 
     pub(crate) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
@@ -2777,6 +2780,9 @@ impl ZealGuiApp {
             && !self.send(cmd)
         {
             self.state.settings.saving_config = false;
+            self.state
+                .settings
+                .show_error("Could not save. Reconnect and try again.");
         }
         cx.notify();
     }
@@ -2960,12 +2966,55 @@ impl ZealGuiApp {
 
     pub(crate) fn toggle_right_pane(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_right_pane();
+        if self.state.right_pane.tool_chooser.open {
+            self.side_model_menu_tab = None;
+        }
         if self.state.right_pane_open
             && let Some(tab) = self.state.right_pane.visible_tab()
         {
             let (rows, cols) = self.terminal_grid();
             let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
             self.send_commands(cmds);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_right_plus_chooser(&mut self, cx: &mut Context<Self>) {
+        if self.state.right_pane.tool_chooser.open
+            && self.state.right_pane.tool_chooser.anchor
+                == Some(crate::right_pane::ToolChooserAnchor::RightPanePlusButton)
+        {
+            self.dismiss_tool_chooser(true, cx);
+        } else {
+            self.side_model_menu_tab = None;
+            self.state
+                .open_tool_chooser(crate::right_pane::ToolChooserAnchor::RightPanePlusButton);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_tool_chooser(&mut self, restore_focus: bool, cx: &mut Context<Self>) {
+        self.state.dismiss_tool_chooser(restore_focus);
+        cx.notify();
+    }
+
+    pub(crate) fn select_tool_from_chooser(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
+        let had_tab = self
+            .state
+            .right_pane
+            .tab_entries
+            .iter()
+            .any(|e| e.kind == tab);
+        let anchor = self.state.select_tool_from_chooser(tab);
+        let (rows, cols) = self.terminal_grid();
+        let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
+        self.send_commands(cmds);
+        let opened_new = anchor == Some(crate::right_pane::ToolChooserAnchor::RightPanePlusButton);
+        if tab == RightPaneTab::Browser
+            && (!had_tab || opened_new)
+            && let Some(cmd) = self.state.fresh_browser_open_command()
+        {
+            self.send(cmd);
         }
         cx.notify();
     }
@@ -3427,6 +3476,7 @@ impl ZealGuiApp {
         match self.state.web_link_action(url) {
             WebLinkAction::System(url) => cx.open_url(&url),
             WebLinkAction::Embedded(command) => {
+                let _ = self.state.dismiss_tool_chooser(false);
                 self.state.right_pane_open = true;
                 self.state.saved_panes_before_focus = None;
                 // Not `select_right_tab`: the start page must not load in front of the link.
@@ -3474,6 +3524,7 @@ impl ZealGuiApp {
             .tab_entries
             .iter()
             .any(|e| e.kind == tab);
+        let _ = self.state.dismiss_tool_chooser(false);
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
         self.state.right_pane.open_tab(tab);
@@ -3543,6 +3594,7 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn open_new_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
+        let _ = self.state.dismiss_tool_chooser(false);
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
         self.state.right_pane.open_new_tab(tab);
@@ -3555,6 +3607,7 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn activate_right_tab_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        let _ = self.state.dismiss_tool_chooser(false);
         self.state.right_pane_open = true;
         self.state.saved_panes_before_focus = None;
         self.state.right_pane.activate_tab_id(id);
@@ -3563,14 +3616,30 @@ impl ZealGuiApp {
     }
 
     fn after_right_tab_activated(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
-        if tab == RightPaneTab::Terminal {
-            self.state.input_focus = InputFocus::Terminal;
-        } else if matches!(
-            self.state.input_focus,
-            InputFocus::Terminal | InputFocus::BrowserAddress | InputFocus::BrowserPage
-        ) && tab != RightPaneTab::Browser
-        {
-            self.state.input_focus = InputFocus::Composer;
+        match tab {
+            RightPaneTab::Terminal => self.state.input_focus = InputFocus::Terminal,
+            RightPaneTab::Browser => {
+                if self.state.input_focus.is_in_right_pane()
+                    && !matches!(
+                        self.state.input_focus,
+                        InputFocus::BrowserAddress | InputFocus::BrowserPage
+                    )
+                {
+                    self.state.input_focus = InputFocus::Composer;
+                }
+            }
+            RightPaneTab::SideChat => {
+                if self.state.input_focus.is_in_right_pane()
+                    && self.state.input_focus != InputFocus::SideChatInput
+                {
+                    self.state.input_focus = InputFocus::Composer;
+                }
+            }
+            _ => {
+                if self.state.input_focus.is_in_right_pane() {
+                    self.state.input_focus = InputFocus::Composer;
+                }
+            }
         }
         let (rows, cols) = self.terminal_grid();
         let cmds = commands_for_right_tab(&mut self.state, tab, rows, cols);
@@ -3623,29 +3692,17 @@ impl ZealGuiApp {
                 self.send_commands(cmds);
             }
             None => {
+                if self.state.active_review().is_none() {
+                    self.state.right_pane_open = false;
+                    let _ = self.state.right_pane.close_tool_chooser();
+                    self.state.tool_chooser_return_focus = None;
+                }
                 if self.state.input_focus.is_in_right_pane() {
                     self.state.input_focus = InputFocus::Composer;
                 }
             }
         }
         cx.notify();
-    }
-
-    pub(crate) fn toggle_right_launcher(&mut self, cx: &mut Context<Self>) {
-        if self.state.right_pane.launcher_open && !self.state.right_pane.tab_entries.is_empty() {
-            if let Some(id) = self.state.right_pane.active_tab_id {
-                self.activate_right_tab_id(id, cx);
-            } else {
-                let tab = self.state.right_pane.active_tab;
-                self.select_right_tab(tab, cx);
-            }
-        } else {
-            self.state.right_pane.show_launcher();
-            if self.state.input_focus.is_in_right_pane() {
-                self.state.input_focus = InputFocus::Composer;
-            }
-            cx.notify();
-        }
     }
 
     pub(crate) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
@@ -3700,11 +3757,19 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    fn reset_palette_scroll(&self) {
+        let mut st = self.palette_scroll.0.borrow_mut();
+        st.base_handle.set_offset(point(px(0.0), px(0.0)));
+        st.deferred_scroll_to_item = None;
+    }
+
     pub(crate) fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         if self.state.palette.is_open() {
             self.close_palette(cx);
             return;
         }
+        let _ = self.state.dismiss_tool_chooser(true);
+        self.side_model_menu_tab = None;
         if self.state.search_open {
             self.state.focus_composer();
         }
@@ -3715,6 +3780,7 @@ impl ZealGuiApp {
             }
         }
         self.state.palette.open(items);
+        self.reset_palette_scroll();
         if self.state.disconnected.is_none() {
             let _ = self.bridge.send(ClientCommand::ListSessions);
         }
@@ -3724,6 +3790,7 @@ impl ZealGuiApp {
     pub(crate) fn close_palette(&mut self, cx: &mut Context<Self>) {
         self.state.palette.close();
         self.pending_file_query = None;
+        self.reset_palette_scroll();
         cx.notify();
     }
 
@@ -3735,6 +3802,8 @@ impl ZealGuiApp {
             .get(index)
             .map(|item| item.action.clone());
         self.state.palette.close();
+        self.pending_file_query = None;
+        self.reset_palette_scroll();
         if let Some(action) = action {
             self.dispatch_palette_action(action, cx);
         }
@@ -3917,7 +3986,8 @@ impl ZealGuiApp {
             | KeyTarget::ActivityPanel
             | KeyTarget::PullReview
             | KeyTarget::MessageAction
-            | KeyTarget::Conversation => return,
+            | KeyTarget::Conversation
+            | KeyTarget::RightToolChooser => return,
         }
         cx.notify();
     }
@@ -4471,6 +4541,40 @@ impl ZealGuiApp {
             return;
         }
         if target == KeyTarget::Terminal {
+            return;
+        }
+        if target == KeyTarget::RightToolChooser {
+            match key {
+                "escape" => self.dismiss_tool_chooser(true, cx),
+                "up" => {
+                    self.state.right_pane.tool_chooser.move_selection(-1);
+                    cx.notify();
+                }
+                "down" => {
+                    self.state.right_pane.tool_chooser.move_selection(1);
+                    cx.notify();
+                }
+                "home" => {
+                    self.state.right_pane.tool_chooser.select_first();
+                    cx.notify();
+                }
+                "end" => {
+                    self.state.right_pane.tool_chooser.select_last();
+                    cx.notify();
+                }
+                "enter" | "space" if !event.is_held => {
+                    let tab = self.state.right_pane.tool_chooser.selected_tab();
+                    self.select_tool_from_chooser(tab, cx);
+                }
+                _ if !primary_mod && !ks.modifiers.alt => {
+                    if let Some(tab) =
+                        crate::right_pane::ToolChooserState::tab_for_shortcut_digit(key)
+                    {
+                        self.select_tool_from_chooser(tab, cx);
+                    }
+                }
+                _ => {}
+            }
             return;
         }
         if key == "escape" && self.state.close_message_menu() {
@@ -5038,6 +5142,7 @@ impl ZealGuiApp {
             ShortcutAction::Settings => self.toggle_settings(cx),
             ShortcutAction::Palette => self.toggle_palette(cx),
             ShortcutAction::NewSession => {
+                let _ = self.state.dismiss_tool_chooser(false);
                 self.close_palette(cx);
                 self.create_new_session(cx);
             }
@@ -5060,8 +5165,12 @@ impl ZealGuiApp {
             (KeyTarget::Palette, "escape") => self.close_palette(cx),
             (KeyTarget::Palette, "down") => self.state.palette.move_down(),
             (KeyTarget::Palette, "up") => self.state.palette.move_up(),
+            (KeyTarget::Palette, "pageup") => self.state.palette.move_page_up(8),
+            (KeyTarget::Palette, "pagedown") => self.state.palette.move_page_down(8),
             (KeyTarget::Palette, "enter") => {
                 if let Some(action) = self.state.palette.confirm() {
+                    self.pending_file_query = None;
+                    self.reset_palette_scroll();
                     self.dispatch_palette_action(action, cx);
                 }
             }
@@ -5365,6 +5474,56 @@ impl Render for ZealGuiApp {
             reduced_motion,
         );
         let activity_progress = self.activity_anim.value_at(now);
+        self.tool_chooser_anim.set_target_at(
+            if self.state.right_pane.tool_chooser.open {
+                1.0
+            } else {
+                0.0
+            },
+            now,
+            reduced_motion,
+        );
+        let tool_chooser_progress = self.tool_chooser_anim.value_at(now);
+        let tool_chooser_layout = if self.state.right_pane.tool_chooser.open {
+            let anchor = self.state.right_pane.tool_chooser.anchor;
+            let bounds_opt = match anchor {
+                Some(crate::right_pane::ToolChooserAnchor::RightPanePlusButton) => {
+                    *self.right_pane_plus_bounds.borrow()
+                }
+                _ => *self.right_pane_trigger_bounds.borrow(),
+            };
+            let anchor_rect = bounds_opt.map(|b| {
+                (
+                    f32::from(b.left()),
+                    f32::from(b.top()),
+                    f32::from(b.right()),
+                    f32::from(b.bottom()),
+                )
+            });
+            let show_controls = !cfg!(target_os = "macos")
+                && (cfg!(target_os = "windows")
+                    || matches!(
+                        window.window_decorations(),
+                        gpui::Decorations::Client { .. }
+                    ));
+            let layout = crate::right_pane::compute_tool_chooser_layout(
+                anchor_rect,
+                f32::from(vp.width),
+                f32::from(vp.height),
+                titlebar_h,
+                show_controls,
+                self.state.appearance.density.is_compact(),
+            );
+            let show_badges =
+                anchor == Some(crate::right_pane::ToolChooserAnchor::RightPanePlusButton);
+            self.last_tool_chooser_layout = Some((layout, show_badges));
+            Some((layout, show_badges))
+        } else if tool_chooser_progress > 0.005 {
+            self.last_tool_chooser_layout
+        } else {
+            self.last_tool_chooser_layout = None;
+            None
+        };
         let onboarding_dialog_target =
             if self.state.setup.open && self.state.setup.step != SetupStep::Welcome {
                 1.0
@@ -5391,6 +5550,7 @@ impl Render for ZealGuiApp {
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.activity_anim.is_animating(now)
+            || self.tool_chooser_anim.is_animating(now)
             || self.onboarding_anim.is_animating(now)
             || self.context_gauge_anim.is_animating(now)
             || self.reasoning_thumb_anim.is_animating(now)
@@ -5400,6 +5560,7 @@ impl Render for ZealGuiApp {
         self.left_pane_anim.settle_if_done(now);
         self.right_pane_anim.settle_if_done(now);
         self.activity_anim.settle_if_done(now);
+        self.tool_chooser_anim.settle_if_done(now);
         self.onboarding_anim.settle_if_done(now);
         self.context_gauge_anim.settle_if_done(now);
         self.reasoning_thumb_anim.settle_if_done(now);
@@ -6146,8 +6307,27 @@ impl Render for ZealGuiApp {
                 ),
                 |el, menu| el.child(menu),
             )
+            .when_some(
+                tool_chooser_layout.and_then(|(layout, show_badges)| {
+                    right_pane::render_right_tool_chooser(
+                        self,
+                        layout,
+                        tool_chooser_progress,
+                        show_badges,
+                        &tokens,
+                        cx,
+                    )
+                }),
+                |el, chooser| el.child(chooser),
+            )
             .when(self.state.palette.is_open(), |el| {
-                el.child(palette_modal::render_palette_modal(self, &tokens, cx))
+                palette_modal::sync_palette_scroll(&mut self.state.palette, &self.palette_scroll);
+                el.child(palette_modal::render_palette_modal(
+                    self,
+                    &self.palette_scroll,
+                    &tokens,
+                    cx,
+                ))
             })
             .when_some(
                 palette_modal::render_new_project_modal(self, &tokens, cx),
