@@ -903,6 +903,127 @@ pub struct ModelTrigger {
     pub tooltip: String,
 }
 
+/// Formats a token count with comma grouping for typical windows (`20,996`, `1,048,576`)
+/// and switches to compact suffixes (`1.5B`, `500M`) for very large counts so the compact
+/// popover never overflows or wraps.
+fn format_context_tokens(tokens: u64, compact: bool) -> String {
+    if compact {
+        for (unit, suffix) in [
+            (1_000_000_000_000u64, "T"),
+            (1_000_000_000u64, "B"),
+            (1_000_000u64, "M"),
+            (1_000u64, "k"),
+        ] {
+            if tokens >= unit {
+                let whole = tokens / unit;
+                let tenths = (tokens % unit) / (unit / 10);
+                return if tenths == 0 {
+                    format!("{whole}{suffix}")
+                } else {
+                    format!("{whole}.{tenths}{suffix}")
+                };
+            }
+        }
+        return tokens.to_string();
+    }
+    let digits = tokens.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        let remaining = digits.len() - idx;
+        if idx > 0 && remaining.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Snapshot of context window usage formatted for the composer ring popover.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextBreakdown {
+    pub used_tokens: u64,
+    pub capacity_tokens: Option<u64>,
+    pub remaining_tokens: Option<u64>,
+    pub percent: Option<u8>,
+    pub fill_fraction: f32,
+    pub is_estimated: bool,
+    pub over_limit: bool,
+    pub percent_label: String,
+    pub usage_label: String,
+    pub remaining_label: String,
+}
+
+/// Transient hover/focus/Escape state for the composer context-window ring popover.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextRingState {
+    pub hovered: bool,
+    pub focused: bool,
+    /// Set when Escape dismisses the popover while the ring stays hovered or focused;
+    /// cleared on pointer departure, blur, or re-entry.
+    pub dismissed_by_escape: bool,
+}
+
+impl ContextRingState {
+    /// Whether the context-window breakdown popover should be visible.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        (self.hovered || self.focused) && !self.dismissed_by_escape
+    }
+
+    /// Updates pointer hover state. Re-entering or leaving clears Escape suppression.
+    pub fn set_hovered(&mut self, hovered: bool) -> bool {
+        let prev = *self;
+        self.hovered = hovered;
+        if hovered && !prev.hovered {
+            self.dismissed_by_escape = false;
+        } else if !hovered && !self.focused {
+            self.dismissed_by_escape = false;
+        }
+        *self != prev
+    }
+
+    /// Updates keyboard focus state. Focusing or blurring clears Escape suppression.
+    pub fn set_focused(&mut self, focused: bool) -> bool {
+        let prev = *self;
+        self.focused = focused;
+        if focused && !prev.focused {
+            self.dismissed_by_escape = false;
+        } else if !focused && !self.hovered {
+            self.dismissed_by_escape = false;
+        }
+        *self != prev
+    }
+
+    /// Toggles the popover while focused (e.g. via Enter/Space).
+    pub fn toggle(&mut self) -> bool {
+        if self.is_open() {
+            self.dismissed_by_escape = true;
+            true
+        } else if self.focused || self.hovered {
+            self.dismissed_by_escape = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dismisses the popover on Escape. Returns `true` if it was open and consumed Escape.
+    pub fn dismiss_escape(&mut self) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        self.dismissed_by_escape = true;
+        true
+    }
+
+    /// Resets transient ring interaction state.
+    pub fn reset(&mut self) -> bool {
+        let prev = *self;
+        *self = Self::default();
+        *self != prev
+    }
+}
+
 /// Compact token usage state powering the composer `◔` context window gauge.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContextGauge {
@@ -912,17 +1033,142 @@ pub struct ContextGauge {
     pub cost_micros: u64,
     /// `0` while no limit is known.
     pub window_tokens: u64,
+    /// UTF-8 bytes observed in messages or streaming deltas since the last
+    /// authoritative `UsageUpdated` event.
+    pub unmeasured_bytes: u64,
+    /// `true` when the displayed total comes from a post-compaction estimate
+    /// rather than a provider usage report.
+    pub compacted_estimate: bool,
 }
 
 impl ContextGauge {
+    /// Records streamed or submitted text bytes not yet reflected in `UsageUpdated`.
+    pub fn note_unmeasured_bytes(&mut self, bytes: usize) {
+        self.unmeasured_bytes = self.unmeasured_bytes.saturating_add(bytes as u64);
+    }
+
+    /// Clears pending client-side estimates once the provider reports usage.
+    pub fn clear_estimate(&mut self) {
+        self.unmeasured_bytes = 0;
+        self.compacted_estimate = false;
+    }
+
+    /// Updates the gauge after context compaction until the next provider report.
+    pub fn apply_compaction(&mut self, tokens_after: u64) {
+        self.input_tokens = tokens_after;
+        self.cached_tokens = 0;
+        self.output_tokens = 0;
+        self.unmeasured_bytes = 0;
+        self.compacted_estimate = true;
+    }
+
+    /// Authoritative token sum from the last `UsageUpdated` event.
+    #[must_use]
+    pub const fn reported_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Rough client-side token estimate for unmeasured bytes (`bytes / 3`, rounded up),
+    /// matching `zeal_core::context::estimate_tokens`.
+    #[must_use]
+    pub const fn estimated_delta_tokens(&self) -> u64 {
+        self.unmeasured_bytes.div_ceil(3)
+    }
+
+    /// Effective used tokens, combining reported counts with any unmeasured streaming estimate.
+    #[must_use]
+    pub const fn used_tokens(&self) -> u64 {
+        self.reported_tokens()
+            .saturating_add(self.estimated_delta_tokens())
+    }
+
+    /// Whether the displayed token count includes a client-side or compaction estimate.
+    #[must_use]
+    pub const fn is_estimated(&self) -> bool {
+        self.unmeasured_bytes > 0 || self.compacted_estimate
+    }
+
+    /// Remaining tokens before the reported context limit, or `None` when the limit is unknown.
+    /// Clamped at `0` so over-limit usage never produces a negative count.
+    #[must_use]
+    pub const fn remaining_tokens(&self) -> Option<u64> {
+        if self.window_tokens == 0 {
+            None
+        } else {
+            Some(self.window_tokens.saturating_sub(self.used_tokens()))
+        }
+    }
+
+    /// Clamped percentage in `0..=100`, or `None` when the context window limit is unknown.
+    #[must_use]
+    pub fn percent(&self) -> Option<u8> {
+        if self.window_tokens == 0 {
+            return None;
+        }
+        let pct = ((self.used_tokens() as f64) / (self.window_tokens as f64) * 100.0).round();
+        Some(pct.clamp(0.0, 100.0) as u8)
+    }
+
     /// Clamped fraction in `0.0..=1.0` representing context window fill.
     #[must_use]
     pub fn fill_fraction(&self) -> f32 {
         if self.window_tokens == 0 {
             return 0.0;
         }
-        let used = self.input_tokens.saturating_add(self.output_tokens);
-        ((used as f64) / (self.window_tokens as f64)).clamp(0.0, 1.0) as f32
+        ((self.used_tokens() as f64) / (self.window_tokens as f64)).clamp(0.0, 1.0) as f32
+    }
+
+    /// Builds the compact popover breakdown from actual session usage and limit.
+    #[must_use]
+    pub fn breakdown(&self) -> ContextBreakdown {
+        let used_tokens = self.used_tokens();
+        let is_estimated = self.is_estimated();
+        let capacity_tokens = (self.window_tokens > 0).then_some(self.window_tokens);
+        let remaining_tokens = self.remaining_tokens();
+        let over_limit = capacity_tokens.is_some_and(|cap| used_tokens > cap);
+        let fill_fraction = self.fill_fraction();
+        let percent = self.percent();
+        let compact = used_tokens >= 100_000_000 || self.window_tokens >= 100_000_000;
+        let tilde = if is_estimated { "~" } else { "" };
+
+        let percent_label = match percent {
+            Some(pct) => format!("{tilde}{pct}%"),
+            None => "Unknown".to_string(),
+        };
+        let usage_label = match capacity_tokens {
+            Some(cap) => format!(
+                "{tilde}{} / {} tokens",
+                format_context_tokens(used_tokens, compact),
+                format_context_tokens(cap, compact)
+            ),
+            None => format!(
+                "{tilde}{} / Unknown",
+                format_context_tokens(used_tokens, compact)
+            ),
+        };
+        let remaining_label = match remaining_tokens {
+            Some(_) if over_limit => "0 tokens remaining · over reported limit".to_string(),
+            Some(rem) if is_estimated => format!(
+                "~{} tokens remaining · estimated",
+                format_context_tokens(rem, compact)
+            ),
+            Some(rem) => format!("{} tokens remaining", format_context_tokens(rem, compact)),
+            None if is_estimated => "Estimated · limit not reported".to_string(),
+            None => "Limit not reported".to_string(),
+        };
+
+        ContextBreakdown {
+            used_tokens,
+            capacity_tokens,
+            remaining_tokens,
+            percent,
+            fill_fraction,
+            is_estimated,
+            over_limit,
+            percent_label,
+            usage_label,
+            remaining_label,
+        }
     }
 
     /// Compact glyph representing approximate context window utilization.
@@ -2128,6 +2374,7 @@ pub struct GuiState {
     pub last_permission_max_inline_lines: usize,
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
+    pub context_ring: ContextRingState,
     pub composer_text: String,
     /// Composer caret and selection as `(anchor, head)`; see [`crate::text_cursor`].
     pub composer_selection: Option<(usize, usize)>,
@@ -2337,6 +2584,7 @@ impl GuiState {
             last_permission_max_inline_lines: 12,
             trust_banner: None,
             context_gauge: ContextGauge::default(),
+            context_ring: ContextRingState::default(),
             composer_text: String::new(),
             composer_selection: None,
             attached_files: Vec::new(),
@@ -2739,6 +2987,7 @@ impl GuiState {
         self.worktree_pending = false;
         self.pending_worktree_prompt = None;
         self.context_gauge = ContextGauge::default();
+        self.context_ring.reset();
         self.sync_context_window_for_active_model();
         self.load_unassigned_composer_draft();
         self.pending_file_requests.clear();
@@ -3469,6 +3718,52 @@ impl GuiState {
             .map(|(_, _, limit)| *limit);
         self.context_gauge.window_tokens =
             reported.unwrap_or_else(|| self.active_model_spec().context_window_tokens);
+    }
+
+    /// Snapshot of the current session's context window usage and limit.
+    #[must_use]
+    pub fn context_breakdown(&self) -> ContextBreakdown {
+        self.context_gauge.breakdown()
+    }
+
+    /// Whether the composer context-ring popover should currently be displayed.
+    #[must_use]
+    pub fn context_ring_popover_open(&self) -> bool {
+        self.context_ring.is_open()
+            && !self.model_menu_open
+            && !self.autonomy_menu_open
+            && self.branch_picker.is_none()
+            && !self.slash_open
+            && self.mention_suggestions.is_empty()
+            && !self.settings.open
+            && !self.connections.open
+            && !self.palette.is_open()
+            && !self.permission_review_open
+            && !self.setup.open
+            && self.pending_confirmation.is_none()
+    }
+
+    /// Updates pointer hover state for the context ring.
+    pub fn set_context_ring_hovered(&mut self, hovered: bool) -> bool {
+        self.context_ring.set_hovered(hovered)
+    }
+
+    /// Updates keyboard focus state for the context ring.
+    pub fn set_context_ring_focused(&mut self, focused: bool) -> bool {
+        self.context_ring.set_focused(focused)
+    }
+
+    /// Toggles the context ring popover while focused.
+    pub fn toggle_context_ring_popover(&mut self) -> bool {
+        self.context_ring.toggle()
+    }
+
+    /// Dismisses the context ring popover on Escape if currently visible.
+    pub fn handle_context_ring_escape(&mut self) -> bool {
+        if !self.context_ring_popover_open() {
+            return false;
+        }
+        self.context_ring.dismiss_escape()
     }
 
     /// Opens or closes the thread search, which takes the keys while it is open.
@@ -6219,6 +6514,7 @@ impl GuiState {
         self.turn_outcome = SessionTurnOutcome::Idle;
         self.focused_agent_id = None;
         self.context_gauge = ContextGauge::default();
+        self.context_ring.reset();
         self.sync_context_window_for_active_model();
         self.right_pane.reset_session_views();
         self.settings.reset_for_session(workspace_changed);
@@ -8899,6 +9195,7 @@ impl GuiState {
                     self.thinking_started_at = None;
                 }
                 self.chat_scroll_state.pin_to_bottom();
+                self.context_gauge.note_unmeasured_bytes(content.len());
                 self.blocks.push(ChatBlock::User(content));
             }
             ServerEvent::AgentStateChanged { state } => {
@@ -8920,6 +9217,7 @@ impl GuiState {
             }
             ServerEvent::ThinkingDelta { text } => {
                 self.streaming = true;
+                self.context_gauge.note_unmeasured_bytes(text.len());
                 if self.turn_started_at.is_none() {
                     self.turn_started_at = Some(Instant::now());
                 }
@@ -8945,6 +9243,7 @@ impl GuiState {
             }
             ServerEvent::TokenDelta { text } => {
                 self.streaming = true;
+                self.context_gauge.note_unmeasured_bytes(text.len());
                 self.thinking_started_at = None;
                 self.chat_scroll_state.mark_streaming_content();
                 if let Some(ChatBlock::Assistant {
@@ -9204,6 +9503,9 @@ impl GuiState {
                 {
                     self.reported_window = Some((report.backend, report.requested.clone(), limit));
                     self.sync_context_window_for_active_model();
+                }
+                if input_tokens.is_some() || output_tokens.is_some() {
+                    self.context_gauge.clear_estimate();
                 }
                 if let Some(v) = input_tokens {
                     self.context_gauge.input_tokens = v;
@@ -9699,6 +10001,7 @@ impl GuiState {
                 tokens_after,
                 ..
             } => {
+                self.context_gauge.apply_compaction(tokens_after);
                 self.blocks.push(ChatBlock::SystemNotice(format!(
                     "Context compacted: {tokens_before} → {tokens_after} tokens"
                 )));

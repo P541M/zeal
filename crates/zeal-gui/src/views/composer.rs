@@ -5,13 +5,13 @@
 
 use crate::actions::{KeyTarget, sanitize_single_line};
 use crate::anim::{
-    MODEL_POPUP_DURATION, context_ring_color, ease_out_cubic, nearest_stop_index, popup_duration,
-    slider_fraction_from_x, stop_fraction, thermal_color_at_fraction, thermal_matrix_cell,
-    thermal_text_color, with_packed_alpha,
+    MODEL_POPUP_DURATION, context_ring_color, ease_out_cubic, lerp_packed_rgba, nearest_stop_index,
+    popup_duration, slider_fraction_from_x, stop_fraction, thermal_color_at_fraction,
+    thermal_matrix_cell, thermal_text_color, with_packed_alpha,
 };
 use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
-use crate::settings_model::{SettingsSection, format_compact_number};
+use crate::settings_model::SettingsSection;
 use crate::text_cursor::caret_index;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::branch_picker::render_branch_picker;
@@ -20,7 +20,7 @@ use gpui::{
     Animation, AnimationExt, Bounds, BoxShadow, Context, Corner, Corners, Edges, FontWeight,
     HighlightStyle, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
     PathBuilder, Pixels, Point, Styled, StyledText, anchored, canvas, deferred, div, point,
-    prelude::*, px, quad, rgba, size,
+    prelude::*, px, quad, relative, rgba, size,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
@@ -787,15 +787,7 @@ pub(crate) fn render_composer(
                                 ),
                         )
                         // Dynamic animated circular context-window ring
-                        .child(render_context_ring(
-                            ring_fill,
-                            state
-                                .context_gauge
-                                .input_tokens
-                                .saturating_add(state.context_gauge.output_tokens),
-                            state.context_gauge.window_tokens,
-                            tokens,
-                        )),
+                        .child(render_context_ring(app, ring_fill, tokens, cx)),
                 ),
         )
         // Floating popovers painted last so they always appear on top of the chat box.
@@ -1665,65 +1657,225 @@ fn render_thermal_matrix_slider(
         .into_any_element()
 }
 
-/// Renders a dynamic circular progress ring for the token context window:
-/// green until the last 20% (`< 0.80`), yellow in the last 20% (`0.80..0.95`),
-/// and red in the last 5% (`>= 0.95`).
+/// Renders a dynamic circular progress ring for the token context window with
+/// hover/focus highlight and a compact Zeron-style breakdown popover anchored above.
 fn render_context_ring(
+    app: &ZealGuiApp,
     fill_fraction: f32,
-    used_tokens: u64,
-    window_tokens: u64,
     tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let clamped = fill_fraction.clamp(0.0, 1.0);
-    let track_color = ThemeTokens::color(tokens.bg_pill);
-    let fill_color = ThemeTokens::color(context_ring_color(clamped, tokens));
-    let pct = (clamped * 100.0).round() as u32;
-    let tip = if window_tokens == 0 {
-        format!(
-            "Context: {} tokens used. This provider has not reported a limit.",
-            format_compact_number(used_tokens)
-        )
+    let state = &app.state;
+    let breakdown = state.context_breakdown();
+    let clamped = if breakdown.capacity_tokens.is_some() {
+        fill_fraction.clamp(0.0, 1.0)
     } else {
-        format!(
-            "Context window: {pct}% ({} / {} tokens)",
-            format_compact_number(used_tokens),
-            format_compact_number(window_tokens)
-        )
+        0.0
     };
+    let hovered = state.context_ring.hovered;
+    let focused = state.context_ring.focused;
+    let active = hovered || focused;
+    let popover_open = state.context_ring_popover_open();
+
+    let track_color = ThemeTokens::color(if active {
+        lerp_packed_rgba(tokens.bg_pill, tokens.text_secondary, 0.52)
+    } else {
+        lerp_packed_rgba(tokens.bg_pill, tokens.text_secondary, 0.26)
+    });
+    let semantic_fill = context_ring_color(clamped, tokens);
+    let fill_color = ThemeTokens::color(if active {
+        semantic_fill
+    } else {
+        lerp_packed_rgba(semantic_fill, tokens.bg_pill, 0.14)
+    });
+    let bar_color = ThemeTokens::color(if clamped >= 0.80 {
+        semantic_fill
+    } else {
+        tokens.text_primary
+    });
+    let percent_color = if breakdown.capacity_tokens.is_none() {
+        tokens.text_secondary
+    } else if clamped >= 0.95 {
+        tokens.danger
+    } else if clamped >= 0.80 {
+        tokens.warning
+    } else {
+        tokens.text_secondary
+    };
+    let stroke_px = if active { 2.1 } else { 1.85 };
 
     div()
-        .id("context-usage-ring")
-        .w(px(18.0))
-        .h(px(18.0))
+        .relative()
         .flex_shrink_0()
-        .tooltip(text_tooltip(tip, tokens))
         .child(
-            canvas(
-                |_bounds, _window, _cx| {},
-                move |bounds: Bounds<Pixels>, _, window, _cx| {
-                    let center = bounds.center();
-                    let radius = (f32::from(bounds.size.width).min(f32::from(bounds.size.height))
-                        * 0.5
-                        - 2.0)
-                        .max(2.0);
-                    let stroke = px(2.5);
-
-                    if let Some(track) = build_arc_path(center, radius, stroke, -FRAC_PI_2, TAU, 48)
-                    {
-                        window.paint_path(track, track_color);
+            div()
+                .id("context-usage-ring")
+                .w(px(22.0))
+                .h(px(22.0))
+                .flex_shrink_0()
+                .rounded(px(radius::TRIGGER))
+                .border_1()
+                .border_color(ThemeTokens::color(if focused {
+                    tokens.border_focus
+                } else {
+                    0x0000_0000
+                }))
+                .bg(ThemeTokens::color(if active {
+                    tokens.surface_subtle
+                } else {
+                    0x0000_0000
+                }))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .track_focus(&app.context_ring_focus)
+                .on_hover(cx.listener(|app, is_hovered: &bool, _w, cx| {
+                    if app.state.set_context_ring_hovered(*is_hovered) {
+                        cx.notify();
                     }
-                    if clamped > 0.002 {
-                        let sweep = (clamped * TAU).max(0.18);
-                        if let Some(arc) =
-                            build_arc_path(center, radius, stroke, -FRAC_PI_2, sweep, 48)
-                        {
-                            window.paint_path(arc, fill_color);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if app.context_ring_focus.is_focused(window) {
+                            if app.state.toggle_context_ring_popover() {
+                                cx.notify();
+                            }
+                        } else {
+                            app.context_ring_focus.focus(window);
+                            app.state.set_context_ring_focused(true);
+                            cx.notify();
                         }
-                    }
-                },
-            )
-            .size_full(),
+                    }),
+                )
+                .child(
+                    canvas(
+                        |_bounds, _window, _cx| {},
+                        move |bounds: Bounds<Pixels>, _, window, _cx| {
+                            let center = bounds.center();
+                            let radius = (f32::from(bounds.size.width)
+                                .min(f32::from(bounds.size.height))
+                                * 0.5
+                                - 2.0)
+                                .max(2.0);
+                            let stroke = px(stroke_px);
+
+                            if let Some(track) =
+                                build_arc_path(center, radius, stroke, -FRAC_PI_2, TAU, 48)
+                            {
+                                window.paint_path(track, track_color);
+                            }
+                            if clamped > 0.002 {
+                                let sweep = (clamped * TAU).max(0.18);
+                                if let Some(arc) =
+                                    build_arc_path(center, radius, stroke, -FRAC_PI_2, sweep, 48)
+                                {
+                                    window.paint_path(arc, fill_color);
+                                }
+                            }
+                        },
+                    )
+                    .w(px(16.0))
+                    .h(px(16.0)),
+                ),
         )
+        .when(popover_open, |wrap| {
+            wrap.child(
+                div().absolute().right_0().bottom(px(28.0)).child(deferred(
+                    anchored()
+                        .anchor(Corner::BottomRight)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(
+                            div()
+                                .id("context-usage-popover")
+                                .occlude()
+                                .w(px(248.0))
+                                .px(px(14.0))
+                                .py(px(11.0))
+                                .rounded(px(radius::POPOVER))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .bg(ThemeTokens::color(tokens.popover_bg()))
+                                .shadow(vec![BoxShadow {
+                                    color: rgba(0x0000_0048).into(),
+                                    offset: point(px(0.0), px(8.0)),
+                                    blur_radius: px(22.0),
+                                    spread_radius: px(0.0),
+                                }])
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(font_size::TRIGGER))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child("Context window"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(font_size::TRIGGER))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(percent_color))
+                                                .child(breakdown.percent_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(3.5))
+                                        .rounded_full()
+                                        .bg(ThemeTokens::color(tokens.bg_pill))
+                                        .overflow_hidden()
+                                        .when(clamped > 0.0, |track| {
+                                            track.child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(clamped))
+                                                    .min_w(px(3.5))
+                                                    .rounded_full()
+                                                    .bg(bar_color),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(font_size::BASE))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .child(breakdown.usage_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(font_size::TRIGGER))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .child(breakdown.remaining_label),
+                                        ),
+                                ),
+                        ),
+                )),
+            )
+        })
 }
 
 fn build_arc_path(

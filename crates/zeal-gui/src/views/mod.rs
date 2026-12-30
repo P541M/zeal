@@ -194,6 +194,8 @@ pub struct ZealGuiApp {
     copied_code: Option<chat::LinkRef>,
     /// The Cancel button of the sign-out confirmation, focused when it opens.
     pub(crate) sign_out_cancel_focus: FocusHandle,
+    /// Keyboard focus handle for the composer context-window ring trigger.
+    pub(crate) context_ring_focus: FocusHandle,
     /// Enter or Space went down on a focused button. Its release clicks that button, which
     /// must not happen for a release that follows Enter on a confirmation dialog.
     pub(crate) button_key_down: bool,
@@ -317,6 +319,19 @@ impl ZealGuiApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
         let sign_out_cancel_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        let context_ring_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        cx.on_focus(&context_ring_focus, window, |app, _window, cx| {
+            if app.state.set_context_ring_focused(true) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.on_blur(&context_ring_focus, window, |app, _window, cx| {
+            if app.state.set_context_ring_focused(false) {
+                cx.notify();
+            }
+        })
+        .detach();
         // A focused button can disappear with its panel. Keys must still arrive.
         cx.on_focus_lost(window, |app, window, _cx| app.focus_handle.focus(window))
             .detach();
@@ -388,6 +403,7 @@ impl ZealGuiApp {
             state,
             focus_handle,
             sign_out_cancel_focus,
+            context_ring_focus,
             button_key_down: false,
             hovered_link: None,
             pinned_link: None,
@@ -4297,6 +4313,38 @@ impl ZealGuiApp {
             return false;
         }
         let ks = &event.keystroke;
+        let modified = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
+        if self.context_ring_focus.is_focused(window) && !modified {
+            match ks.key.as_str() {
+                "escape" => {
+                    if self.state.handle_context_ring_escape() {
+                        cx.notify();
+                        return true;
+                    }
+                    self.focus_handle.focus(window);
+                    self.state.set_context_ring_focused(false);
+                    cx.notify();
+                    return true;
+                }
+                "enter" | "space" => {
+                    if !event.is_held && self.state.toggle_context_ring_popover() {
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "tab" => {
+                    if !ks.modifiers.shift && self.review_takes_tab() {
+                        window.focus_next();
+                    } else {
+                        self.focus_handle.focus(window);
+                    }
+                    self.state.set_context_ring_focused(false);
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let settings = &self.state.settings;
         let button_focused = window
             .focused(cx)
@@ -4997,19 +5045,28 @@ impl ZealGuiApp {
         if self.handle_target_key(target, key, shift, cx) {
             return;
         }
+        if key == "escape" && self.state.handle_context_ring_escape() {
+            cx.notify();
+            return;
+        }
         if key == "tab"
             && target == KeyTarget::Composer
             && !primary_mod
             && !ks.modifiers.alt
             && !self.state.slash_open
             && self.state.mention_suggestions.is_empty()
-            && !self.state.is_launchpad()
         {
-            if self.state.step_message_action_focus(shift) {
+            if !self.state.is_launchpad() && self.state.step_message_action_focus(shift) {
                 cx.notify();
                 return;
             }
-            if self.review_takes_tab() {
+            if !shift {
+                self.context_ring_focus.focus(window);
+                self.state.set_context_ring_focused(true);
+                cx.notify();
+                return;
+            }
+            if !self.state.is_launchpad() && self.review_takes_tab() {
                 window.focus_next();
                 cx.notify();
                 return;
@@ -5853,8 +5910,13 @@ impl Render for ZealGuiApp {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|app, _ev: &MouseDownEvent, _w, cx| {
+                cx.listener(|app, _ev: &MouseDownEvent, window, cx| {
                     let mut changed = false;
+                    if app.context_ring_focus.is_focused(window) {
+                        app.focus_handle.focus(window);
+                        app.state.set_context_ring_focused(false);
+                        changed = true;
+                    }
                     if app.state.titlebar_renaming {
                         app.commit_thread_rename(cx);
                     }

@@ -4622,3 +4622,212 @@ fn streaming_reply_reveals_bursts_and_flushes_when_it_ends() {
     assert!(frame(&mut state));
     assert!(shown(&state).len() > burst.len() && shown(&state).len() < 2 * burst.len());
 }
+
+#[test]
+fn context_ring_breakdown_handles_measured_estimated_unknown_clamped_and_large_counts() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+
+    // Unknown capacity (e.g. Echo / unadvertised model): never invent a limit or 0%.
+    state.context_gauge.window_tokens = 0;
+    let unknown_empty = state.context_breakdown();
+    assert_eq!(unknown_empty.capacity_tokens, None);
+    assert_eq!(unknown_empty.remaining_tokens, None);
+    assert_eq!(unknown_empty.percent, None);
+    assert_eq!(unknown_empty.fill_fraction, 0.0);
+    assert!(!unknown_empty.is_estimated);
+    assert_eq!(unknown_empty.percent_label, "Unknown");
+    assert_eq!(unknown_empty.usage_label, "0 / Unknown");
+    assert_eq!(unknown_empty.remaining_label, "Limit not reported");
+
+    // Streaming without UsageUpdated yields an honest estimate.
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::UserMessage {
+            content: "a".repeat(300),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::TokenDelta {
+            text: "b".repeat(600),
+        },
+    ));
+    let unknown_est = state.context_breakdown();
+    assert!(unknown_est.is_estimated);
+    assert_eq!(unknown_est.used_tokens, 300);
+    assert_eq!(unknown_est.percent, None);
+    assert_eq!(unknown_est.usage_label, "~300 / Unknown");
+    assert_eq!(unknown_est.remaining_tokens, None);
+    assert!(unknown_est.remaining_label.contains("Estimated"));
+
+    // Known capacity + authoritative UsageUpdated clears the estimate flag.
+    state.context_gauge.window_tokens = 1_048_576;
+    state.apply_event(env(
+        "s1",
+        3,
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(20_000),
+            cached_tokens: Some(4_000),
+            output_tokens: Some(996),
+            cost_micros: None,
+            context_window_tokens: None,
+        },
+    ));
+    let measured = state.context_breakdown();
+    assert!(!measured.is_estimated);
+    assert_eq!(measured.used_tokens, 20_996);
+    assert_eq!(measured.capacity_tokens, Some(1_048_576));
+    assert_eq!(measured.remaining_tokens, Some(1_027_580));
+    assert_eq!(measured.percent, Some(2));
+    assert_eq!(measured.percent_label, "2%");
+    assert_eq!(measured.usage_label, "20,996 / 1,048,576 tokens");
+    assert_eq!(measured.remaining_label, "1,027,580 tokens remaining");
+
+    // Streaming more tokens on top of measured usage marks the total estimated again.
+    state.apply_event(env(
+        "s1",
+        4,
+        ServerEvent::TokenDelta {
+            text: "c".repeat(3_000),
+        },
+    ));
+    let streaming_est = state.context_breakdown();
+    assert!(streaming_est.is_estimated);
+    assert_eq!(streaming_est.used_tokens, 21_996);
+    assert!(streaming_est.percent_label.starts_with('~'));
+    assert_eq!(streaming_est.usage_label, "~21,996 / 1,048,576 tokens");
+    assert!(streaming_est.remaining_label.contains("estimated"));
+
+    // Compaction updates used tokens honestly as an estimate until next UsageUpdated.
+    state.context_gauge.window_tokens = 200_000;
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::ContextCompacted {
+            summary: "summary".to_string(),
+            through_seq: 4,
+            tokens_before: 85_000,
+            tokens_after: 12_000,
+            automatic: false,
+        },
+    ));
+    let compacted = state.context_breakdown();
+    assert!(compacted.is_estimated);
+    assert_eq!(compacted.used_tokens, 12_000);
+    assert_eq!(compacted.remaining_tokens, Some(188_000));
+    assert_eq!(compacted.percent, Some(6));
+    assert_eq!(compacted.usage_label, "~12,000 / 200,000 tokens");
+
+    // Over-limit usage clamps percent to 100%, fill to 1.0, and remaining to 0 (never negative).
+    state.apply_event(env(
+        "s1",
+        6,
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(240_000),
+            cached_tokens: None,
+            output_tokens: Some(10_000),
+            cost_micros: None,
+            context_window_tokens: None,
+        },
+    ));
+    let clamped = state.context_breakdown();
+    assert!(!clamped.is_estimated);
+    assert!(clamped.over_limit);
+    assert_eq!(clamped.percent, Some(100));
+    assert_eq!(clamped.fill_fraction, 1.0);
+    assert_eq!(clamped.remaining_tokens, Some(0));
+    assert_eq!(clamped.usage_label, "250,000 / 200,000 tokens");
+    assert!(clamped.remaining_label.starts_with("0 tokens remaining"));
+
+    // Very large token counts (100M+ / billions) compact cleanly so they never overflow.
+    state.context_gauge.window_tokens = 2_000_000_000;
+    state.apply_event(env(
+        "s1",
+        7,
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(1_250_000_000),
+            cached_tokens: None,
+            output_tokens: Some(250_000_000),
+            cost_micros: None,
+            context_window_tokens: None,
+        },
+    ));
+    let large = state.context_breakdown();
+    assert_eq!(large.percent, Some(75));
+    assert_eq!(large.usage_label, "1.5B / 2B tokens");
+    assert_eq!(large.remaining_label, "500M tokens remaining");
+}
+
+#[test]
+fn context_ring_popover_tracks_hover_focus_blur_escape_and_streaming() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    state.context_gauge.window_tokens = 200_000;
+    assert!(!state.context_ring_popover_open());
+
+    // Hover opens; pointer departure dismisses.
+    assert!(state.set_context_ring_hovered(true));
+    assert!(state.context_ring_popover_open());
+    assert!(state.set_context_ring_hovered(false));
+    assert!(!state.context_ring_popover_open());
+
+    // Keyboard focus opens; blur dismisses.
+    assert!(state.set_context_ring_focused(true));
+    assert!(state.context_ring_popover_open());
+    assert!(state.set_context_ring_focused(false));
+    assert!(!state.context_ring_popover_open());
+
+    // Streaming updates keep the popover open without resetting it.
+    assert!(state.set_context_ring_focused(true));
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::TokenDelta {
+            text: "streaming chunk".to_string(),
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        2,
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(10_000),
+            cached_tokens: None,
+            output_tokens: Some(2_000),
+            cost_micros: None,
+            context_window_tokens: None,
+        },
+    ));
+    assert!(state.context_ring_popover_open());
+    assert_eq!(state.context_breakdown().used_tokens, 12_000);
+
+    // Escape dismisses while still focused, and a second Escape is not consumed.
+    assert!(state.handle_context_ring_escape());
+    assert!(!state.context_ring_popover_open());
+    assert!(!state.handle_context_ring_escape());
+
+    // Blur clears Escape suppression so re-focusing opens again.
+    assert!(state.set_context_ring_focused(false));
+    assert!(state.set_context_ring_focused(true));
+    assert!(state.context_ring_popover_open());
+
+    // Hover + Escape stays dismissed until pointer leaves and re-enters.
+    assert!(state.set_context_ring_focused(false));
+    assert!(state.set_context_ring_hovered(true));
+    assert!(state.context_ring_popover_open());
+    assert!(state.handle_context_ring_escape());
+    assert!(!state.context_ring_popover_open());
+    assert!(state.set_context_ring_hovered(false));
+    assert!(state.set_context_ring_hovered(true));
+    assert!(state.context_ring_popover_open());
+
+    // Opening another composer menu suppresses the ring popover so popovers never overlap,
+    // and Escape is not consumed while the popover is hidden behind another overlay.
+    state.model_menu_open = true;
+    assert!(!state.context_ring_popover_open());
+    assert!(!state.handle_context_ring_escape());
+    state.model_menu_open = false;
+    assert!(state.context_ring_popover_open());
+}
