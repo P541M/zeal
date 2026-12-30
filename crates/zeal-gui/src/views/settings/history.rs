@@ -147,9 +147,11 @@ fn history_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGui
         .map(|(_, entries)| entries.as_slice());
     let searching = !settings.history_query.trim().is_empty();
     let clear_armed = settings.history_armed(workspace, HistoryDeletion::All);
-    let mut card = card
-        .child(row_divider(tokens))
-        .child(setting_row(
+    // Nothing to clear once the whole list is known to be empty.
+    let empty = !searching && entries.is_some_and(<[_]>::is_empty);
+    let mut card = card;
+    if !empty {
+        card = card.child(row_divider(tokens)).child(setting_row(
             app,
             "Clear history",
             Some(if clear_armed {
@@ -165,24 +167,24 @@ fn history_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGui
             )
             .on_click(cx.listener(|app, _ev, _w, cx| app.delete_history(HistoryDeletion::All, cx))),
             tokens,
-        ))
-        .child(row_divider(tokens))
-        .child(
-            div()
-                .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .flex()
-                .child(inline_search_bar(
-                    app,
-                    "history-search-input",
-                    &settings.history_query,
-                    "Search by title or host (press Enter)…",
-                    SettingsFocus::HistorySearch,
-                    tokens,
-                    cx,
-                )),
-        );
+        ));
+    }
+    let mut card = card.child(row_divider(tokens)).child(
+        div()
+            .w_full()
+            .px(px(10.0))
+            .py(px(8.0))
+            .flex()
+            .child(inline_search_bar(
+                app,
+                "history-search-input",
+                &settings.history_query,
+                "Search by title or host (press Enter)…",
+                SettingsFocus::HistorySearch,
+                tokens,
+                cx,
+            )),
+    );
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -215,14 +217,14 @@ fn history_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGui
                     .state
                     .shown_name(&sanitize_single_line(entry.origin.expose()));
                 let title = sanitize_single_line(entry.title.expose());
-                let title = if title.is_empty() {
-                    origin.clone()
-                } else {
-                    app.state.shown_name(&title)
-                };
                 let age = match format_relative_time(entry.visited_at, now).as_str() {
                     "now" => "just now".to_string(),
                     age => format!("{age} ago"),
+                };
+                let (title, detail) = if title.is_empty() {
+                    (origin, age)
+                } else {
+                    (app.state.shown_name(&title), format!("{origin} · {age}"))
                 };
                 let armed = settings.history_armed(workspace, HistoryDeletion::Entry(id));
                 card = card.child(row_divider(tokens)).child(
@@ -245,14 +247,14 @@ fn history_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGui
                                         .truncate()
                                         .text_size(px(font_size::BASE))
                                         .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child(title),
+                                        .child(elide_middle(&title, 44)),
                                 )
                                 .child(
                                     div()
                                         .truncate()
                                         .text_size(px(font_size::TRIGGER))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(format!("{origin} · {age}")),
+                                        .child(elide_middle(&detail, 52)),
                                 ),
                         )
                         .child(
