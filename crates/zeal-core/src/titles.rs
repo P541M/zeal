@@ -1,7 +1,6 @@
 //! Local, zero-network session title derivation from the first user prompt.
 
 use crate::permissions::redact_secrets;
-use std::path::Path;
 
 /// Fallback title assigned to newly created sessions when the user did not supply one.
 pub const DEFAULT_SESSION_TITLE: &str = "Untitled session";
@@ -106,26 +105,21 @@ fn extract_attachment_label(trimmed: &str) -> Option<String> {
         .strip_prefix("[Attached file:")
         .and_then(|s| s.strip_suffix(']'))
     {
-        let path = inner.trim();
-        let name = Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())?;
-        return Some(collapse_single_line(&name));
+        return file_name(inner.trim()).map(collapse_single_line);
     }
     if let Some(rest) = trimmed.strip_prefix('@')
         && !rest.is_empty()
         && !rest.contains(char::is_whitespace)
         && (rest.contains('/') || rest.contains('\\') || rest.contains('.'))
     {
-        let name = Path::new(rest)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| rest.to_string());
-        return Some(collapse_single_line(&name));
+        return Some(collapse_single_line(file_name(rest).unwrap_or(rest)));
     }
     None
+}
+
+/// The last part of a Windows or Unix path, on any platform.
+fn file_name(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\']).find(|part| !part.is_empty())
 }
 
 fn clean_prose_line(trimmed: &str) -> Option<String> {

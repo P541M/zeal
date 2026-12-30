@@ -357,7 +357,7 @@ async fn handle_connection(
     // Dropped with the connection, which ends what it watches.
     let mut watcher = engine.browser_watcher();
     // Dropped with the connection, revoking caller-bound previews.
-    let caller = engine.register_caller();
+    let caller = engine.register_client(hello.client_kind);
 
     // Dedicated cancel-safe reader task so `tokio::select!` never drops
     // `read_frame` mid-frame.
@@ -463,6 +463,7 @@ async fn handle_connection(
 
                         match engine.events_since(&session_id, high_water).await {
                             Ok(events) => {
+                                engine.note_session_open(caller.id(), &session_id);
                                 subscriptions.insert(session_id.clone(), high_water);
                                 for env in events {
                                     if env.seq > high_water {

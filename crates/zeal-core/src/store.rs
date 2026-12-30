@@ -919,6 +919,7 @@ impl EventStore {
     ///
     /// Returns `(record, reused)`. Never reuses a session that has a custom name, is pinned
     /// or archived, or holds any conversation/tool/checkpoint/worktree/agent/task/PR/audit data.
+    /// `open_elsewhere` lists sessions other clients have open. `None` always creates.
     #[allow(clippy::too_many_arguments)]
     pub fn create_or_reuse_blank_session(
         &self,
@@ -929,9 +930,13 @@ impl EventStore {
         acp_agent: Option<&str>,
         reasoning_effort: Option<&str>,
         autonomy_mode: AutonomyMode,
+        open_elsewhere: Option<&[String]>,
     ) -> Result<(SessionRecord, bool), CoreError> {
         let custom_title = title.filter(|s| !s.trim().is_empty());
-        if custom_title.is_none() {
+        if custom_title.is_none()
+            && let Some(open_elsewhere) = open_elsewhere
+        {
+            let open_elsewhere = serde_json::to_string(open_elsewhere)?;
             let canonical_key = crate::trust::workspace_key(Path::new(workspace_root)).ok();
             let conn = self.lock_conn()?;
             let existing = conn
@@ -977,9 +982,11 @@ impl EventStore {
                        AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id = s.id)
                        AND NOT EXISTS (SELECT 1 FROM cross_reviews cr WHERE cr.session_id = s.id)
                        AND NOT EXISTS (SELECT 1 FROM session_pull_links pl WHERE pl.session_id = s.id)
+                       AND NOT EXISTS (SELECT 1 FROM session_pull_discovery pd WHERE pd.session_id = s.id)
                        AND NOT EXISTS (SELECT 1 FROM permission_audit pa WHERE pa.session_id = s.id)
                        AND NOT EXISTS (SELECT 1 FROM usage_ledger ul WHERE ul.session_id = s.id)
                        AND NOT EXISTS (SELECT 1 FROM activity_events ae WHERE ae.session_id = s.id)
+                       AND s.id NOT IN (SELECT value FROM json_each(?9))
                      ORDER BY s.created_at DESC, s.id DESC
                      LIMIT 1",
                     params![
@@ -991,6 +998,7 @@ impl EventStore {
                         model,
                         acp_agent,
                         reasoning_effort,
+                        open_elsewhere,
                     ],
                     read_session_row,
                 )

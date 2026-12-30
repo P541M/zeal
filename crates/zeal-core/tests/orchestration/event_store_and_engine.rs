@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use zeal_core::{CommandOutcome, CoreEngine, EventStore, ZealConfig};
-use zeal_protocol::{AutonomyMode, ClientCommand, EventEnvelope, ServerEvent};
+use zeal_protocol::{AutonomyMode, ClientCommand, ClientKind, EventEnvelope, ServerEvent};
 
 #[test]
 fn events_append_with_monotonic_seq_and_replay_since() {
@@ -705,7 +705,42 @@ async fn create_session_reuses_untouched_blank_and_protects_pinned_named_and_use
     assert_eq!(reused_id, first_id);
     assert_eq!(engine.list_sessions().await.expect("list").len(), 1);
 
+    // A chat another client has open is not shared, and scripts always get a new one.
+    let create_as = async |caller: &zeal_core::engine::CallerGuard, privileged: bool| match engine
+        .handle_command_from_caller(new_blank(), privileged, caller.id())
+        .await
+        .expect("create")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected outcome: {other:?}"),
+    };
+    let ui = engine.register_client(ClientKind::Gui);
+    let ui_id = create_as(&ui, true).await;
+    assert_ne!(ui_id, first_id);
+    assert_eq!(create_as(&ui, true).await, ui_id);
+    assert_ne!(create_as(&ui, false).await, ui_id);
+    let script = engine.register_client(ClientKind::Cli);
+    let script_id = create_as(&script, true).await;
+    assert_ne!(create_as(&script, true).await, script_id);
+    drop(script);
+
+    // Pull request consent given to a blank chat does not carry over to a new one.
+    engine
+        .handle_command(
+            ClientCommand::SetPullDiscovery {
+                session_id: ui_id.clone(),
+                enabled: true,
+            },
+            true,
+        )
+        .await
+        .expect("consent");
+    assert_ne!(create_as(&ui, true).await, ui_id);
+
     // Pinning the blank session protects it; the next CreateSession opens a fresh blank one.
+    let first_id = create_as(&ui, true).await;
     engine
         .handle_command(
             ClientCommand::PinSession {
@@ -716,16 +751,7 @@ async fn create_session_reuses_untouched_blank_and_protects_pinned_named_and_use
         )
         .await
         .expect("pin");
-    let second_id = match engine
-        .handle_command(new_blank(), true)
-        .await
-        .expect("create after pin")
-    {
-        CommandOutcome::Accepted {
-            session_id: Some(id),
-        } => id,
-        other => panic!("unexpected outcome: {other:?}"),
-    };
+    let second_id = create_as(&ui, true).await;
     assert_ne!(second_id, first_id);
 
     // Sending a message protects the second session; the next CreateSession opens a third.
@@ -739,16 +765,6 @@ async fn create_session_reuses_untouched_blank_and_protects_pinned_named_and_use
         )
         .await
         .expect("send code-only prompt");
-    let third_id = match engine
-        .handle_command(new_blank(), true)
-        .await
-        .expect("create after prompt")
-    {
-        CommandOutcome::Accepted {
-            session_id: Some(id),
-        } => id,
-        other => panic!("unexpected outcome: {other:?}"),
-    };
+    let third_id = create_as(&ui, true).await;
     assert_ne!(third_id, second_id);
-    assert_eq!(engine.list_sessions().await.expect("list").len(), 3);
 }

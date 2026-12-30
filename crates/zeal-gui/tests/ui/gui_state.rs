@@ -3866,6 +3866,7 @@ fn replay_preserves_renamed_titles_palette_refreshes_and_blank_reuse_keeps_draft
     state.select_session("s1".to_string());
     assert!(state.composer_text.is_empty());
     state.begin_new_session();
+    type_text(&mut state, "typed while waiting");
     state.apply_event(env(
         "s-blank",
         1,
@@ -3875,7 +3876,10 @@ fn replay_preserves_renamed_titles_palette_refreshes_and_blank_reuse_keeps_draft
         },
     ));
     assert_eq!(state.active_session_id.as_deref(), Some("s-blank"));
-    assert_eq!(state.composer_text, "unsent draft text");
+    assert_eq!(
+        state.composer_text,
+        "unsent draft text\n\ntyped while waiting"
+    );
 
     // Pinned blank sessions must never be treated as reusable blanks.
     state.select_session("s-pinned".to_string());

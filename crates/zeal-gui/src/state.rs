@@ -7796,12 +7796,27 @@ impl GuiState {
                         self.right_pane.clear_all_side_entries();
                     } else {
                         self.right_pane.reset_session_views();
-                        if self.composer_text.is_empty()
-                            && self.attached_files.is_empty()
-                            && let Some(active_id) = self.active_session_id.clone()
-                            && self.session_drafts.contains_key(&active_id)
+                        // A reused blank chat can have a draft. Text typed while waiting
+                        // for the session goes after it.
+                        if let Some(mut draft) = self
+                            .active_session_id
+                            .as_ref()
+                            .and_then(|id| self.session_drafts.remove(id))
                         {
-                            self.load_session_composer_draft(&active_id);
+                            let typed = self.take_composer_draft();
+                            if !typed.text.is_empty() {
+                                if !draft.text.is_empty() {
+                                    draft.text.push_str("\n\n");
+                                }
+                                draft.text.push_str(&typed.text);
+                                draft.selection = None;
+                            }
+                            for file in typed.attached_files {
+                                if !draft.attached_files.iter().any(|f| f.path == file.path) {
+                                    draft.attached_files.push(file);
+                                }
+                            }
+                            self.apply_composer_draft(draft);
                         }
                     }
                     self.last_seq = envelope.seq;

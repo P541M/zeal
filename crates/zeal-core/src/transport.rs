@@ -1,10 +1,10 @@
 use crate::CoreError;
-use crate::engine::{CommandOutcome, CoreEngine};
+use crate::engine::{CallerGuard, CommandOutcome, CoreEngine};
 use crate::terminal::TerminalFollower;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
-use zeal_protocol::{ClientCommand, EventEnvelope, ServerEvent};
+use zeal_protocol::{ClientCommand, ClientKind, EventEnvelope, ServerEvent};
 
 /// Capacity of the client-to-engine command channel.
 const COMMAND_CHANNEL_CAPACITY: usize = 256;
@@ -26,14 +26,22 @@ impl InProcessClient {
     /// Connects a new in-process client to `engine`, spawning a background
     /// task that bridges commands and deduplicated session event streams.
     pub async fn connect(engine: Arc<CoreEngine>) -> Result<Self, CoreError> {
+        Self::connect_as(engine, ClientKind::Tui).await
+    }
+
+    /// Like [`Self::connect`], for a client of another kind.
+    pub async fn connect_as(engine: Arc<CoreEngine>, kind: ClientKind) -> Result<Self, CoreError> {
         let broadcast_rx = engine.subscribe_broadcast();
         let terminal_rx = engine.subscribe_terminal_events();
         let browser_rx = engine.subscribe_browser_events();
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
+        let caller = engine.register_client(kind);
+
         tokio::spawn(run_transport_loop(
             engine,
+            caller,
             broadcast_rx,
             terminal_rx,
             browser_rx,
@@ -72,6 +80,7 @@ async fn send_rejected(event_tx: &mpsc::Sender<EventEnvelope>, reason: String) -
 
 async fn run_transport_loop(
     engine: Arc<CoreEngine>,
+    caller: CallerGuard,
     mut broadcast_rx: broadcast::Receiver<EventEnvelope>,
     mut terminal_rx: broadcast::Receiver<EventEnvelope>,
     mut browser_rx: broadcast::Receiver<EventEnvelope>,
@@ -85,7 +94,6 @@ async fn run_transport_loop(
     let mut delivered_seq: HashMap<String, u64> = HashMap::new();
     let mut terminals = TerminalFollower::default();
     let mut watcher = engine.browser_watcher();
-    let caller = engine.register_caller();
 
     loop {
         tokio::select! {
@@ -121,6 +129,7 @@ async fn run_transport_loop(
                         // by the live broadcast arm and deduplicated via `high_water`.
                         match engine.events_since(&session_id, high_water).await {
                             Ok(events) => {
+                                engine.note_session_open(caller.id(), &session_id);
                                 subscriptions.insert(session_id.clone(), high_water);
                                 for env in events {
                                     if env.seq > high_water {
