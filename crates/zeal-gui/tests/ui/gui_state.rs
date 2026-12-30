@@ -2668,7 +2668,8 @@ fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
             .right_pane
             .diffs(diff_tab_id)
             .expect("diffs tab")
-            .expanded_change_path
+            .changes
+            .expanded_path
             .as_deref(),
         Some("src/lib.rs")
     );

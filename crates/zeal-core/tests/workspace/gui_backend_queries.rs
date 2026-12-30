@@ -878,6 +878,31 @@ async fn pending_checkout_never_falls_back() {
     };
     assert!(!paths.contains(&local_only.to_string()));
 
+    let branch_pending = engine
+        .handle_command(
+            ClientCommand::GetBranchChanges {
+                session_id: session.id.clone(),
+                generation: 20,
+                branch: None,
+                base: None,
+                file: None,
+            },
+            true,
+        )
+        .await
+        .expect("pending branch query");
+    let CommandOutcome::Direct(ServerEvent::BranchChanges {
+        status: branch_status,
+        ..
+    }) = branch_pending
+    else {
+        panic!("expected BranchChanges, got {branch_pending:?}");
+    };
+    assert!(
+        matches!(branch_status, SessionChangesStatus::Pending { .. }),
+        "expected Pending for branch query, got {branch_status:?}"
+    );
+
     // Now fail worktree creation.
     release_tx
         .send(Err("simulated worktree failure".to_string()))
@@ -1093,6 +1118,174 @@ async fn pending_checkout_never_falls_back() {
         )
         .expect("count baseline");
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn branch_changes_are_separate_from_the_working_tree() {
+    use zeal_protocol::{BranchFileRequest, ChangeAttribution, SessionChangesStatus};
+
+    let state_dir = TempDir::new().expect("state dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+    git::run_git(root, &["init", "-b", "main"]);
+    git::run_git(root, &["config", "core.autocrlf", "false"]);
+    std::fs::write(root.join("base.txt"), "base\n").expect("write base");
+    git::run_git(root, &["add", "-A"]);
+    git::run_git(root, &["commit", "-m", "initial"]);
+
+    git::run_git(root, &["checkout", "-b", "feature"]);
+    std::fs::write(root.join("committed.txt"), "from branch\n").expect("write committed");
+    git::run_git(root, &["add", "committed.txt"]);
+    git::run_git(root, &["commit", "-m", "feature commit"]);
+
+    std::fs::write(root.join("dirty.txt"), "uncommitted\n").expect("write dirty");
+
+    let (engine, store) = echo_engine(&state_dir);
+    let session = store
+        .create_session(&root.to_string_lossy(), Some("Branch review test"))
+        .expect("create session");
+
+    // 1. Unprivileged caller is rejected.
+    let denied = engine
+        .handle_command(
+            ClientCommand::GetBranchChanges {
+                session_id: session.id.clone(),
+                generation: 1,
+                branch: None,
+                base: None,
+                file: None,
+            },
+            false,
+        )
+        .await
+        .expect("unprivileged call");
+    assert!(
+        matches!(denied, CommandOutcome::Rejected { .. }),
+        "expected Rejected for unprivileged caller, got {denied:?}"
+    );
+
+    // 2. Working tree and branch queries return different files on the same session.
+    let wt_out = engine
+        .handle_command(
+            ClientCommand::GetSessionChanges {
+                session_id: session.id.clone(),
+                generation: 2,
+                path: None,
+            },
+            true,
+        )
+        .await
+        .expect("working tree query");
+    let CommandOutcome::Direct(ServerEvent::SessionChanges {
+        status: SessionChangesStatus::Summary {
+            files: wt_files, ..
+        },
+        ..
+    }) = wt_out
+    else {
+        panic!("expected SessionChanges summary");
+    };
+    assert_eq!(
+        wt_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        vec!["dirty.txt"]
+    );
+
+    let br_out = engine
+        .handle_command(
+            ClientCommand::GetBranchChanges {
+                session_id: session.id.clone(),
+                generation: 3,
+                branch: None,
+                base: None,
+                file: None,
+            },
+            true,
+        )
+        .await
+        .expect("branch summary query");
+    let CommandOutcome::Direct(ServerEvent::BranchChanges {
+        comparison,
+        status: SessionChangesStatus::Summary {
+            files: br_files, ..
+        },
+        ..
+    }) = br_out
+    else {
+        panic!("expected BranchChanges summary");
+    };
+    assert_eq!(
+        br_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        vec!["committed.txt"]
+    );
+    assert_eq!(br_files[0].attribution, ChangeAttribution::OriginUnknown);
+    assert!(!br_files[0].untracked && !br_files[0].index_only);
+    let revs = comparison.revisions.clone().expect("revisions");
+    assert_eq!(comparison.branch.as_deref(), Some("refs/heads/feature"));
+    assert_eq!(comparison.base.as_deref(), Some("refs/heads/main"));
+
+    // Detail request works with the returned RevisionPair.
+    let detail_out = engine
+        .handle_command(
+            ClientCommand::GetBranchChanges {
+                session_id: session.id.clone(),
+                generation: 4,
+                branch: None,
+                base: None,
+                file: Some(BranchFileRequest {
+                    path: "committed.txt".to_string(),
+                    revisions: revs,
+                }),
+            },
+            true,
+        )
+        .await
+        .expect("branch detail query");
+    let CommandOutcome::Direct(ServerEvent::BranchChanges {
+        status: SessionChangesStatus::Detail { file, .. },
+        ..
+    }) = detail_out
+    else {
+        panic!("expected BranchChanges detail");
+    };
+    assert_eq!(file.path, "committed.txt");
+    assert!(!file.hunks.is_empty());
+
+    // 3. Missing base returns Unavailable and still lists branches.
+    let missing_out = engine
+        .handle_command(
+            ClientCommand::GetBranchChanges {
+                session_id: session.id.clone(),
+                generation: 5,
+                branch: None,
+                base: Some("refs/heads/does-not-exist".to_string()),
+                file: None,
+            },
+            true,
+        )
+        .await
+        .expect("missing base query");
+    let CommandOutcome::Direct(ServerEvent::BranchChanges {
+        comparison: missing_cmp,
+        status: SessionChangesStatus::Unavailable { reason },
+        ..
+    }) = missing_out
+    else {
+        panic!("expected Unavailable for missing base");
+    };
+    assert!(
+        reason.contains("no longer exists"),
+        "unexpected reason: {reason}"
+    );
+    assert!(
+        missing_cmp
+            .branches
+            .contains(&"refs/heads/main".to_string())
+    );
+    assert!(
+        missing_cmp
+            .branches
+            .contains(&"refs/heads/feature".to_string())
+    );
 }
 
 #[tokio::test]

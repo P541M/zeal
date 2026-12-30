@@ -12,9 +12,9 @@ use std::path::{Component, Path, PathBuf};
 
 const CONTEXT_RADIUS: usize = 3;
 const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const MAX_REVIEW_FILE_BYTES: usize = 1024 * 1024;
-const MAX_REVIEW_FILES: usize = 500;
-const MAX_REVIEW_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_REVIEW_FILE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_REVIEW_FILES: usize = 500;
+pub(crate) const MAX_REVIEW_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Change classification for one entry in a read-only checkout review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,18 +430,18 @@ pub fn review_detail(
     }
 }
 
-struct ReviewCandidate {
-    path: String,
-    repo_rel: String,
-    old_path: Option<String>,
-    old_repo_rel: Option<String>,
-    kind: ReviewFileKind,
-    untracked: bool,
-    index_only: bool,
+pub(crate) struct ReviewCandidate {
+    pub(crate) path: String,
+    pub(crate) repo_rel: String,
+    pub(crate) old_path: Option<String>,
+    pub(crate) old_repo_rel: Option<String>,
+    pub(crate) kind: ReviewFileKind,
+    pub(crate) untracked: bool,
+    pub(crate) index_only: bool,
 }
 
 #[derive(Debug, Clone)]
-enum NameStatusKind {
+pub(crate) enum NameStatusKind {
     Added,
     Modified,
     Deleted,
@@ -449,7 +449,7 @@ enum NameStatusKind {
     Conflicted,
 }
 
-enum BlobRead {
+pub(crate) enum BlobRead {
     Missing,
     Symlink,
     Oversized,
@@ -457,7 +457,7 @@ enum BlobRead {
     Bytes(Vec<u8>),
 }
 
-enum ClassifiedPair {
+pub(crate) enum ClassifiedPair {
     Text {
         status: WorkspaceFileDiffStatus,
         added: u32,
@@ -467,7 +467,7 @@ enum ClassifiedPair {
     Unavailable(ReviewUnavailableReason),
 }
 
-fn classify_pair(
+pub(crate) fn classify_pair(
     rel: &str,
     kind: ReviewFileKind,
     base_read: BlobRead,
@@ -575,7 +575,7 @@ fn resolve_review_base(
     }
 }
 
-fn repo_rel_prefix(work_tree: &Path, root: &Path) -> Result<String, WorkspaceError> {
+pub(crate) fn repo_rel_prefix(work_tree: &Path, root: &Path) -> Result<String, WorkspaceError> {
     let real_wt =
         std::fs::canonicalize(work_tree).map_err(|err| WorkspaceError::io(work_tree, err))?;
     let real_root = std::fs::canonicalize(root).map_err(|err| WorkspaceError::io(root, err))?;
@@ -599,7 +599,7 @@ fn to_root_rel(repo_rel: &str, prefix: &str) -> Option<String> {
     repo_rel.strip_prefix(&with_slash).map(str::to_string)
 }
 
-fn is_eligible_rel(rel: &str, protected: &[String]) -> bool {
+pub(crate) fn is_eligible_rel(rel: &str, protected: &[String]) -> bool {
     is_safe_rel_path(rel)
         && !is_excluded_diff_path(rel)
         && !protected.iter().any(|g| matches_protected_glob(g, rel))
@@ -701,9 +701,15 @@ fn collect_review_candidates(
         if conflicts.contains(&repo_rel) {
             continue;
         }
-        if let Some(cand) =
-            build_review_candidate(root, prefix, repo_rel, status_kind, false, false, protected)
-        {
+        if let Some(cand) = build_review_candidate(
+            Some(root),
+            prefix,
+            repo_rel,
+            status_kind,
+            false,
+            false,
+            protected,
+        ) {
             by_path.entry(cand.path.clone()).or_insert(cand);
         }
     }
@@ -718,9 +724,15 @@ fn collect_review_candidates(
         {
             continue;
         }
-        if let Some(cand) =
-            build_review_candidate(root, prefix, repo_rel, status_kind, false, true, protected)
-        {
+        if let Some(cand) = build_review_candidate(
+            Some(root),
+            prefix,
+            repo_rel,
+            status_kind,
+            false,
+            true,
+            protected,
+        ) {
             by_path.entry(cand.path.clone()).or_insert(cand);
         }
     }
@@ -731,7 +743,7 @@ fn collect_review_candidates(
             continue;
         }
         if let Some(cand) = build_review_candidate(
-            root,
+            Some(root),
             prefix,
             repo_rel,
             NameStatusKind::Added,
@@ -753,8 +765,8 @@ fn collect_review_candidates(
     Ok((out, partial))
 }
 
-fn build_review_candidate(
-    root: &Path,
+pub(crate) fn build_review_candidate(
+    root: Option<&Path>,
     prefix: &str,
     repo_rel: String,
     status_kind: NameStatusKind,
@@ -763,7 +775,9 @@ fn build_review_candidate(
     protected: &[String],
 ) -> Option<ReviewCandidate> {
     let root_rel = to_root_rel(&repo_rel, prefix)?;
-    if !is_eligible_rel(&root_rel, protected) || check_no_symlink_inside(root, &root_rel).is_err() {
+    if !is_eligible_rel(&root_rel, protected)
+        || root.is_some_and(|r| check_no_symlink_inside(r, &root_rel).is_err())
+    {
         return None;
     }
 
@@ -808,7 +822,7 @@ fn build_review_candidate(
             // Check BOTH rename endpoints before exposing or reading either one.
             if let Some(old_root_rel) = to_root_rel(&old_repo_rel, prefix) {
                 if !is_eligible_rel(&old_root_rel, protected)
-                    || check_no_symlink_inside(root, &old_root_rel).is_err()
+                    || root.is_some_and(|r| check_no_symlink_inside(r, &old_root_rel).is_err())
                 {
                     return None;
                 }

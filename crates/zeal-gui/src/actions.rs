@@ -750,6 +750,9 @@ pub fn commands_for_right_tab(
             if let Some(cmd) = state.request_summary_refresh() {
                 cmds.push(cmd);
             }
+            if let Some(cmd) = state.request_branch_refresh() {
+                cmds.push(cmd);
+            }
             if let Some(wt) = state.active_worktree_id.clone() {
                 state
                     .right_pane
@@ -829,6 +832,9 @@ pub fn commands_for_session(
         });
     }
     if let Some(cmd) = state.request_summary_refresh() {
+        commands.push(cmd);
+    }
+    if let Some(cmd) = state.request_branch_refresh() {
         commands.push(cmd);
     }
     commands.push(state.request_pulls(false));

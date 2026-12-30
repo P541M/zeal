@@ -801,7 +801,7 @@ pub(super) fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
         .gap_3()
 }
 
-pub(super) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
+pub(crate) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .flex_shrink_0()
         .p(px(2.0))
@@ -813,7 +813,7 @@ pub(super) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
         .gap(px(2.0))
 }
 
-pub(super) fn segment_pill(
+pub(crate) fn segment_pill(
     id: (&'static str, usize),
     label: &str,
     active: bool,

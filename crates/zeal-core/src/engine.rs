@@ -2927,6 +2927,17 @@ impl CoreEngine {
                 path,
             } => changes::handle_get_session_changes(self, session_id, generation, path).await,
 
+            ClientCommand::GetBranchChanges {
+                session_id,
+                generation,
+                branch,
+                base,
+                file,
+            } => {
+                changes::handle_get_branch_changes(self, session_id, generation, branch, base, file)
+                    .await
+            }
+
             ClientCommand::SetSessionPull {
                 session_id,
                 key,

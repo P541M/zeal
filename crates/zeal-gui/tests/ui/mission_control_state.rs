@@ -4384,3 +4384,296 @@ fn a_refused_side_question_gives_the_draft_back() {
     assert!(side.attachments.is_empty());
     assert!(!side.pending_send);
 }
+
+#[test]
+fn branch_review_keeps_its_own_results() {
+    use zeal_gui::right_pane::ChangesViewState;
+    use zeal_protocol::{
+        BranchComparison, ChangeAttribution, ChangeFileKind, CheckoutMode, DiffHunk, DiffLine,
+        DiffLineKind, FileDiff, FileDiffStatus, RevisionPair, SessionChangeEntry,
+        SessionChangesStatus, SessionCheckoutIdentity,
+    };
+
+    let mut state = session_state();
+    state.right_pane.open_tab(RightPaneTab::Diffs);
+    let tab_id = state.right_pane.active_diffs_tab_id().expect("diffs tab");
+
+    // Populate working-tree summary and a managed worktree with an accepted hunk.
+    let wt_cmd = state.request_changes(None);
+    let ClientCommand::GetSessionChanges {
+        generation: wt_gen, ..
+    } = wt_cmd
+    else {
+        panic!("expected GetSessionChanges");
+    };
+    state.apply_event(global_env(ServerEvent::SessionChanges {
+        session_id: "s1".to_string(),
+        generation: wt_gen,
+        checkout: SessionCheckoutIdentity {
+            mode: CheckoutMode::Worktree,
+            worktree_id: Some("wt-1".to_string()),
+            path: Some("C:\\repo\\.zeal\\worktrees\\wt-1".to_string()),
+            branch: Some("feat/x".to_string()),
+            base_oid: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            unborn: false,
+            baseline_known: true,
+        },
+        status: SessionChangesStatus::Summary {
+            files: vec![SessionChangeEntry {
+                path: "dirty.rs".to_string(),
+                old_path: None,
+                kind: ChangeFileKind::Modified,
+                untracked: false,
+                index_only: false,
+                added_lines: Some(3),
+                removed_lines: Some(1),
+                unavailable: None,
+                attribution: ChangeAttribution::ChangedDuringSession,
+            }],
+            partial: false,
+        },
+    }));
+    {
+        let diffs = state.right_pane.diffs_mut(tab_id).expect("diffs");
+        diffs.worktree_id = Some("wt-1".to_string());
+        diffs.files = vec![FileDiff {
+            path: "dirty.rs".to_string(),
+            status: FileDiffStatus::Modified,
+            hunks: vec![DiffHunk {
+                id: "h1".to_string(),
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 2,
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Add,
+                    content: "added".to_string(),
+                }],
+            }],
+        }];
+        diffs.accepted_hunks.insert("h1".to_string());
+        assert!(diffs.build_apply_command().is_some());
+    }
+    let totals_before = state.right_pane.active_diffs().net_change_totals();
+    assert_eq!(totals_before, Some((1, 3, 1)));
+    let now = std::time::Instant::now();
+    let activity_before = state.activity_rows_at(now);
+
+    // Switch to Branch mode: build_apply_command must be None.
+    state
+        .right_pane
+        .diffs_mut(tab_id)
+        .expect("diffs")
+        .branch
+        .active = true;
+    assert!(
+        state
+            .right_pane
+            .diffs(tab_id)
+            .expect("diffs")
+            .build_apply_command()
+            .is_none()
+    );
+
+    // Issue request 1, then change base and issue request 2; late reply 1 must be ignored.
+    let ClientCommand::GetBranchChanges { generation: g1, .. } = state
+        .request_branch_changes(tab_id, None)
+        .expect("branch req 1")
+    else {
+        panic!("expected GetBranchChanges");
+    };
+    state
+        .right_pane
+        .diffs_mut(tab_id)
+        .expect("diffs")
+        .branch
+        .select_base(Some("refs/heads/develop".to_string()));
+    let ClientCommand::GetBranchChanges { generation: g2, .. } = state
+        .request_branch_changes(tab_id, None)
+        .expect("branch req 2")
+    else {
+        panic!("expected GetBranchChanges");
+    };
+
+    let revs_a = RevisionPair {
+        merge_base_oid: "1111111111111111111111111111111111111111".to_string(),
+        tip_oid: "2222222222222222222222222222222222222222".to_string(),
+    };
+    state.apply_event(global_env(ServerEvent::BranchChanges {
+        session_id: "s1".to_string(),
+        generation: g1,
+        comparison: BranchComparison {
+            branch: Some("refs/heads/feat/x".to_string()),
+            base: Some("refs/heads/main".to_string()),
+            revisions: Some(revs_a.clone()),
+            default_base: Some("refs/heads/main".to_string()),
+            branches: vec!["refs/heads/main".to_string()],
+            branches_partial: false,
+        },
+        status: SessionChangesStatus::Summary {
+            files: vec![SessionChangeEntry {
+                path: "stale.rs".to_string(),
+                old_path: None,
+                kind: ChangeFileKind::Modified,
+                untracked: false,
+                index_only: false,
+                added_lines: Some(99),
+                removed_lines: Some(0),
+                unavailable: None,
+                attribution: ChangeAttribution::OriginUnknown,
+            }],
+            partial: false,
+        },
+    }));
+    assert!(
+        state
+            .right_pane
+            .diffs(tab_id)
+            .expect("diffs")
+            .branch
+            .list
+            .state
+            .is_none(),
+        "stale reply g1 must be ignored"
+    );
+
+    // Apply reply g2: branch summary must not change net_change_totals() or Activity rows.
+    let cmp_a = BranchComparison {
+        branch: Some("refs/heads/feat/x".to_string()),
+        base: Some("refs/heads/develop".to_string()),
+        revisions: Some(revs_a.clone()),
+        default_base: Some("refs/heads/main".to_string()),
+        branches: vec![
+            "refs/heads/develop".to_string(),
+            "refs/heads/feat/x".to_string(),
+            "refs/heads/main".to_string(),
+        ],
+        branches_partial: false,
+    };
+    state.apply_event(global_env(ServerEvent::BranchChanges {
+        session_id: "s1".to_string(),
+        generation: g2,
+        comparison: cmp_a.clone(),
+        status: SessionChangesStatus::Summary {
+            files: vec![SessionChangeEntry {
+                path: "committed.rs".to_string(),
+                old_path: None,
+                kind: ChangeFileKind::Added,
+                untracked: false,
+                index_only: false,
+                added_lines: Some(42),
+                removed_lines: Some(5),
+                unavailable: None,
+                attribution: ChangeAttribution::OriginUnknown,
+            }],
+            partial: false,
+        },
+    }));
+    assert_eq!(
+        state.right_pane.active_diffs().net_change_totals(),
+        totals_before
+    );
+    assert_eq!(state.activity_rows_at(now), activity_before);
+    assert!(matches!(
+        state
+            .right_pane
+            .diffs(tab_id)
+            .expect("diffs")
+            .branch
+            .list
+            .state,
+        Some(ChangesViewState::Summary { .. })
+    ));
+
+    // Expand committed.rs; refresh with equal revisions keeps it open.
+    state
+        .right_pane
+        .diffs_mut(tab_id)
+        .expect("diffs")
+        .branch
+        .list
+        .toggle_expand("committed.rs");
+    let ClientCommand::GetBranchChanges { generation: g3, .. } = state
+        .request_branch_changes(tab_id, None)
+        .expect("branch req 3")
+    else {
+        panic!("expected GetBranchChanges");
+    };
+    state.apply_event(global_env(ServerEvent::BranchChanges {
+        session_id: "s1".to_string(),
+        generation: g3,
+        comparison: cmp_a,
+        status: SessionChangesStatus::Summary {
+            files: vec![SessionChangeEntry {
+                path: "committed.rs".to_string(),
+                old_path: None,
+                kind: ChangeFileKind::Added,
+                untracked: false,
+                index_only: false,
+                added_lines: Some(42),
+                removed_lines: Some(5),
+                unavailable: None,
+                attribution: ChangeAttribution::OriginUnknown,
+            }],
+            partial: false,
+        },
+    }));
+    assert_eq!(
+        state
+            .right_pane
+            .diffs(tab_id)
+            .expect("diffs")
+            .branch
+            .list
+            .expanded_path
+            .as_deref(),
+        Some("committed.rs")
+    );
+
+    // Refresh with new revisions closes the open file.
+    let ClientCommand::GetBranchChanges { generation: g4, .. } = state
+        .request_branch_changes(tab_id, None)
+        .expect("branch req 4")
+    else {
+        panic!("expected GetBranchChanges");
+    };
+    state.apply_event(global_env(ServerEvent::BranchChanges {
+        session_id: "s1".to_string(),
+        generation: g4,
+        comparison: BranchComparison {
+            branch: Some("refs/heads/feat/x".to_string()),
+            base: Some("refs/heads/develop".to_string()),
+            revisions: Some(RevisionPair {
+                merge_base_oid: "1111111111111111111111111111111111111111".to_string(),
+                tip_oid: "3333333333333333333333333333333333333333".to_string(),
+            }),
+            default_base: Some("refs/heads/main".to_string()),
+            branches: vec!["refs/heads/develop".to_string()],
+            branches_partial: false,
+        },
+        status: SessionChangesStatus::Summary {
+            files: vec![SessionChangeEntry {
+                path: "committed.rs".to_string(),
+                old_path: None,
+                kind: ChangeFileKind::Added,
+                untracked: false,
+                index_only: false,
+                added_lines: Some(45),
+                removed_lines: Some(5),
+                unavailable: None,
+                attribution: ChangeAttribution::OriginUnknown,
+            }],
+            partial: false,
+        },
+    }));
+    assert_eq!(
+        state
+            .right_pane
+            .diffs(tab_id)
+            .expect("diffs")
+            .branch
+            .list
+            .expanded_path,
+        None
+    );
+}
