@@ -5367,7 +5367,7 @@ impl Render for ZealGuiApp {
         self.onboarding_anim.settle_if_done(now);
         self.context_gauge_anim.settle_if_done(now);
         self.reasoning_thumb_anim.settle_if_done(now);
-        if any_animating {
+        if self.state.advance_reply_reveal(now) || any_animating {
             window.request_animation_frame();
         }
         let is_resizing = self.resizing_pane.is_some();
