@@ -16,7 +16,7 @@ use crate::host::{BrowserProcess, ProcessCallbacks, spawn_browser};
 use crate::launch::LaunchSpec;
 use crate::logs::from_cdp;
 pub use crate::page::{ActionResult, OpenResult, PageAction};
-use crate::page::{Page, PageState, is_public, origin_of, viewport};
+use crate::page::{Page, PageState, base_viewport, device_metrics, is_public, origin_of};
 use crate::url_policy::{Hop, Origin, PageUrl, decide_hop, display_url, parse_page_url};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -24,7 +24,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -52,7 +52,8 @@ const STUCK: &str = "local pages stay closed because a page or its service worke
 /// A boxed future, for [`Launcher`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Settings of the browsers. The lists apply at once, the rest at the next browser start.
+/// Settings of the browsers. The lists and the zoom apply at once, the rest at the next
+/// browser start.
 #[derive(Debug, Clone)]
 pub struct BrowserOptions {
     pub executable: Option<PathBuf>,
@@ -60,6 +61,8 @@ pub struct BrowserOptions {
     pub headless: bool,
     pub ephemeral: bool,
     pub attach_errors: bool,
+    /// Zoom of every page, in percent.
+    pub zoom_percent: u16,
     /// What the proxy lets through, besides what `default` does. It approves nothing.
     pub allowed: Vec<HostPattern>,
     /// Addresses that the agent may open without a question.
@@ -78,6 +81,7 @@ impl Default for BrowserOptions {
             headless: true,
             ephemeral: false,
             attach_errors: true,
+            zoom_percent: 100,
             allowed: Vec::new(),
             approved: Vec::new(),
             blocked: Vec::new(),
@@ -398,12 +402,73 @@ impl BrowserManager {
 
     pub fn set_options(&self, options: BrowserOptions) {
         let policy = options.policy();
-        *lock(&self.options) = options;
+        let zoom = options.zoom_percent;
+        let zoomed = std::mem::replace(&mut *lock(&self.options), options).zoom_percent != zoom;
+        let mut pages = Vec::new();
         for workspace in self.workspaces() {
             if let Some(browser) = lock(&workspace.running).as_ref() {
                 browser.proxy.set_policy(policy.clone());
+                if zoomed {
+                    pages.extend(
+                        browser
+                            .pages()
+                            .into_iter()
+                            .map(|page| (page, browser.mobile)),
+                    );
+                }
             }
         }
+        // Without a runtime there are no pages.
+        let (Some(manager), Ok(runtime)) =
+            (self.weak.upgrade(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        for (page, mobile) in pages {
+            let manager = Arc::clone(&manager);
+            runtime.spawn(async move { manager.apply_zoom(&page, mobile).await });
+        }
+    }
+
+    /// Gives an open page the zoom of the settings.
+    async fn apply_zoom(&self, page: &Page, mobile: bool) {
+        // Not between the place of an element and the click on it, of the agent or the user.
+        let _turn = page.turn.lock().await;
+        let _input = page.input_turn.lock().await;
+        // Read after the wait, so that quick changes end at the last one.
+        let zoom = self.options().zoom_percent;
+        if page.zoom.load(Ordering::SeqCst) == zoom {
+            return;
+        }
+        let changed = page
+            .call(
+                "Emulation.setDeviceMetricsOverride",
+                device_metrics(mobile, zoom),
+            )
+            .await;
+        match changed {
+            Ok(_) => {
+                page.zoom.store(zoom, Ordering::SeqCst);
+                page.update(|state| state.click = None);
+                self.notice(&page.session, None);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not change the zoom");
+                self.notice(
+                    &page.session,
+                    Some("the zoom could not be changed".to_string()),
+                );
+            }
+        }
+    }
+
+    /// Reports the page of `session` in the phase it has, with `message`.
+    pub fn notice(&self, session: &str, message: Option<String>) {
+        let phase = match self.page(session) {
+            Some(page) => page.state().phase.unwrap_or(BrowserPhase::Ready),
+            None => BrowserPhase::Closed,
+        };
+        self.status(session, phase, message);
     }
 
     fn options(&self) -> BrowserOptions {
@@ -701,6 +766,7 @@ impl BrowserManager {
             taken_over,
             turn: tokio::sync::Mutex::new(()),
             input_turn: tokio::sync::Mutex::new(()),
+            zoom: AtomicU16::new(100),
             main_frame: OnceLock::new(),
             acks,
             frames: AtomicU64::new(0),
@@ -708,7 +774,13 @@ impl BrowserManager {
         });
         // Registered first: events of the page may follow each command.
         lock(&browser.pages).insert(cdp_session.clone(), Arc::clone(&page));
-        if let Err(err) = page.setup(browser.mobile).await {
+        // Held while the zoom is read and set, so that a change meanwhile comes after it.
+        let turn = page.turn.lock().await;
+        let set_up = page
+            .setup(browser.mobile, self.options().zoom_percent)
+            .await;
+        drop(turn);
+        if let Err(err) = set_up {
             lock(&browser.pages).remove(&cdp_session);
             browser.send("Target.closeTarget", json!({ "targetId": target }));
             return Err(err);
@@ -758,12 +830,12 @@ impl BrowserManager {
         Ok((target, session))
     }
 
-    /// The browser and page of `session`, started as needed.
+    /// The browser and page of `session`, started as needed, and whether the page is new.
     async fn open_page(
         &self,
         session: &str,
         workspace: &Path,
-    ) -> Result<(Arc<Browser>, Arc<Page>), BrowserError> {
+    ) -> Result<(Arc<Browser>, Arc<Page>, bool), BrowserError> {
         let key = canonical(workspace);
         let workspace = self.workspace(&key);
         let _turn = workspace.lifecycle.lock().await;
@@ -771,12 +843,13 @@ impl BrowserManager {
         let existing = self
             .page(session)
             .filter(|page| lock(&browser.pages).contains_key(&page.cdp_session));
+        let created = existing.is_none();
         let page = match existing {
             Some(page) => page,
             None => self.create_page(&browser, session).await?,
         };
         browser.touch();
-        Ok((browser, page))
+        Ok((browser, page, created))
     }
 
     /// Opens `target`. `by_user` marks an address that the user typed; otherwise the caller
@@ -826,15 +899,41 @@ impl BrowserManager {
         ticket: u64,
     ) -> Result<OpenResult, BrowserError> {
         let result = self
-            .try_open(session, workspace, target, by_user, ticket)
+            .try_open(session, workspace, target, by_user, ticket, false)
             .await;
-        if let Err(err) = &result
+        // Only a load for a fresh page is ever left out.
+        let result = result.and_then(|opened| opened.ok_or(BrowserError::Closed));
+        self.report_failure(session, ticket, &result);
+        result
+    }
+
+    /// Opens `target` for the user, but only if `session` has no page. Returns whether it
+    /// did. Like [`Self::open_unless_closed`] otherwise.
+    pub async fn open_first(
+        &self,
+        session: &str,
+        workspace: &Path,
+        target: &PageUrl,
+        ticket: u64,
+    ) -> Result<bool, BrowserError> {
+        // Cheap, and starts no browser.
+        if self.page(session).is_some() {
+            return Ok(false);
+        }
+        let result = self
+            .try_open(session, workspace, target, true, ticket, true)
+            .await;
+        self.report_failure(session, ticket, &result);
+        result.map(|opened| opened.is_some())
+    }
+
+    fn report_failure<T>(&self, session: &str, ticket: u64, result: &Result<T, BrowserError>) {
+        if let Err(err) = result
             && !matches!(err, BrowserError::TakenOver)
             && self.ticket(session) == ticket
         {
             self.status(session, BrowserPhase::Failed, Some(err.to_string()));
         }
-        result
     }
 
     async fn try_open(
@@ -844,7 +943,8 @@ impl BrowserManager {
         target: &PageUrl,
         by_user: bool,
         ticket: u64,
-    ) -> Result<OpenResult, BrowserError> {
+        first_only: bool,
+    ) -> Result<Option<OpenResult>, BrowserError> {
         let closed = || self.ticket(session) != ticket;
         if closed() {
             return Err(BrowserError::Closed);
@@ -853,15 +953,26 @@ impl BrowserManager {
             return Err(BrowserError::TakenOver);
         }
         self.options().check_target(target)?;
-        let (browser, page) = self.open_page(session, workspace).await?;
+        let (browser, page, created) = self.open_page(session, workspace).await?;
         if closed() {
             // Closed while this started it.
             self.close(session).await;
             return Err(BrowserError::Closed);
         }
+        // Someone else, such as the agent, made the page while this waited.
+        if first_only && !created {
+            return Ok(None);
+        }
         let _turn = page.turn.lock().await;
         if closed() {
             return Err(BrowserError::Closed);
+        }
+        // Or navigated it before this got its turn.
+        if first_only {
+            let state = page.state();
+            if state.pending.is_some() || state.loads > 0 || state.url != "about:blank" {
+                return Ok(None);
+            }
         }
         if !by_user {
             // The wait for the turn may have been long.
@@ -945,12 +1056,12 @@ impl BrowserManager {
             BrowserPhase::Ready
         };
         self.status(session, phase, None);
-        Ok(OpenResult {
+        Ok(Some(OpenResult {
             url,
             title,
             loading,
             errors,
-        })
+        }))
     }
 
     /// Ends when the browser of `session` is asked to close.
@@ -1077,9 +1188,11 @@ impl BrowserManager {
         self.home_of(page).map(|(_, browser)| browser)
     }
 
-    /// Passes input of the user to the page. The user must have control.
+    /// Passes input of the user to the page. The user must have control, except to reload:
+    /// that loads nothing that opening the address again would not.
     pub async fn user_input(&self, session: &str, input: BrowserInput) -> Result<(), BrowserError> {
-        if !self.taken_over(session) {
+        let reload = matches!(input, BrowserInput::Reload);
+        if !reload && !self.taken_over(session) {
             return Err(BrowserError::Refused(
                 "take control of the browser first".to_string(),
             ));
@@ -1088,9 +1201,14 @@ impl BrowserManager {
             .page(session)
             .ok_or_else(|| BrowserError::Refused("no page is open".to_string()))?;
         let browser = self.browser_of(&page).ok_or(BrowserError::Closed)?;
+        // A reload without control waits for the action of the agent.
+        let _agent = match reload && !self.taken_over(session) {
+            true => Some(page.turn.lock().await),
+            false => None,
+        };
         let _turn = page.input_turn.lock().await;
         browser.touch();
-        if !self.taken_over(session) {
+        if !reload && !self.taken_over(session) {
             return Err(BrowserError::Refused(
                 "take control of the browser first".to_string(),
             ));
@@ -1098,7 +1216,13 @@ impl BrowserManager {
         match input {
             BrowserInput::Back => self.move_in_history(&browser, &page, -1).await,
             BrowserInput::Forward => self.move_in_history(&browser, &page, 1).await,
-            BrowserInput::Reload => page.call("Page.reload", json!({})).await.map(|_| ()),
+            BrowserInput::Reload => {
+                page.update(|state| {
+                    state.blocked = None;
+                    state.navigation_by_user = true;
+                });
+                page.call("Page.reload", json!({})).await.map(|_| ())
+            }
             input => page.input(input).await,
         }
     }
@@ -1845,7 +1969,8 @@ async fn stop_workers(page: &Page) -> Result<(), BrowserError> {
 }
 
 async fn start_screencast(page: &Page, mobile: bool) {
-    let (width, height, _) = viewport(mobile);
+    // The size without zoom, so that pictures stay this small.
+    let (width, height, _) = base_viewport(mobile);
     let params = json!({ "format": "jpeg", "quality": 60, "maxWidth": width,
                          "maxHeight": height, "everyNthFrame": 1 });
     if let Err(err) = page.call("Page.startScreencast", params).await {

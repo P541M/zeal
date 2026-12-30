@@ -453,3 +453,17 @@ fn undo_after_switching_backend_clears_external_session_id_and_sets_seed() {
     );
     assert!(session.rewind_seed_pending);
 }
+
+#[test]
+fn a_fully_rewound_chat_has_no_user_message() {
+    let dir = TempDir::new().expect("tempdir");
+    let (store, sid) = open_store(&dir);
+    let first = store.append_event(&sid, None, &user("first")).expect("u");
+    let target = checkpoint(&store, &sid, CheckpointKind::Turn, first.seq);
+    assert!(store.has_user_message(&sid).expect("events"));
+    let safety = checkpoint(&store, &sid, CheckpointKind::Safety, 0);
+    store
+        .rewind_session(&target, &safety, &restored())
+        .expect("rewind");
+    assert!(!store.has_user_message(&sid).expect("events"));
+}

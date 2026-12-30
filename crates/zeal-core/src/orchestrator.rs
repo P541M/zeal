@@ -418,6 +418,13 @@ impl Orchestrator {
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| self.config.current().acp.default_agent.clone())
         });
+        if let Some(off) = self.config.current().off_provider(
+            req.backend,
+            req.model.as_deref(),
+            acp_agent.as_deref(),
+        ) {
+            return Err(CoreError::InvalidData(off.off_reason()));
+        }
         let backend = self.resolve_backend(req.backend, acp_agent.as_deref(), &trust)?;
 
         // Writers get an isolated worktree; readers share the workspace.

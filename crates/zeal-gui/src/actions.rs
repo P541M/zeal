@@ -10,6 +10,7 @@ use crate::terminal_model::{
     TermColor, TerminalInputModes, TerminalModifiers, encode_terminal_key, encode_terminal_paste,
 };
 use crate::theme::ThemeTokens;
+use zeal_core::ProviderId;
 use zeal_protocol::{BackendKind, ClientCommand, LlmProviderKind, WorkspaceRef};
 
 /// Documented shortcut that always leaves terminal focus back to the composer.
@@ -130,6 +131,11 @@ pub enum PendingConfirmation {
     EnableAutoMode {
         session_id: Option<String>,
     },
+    DisableProvider {
+        provider: ProviderId,
+        /// What else the change affects, one sentence each.
+        notes: Vec<String>,
+    },
     DeleteProject {
         workspace_root: String,
         display_name: String,
@@ -173,6 +179,7 @@ impl PendingConfirmation {
             Self::CleanupOrphanWorktrees { .. } => "Clean Up Orphan Worktrees",
             Self::DeleteMemory { .. } => "Delete Memory",
             Self::EnableAutoMode { .. } => "Enable Auto Workspace Mode?",
+            Self::DisableProvider { .. } => "Turn Off Provider?",
             Self::DeleteProject { .. } => "Delete Project",
             Self::HideProject { .. } => "Remove from Sidebar",
             Self::RelocateProject { .. } => "Move Chats to Folder",
@@ -187,6 +194,7 @@ impl PendingConfirmation {
     pub const fn confirm_label(&self) -> &'static str {
         match self {
             Self::EnableAutoMode { .. } => "I Understand, Enable Auto",
+            Self::DisableProvider { .. } => "Turn Off",
             Self::DeleteProject { .. } => "Delete Project",
             Self::HideProject { .. } => "Archive Chats",
             Self::RelocateProject { .. } => "Move Chats",
@@ -243,6 +251,17 @@ impl PendingConfirmation {
                 "Permanently delete this persisted memory entry.".to_string()
             }
             Self::EnableAutoMode { .. } => "In Auto mode, Zeal can edit workspace files and run allowlisted commands automatically without asking for approval each time. Only enable this in trusted repositories where you can review or revert changes with Git.\n\nYou only need to confirm this once for all current and future chats.".to_string(),
+            Self::DisableProvider { provider, notes } => {
+                let name = sanitize_single_line(&provider.label());
+                let mut text = format!(
+                    "New chats, background tasks, reviews and subagents will stop using {name}. Existing chats keep working and running work finishes. Queued tasks that need {name} wait until you turn it back on. Your sign-in and API keys are kept, and Zeal won't move this work to a paid API."
+                );
+                for note in notes {
+                    text.push_str("\n\n");
+                    text.push_str(&sanitize_single_line(note));
+                }
+                text
+            }
             Self::DeleteProject {
                 display_name,
                 session_ids,
@@ -422,6 +441,8 @@ impl PendingConfirmation {
                 session_id,
                 question_seq: Some(question_seq),
             },
+            // The save needs the loaded settings; `confirm_pending_action` builds it.
+            Self::DisableProvider { .. } => return Vec::new(),
             Self::DiscardSettingsChanges => return Vec::new(),
         };
         vec![command]

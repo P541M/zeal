@@ -22,6 +22,7 @@ pub mod paths;
 pub mod permissions;
 pub mod pins;
 pub mod profile;
+pub mod providers;
 mod questions;
 pub mod queue;
 pub(crate) mod recovery;
@@ -50,13 +51,15 @@ pub use bridge::{
     InternalMcpBridge,
 };
 pub use checkpoints::{UnsafeDefaultWorkspace, check_default_workspace};
+pub use config::set_provider_enabled_toml;
 pub use config::{
     AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
-    CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig, KeybindingsConfig, LiveConfig,
-    LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
-    NotificationConfig, PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig,
-    ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel, UpdateSettings,
-    WorktreeConfig, ZealConfig,
+    CheckpointConfig, CodexSettings, ContextConfig, DEFAULT_NEW_TAB_URL, DaemonConfig,
+    KeybindingsConfig, LinkTarget, LiveConfig, LlmConfig, LoggingConfig, LspConfig,
+    LspServerConfig, McpConfig, MemoryConfig, NotificationConfig, PermissionsConfig,
+    PluginSettings, ProvidersConfig, QueueConfig, RepoMapConfig, ReviewConfig, RoutingConfig,
+    SandboxSettings, SearchProvider, SideChatConfig, UpdateChannel, UpdateSettings, WorktreeConfig,
+    ZealConfig, web_link,
 };
 pub use engine::pull_requests::extract_created_pull;
 pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};
@@ -75,6 +78,7 @@ pub use permissions::{
     BrokerVerdict, BrowserAccess, BrowserActionKind, PermissionBroker, PolicyOverlay,
     ToolActionKind, ToolPermissionRequest, canonicalize_with_ancestors, redact_secrets,
 };
+pub use providers::{ProviderId, ProviderRow, provider_rows};
 pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
 pub use review::{parse_review_findings, select_reviewer_backend};
 pub use routing::{RateLimitTracker, TRACKED_PROVIDERS};

@@ -1264,3 +1264,63 @@ async fn informational_rate_limit_on_succeeded_turn_does_not_trigger_fallback() 
     assert_eq!(codex_calls.load(Ordering::SeqCst), 0);
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn rate_limit_fallback_skips_a_turned_off_provider_and_the_paid_api() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+
+    let mut cfg = ZealConfig::default();
+    cfg.routing.fallback_order = vec![BackendKind::Claude, BackendKind::Codex, BackendKind::Native];
+    cfg.providers.disabled = vec![zeal_core::ProviderId::Codex];
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ran_elsewhere = Arc::new(Mutex::new(false));
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(RateLimitBackend {
+        kind: BackendKind::Claude,
+        calls: Arc::clone(&calls),
+    }));
+    for kind in [BackendKind::Codex, BackendKind::Native] {
+        reg.register(Arc::new(FallbackSuccessBackend {
+            kind,
+            saw_handoff: Arc::clone(&ran_elsewhere),
+        }));
+    }
+    let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
+    let engine = Arc::new(
+        CoreEngine::with_shared_store(
+            store,
+            cfg,
+            tmp.path().join("state"),
+            reg,
+            BackendKind::Claude,
+        )
+        .with_notifier(Arc::new(NoopNotifier)),
+    );
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "do work".to_string(),
+                backend: None,
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: None,
+            },
+            true,
+        )
+        .await
+        .expect("enqueue");
+
+    wait_for_tasks(&engine, |ts| {
+        ts.len() == 1 && ts[0].status == TaskStatus::Failed
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!*ran_elsewhere.lock().expect("flag"));
+    engine.shutdown().await;
+}

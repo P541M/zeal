@@ -697,6 +697,15 @@ impl CoreEngine {
             Ok((s, t))
         })
         .await?;
+        // Checked here too, because the spawned task below drops its error.
+        if let Some(off) =
+            self.config()
+                .off_provider(backend, model.as_deref(), acp_agent.as_deref())
+        {
+            return Ok(CommandOutcome::Rejected {
+                reason: off.off_reason(),
+            });
+        }
         let effective_mode = trust.policy.overlay.clamp(session.autonomy_mode);
         let enabled_plugins: HashSet<String> = self
             .extensions

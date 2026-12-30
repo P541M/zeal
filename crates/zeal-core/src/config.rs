@@ -1,10 +1,12 @@
 use crate::CoreError;
 use crate::permissions::redact_secrets;
+use crate::providers::ProviderId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
+use zeal_browser::url_policy::parse_page_url;
 use zeal_mcp::{McpServerConfig, Origin, ValueRef};
 pub use zeal_protocol::SetupStatus;
 use zeal_protocol::{AutonomyMode, BackendKind, SandboxMode};
@@ -743,6 +745,41 @@ pub enum BrowserViewport {
     Mobile,
 }
 
+/// Where a web link that the user clicks opens (`[browser] open_links`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTarget {
+    #[default]
+    System,
+    Embedded,
+}
+
+/// The search engine for text that is not an address (`[browser] search_provider`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchProvider {
+    #[default]
+    Google,
+    #[serde(rename = "duckduckgo")]
+    DuckDuckGo,
+    Bing,
+    Brave,
+}
+
+/// The page of a new browser tab unless `[browser] new_tab_url` names another one.
+pub const DEFAULT_NEW_TAB_URL: &str = "https://www.google.com/";
+
+/// Longest `[browser] new_tab_url`.
+const MAX_NEW_TAB_URL: usize = 2048;
+
+/// The normalized address of a web link that may be opened for the user: http or https
+/// without credentials.
+#[must_use]
+pub fn web_link(text: &str) -> Option<String> {
+    let page = parse_page_url(text).ok()?;
+    (page.url.scheme() != "about").then(|| page.url.to_string())
+}
+
 /// Managed browser configuration (`[browser]`, global config only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -755,6 +792,11 @@ pub struct BrowserSettings {
     pub allowed_origins: Vec<String>,
     pub blocked_origins: Vec<String>,
     pub attach_errors: bool,
+    pub open_links: LinkTarget,
+    pub search_provider: SearchProvider,
+    pub new_tab_url: String,
+    /// Zoom of every page, from 50 to 200.
+    pub zoom_percent: u16,
 }
 
 impl Default for BrowserSettings {
@@ -768,11 +810,27 @@ impl Default for BrowserSettings {
             allowed_origins: Vec::new(),
             blocked_origins: Vec::new(),
             attach_errors: true,
+            open_links: LinkTarget::System,
+            search_provider: SearchProvider::Google,
+            new_tab_url: DEFAULT_NEW_TAB_URL.to_string(),
+            zoom_percent: 100,
         }
     }
 }
 
 impl BrowserSettings {
+    /// What makes the section unusable, without repeating a value.
+    fn validate(&self) -> Result<(), String> {
+        self.patterns()?;
+        if self.new_tab_url.len() > MAX_NEW_TAB_URL || parse_page_url(&self.new_tab_url).is_err() {
+            return Err("new_tab_url is not a web address".to_string());
+        }
+        if !(50..=200).contains(&self.zoom_percent) {
+            return Err("zoom_percent must be between 50 and 200".to_string());
+        }
+        Ok(())
+    }
+
     /// The entries of `allowed_origins` and `blocked_origins`.
     pub(crate) fn patterns(&self) -> Result<(Vec<HostPattern>, Vec<HostPattern>), String> {
         let parse = |name: &str, entries: &[String]| {
@@ -887,6 +945,20 @@ impl ToolOutputConfig {
     }
 }
 
+/// `[providers]` of the user's own `config.toml`. Project files cannot set it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProvidersConfig {
+    pub disabled: Vec<ProviderId>,
+}
+
+impl ProvidersConfig {
+    #[must_use]
+    pub fn is_enabled(&self, id: &ProviderId) -> bool {
+        !self.disabled.contains(id)
+    }
+}
+
 /// Top-level Zeal configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -918,6 +990,7 @@ pub struct ZealConfig {
     pub updates: UpdateSettings,
     pub tool_output: ToolOutputConfig,
     pub worktrees: WorktreeConfig,
+    pub providers: ProvidersConfig,
 }
 
 /// Where new Git worktrees are made (`[worktrees]`, global config only).
@@ -1004,7 +1077,7 @@ impl ZealConfig {
         for (name, server) in &self.mcp.servers {
             zeal_mcp::config::validate(name, server, Origin::Global)?;
         }
-        self.browser.patterns().map_err(section("browser"))?;
+        self.browser.validate().map_err(section("browser"))?;
         self.sandbox.validate().map_err(section("sandbox"))?;
         self.appearance.validate().map_err(section("appearance"))?;
         self.keybindings
@@ -1257,15 +1330,53 @@ pub fn reset_tui_defaults_toml(raw: &str) -> Result<String, String> {
     Ok(updated)
 }
 
+/// Turns one provider on or off in `[providers] disabled`, keeping the other entries.
+///
+/// Returns `raw` unchanged when the provider already is in that state.
+pub fn set_provider_enabled_toml(
+    raw: &str,
+    id: &ProviderId,
+    enabled: bool,
+) -> Result<String, String> {
+    let mut disabled = ZealConfig::parse(Path::new("config.toml"), raw)
+        .map_err(|err| err.to_string())?
+        .providers
+        .disabled;
+    if disabled.contains(id) != enabled {
+        return Ok(raw.to_string());
+    }
+    disabled.retain(|other| other != id);
+    if !enabled {
+        disabled.push(id.clone());
+    }
+    let mut names: Vec<String> = disabled.iter().map(ToString::to_string).collect();
+    names.sort();
+    names.dedup();
+    let value = toml::Value::Array(names.into_iter().map(toml::Value::String).collect());
+    let updated = upsert_toml_key(raw, "providers", "disabled", value)?;
+    ZealConfig::parse(Path::new("config.toml"), &updated).map_err(|err| err.to_string())?;
+    Ok(updated)
+}
+
 fn upsert_toml_string_key(
     raw: &str,
     target_table: &str,
     target_key: &str,
     value: &str,
 ) -> Result<String, String> {
+    let value = toml::Value::String(value.to_string());
+    upsert_toml_key(raw, target_table, target_key, value)
+}
+
+fn upsert_toml_key(
+    raw: &str,
+    target_table: &str,
+    target_key: &str,
+    value: toml::Value,
+) -> Result<String, String> {
     let before: toml::Table = toml::from_str(raw)
         .map_err(|_| "config.toml has syntax errors; edit it in Settings -> Config".to_string())?;
-    let value_literal = toml::Value::String(value.to_string()).to_string();
+    let value_literal = value.to_string();
     let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
 
     let mut lines = split_toml_lines(raw);
@@ -1418,10 +1529,7 @@ fn upsert_toml_string_key(
             "[{target_table}] is not a table; edit config.toml directly"
         ));
     };
-    tbl.insert(
-        target_key.to_string(),
-        toml::Value::String(value.to_string()),
-    );
+    tbl.insert(target_key.to_string(), value);
     if after != expected {
         return Err(format!(
             "refused to apply ambiguous edit to [{target_table}].{target_key}"

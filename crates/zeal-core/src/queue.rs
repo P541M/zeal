@@ -434,7 +434,8 @@ impl TaskQueueScheduler {
     }
 
     async fn dispatch_ready(self: &Arc<Self>) -> Option<i64> {
-        let limits = self.deps.config.current().queue.clone();
+        let config = self.deps.config.current();
+        let limits = config.queue.clone();
         let max_concurrent = limits.max_concurrent.max(1);
         let max_per_backend = limits.max_per_backend.max(1);
         let available = self.deps.backends.kinds();
@@ -450,16 +451,18 @@ impl TaskQueueScheduler {
             if task.status != TaskStatus::Queued {
                 continue;
             }
-            let chosen_backend = {
-                let now = now_unix_secs();
-                match task.backend {
-                    Some(b) => Ok(b),
-                    None => self.deps.rate_limits.resolve_available(
-                        Some(self.deps.default_backend),
-                        &available,
-                        now,
-                    ),
-                }
+            let enabled =
+                |kind| config.route_enabled(kind, task.model.as_deref(), task.acp_agent.as_deref());
+            let chosen_backend = match task.backend {
+                // A task that needs a turned-off provider waits until it is on again.
+                Some(b) if !enabled(b) => continue,
+                Some(b) => Ok(b),
+                None => self.deps.rate_limits.resolve_enabled(
+                    Some(self.deps.default_backend),
+                    &available,
+                    enabled,
+                    now_unix_secs(),
+                ),
             };
             let backend_kind = match chosen_backend {
                 Ok(kind) => kind,
@@ -615,7 +618,9 @@ impl TaskQueueScheduler {
         let ws_root = task.workspace_root.clone();
         let title = format!("Queue: {}", one_line_short(&task.prompt));
         let model = task.model.clone();
-        let acp_agent = task.acp_agent.clone();
+        let acp_agent = task.acp_agent.clone().or_else(|| {
+            (initial_backend == BackendKind::Acp).then(|| config.acp.default_agent.clone())
+        });
         let mode = task.autonomy_mode;
         let session = tokio::task::spawn_blocking(move || {
             store.create_session_full(
@@ -998,11 +1003,20 @@ impl TaskQueueScheduler {
                         .filter(|b| !tried.contains(b) && st.backend_slots(*b) < max_per_backend)
                         .collect()
                 };
-                if let Ok(next_backend) =
-                    self.deps
-                        .rate_limits
-                        .resolve_available(None, &remaining, now_unix_secs())
-                {
+                // The current settings, because this starts work on another provider.
+                let now_config = self.deps.config.current();
+                if let Ok(next_backend) = self.deps.rate_limits.resolve_enabled(
+                    None,
+                    &remaining,
+                    |kind| {
+                        now_config.route_enabled(
+                            kind,
+                            task.model.as_deref(),
+                            task.acp_agent.as_deref(),
+                        )
+                    },
+                    now_unix_secs(),
+                ) {
                     let (summary_md, handoff_events) = {
                         let _wl = self.deps.write_lock.lock().await;
                         let store_ho = Arc::clone(&self.deps.store);

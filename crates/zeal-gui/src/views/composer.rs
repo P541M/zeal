@@ -134,6 +134,41 @@ pub(crate) fn render_composer(
         .flex()
         .flex_col()
         .gap_2()
+        .when_some(state.provider_off_notice(), |column, notice| {
+            column.child(
+                div()
+                    .px_2()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .child(notice),
+                    )
+                    .child(
+                        div()
+                            .id("provider-off-settings")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(radius::TRIGGER))
+                            .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                            .hover(|s| {
+                                s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover))
+                            })
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child("Open Settings")
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.open_settings(SettingsSection::Agents, cx);
+                            })),
+                    ),
+            )
+        })
         // Chat input box: attached file chips on top, input in middle, circular
         // Attach (+) and Send (↑) buttons inline along the bottom.
         .child(

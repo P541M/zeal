@@ -1217,6 +1217,41 @@ impl EventStore {
         Ok(exists != 0)
     }
 
+    /// Whether the conversation holds a message of the user. Messages that a rewind
+    /// removed do not count: clients no longer show them, so a fully rewound chat is
+    /// empty again for everyone.
+    pub fn has_user_message(&self, session_id: &str) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events
+             WHERE session_id = ?1 AND event_type = 'user_message'
+               AND superseded_by_checkpoint_id IS NULL)",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// The LLM provider of the last turn that this session ran on `backend`.
+    /// Compactions and side questions do not count.
+    pub(crate) fn last_turn_provider(
+        &self,
+        session_id: &str,
+        backend: BackendKind,
+    ) -> Result<Option<String>, CoreError> {
+        let conn = self.lock_conn()?;
+        let provider: Option<Option<String>> = conn
+            .query_row(
+                "SELECT provider FROM usage_ledger
+                 WHERE session_id = ?1 AND agent_backend = ?2 AND turn_count > 0
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![session_id, backend.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(provider.flatten())
+    }
+
     /// Lists all persisted sessions ordered by creation time.
     pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, CoreError> {
         let conn = self.lock_conn()?;
