@@ -2195,8 +2195,8 @@ pub struct GuiState {
     changes_expected_summary: Option<(String, u64)>,
     /// Requested working-tree file diffs, as session, generation and path.
     changes_expected_detail: Vec<(String, u64, String)>,
-    /// A new working-tree summary arrived, so open diffs can be out of date.
-    changes_details_stale: bool,
+    /// Open files whose diff is older than the last working-tree summary.
+    changes_stale_details: Vec<String>,
     changes_trailing_refresh: bool,
     pub block_seqs: Vec<u64>,
     pub pulls: Vec<zeal_protocol::PullRecord>,
@@ -2380,7 +2380,7 @@ impl GuiState {
             changes_generation: 0,
             changes_expected_summary: None,
             changes_expected_detail: Vec::new(),
-            changes_details_stale: false,
+            changes_stale_details: Vec::new(),
             changes_trailing_refresh: false,
             block_seqs: Vec::new(),
             pulls: Vec::new(),
@@ -5782,7 +5782,7 @@ impl GuiState {
         self.changes_generation = self.changes_generation.wrapping_add(1);
         self.changes_expected_summary = None;
         self.changes_expected_detail.clear();
-        self.changes_details_stale = false;
+        self.changes_stale_details.clear();
         self.changes_trailing_refresh = false;
         for diffs in self.right_pane.iter_diffs_mut() {
             diffs.branch.clear_awaited();
@@ -5833,31 +5833,22 @@ impl GuiState {
         None
     }
 
-    /// Requests the open diffs of the active Review tab again, once after each new summary.
-    /// The shown diffs stay until the answers arrive.
-    pub fn take_detail_refresh(&mut self) -> Vec<ClientCommand> {
-        if !std::mem::take(&mut self.changes_details_stale) {
-            return Vec::new();
+    /// Requests the next open diff that is older than the last summary. The shown diff stays
+    /// until the answer arrives. One at a time, because the daemon answers in order and each
+    /// diff runs Git: a cancel or an approval must not wait for all of them.
+    pub fn take_detail_refresh(&mut self) -> Option<ClientCommand> {
+        while !self.changes_stale_details.is_empty() {
+            let path = self.changes_stale_details.remove(0);
+            // A request in flight answers for this file; replacing it each time could starve it.
+            let awaited = self
+                .changes_expected_detail
+                .iter()
+                .any(|(.., awaited)| *awaited == path);
+            if !awaited && self.right_pane.active_diffs().changes.is_expanded(&path) {
+                return Some(self.request_changes(Some(path)));
+            }
         }
-        let paths: Vec<String> = self
-            .right_pane
-            .active_diffs()
-            .changes
-            .expanded
-            .keys()
-            // A request in flight answers for this row; replacing it each time could starve it.
-            .filter(|path| {
-                !self
-                    .changes_expected_detail
-                    .iter()
-                    .any(|(.., awaited)| awaited == *path)
-            })
-            .cloned()
-            .collect();
-        paths
-            .into_iter()
-            .map(|path| self.request_changes(Some(path)))
-            .collect()
+        None
     }
 
     /// Requests a branch comparison summary (`path: None`) or file detail (`path: Some(p)`)
@@ -9875,11 +9866,14 @@ impl GuiState {
                             return;
                         }
                         self.changes_expected_summary = None;
-                        self.changes_details_stale =
-                            matches!(status, zeal_protocol::SessionChangesStatus::Summary { .. });
-                        self.right_pane
-                            .active_diffs_mut()
-                            .apply_session_changes(checkout, status);
+                        let diffs = self.right_pane.active_diffs_mut();
+                        diffs.apply_session_changes(checkout, status);
+                        // Files that already wait keep their place, so each one gets its turn.
+                        for path in diffs.changes.expanded.keys() {
+                            if !self.changes_stale_details.contains(path) {
+                                self.changes_stale_details.push(path.clone());
+                            }
+                        }
                     }
                 }
             }

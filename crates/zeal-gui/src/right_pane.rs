@@ -6,8 +6,8 @@ use crate::terminal_model::TerminalScreen;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use zeal_protocol::{
-    BranchComparison, ChangeAttribution, CheckoutMode, CheckpointSummary, ClientCommand,
-    CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus,
+    BranchComparison, ChangeAttribution, ChangeFileKind, CheckoutMode, CheckpointSummary,
+    ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus,
     ProviderHealthEntry, ReviewFinding, ReviewSeverity, SessionChangeEntry, SessionChangesStatus,
     SessionCheckoutIdentity, SessionSummary, SideChatTarget, SubagentSummary, TaskStatus,
     TaskSummary, WorkspaceFileEntry,
@@ -491,7 +491,7 @@ impl ChangesList {
             }
             SessionChangesStatus::Summary { files, partial } => {
                 self.expanded
-                    .retain(|path, _| files.iter().any(|f| &f.path == path));
+                    .retain(|path, _| files.iter().any(|f| &f.path == path && has_inline_diff(f)));
                 let expanded = &self.expanded;
                 self.selected
                     .take_if(|(path, ..)| !expanded.contains_key(path));
@@ -519,6 +519,35 @@ impl ChangesList {
                 }
             }
         }
+    }
+}
+
+/// Whether a changed file can be opened in the list.
+#[must_use]
+pub fn has_inline_diff(file: &SessionChangeEntry) -> bool {
+    file.unavailable.is_none() && file.kind != ChangeFileKind::Conflicted
+}
+
+/// Diff lines that all open files of a Review list show together.
+// shortcut: open diffs are laid out whole on each frame, virtualize them when 1000 lines are too few.
+pub const MAX_INLINE_DIFF_LINES: usize = 1000;
+const MAX_INLINE_LINE_CHARS: usize = 500;
+
+/// Takes the lines of `file` from `budget`. Returns how many it shows and how many it hides.
+pub fn take_inline_lines(file: &FileDiff, budget: &mut usize) -> (usize, usize) {
+    let total: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+    let shown = total.min(*budget);
+    *budget -= shown;
+    (shown, total - shown)
+}
+
+/// One diff line as shown: hidden characters written out, and a very long line cut.
+#[must_use]
+pub fn inline_diff_text(content: &str) -> String {
+    let line = content.trim_end_matches(['\r', '\n']);
+    match line.char_indices().nth(MAX_INLINE_LINE_CHARS) {
+        Some((end, _)) => format!("{}…", reveal_hidden_characters(&line[..end])),
+        None => reveal_hidden_characters(line),
     }
 }
 

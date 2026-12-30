@@ -2,18 +2,19 @@
 //! timeline, and Embedded PTY Terminal.
 
 use crate::actions::{
-    InputFocus, KeyTarget, PendingConfirmation, reveal_hidden_characters, sanitize_single_line,
-    sanitize_untrusted_text, term_color_packed,
+    InputFocus, KeyTarget, PendingConfirmation, sanitize_single_line, sanitize_untrusted_text,
+    term_color_packed,
 };
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::ReasoningLevel;
 use crate::right_pane::{
     BranchMenu, BranchMenuSide, ChangesList, ChangesViewState, DiffRow, FILES_DIVIDER_PX,
-    FILES_MIN_TREE_PX, FILES_MIN_VIEWER_PX, FileDetail, FileRow, FileTreeRow, MAX_LISTED_ENTRIES,
-    MAX_SIDE_COMBINED_CHARS, MAX_SIDE_QUOTE_CHARS, RightPaneTab, RightPaneTabEntry,
-    SPLIT_GUTTER_PX, can_show_split, files_shows_tree_and_code, numbered_lines, split_cell_widths,
-    tab_strip_viewport_width, tool_min_width,
+    FILES_MIN_TREE_PX, FILES_MIN_VIEWER_PX, FileDetail, FileRow, FileTreeRow,
+    MAX_INLINE_DIFF_LINES, MAX_LISTED_ENTRIES, MAX_SIDE_COMBINED_CHARS, MAX_SIDE_QUOTE_CHARS,
+    RightPaneTab, RightPaneTabEntry, SPLIT_GUTTER_PX, can_show_split, files_shows_tree_and_code,
+    has_inline_diff, inline_diff_text, numbered_lines, split_cell_widths, tab_strip_viewport_width,
+    take_inline_lines, tool_min_width,
 };
 use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::{TermColor, TerminalCell};
@@ -1625,12 +1626,13 @@ fn render_change_file(
     idx: usize,
     file: &SessionChangeEntry,
     list: &ChangesList,
+    line_budget: &mut usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::AnyElement {
     let mono_family = app.state.appearance.mono_font_family();
     let is_expanded = list.is_expanded(&file.path);
-    let can_expand = file.unavailable.is_none() && file.kind != ChangeFileKind::Conflicted;
+    let can_expand = has_inline_diff(file);
     let path = sanitize_single_line(&file.path);
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
     let (_, status_color) = change_status_meta(file.kind, tokens);
@@ -1650,7 +1652,7 @@ fn render_change_file(
         tip.push_str(" · ");
         tip.push_str(attribution_label(file.attribution));
     }
-    if file.unavailable.is_some() || file.kind == ChangeFileKind::Conflicted {
+    if !can_expand {
         tip.push_str(" · No inline diff");
     }
 
@@ -1781,6 +1783,7 @@ fn render_change_file(
             idx,
             &detail.file,
             list,
+            line_budget,
             tokens,
             cx,
         )),
@@ -1825,6 +1828,7 @@ fn render_inline_diff(
     file_idx: usize,
     file: &FileDiff,
     list: &ChangesList,
+    line_budget: &mut usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::AnyElement {
@@ -1842,13 +1846,19 @@ fn render_inline_diff(
         .max()
         .unwrap_or(0);
     let gutter = (last_number.to_string().len().max(3) + 1) as f32 * cell;
-    let longest = file
+    let (shown, hidden) = take_inline_lines(file, line_budget);
+    let texts: Vec<String> = file
         .hunks
         .iter()
         .flat_map(|h| &h.lines)
-        .map(|l| l.content.chars().count())
+        .take(shown)
+        .map(|l| inline_diff_text(&l.content))
+        .collect();
+    let longest = texts
+        .iter()
+        .map(|t| t.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum())
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0_usize);
     let width = 2.0 * gutter + (longest + 3) as f32 * cell;
 
     let line_row = || {
@@ -1872,7 +1882,11 @@ fn render_inline_diff(
 
     let mut rows = Vec::new();
     let mut row_idx = 0;
+    let mut texts = texts.into_iter();
     for hunk in &file.hunks {
+        if row_idx == shown {
+            break;
+        }
         rows.push(
             line_row()
                 .px_2()
@@ -1883,13 +1897,12 @@ fn render_inline_diff(
                 ))
                 .into_any_element(),
         );
-        for (old, new, line) in numbered_lines(hunk) {
+        for ((old, new, line), text) in numbered_lines(hunk).zip(texts.by_ref()) {
             let (sign, sign_color, tint) = match line.kind {
                 DiffLineKind::Add => ("+", tokens.success, Some(tokens.success)),
                 DiffLineKind::Remove => ("−", tokens.danger, Some(tokens.danger)),
                 DiffLineKind::Context => (" ", tokens.text_muted, None),
             };
-            let text = reveal_hidden_characters(line.content.trim_end_matches(['\r', '\n']));
             let highlights = highlight_code_line(&text, lang, theme_mode);
             let selected = list.is_line_selected(&file.path, row_idx);
             let path = file.path.clone();
@@ -1945,7 +1958,25 @@ fn render_inline_diff(
         .children(rows);
     // Without this the block takes the wheel, and the file list cannot scroll over it.
     block.style().restrict_scroll_to_axis = Some(true);
-    block.into_any_element()
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .when(shown > 0, |el| el.child(block))
+        .when(hidden > 0, |el| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.warning))
+                    .child(format!(
+                        "{hidden} more diff lines are not shown. Open files share \
+                         {MAX_INLINE_DIFF_LINES} lines; collapse others to see more."
+                    )),
+            )
+        })
+        .into_any_element()
 }
 
 /// The full-row background of an added or removed line, light enough for syntax colors.
@@ -2096,6 +2127,7 @@ fn render_changes_list(
                     );
                 }
 
+                let mut line_budget = MAX_INLINE_DIFF_LINES;
                 for (idx, file) in files.iter().enumerate() {
                     list_el = list_el.child(render_change_file(
                         app,
@@ -2104,6 +2136,7 @@ fn render_changes_list(
                         idx,
                         file,
                         list,
+                        &mut line_budget,
                         tokens,
                         cx,
                     ));
@@ -2834,6 +2867,13 @@ fn render_diffs_tab(
         .min_h_0()
         .flex()
         .flex_col()
+        // After a click the keys go back to the composer, or Enter would press the button again.
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|app, _ev: &gpui::MouseUpEvent, window, _cx| {
+                app.focus_handle.focus(window);
+            }),
+        )
         // One compact header: comparison and totals left, actions right.
         .child(
             div()

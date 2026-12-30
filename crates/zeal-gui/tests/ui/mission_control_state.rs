@@ -6,7 +6,7 @@ use zeal_gui::actions::{
 use zeal_gui::palette::PaletteAction;
 use zeal_gui::right_pane::{
     DiffPanelState, DiffRow, FILE_PAGE_LINES, RightPaneTab, build_terminal_input_command,
-    numbered_lines,
+    inline_diff_text, numbered_lines, take_inline_lines,
 };
 use zeal_gui::state::{AttachedFile, ChatBlock, GuiState, PendingWorktreePrompt};
 use zeal_protocol::{
@@ -4817,7 +4817,7 @@ fn review_files_expand_independently_and_refresh_open_diffs() {
     state.right_pane.open_tab(RightPaneTab::Diffs);
     let first = generation(state.request_changes(None));
     state.apply_event(reply(first, summary(&["a.rs", "b.rs"])));
-    assert!(state.take_detail_refresh().is_empty(), "rows start closed");
+    assert!(state.take_detail_refresh().is_none(), "rows start closed");
 
     // Two requests in flight at once: both answers arrive.
     let list = &mut state.right_pane.active_diffs_mut().changes;
@@ -4840,20 +4840,48 @@ fn review_files_expand_independently_and_refresh_open_diffs() {
     list.select_line("a.rs", 3, true);
     assert!(list.is_line_selected("a.rs", 2) && !list.is_line_selected("b.rs", 2));
 
+    // Refreshes of the open diffs go out one by one.
+    let both = generation(state.request_changes(None));
+    state.apply_event(reply(both, summary(&["a.rs", "b.rs"])));
+    let a = generation(state.take_detail_refresh().expect("a.rs"));
+    state.apply_event(reply(a, detail("a.rs")));
+    let b = generation(state.take_detail_refresh().expect("b.rs"));
+    state.apply_event(reply(b, detail("b.rs")));
+    assert!(state.take_detail_refresh().is_none());
+
     // A newer summary keeps open rows, shows the old diff and asks again.
     let next = generation(state.request_changes(None));
     state.apply_event(reply(next, summary(&["a.rs"])));
     let list = &state.right_pane.active_diffs().changes;
     assert!(list.detail("a.rs").is_some() && !list.is_expanded("b.rs"));
     assert!(!list.is_line_selected("b.rs", 2));
-    assert_eq!(state.take_detail_refresh().len(), 1);
+    assert!(state.take_detail_refresh().is_some());
     // A request in flight is not replaced, or frequent refreshes would never let it arrive.
     let again = generation(state.request_changes(None));
     state.apply_event(reply(again, summary(&["a.rs"])));
-    assert!(state.take_detail_refresh().is_empty());
+    assert!(state.take_detail_refresh().is_none());
 
-    state.right_pane.active_diffs_mut().changes.collapse_all();
+    // A row that cannot be opened any more does not stay open over an old diff.
+    let conflict = generation(state.request_changes(None));
+    let mut conflicted = entry("a.rs");
+    conflicted.kind = ChangeFileKind::Conflicted;
+    state.apply_event(reply(
+        conflict,
+        SessionChangesStatus::Summary {
+            files: vec![conflicted],
+            partial: false,
+        },
+    ));
     assert!(!state.right_pane.active_diffs().changes.is_expanded("a.rs"));
+
+    // Open files share one line budget, and a very long line is cut.
+    let file = &sample_diff_files("h1", "h2")[0];
+    let total: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+    let mut budget = total + 1;
+    assert_eq!(take_inline_lines(file, &mut budget), (total, 0));
+    assert_eq!(take_inline_lines(file, &mut budget), (1, total - 1));
+    assert_eq!(inline_diff_text("\tok\r\n"), "    ok");
+    assert_eq!(inline_diff_text(&"é".repeat(9000)).chars().count(), 501);
 
     // Gutter numbers follow each side of the hunk.
     let hunk = &sample_diff_files("h1", "h2")[0].hunks[0];
