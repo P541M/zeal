@@ -311,12 +311,32 @@ impl SettingsChange {
 
     fn update(&self, raw: &str, expected: Option<&str>) -> Result<(), String> {
         let mut applied = self.source.lock();
-        // Only a changed folder is checked. An unplugged drive must not block other settings.
-        if let Ok(new) = ZealConfig::parse(&self.path(), raw)
-            && new.worktrees.root != self.live.current().worktrees.root
-            && let Some(root) = &new.worktrees.root
-        {
-            self.worktree_locations.check_writable_root(root)?;
+        // Only changed folders are checked. An unplugged drive must not block other settings.
+        if let Ok(new) = ZealConfig::parse(&self.path(), raw) {
+            let current = self.live.current();
+            if new.worktrees.root != current.worktrees.root
+                && let Some(root) = &new.worktrees.root
+            {
+                self.worktree_locations.check_writable_root(root)?;
+            }
+            if new.accounts != current.accounts {
+                let workspaces: Vec<PathBuf> = self
+                    .store
+                    .workspace_and_worktree_paths()
+                    .map_err(|err| format!("could not list known workspaces: {err}"))?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                let home_dir = dirs::home_dir();
+                settings::validate_changed_accounts(
+                    &current.accounts,
+                    &new.accounts,
+                    self.worktree_locations.state_dir(),
+                    &self.source.config_dir,
+                    &workspaces,
+                    home_dir.as_deref(),
+                )?;
+            }
         }
         let config = settings::save(&self.path(), raw, expected)?;
         self.apply(config);
@@ -331,7 +351,9 @@ impl SettingsChange {
     fn apply(&self, config: ZealConfig) -> Vec<String> {
         let catalog = load_plugins(&config, &self.source.config_dir);
         self.backends.set_plugin_skills(plugin_skill_dirs(&catalog));
-        let codex_changed = self.live.current().codex != config.codex;
+        let previous = self.live.current();
+        let codex_changed = previous.codex != config.codex;
+        let old_accounts = previous.accounts.clone();
         self.live.replace(config.clone());
         // Compares connections, so this finds a changed base URL or an on/off switch.
         if let Some(sign_in) = &self.sign_in {
@@ -339,6 +361,11 @@ impl SettingsChange {
         }
         if codex_changed && let Some(sign_in) = &self.sign_in {
             sign_in.codex_changed(Some(self.clone()));
+        }
+        if old_accounts != config.accounts
+            && let Some(sign_in) = &self.sign_in
+        {
+            sign_in.accounts_changed(&old_accounts, &config.accounts, Some(self.clone()));
         }
         self.sandbox_network.settings_changed(&config.sandbox);
         if let Some(browser) = &self.browser {

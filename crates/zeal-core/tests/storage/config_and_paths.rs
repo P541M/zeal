@@ -887,3 +887,81 @@ fn review_defaults_parse_and_refuse_a_base_that_is_not_a_full_ref() {
         assert!(!err.contains("secret-name"), "{err}");
     }
 }
+
+#[test]
+fn accounts_config_checks_form_only_and_set_account_toml_preserves_comments() {
+    use zeal_core::{ZealConfig, set_account_toml};
+    use zeal_protocol::BackendKind;
+
+    let tmp = TempDir::new().expect("tempdir");
+    // Missing folder on disk still parses cleanly (unplugged drive safety).
+    let missing = tmp.path().join("claude-work");
+    let raw = format!(
+        "[accounts.claude]\nWork = {}\n",
+        toml::Value::String(missing.to_string_lossy().into_owned())
+    );
+    let cfg = ZealConfig::parse(std::path::Path::new("config.toml"), &raw).expect("parse");
+    assert_eq!(
+        cfg.accounts.dir_for_name(BackendKind::Claude, "Work"),
+        Some(missing.as_path())
+    );
+    assert_eq!(
+        cfg.accounts
+            .name_for_dir(BackendKind::Claude, &missing.to_string_lossy()),
+        Some("Work")
+    );
+
+    // Bad forms are rejected.
+    let climbing = tmp.path().join("..").join("secret-acct");
+    let drive = if cfg!(windows) { r"C:\" } else { "/" };
+    for bad in [
+        "[accounts.claude]\nDefault = \"C:\\\\users\\\\a\"\n",
+        "[accounts.claude]\n\"\" = \"C:\\\\users\\\\a\"\n",
+        "[accounts.claude]\nWork = \"relative-path\"\n",
+        &format!(
+            "[accounts.codex]\nWork = {}\n",
+            toml::Value::String(r"\\server\share\codex".to_string())
+        ),
+        &format!(
+            "[accounts.codex]\nWork = {}\n",
+            toml::Value::String(climbing.to_string_lossy().into_owned())
+        ),
+        &format!(
+            "[accounts.claude]\nWork = {}\n",
+            toml::Value::String(drive.to_string())
+        ),
+    ] {
+        let err = ZealConfig::parse(std::path::Path::new("config.toml"), bad)
+            .expect_err(bad)
+            .to_string();
+        assert!(err.contains("[accounts]"), "{err}");
+    }
+
+    // Comment-preserving set_account_toml add, update, and remove.
+    let original = "# top comment\r\n[logging]\r\nlevel = \"info\"\r\n";
+    let work_dir = tmp.path().join("codex-work");
+    let work2_dir = tmp.path().join("codex-work-2");
+    let added =
+        set_account_toml(original, BackendKind::Codex, "Work", Some(&work_dir)).expect("add");
+    assert!(added.starts_with(original), "{added}");
+    assert!(added.contains("[accounts.codex]\r\n"), "{added}");
+    let parsed = ZealConfig::parse(std::path::Path::new("config.toml"), &added).expect("parse");
+    assert_eq!(
+        parsed.accounts.dir_for_name(BackendKind::Codex, "Work"),
+        Some(work_dir.as_path())
+    );
+
+    let updated =
+        set_account_toml(&added, BackendKind::Codex, "Work", Some(&work2_dir)).expect("update");
+    assert!(updated.contains("# top comment\r\n"), "{updated}");
+    let parsed = ZealConfig::parse(std::path::Path::new("config.toml"), &updated).expect("parse");
+    assert_eq!(
+        parsed.accounts.dir_for_name(BackendKind::Codex, "Work"),
+        Some(work2_dir.as_path())
+    );
+
+    let removed = set_account_toml(&updated, BackendKind::Codex, "Work", None).expect("remove");
+    assert!(removed.contains("# top comment\r\n"), "{removed}");
+    let parsed = ZealConfig::parse(std::path::Path::new("config.toml"), &removed).expect("parse");
+    assert!(parsed.accounts.codex.is_empty());
+}

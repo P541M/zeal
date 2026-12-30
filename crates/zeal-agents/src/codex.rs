@@ -25,11 +25,34 @@ use zeal_protocol::{AdvertisedModel, BackendKind};
 /// Wait for an answer or cancellation unless the caller sets a finite timeout.
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
 
-/// Provider credentials intentionally inherited by the Codex CLI.
+/// Provider credentials intentionally inherited by the Codex CLI on the default account.
 pub(crate) const ALLOWED_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "AZURE_OPENAI_API_KEY"];
 
-pub(crate) fn codex_child_env(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
-    scrubbed_child_env_allowing(vars, ALLOWED_ENV_VARS)
+/// Environment variables that could override or share a named Codex account's login or state.
+const CODEX_ACCOUNT_STRIPPED_VARS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_SQLITE_HOME",
+    "CODEX_HOME",
+];
+
+pub(crate) fn codex_child_env(
+    vars: Vec<(OsString, OsString)>,
+    config_dir: Option<&std::path::Path>,
+) -> Vec<(OsString, OsString)> {
+    let Some(dir) = config_dir else {
+        return scrubbed_child_env_allowing(vars, ALLOWED_ENV_VARS);
+    };
+    let mut env = scrubbed_child_env_allowing(vars, &[]);
+    env.retain(|(k, _)| {
+        let key = k.to_string_lossy();
+        let upper = key.to_ascii_uppercase();
+        !CODEX_ACCOUNT_STRIPPED_VARS.contains(&upper.as_str())
+    });
+    env.push((OsString::from("CODEX_HOME"), dir.as_os_str().to_os_string()));
+    env
 }
 
 /// Parses one `model/list` page into its visible models and the next cursor.
@@ -98,6 +121,8 @@ pub struct CodexConfig {
     pub binary: PathBuf,
     pub extra_args: Vec<String>,
     pub permission_timeout: Duration,
+    /// Named account directory (`CODEX_HOME`), or `None` for the default account.
+    pub config_dir: Option<PathBuf>,
 }
 
 impl Default for CodexConfig {
@@ -106,6 +131,7 @@ impl Default for CodexConfig {
             binary: PathBuf::from("codex"),
             extra_args: Vec::new(),
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+            config_dir: None,
         }
     }
 }
@@ -198,7 +224,10 @@ impl AgentBackend for CodexBackend {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let env = codex_child_env(std::env::vars_os().collect());
+            let env = codex_child_env(
+                std::env::vars_os().collect(),
+                self.config.config_dir.as_deref(),
+            );
 
             let mut managed = spawn_agent_with_env(&mut cmd, env, req.sandbox_policy.as_ref())
                 .map_err(|err| {
@@ -1243,7 +1272,7 @@ mod tests {
             ("ZEAL_CONTROL_TOKEN".into(), "synth-zeal".into()),
             ("PATH".into(), "/bin".into()),
         ];
-        let env = codex_child_env(vars);
+        let env = codex_child_env(vars, None);
         let has = |name: &str| env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
         assert!(has("OPENAI_API_KEY"));
         assert!(has("AZURE_OPENAI_API_KEY"));
@@ -1251,5 +1280,34 @@ mod tests {
         assert!(!has("ANTHROPIC_API_KEY"));
         assert!(!has("GEMINI_API_KEY"));
         assert!(!has("ZEAL_CONTROL_TOKEN"));
+        assert!(!has("CODEX_HOME"));
+    }
+
+    #[test]
+    fn codex_child_env_with_config_dir_drops_login_overrides_and_sets_home() {
+        let dir = PathBuf::from("/tmp/codex-work");
+        let vars = vec![
+            ("OPENAI_API_KEY".into(), "synth-oai".into()),
+            ("azure_openai_api_key".into(), "synth-az".into()),
+            ("CODEX_API_KEY".into(), "synth-ck".into()),
+            ("CODEX_ACCESS_TOKEN".into(), "synth-at".into()),
+            ("CODEX_SQLITE_HOME".into(), "/tmp/shared-sqlite".into()),
+            ("CODEX_HOME".into(), "/tmp/old-home".into()),
+            ("PATH".into(), "/bin".into()),
+        ];
+        let env = codex_child_env(vars, Some(&dir));
+        let has = |name: &str| env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+        assert!(has("PATH"));
+        assert!(!has("OPENAI_API_KEY"));
+        assert!(!has("AZURE_OPENAI_API_KEY"));
+        assert!(!has("CODEX_API_KEY"));
+        assert!(!has("CODEX_ACCESS_TOKEN"));
+        assert!(!has("CODEX_SQLITE_HOME"));
+        let homes: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("CODEX_HOME"))
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(homes, vec![dir.as_os_str().to_os_string()]);
     }
 }

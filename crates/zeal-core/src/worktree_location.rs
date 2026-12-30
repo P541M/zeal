@@ -34,6 +34,10 @@ impl WorktreeLocations {
             .unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     /// Checks a folder that the user chose for worktrees, and returns it without links.
     /// Writes nothing.
     pub(crate) fn check_root(&self, root: &Path) -> Result<PathBuf, String> {

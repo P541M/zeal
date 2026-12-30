@@ -1089,6 +1089,107 @@ pub struct ZealConfig {
     pub tool_output: ToolOutputConfig,
     pub worktrees: WorktreeConfig,
     pub providers: ProvidersConfig,
+    pub accounts: AccountsConfig,
+}
+
+/// Named external CLI accounts (`[accounts.claude]` and `[accounts.codex]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountsConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claude: BTreeMap<String, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub codex: BTreeMap<String, PathBuf>,
+}
+
+impl AccountsConfig {
+    /// Returns the named account map for `backend` (`Claude` or `Codex`).
+    #[must_use]
+    pub fn for_backend(&self, backend: BackendKind) -> Option<&BTreeMap<String, PathBuf>> {
+        match backend {
+            BackendKind::Claude => Some(&self.claude),
+            BackendKind::Codex => Some(&self.codex),
+            _ => None,
+        }
+    }
+
+    /// Looks up the configured folder for a named account.
+    #[must_use]
+    pub fn dir_for_name(&self, backend: BackendKind, name: &str) -> Option<&Path> {
+        self.for_backend(backend)?.get(name).map(PathBuf::as_path)
+    }
+
+    /// Looks up the display name for a configured account folder string.
+    #[must_use]
+    pub fn name_for_dir(&self, backend: BackendKind, dir: &str) -> Option<&str> {
+        self.for_backend(backend)?
+            .iter()
+            .find(|(_, path)| path.to_string_lossy() == dir)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Returns `true` if `dir` is listed as a configured account for `backend`.
+    #[must_use]
+    pub fn contains_dir(&self, backend: BackendKind, dir: &str) -> bool {
+        self.name_for_dir(backend, dir).is_some()
+    }
+
+    /// Iterates over all configured `(backend, name, dir)` entries.
+    pub fn all_entries(&self) -> impl Iterator<Item = (BackendKind, &str, &Path)> {
+        self.claude
+            .iter()
+            .map(|(name, dir)| (BackendKind::Claude, name.as_str(), dir.as_path()))
+            .chain(
+                self.codex
+                    .iter()
+                    .map(|(name, dir)| (BackendKind::Codex, name.as_str(), dir.as_path())),
+            )
+    }
+
+    /// Checks only the syntactic form of account names and paths.
+    ///
+    /// Disk checks (links, nesting, workspace overlap) happen on save and before each run,
+    /// so an unplugged drive cannot invalidate the whole settings file.
+    fn validate(&self) -> Result<(), String> {
+        let mut seen_dirs = std::collections::HashSet::new();
+        for (backend_label, map) in [("claude", &self.claude), ("codex", &self.codex)] {
+            for (name, dir) in map {
+                validate_account_name(name)
+                    .map_err(|reason| format!("{backend_label}.{name}: {reason}"))?;
+                check_root_form(dir)
+                    .map_err(|reason| format!("{backend_label}.{name}: {reason}"))?;
+                let key = if cfg!(windows) {
+                    dir.to_string_lossy().to_ascii_lowercase()
+                } else {
+                    dir.to_string_lossy().into_owned()
+                };
+                if !seen_dirs.insert(key) {
+                    return Err(format!("{backend_label}.{name}: duplicate account folder"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates a named CLI account's display label.
+pub(crate) fn validate_account_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("account name must not be empty".to_string());
+    }
+    if name.trim() != name {
+        return Err("account name must not have leading or trailing whitespace".to_string());
+    }
+    if name.chars().count() > 64 {
+        return Err("account name must be at most 64 characters".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("account name must not contain control characters".to_string());
+    }
+    if name.eq_ignore_ascii_case("default") {
+        return Err("account name 'default' is reserved".to_string());
+    }
+    Ok(())
 }
 
 /// Where new Git worktrees are made (`[worktrees]`, global config only).
@@ -1184,6 +1285,7 @@ impl ZealConfig {
         self.tui.validate().map_err(section("tui"))?;
         self.files.validate().map_err(section("files"))?;
         self.worktrees.validate().map_err(section("worktrees"))?;
+        self.accounts.validate().map_err(section("accounts"))?;
         self.review.validate().map_err(section("review"))?;
         self.tool_output.validate().map_err(section("tool_output"))
     }
@@ -1456,6 +1558,320 @@ pub fn set_provider_enabled_toml(
     let updated = upsert_toml_key(raw, "providers", "disabled", value)?;
     ZealConfig::parse(Path::new("config.toml"), &updated).map_err(|err| err.to_string())?;
     Ok(updated)
+}
+
+/// Adds, updates, or removes one named account under `[accounts.claude]` or `[accounts.codex]`,
+/// preserving comments, line endings, and unrelated settings.
+///
+/// Pass `dir: Some(path)` to set `name = '<path>'`, or `dir: None` to remove `name`.
+pub fn set_account_toml(
+    raw: &str,
+    backend: BackendKind,
+    name: &str,
+    dir: Option<&Path>,
+) -> Result<String, String> {
+    let subtable = match backend {
+        BackendKind::Claude => "claude",
+        BackendKind::Codex => "codex",
+        _ => return Err("accounts are only supported for Claude Code and Codex".to_string()),
+    };
+    if name.is_empty() {
+        return Err("account name must not be empty".to_string());
+    }
+    let dir_str = match dir {
+        Some(path) => {
+            validate_account_name(name)?;
+            check_root_form(path)?;
+            let s = path
+                .to_str()
+                .ok_or_else(|| "account folder must be valid UTF-8".to_string())?;
+            Some(s)
+        }
+        None => None,
+    };
+
+    let before: toml::Table = toml::from_str(raw)
+        .map_err(|_| "config.toml has syntax errors; edit it in Settings -> Config".to_string())?;
+    if let Some(accounts_val) = before.get("accounts") {
+        let Some(accounts_tbl) = accounts_val.as_table() else {
+            return Err("[accounts] is not a table; edit config.toml directly".to_string());
+        };
+        if let Some(sub_val) = accounts_tbl.get(subtable)
+            && !sub_val.is_table()
+        {
+            return Err(format!(
+                "[accounts.{subtable}] is not a table; edit config.toml directly"
+            ));
+        }
+    }
+
+    let formatted_key = format_toml_key(name);
+    let value_literal = dir_str.map(|s| {
+        if !s.contains('\'') && !s.chars().any(char::is_control) {
+            format!("'{s}'")
+        } else {
+            toml::Value::String(s.to_string()).to_string()
+        }
+    });
+    let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let mut lines = split_toml_lines(raw);
+    let mut current_table: Vec<String> = Vec::new();
+    let mut table_header_count = 0usize;
+    let mut in_target_table = false;
+    let mut table_insert_idx: Option<usize> = None;
+    let mut key_line_idx: Option<usize> = None;
+    let mut multiline_delim: Option<&'static str> = None;
+    let mut bracket_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let target_table = ["accounts".to_string(), subtable.to_string()];
+
+    for (idx, (line, _)) in lines.iter().enumerate() {
+        if let Some(delim) = multiline_delim {
+            if line.contains(delim) {
+                multiline_delim = None;
+            }
+            if in_target_table
+                && multiline_delim.is_none()
+                && bracket_depth == 0
+                && brace_depth == 0
+            {
+                table_insert_idx = Some(idx + 1);
+            }
+            continue;
+        }
+        if bracket_depth > 0 || brace_depth > 0 {
+            let (bd, cd, md) = scan_toml_nesting(line, bracket_depth, brace_depth);
+            bracket_depth = bd;
+            brace_depth = cd;
+            multiline_delim = md;
+            if in_target_table
+                && multiline_delim.is_none()
+                && bracket_depth == 0
+                && brace_depth == 0
+            {
+                table_insert_idx = Some(idx + 1);
+            }
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let header = strip_toml_comment(trimmed);
+            let is_array = header.starts_with("[[");
+            let inner = if is_array {
+                header.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
+            } else {
+                header.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            }
+            .ok_or_else(|| {
+                format!("complex TOML header near [accounts.{subtable}]; edit config.toml directly")
+            })?;
+            let path = parse_toml_key_path(inner).ok_or_else(|| {
+                format!("complex TOML header near [accounts.{subtable}]; edit config.toml directly")
+            })?;
+            if is_array && (path.as_slice() == ["accounts"] || path == target_table) {
+                return Err(format!(
+                    "[accounts.{subtable}] is an array of tables; edit config.toml directly"
+                ));
+            }
+            current_table = path;
+            if current_table == target_table {
+                table_header_count += 1;
+                if table_header_count > 1 {
+                    return Err(format!(
+                        "duplicate [accounts.{subtable}] header; edit config.toml directly"
+                    ));
+                }
+                in_target_table = true;
+                table_insert_idx = Some(idx + 1);
+            } else {
+                in_target_table = false;
+            }
+            continue;
+        }
+
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            return Err("unrecognized line in config.toml; edit it directly".to_string());
+        };
+        let lhs_path = parse_toml_key_path(lhs)
+            .ok_or_else(|| "unrecognized key in config.toml; edit it directly".to_string())?;
+        let mut full_path = current_table.clone();
+        full_path.extend(lhs_path.iter().cloned());
+
+        if full_path.as_slice() == ["accounts"] || full_path == target_table {
+            return Err(format!(
+                "[accounts.{subtable}] uses inline or dotted keys; edit config.toml directly"
+            ));
+        }
+
+        let (bd, cd, md) = scan_toml_nesting(rhs, 0, 0);
+        if full_path.len() == 3
+            && full_path[0] == "accounts"
+            && full_path[1] == subtable
+            && full_path[2] == name
+        {
+            if !in_target_table || lhs_path.as_slice() != [name] {
+                return Err(format!(
+                    "[accounts.{subtable}].{formatted_key} uses dotted keys; edit config.toml directly"
+                ));
+            }
+            if bd > 0 || cd > 0 || md.is_some() {
+                return Err(format!(
+                    "'{name}' spans multiple lines; edit config.toml directly"
+                ));
+            }
+            if key_line_idx.is_some() {
+                return Err(format!("duplicate key '{name}'; edit config.toml directly"));
+            }
+            key_line_idx = Some(idx);
+        }
+
+        if in_target_table && bd == 0 && cd == 0 && md.is_none() {
+            table_insert_idx = Some(idx + 1);
+        }
+        bracket_depth = bd;
+        brace_depth = cd;
+        multiline_delim = md;
+    }
+
+    match value_literal {
+        Some(val_lit) => {
+            if let Some(idx) = key_line_idx {
+                let (content, ending) = &lines[idx];
+                let (lhs, rhs) = content.split_once('=').ok_or_else(|| {
+                    format!("could not update '{name}'; edit config.toml directly")
+                })?;
+                let comment = trailing_toml_comment(rhs)?;
+                let eq_space = if lhs.ends_with(' ') || lhs.ends_with('\t') {
+                    ""
+                } else {
+                    " "
+                };
+                let ending_owned = ending.clone();
+                lines[idx] = (format!("{lhs}{eq_space}= {val_lit}{comment}"), ending_owned);
+            } else if let Some(insert_idx) = table_insert_idx {
+                if insert_idx > 0 && lines[insert_idx - 1].1.is_empty() {
+                    lines[insert_idx - 1].1 = nl.to_string();
+                }
+                lines.insert(
+                    insert_idx,
+                    (format!("{formatted_key} = {val_lit}"), nl.to_string()),
+                );
+            } else {
+                if !lines.is_empty() {
+                    if let Some(last) = lines.last_mut()
+                        && last.1.is_empty()
+                    {
+                        last.1 = nl.to_string();
+                    }
+                    if lines.last().is_some_and(|(txt, _)| !txt.trim().is_empty()) {
+                        lines.push((String::new(), nl.to_string()));
+                    }
+                }
+                lines.push((format!("[accounts.{subtable}]"), nl.to_string()));
+                lines.push((format!("{formatted_key} = {val_lit}"), nl.to_string()));
+            }
+        }
+        None => {
+            if let Some(idx) = key_line_idx {
+                lines.remove(idx);
+            } else {
+                let existed = before
+                    .get("accounts")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|a| a.get(subtable))
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|s| s.contains_key(name));
+                if !existed {
+                    return Ok(raw.to_string());
+                }
+                return Err(format!(
+                    "[accounts.{subtable}].{formatted_key} uses inline or dotted keys; edit config.toml directly"
+                ));
+            }
+        }
+    }
+
+    let mut output = String::new();
+    for (content, ending) in lines {
+        output.push_str(&content);
+        output.push_str(&ending);
+    }
+
+    let after: toml::Table = toml::from_str(&output)
+        .map_err(|_| "generated config.toml failed validation; edit it directly".to_string())?;
+    let mut expected = before;
+    match dir_str {
+        Some(s) => {
+            let accounts_val = expected
+                .entry("accounts".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let toml::Value::Table(accounts_tbl) = accounts_val else {
+                return Err("[accounts] is not a table; edit config.toml directly".to_string());
+            };
+            let sub_val = accounts_tbl
+                .entry(subtable.to_string())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let toml::Value::Table(sub_tbl) = sub_val else {
+                return Err(format!(
+                    "[accounts.{subtable}] is not a table; edit config.toml directly"
+                ));
+            };
+            sub_tbl.insert(name.to_string(), toml::Value::String(s.to_string()));
+        }
+        None => {
+            if let Some(toml::Value::Table(accounts_tbl)) = expected.get_mut("accounts")
+                && let Some(toml::Value::Table(sub_tbl)) = accounts_tbl.get_mut(subtable)
+            {
+                sub_tbl.remove(name);
+            }
+        }
+    }
+    if after != expected {
+        return Err(format!(
+            "refused to apply ambiguous edit to [accounts.{subtable}].{formatted_key}"
+        ));
+    }
+    ZealConfig::parse(Path::new("config.toml"), &output).map_err(|err| err.to_string())?;
+    Ok(output)
+}
+
+fn format_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        key.to_string()
+    } else {
+        toml::Value::String(key.to_string()).to_string()
+    }
+}
+
+fn parse_toml_key_path(key: &str) -> Option<Vec<String>> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let wrapped = format!("[{key}]\n");
+    let mut table: toml::Table = toml::from_str(&wrapped).ok()?;
+    let mut path = Vec::new();
+    loop {
+        if table.len() != 1 {
+            return None;
+        }
+        let (k, v) = table.into_iter().next()?;
+        path.push(k);
+        match v {
+            toml::Value::Table(next) if !next.is_empty() => table = next,
+            toml::Value::Table(_) => return Some(path),
+            _ => return None,
+        }
+    }
 }
 
 fn upsert_toml_string_key(
