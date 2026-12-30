@@ -209,6 +209,7 @@ pub(super) fn render_permissions_section(
         .child(
             grouped_card(tokens)
                 .child(setting_row(
+                    app,
                     "Default autonomy mode",
                     Some("Controls whether agents ask before editing files or running commands."),
                     mode_row,
@@ -216,6 +217,7 @@ pub(super) fn render_permissions_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "OS sandbox mode",
                     Some("Process-level filesystem isolation for agent commands."),
                     sandbox_row,
@@ -223,6 +225,7 @@ pub(super) fn render_permissions_section(
                 ))
                 .child(row_divider(tokens))
                 .child(setting_row(
+                    app,
                     "Sandbox network access",
                     Some("Allow outbound network requests from sandboxed shells."),
                     toggle_switch(("sb-net", 0), allow_net, tokens).on_click(cx.listener(
@@ -250,7 +253,7 @@ pub(super) fn render_permissions_section(
                 ),
         )
         .child(
-            div()
+            super::search_row(app,"Permission audit log",tokens)
                 .px_1()
                 .pt_2()
                 .flex()
@@ -328,6 +331,7 @@ fn sandbox_rows(
 
     let mut rows = vec![
         setting_row(
+                    app,
             "Network allowlist",
             Some("The only hosts that sandboxed processes may reach. Empty: no limit. Include your agents' providers."),
             div().flex().items_center().gap_2().child(input).child(
@@ -404,6 +408,7 @@ fn sandbox_rows(
         }
         rows.push(
             setting_row(
+                app,
                 "System call filter",
                 Some("Blocks debugging, mounting and similar calls. Off for debuggers."),
                 filter_row,
@@ -419,6 +424,7 @@ fn sandbox_rows(
         let contained = sandbox.app_container;
         rows.push(
             setting_row(
+                    app,
                 "Windows AppContainer (experimental)",
                 Some("Experimental (external-agent combinations are unverified). Limits network and writes. Git and Git Bash do not work in it on Windows 10, and the terminal is refused. Changes file permissions; `zeal sandbox revoke` removes them."),
                 toggle_switch(("sb-container", 0), contained, tokens).on_click(cx.listener(

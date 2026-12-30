@@ -151,6 +151,7 @@ fn worktree_card(
         );
     }
     card = card.child(setting_row(
+        app,
         "Location",
         Some("Applies to new worktrees in all projects. Existing worktrees stay where they are."),
         buttons,
@@ -198,6 +199,7 @@ fn review_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiA
     let working = ("Working tree", Some(ReviewComparison::WorkingTree));
     let branch = ("Branch", Some(ReviewComparison::Branch));
     let mut card = grouped_card(tokens).child(setting_row(
+        app,
         "Comparison",
         Some("What Review shows first: uncommitted changes, or a branch against its base."),
         comparison_control(
@@ -239,6 +241,7 @@ fn review_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiA
     let project = settings.project_review(&app.state.workspace_root);
     let defaults = project.map(|(_, p)| p);
     card = card.child(row_divider(tokens)).child(setting_row(
+        app,
         "This project",
         Some("Default follows the choice above."),
         comparison_control(
@@ -286,7 +289,7 @@ fn review_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiA
             )),
         );
     }
-    card.child(setting_row("Base", Some(&help), control, tokens))
+    card.child(setting_row(app, "Base", Some(&help), control, tokens))
 }
 
 fn account_lines(account: &GitHubAccountSummary, now: i64) -> (String, String) {
@@ -352,6 +355,7 @@ fn accounts_card(
         "The GitHub plugin is off. Pull request discovery needs it."
     };
     card.child(setting_row(
+        app,
         "Accounts and plugin",
         Some(help),
         option_pill(("git-manage-accounts", 0), "Manage accounts", false, tokens).on_click(
@@ -430,6 +434,7 @@ fn discovery_card(
                 policy: preferences.policy(owner, repo),
             };
             card = card.child(setting_row(
+                app,
                 sanitize_single_line(&format!("{owner}/{repo}")),
                 Some("Repository of this project."),
                 policy_control(0, &current, tokens, cx),
@@ -450,6 +455,7 @@ fn discovery_card(
     });
     for (index, choice) in others.enumerate() {
         card = card.child(row_divider(tokens)).child(setting_row(
+            app,
             sanitize_single_line(&format!("{}/{}", choice.owner, choice.repo)),
             None,
             policy_control(index + 1, choice, tokens, cx),

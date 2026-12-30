@@ -39,11 +39,12 @@ const MAX_SKILL_BYTES: usize = 64 * 1024;
 const MAX_SKILL_NAME_CHARS: usize = 64;
 const MAX_SKILL_DESC_CHARS: usize = 1024;
 
-/// Logical sidebar groups organizing the 16 Settings sections to reduce clutter.
+/// Logical sidebar groups organizing the Settings sections to reduce clutter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsGroup {
     General,
     Intelligence,
+    Browser,
     Workspace,
     Extensions,
     Safety,
@@ -52,10 +53,11 @@ pub enum SettingsGroup {
 
 impl SettingsGroup {
     /// Ordered list of all Settings sidebar groups.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Intelligence,
         Self::Workspace,
+        Self::Browser,
         Self::Extensions,
         Self::Safety,
         Self::System,
@@ -65,8 +67,9 @@ impl SettingsGroup {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Intelligence => "Intelligence",
+            Self::General => "Personal",
+            Self::Intelligence => "Agents",
+            Self::Browser => "Browser",
             Self::Workspace => "Workspace",
             Self::Extensions => "Extensions",
             Self::Safety => "Safety",
@@ -75,7 +78,7 @@ impl SettingsGroup {
     }
 }
 
-/// All 19 sections listed in the Settings navigation rail.
+/// All sections listed in the Settings navigation rail.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     #[default]
@@ -94,34 +97,61 @@ pub enum SettingsSection {
     BrowserPreview,
     Usage,
     Keybindings,
-    GitWorktrees,
     DataStorage,
     Projects,
     ArchivedChats,
+    GitWorktrees,
+    FilesDiffs,
+    Terminal,
+    History,
+    GitHub,
+    Privacy,
+    About,
 }
 
 impl SettingsSection {
+    pub(crate) fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|page| *page == self)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn entry_row(self) -> Option<&'static str> {
+        match self {
+            Self::History => Some("Profile data"),
+            Self::About => Some("Updates"),
+            _ => None,
+        }
+    }
+
     /// Ordered list of every Settings section shown in the left navigation rail.
-    pub const ALL: [Self; 19] = [
-        Self::Profile,
+    pub const ALL: [Self; 25] = [
         Self::General,
         Self::Appearance,
+        Self::Profile,
         Self::Notifications,
+        Self::Keybindings,
         Self::Models,
         Self::Agents,
+        Self::ContextMemory,
+        Self::Projects,
+        Self::GitWorktrees,
+        Self::FilesDiffs,
+        Self::Terminal,
+        Self::ArchivedChats,
+        Self::BrowserPreview,
+        Self::History,
         Self::SkillsHub,
         Self::Plugins,
         Self::McpServers,
-        Self::Permissions,
         Self::Hooks,
-        Self::ContextMemory,
-        Self::BrowserPreview,
+        Self::GitHub,
+        Self::Permissions,
+        Self::Privacy,
         Self::Usage,
-        Self::Keybindings,
-        Self::GitWorktrees,
         Self::DataStorage,
-        Self::Projects,
-        Self::ArchivedChats,
+        Self::About,
     ];
 
     /// Sidebar group that this section belongs to.
@@ -134,14 +164,17 @@ impl SettingsSection {
             | Self::Notifications
             | Self::Keybindings => SettingsGroup::General,
             Self::Models | Self::Agents | Self::ContextMemory => SettingsGroup::Intelligence,
-            Self::SkillsHub
-            | Self::Plugins
-            | Self::McpServers
-            | Self::Hooks
-            | Self::BrowserPreview => SettingsGroup::Extensions,
-            Self::Permissions => SettingsGroup::Safety,
-            Self::Usage | Self::GitWorktrees | Self::DataStorage => SettingsGroup::System,
-            Self::Projects | Self::ArchivedChats => SettingsGroup::Workspace,
+            Self::SkillsHub | Self::Plugins | Self::McpServers | Self::Hooks | Self::GitHub => {
+                SettingsGroup::Extensions
+            }
+            Self::BrowserPreview | Self::History => SettingsGroup::Browser,
+            Self::Privacy | Self::Permissions => SettingsGroup::Safety,
+            Self::About | Self::Usage | Self::DataStorage => SettingsGroup::System,
+            Self::GitWorktrees
+            | Self::FilesDiffs
+            | Self::Terminal
+            | Self::Projects
+            | Self::ArchivedChats => SettingsGroup::Workspace,
         }
     }
 
@@ -149,22 +182,28 @@ impl SettingsSection {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::GitWorktrees => "Git & Worktrees",
+            Self::FilesDiffs => "Files & Diffs",
+            Self::Terminal => "Terminal",
+            Self::History => "History & Site Data",
+            Self::GitHub => "GitHub",
+            Self::Privacy => "Privacy",
+            Self::About => "About & Updates",
             Self::Profile => "Profile & Activity",
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
-            Self::Models => "Models & Keys",
-            Self::Agents => "Agents",
+            Self::Models => "Providers",
+            Self::Agents => "Agent behavior",
             Self::SkillsHub => "Skills Hub",
             Self::Plugins => "Plugins",
             Self::McpServers => "MCP Servers",
             Self::Permissions => "Permissions",
             Self::Hooks => "Hooks",
             Self::ContextMemory => "Context & Memory",
-            Self::BrowserPreview => "Browser",
+            Self::BrowserPreview => "Browsing",
             Self::Usage => "Usage & Export",
-            Self::Keybindings => "Keybindings",
-            Self::GitWorktrees => "Git & Worktrees",
+            Self::Keybindings => "Shortcuts",
             Self::DataStorage => "Data & Storage",
             Self::Projects => "Projects",
             Self::ArchivedChats => "Archived Chats",
@@ -175,6 +214,12 @@ impl SettingsSection {
     #[must_use]
     pub const fn keywords(self) -> &'static str {
         match self {
+            Self::FilesDiffs => "viewer wrap line numbers tab diff",
+            Self::Terminal => "shell cursor scrollback",
+            Self::History => "cookies profile clear site data",
+            Self::GitHub => "github account review token repositories",
+            Self::Privacy => "local storage screen sharing",
+            Self::About => "build version updates release",
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
             Self::General => {
                 "general default backend autonomy workspace logging daemon update version"
@@ -184,7 +229,7 @@ impl SettingsSection {
             }
             Self::Notifications => "notifications alerts sound desktop toast",
             Self::Models => {
-                "models api keys keychain anthropic openai gemini claude codex provider default model"
+                "models & keys api keys keychain anthropic openai gemini claude codex provider default model"
             }
             Self::Agents => {
                 "agents subagents acp parallel concurrency provider enable disable turn off"
@@ -209,6 +254,144 @@ impl SettingsSection {
             Self::Projects => "projects workspace folders locate missing add open trust sidebar",
             Self::ArchivedChats => "archived chats restore history conversations",
         }
+    }
+
+    /// Only static UI copy is searchable. Never include configuration or account values.
+    #[must_use]
+    pub fn results(query: &str) -> Vec<(Self, Option<&'static str>)> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Self::ALL.into_iter().map(|page| (page, None)).collect();
+        }
+        let mut hits = Vec::new();
+        for page in Self::ALL {
+            let rows: &[&str] = match page {
+                Self::General => &[
+                    "Log level",
+                    "Daemon idle shutdown",
+                    "Check for new versions",
+                    "Shadow Git checkpoints",
+                    "Max checkpointed file size",
+                    "Run setup",
+                ],
+                Self::Appearance => &[
+                    "Theme mode",
+                    "Theme preset",
+                    "Window surface",
+                    "Window opacity",
+                    "Accent color",
+                    "Interface font",
+                    "Code & terminal font",
+                    "Interface font size",
+                    "Monospace font size",
+                    "UI density",
+                    "Reduced motion",
+                ],
+                Self::Notifications => &[
+                    "Desktop notifications",
+                    "Background task completed",
+                    "Background task failed",
+                    "Permission approval required",
+                ],
+                Self::Models => &[
+                    "Provider API keys",
+                    "Default model",
+                    "Prompt caching",
+                    "Max output tokens",
+                    "Max tool loop steps",
+                ],
+                Self::Agents => &[
+                    "Max concurrent tasks",
+                    "Max per backend",
+                    "Require pre-merge cross-review",
+                ],
+                Self::Permissions => &[
+                    "Permission audit log",
+                    "Default autonomy mode",
+                    "OS sandbox mode",
+                    "Sandbox network access",
+                    "Network allowlist",
+                    "System call filter",
+                    "Windows AppContainer (experimental)",
+                ],
+                Self::ContextMemory => &[
+                    "Auto-compaction",
+                    "Compaction threshold",
+                    "Persistent memory",
+                    "Tree-sitter repo map",
+                    "LSP diagnostics",
+                    "Memory browser",
+                ],
+                Self::GitWorktrees => &[
+                    "Location",
+                    "Comparison",
+                    "This project",
+                    "Base",
+                    "Accounts and plugin",
+                ],
+                Self::BrowserPreview => &[
+                    "Open web links in",
+                    "Search engine",
+                    "New tab page",
+                    "Default zoom",
+                    "Browser tools",
+                    "Viewport",
+                    "Browser window",
+                    "Ephemeral profile",
+                    "Attach page errors",
+                    "Allowed origins",
+                    "Blocked origins",
+                ],
+                Self::DataStorage => &["Orphan worktree cleanup"],
+                Self::Usage => &["Token & spend breakdown"],
+
+                _ => &[],
+            };
+
+            for &row in rows {
+                let alias = match row {
+                    "Location" => "worktree root",
+                    "Browser window" => "headless visible",
+                    "Attach page errors" => "capture console",
+                    "Reduced motion" => "reduce animations",
+                    "Interface font size" => "ui text size",
+                    "Monospace font size" => "code size",
+                    "Window opacity" => "transparency",
+                    "Allowed origins" => "site rules",
+                    "Theme mode" => "dark light system",
+                    "Window surface" => "frosted glass solid",
+                    "UI density" => "compact comfortable",
+                    "Provider API keys" => "openai gemini anthropic keychain",
+                    "Permission audit log" => "audit filter",
+                    "Token & spend breakdown" => "csv json export",
+                    "Orphan worktree cleanup" => "clean unused",
+                    "Auto-compaction" => "compact",
+                    "Desktop notifications" => "toast",
+                    _ => "",
+                };
+                let terms = format!("{} {alias}", row.to_lowercase());
+                if q.split_whitespace().all(|word| terms.contains(word)) {
+                    hits.push((page, Some(row)));
+                }
+            }
+            if page.matches_query(&q) {
+                hits.push((page, None));
+            }
+        }
+        hits.sort_by_key(|(page, row)| {
+            let exact = row.unwrap_or(page.label()).eq_ignore_ascii_case(&q)
+                || row.is_none()
+                    && matches!(
+                        (page, q.as_str()),
+                        (Self::BrowserPreview, "browser")
+                            | (Self::Agents, "agents")
+                            | (Self::Models, "models & keys")
+                            | (Self::Keybindings, "keybindings")
+                    );
+            let page_prefix = row.is_none() && page.label().to_lowercase().starts_with(&q);
+            (!exact, !page_prefix, row.is_none())
+        });
+        hits
     }
 
     /// Returns `true` if every whitespace-separated token in `query` matches
@@ -1374,6 +1557,7 @@ pub struct SettingsViewState {
     pub focus: SettingsFocus,
     /// Live filter query in the Settings navigation rail search box.
     pub section_search: String,
+    pub search_index: usize,
     /// Cursor of the multi-line editor with the focus.
     pub cursor: TextCursor,
 
@@ -1502,6 +1686,7 @@ impl Default for SettingsViewState {
             section: SettingsSection::Profile,
             focus: SettingsFocus::None,
             section_search: String::new(),
+            search_index: 0,
             cursor: TextCursor::default(),
             profile_days: 180,
             profile_stats: None,
@@ -1585,6 +1770,14 @@ impl Default for SettingsViewState {
 }
 
 impl SettingsViewState {
+    pub(crate) fn raw_match(&self) -> bool {
+        let query = self.section_search.trim();
+        !query.is_empty()
+            && query
+                .split_whitespace()
+                .all(|word| "raw config.toml editor configuration".contains(&word.to_lowercase()))
+    }
+
     /// Returns the heatmap grid for the loaded [`ProfileStats`], or an empty 13-week grid.
     #[must_use]
     pub fn heatmap_grid(&self) -> HeatmapGrid {
@@ -1708,6 +1901,8 @@ impl SettingsViewState {
         workspace_root: &str,
     ) -> Vec<ClientCommand> {
         self.section = section;
+        self.section_search.clear();
+        self.search_index = 0;
         self.api_key_entry = None;
         self.github_read_token_draft.as_mut_string().clear();
         self.github_write_token_draft.as_mut_string().clear();
@@ -1744,7 +1939,12 @@ impl SettingsViewState {
                     cmds.push(ClientCommand::GetSettings);
                 }
             }
-            SettingsSection::General
+            SettingsSection::GitHub => cmds.push(ClientCommand::GetGitHubAccounts),
+            SettingsSection::FilesDiffs
+            | SettingsSection::Terminal
+            | SettingsSection::Privacy
+            | SettingsSection::About
+            | SettingsSection::General
             | SettingsSection::Appearance
             | SettingsSection::Notifications
             | SettingsSection::Models
@@ -1758,6 +1958,7 @@ impl SettingsViewState {
             }
             SettingsSection::SkillsHub | SettingsSection::Plugins | SettingsSection::McpServers => {
                 cmds.push(ClientCommand::GetSettings);
+
                 if self.section == SettingsSection::Plugins {
                     cmds.push(ClientCommand::GetGitHubAccounts);
                 }
@@ -1789,7 +1990,7 @@ impl SettingsViewState {
                     });
                 }
             }
-            SettingsSection::BrowserPreview => {
+            SettingsSection::History | SettingsSection::BrowserPreview => {
                 cmds.push(ClientCommand::GetSettings);
                 cmds.push(ClientCommand::GetBrowserInfo {
                     workspace_root: (!workspace_root.is_empty())
