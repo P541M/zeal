@@ -1,6 +1,6 @@
 //! Where new Git worktrees go, and whether a recorded one can still be used.
 
-use crate::config::LiveConfig;
+use crate::config::{LiveConfig, check_root_form};
 use crate::permissions::{canonicalize_with_ancestors, path_starts_with};
 use crate::sandbox::{SECRET_HOME_PATHS, mcp_server_dir, sandbox_temp_root};
 use crate::trust::FILES_IN_ALL_PARENTS;
@@ -35,6 +35,7 @@ impl WorktreeLocations {
     }
 
     /// Checks a folder that the user chose for worktrees, and returns it without links.
+    /// Writes nothing.
     pub(crate) fn check_root(&self, root: &Path) -> Result<PathBuf, String> {
         if !root.is_dir() {
             return Err(format!(
@@ -43,6 +44,9 @@ impl WorktreeLocations {
             ));
         }
         let root = canonicalize_with_ancestors(root);
+        // A mapped drive or a link can lead to what may not be written in the settings.
+        check_root_form(&root)
+            .map_err(|err| format!("the worktree folder leads elsewhere: {err}"))?;
         if let Some(repo) = root.ancestors().find(|dir| dir.join(".git").exists()) {
             return Err(format!(
                 "the worktree folder cannot be inside the Git repository {}",
@@ -71,6 +75,12 @@ impl WorktreeLocations {
                 ));
             }
         }
+        Ok(root)
+    }
+
+    /// [`Self::check_root`], and whether folders can be made in it.
+    pub(crate) fn check_writable_root(&self, root: &Path) -> Result<PathBuf, String> {
+        let root = self.check_root(root)?;
         let probe = root.join(format!(".zeal-probe-{}", Uuid::new_v4().simple()));
         std::fs::create_dir(&probe)
             .and_then(|()| std::fs::remove_dir(&probe))
@@ -100,11 +110,11 @@ impl WorktreeLocations {
                         root.display()
                     ));
                 }
-                let root = self
-                    .check_root(root)
+                let canonical = self
+                    .check_writable_root(root)
                     .map_err(|err| format!("{err}. Change or reset it in Settings."))?;
-                let manager = manager.with_root(Some(root));
-                check_parents(&manager.worktrees_dir(), workspace_root)?;
+                let manager = manager.with_root(Some(canonical));
+                check_new_dir(root, &manager.worktrees_dir(), workspace_root)?;
                 manager
             }
         };
@@ -128,7 +138,7 @@ impl WorktreeLocations {
                 Ok(canonical) => match manager.map(|m| m.with_root(Some(canonical.clone()))) {
                     Some(manager) => {
                         let dir = manager.worktrees_dir();
-                        let problem = check_parents(&dir, workspace_root).err();
+                        let problem = check_new_dir(root, &dir, workspace_root).err();
                         (Some(dir), problem)
                     }
                     None => (Some(canonical), None),
@@ -146,12 +156,21 @@ impl WorktreeLocations {
     }
 }
 
+/// [`check_parents`] for the folder of a repository, `dir`, also with the root as written,
+/// which may lead through a link.
+fn check_new_dir(written_root: &Path, dir: &Path, workspace_root: &Path) -> Result<(), String> {
+    check_parents(dir, workspace_root)?;
+    dir.file_name().map_or(Ok(()), |name| {
+        check_parents(&written_root.join(name), workspace_root)
+    })
+}
+
 /// External agents read some files from every folder above the one they work in. A folder
 /// that is not also above the workspace is not covered by the trust that the user granted.
 fn check_parents(dir: &Path, workspace_root: &Path) -> Result<(), String> {
     let workspace = canonicalize_with_ancestors(workspace_root);
     for above in dir.ancestors() {
-        if path_starts_with(&workspace, above) {
+        if path_starts_with(&workspace, &canonicalize_with_ancestors(above)) {
             continue;
         }
         for name in FILES_IN_ALL_PARENTS {
@@ -216,6 +235,27 @@ mod tests {
         let good = dir("worktrees");
         assert!(locations.check_root(&good).is_ok());
         assert_eq!(std::fs::read_dir(&good).expect("read").count(), 0);
+    }
+
+    #[test]
+    fn a_link_to_a_whole_drive_is_refused() {
+        let temp = TempDir::new().expect("tempdir");
+        let locations = WorktreeLocations::new(LiveConfig::default(), temp.path().join("state"));
+        let drive = temp.path().ancestors().last().expect("drive");
+        let link = temp.path().join("link");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&link, drive])
+                .output()
+                .expect("mklink /J");
+            assert!(made.status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(drive, &link).expect("symlink");
+        let err = locations.check_root(&link).expect_err("refused");
+        assert!(err.contains("whole drive"), "{err}");
     }
 
     #[test]

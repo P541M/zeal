@@ -139,6 +139,26 @@ impl WorktreeManager {
                     .is_some_and(|name| same(name, &self.repo_folder_name())))
     }
 
+    fn is_default_dir(&self, dir: &Path) -> bool {
+        normalize_compare_key(dir) == normalize_compare_key(&self.default_worktrees_dir())
+    }
+
+    /// Whether the custom root that holds `path` can be looked at. A worktree of the default
+    /// folder has no such root.
+    fn root_is_there(&self, path: &Path) -> Result<bool, WorkspaceError> {
+        let Some(parent) = path.parent().filter(|dir| !self.is_default_dir(dir)) else {
+            return Ok(true);
+        };
+        let Some(root) = parent.parent() else {
+            return Ok(false);
+        };
+        match std::fs::metadata(root) {
+            Ok(meta) => Ok(meta.is_dir()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(WorkspaceError::io(root, err)),
+        }
+    }
+
     /// Creates a new worktree at `<worktrees_dir>/<id>` on branch `zeal/<session_short>/<id>`
     /// branching from `HEAD`. A custom root must exist and not lead through a link.
     pub fn create(&self, session_short: &str, id: &str) -> Result<WorktreeInfo, WorkspaceError> {
@@ -274,8 +294,13 @@ impl WorktreeManager {
         if !self.is_managed_path(id, path) {
             return refused("is not in a worktree folder of this repository");
         }
+        // A folder on an unplugged drive still holds the worktree and its changes.
+        let unavailable = "cannot be removed: its worktree folder is not available";
+        if !self.root_is_there(path)? {
+            return refused(unavailable);
+        }
         // Removing through a link could delete files of another folder.
-        let on_disk = std::fs::symlink_metadata(path).is_ok();
+        let on_disk = is_present(path)?;
         if on_disk && leads_through_link(path) {
             return refused("leads through a link");
         }
@@ -290,6 +315,13 @@ impl WorktreeManager {
         if existing.is_none() && on_disk {
             return refused("is not a worktree of this repository");
         }
+        // A drive mounted on a folder can leave the root and take the folder below it.
+        if existing.is_some()
+            && let Some(parent) = path.parent().filter(|dir| !self.is_default_dir(dir))
+            && !is_present(parent)?
+        {
+            return refused(unavailable);
+        }
 
         let target_path = existing
             .as_ref()
@@ -302,7 +334,7 @@ impl WorktreeManager {
         });
         // No `git worktree prune` here: it also forgets other worktrees whose folder is gone,
         // and with them commits that are on no branch.
-        let is_gone = existing.is_none() && !target_path.exists();
+        let is_gone = existing.is_none() && !is_present(&target_path)?;
 
         if !(force && is_gone) {
             let mut last_err = None;
@@ -347,7 +379,7 @@ impl WorktreeManager {
         // The folder of the repository below a custom root goes with its last worktree.
         // This fails while it holds anything.
         if let Some(parent) = path.parent()
-            && normalize_compare_key(parent) != normalize_compare_key(&self.default_worktrees_dir())
+            && !self.is_default_dir(parent)
         {
             let _ = std::fs::remove_dir(parent);
         }
@@ -389,11 +421,11 @@ impl WorktreeManager {
             return kept("it is not in the worktree folder of this workspace");
         };
 
-        let is_default =
-            normalize_compare_key(parent) == normalize_compare_key(&self.default_worktrees_dir());
+        let is_default = self.is_default_dir(parent);
+        let unavailable = "its worktree folder is not available";
         // A custom root on an unplugged drive still holds the worktree and its changes.
-        if !is_default && !parent.parent().is_some_and(Path::is_dir) {
-            return kept("its worktree folder is not available");
+        if !self.root_is_there(path)? {
+            return kept(unavailable);
         }
         let mut dirs = vec![parent.to_path_buf(), target.clone()];
         // In the repository, `.zeal` must not be a link either.
@@ -441,6 +473,9 @@ impl WorktreeManager {
             (false, None) => return Ok(CleanRemoval::Gone),
             (true, None) => return kept("git does not know it as a worktree"),
             (false, Some(entry)) => {
+                if !is_default && !is_present(parent)? {
+                    return kept(unavailable);
+                }
                 // Commits without a branch are lost when git forgets the worktree.
                 if !entry.head.is_empty() && !self.is_merged(&entry.head)? {
                     return kept("it has commits that are not merged");
@@ -562,6 +597,16 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
 #[must_use]
 pub fn leads_through_link(path: &Path) -> bool {
     normalize_compare_key(&normalize_path(path)) != normalize_compare_key(path)
+}
+
+/// Whether something is at `path`. Only "not found" counts as missing, so that a folder that
+/// cannot be looked at is never taken for a deleted one.
+fn is_present(path: &Path) -> Result<bool, WorkspaceError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(WorkspaceError::io(path, err)),
+    }
 }
 
 fn is_plain_dir(path: &Path) -> bool {

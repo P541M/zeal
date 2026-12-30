@@ -934,30 +934,32 @@ impl WorktreeConfig {
     /// Checks the form of the path only. A drive that is unplugged must not make the whole
     /// settings file invalid. What is on disk is checked before the folder is used.
     fn validate(&self) -> Result<(), String> {
-        let Some(root) = &self.root else {
-            return Ok(());
-        };
-        let text = root.to_string_lossy();
-        if text.chars().any(char::is_control) {
-            return Err("root must not contain control characters".to_string());
-        }
-        if text.starts_with(r"\\") || text.starts_with("//") {
-            return Err("root must not be a network or device path".to_string());
-        }
-        if !root.is_absolute() {
-            return Err("root must be an absolute path".to_string());
-        }
-        if root
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-        {
-            return Err("root must not contain '..'".to_string());
-        }
-        if root.parent().is_none() {
-            return Err("root must be a folder, not a whole drive or file system".to_string());
-        }
-        Ok(())
+        self.root.as_deref().map_or(Ok(()), check_root_form)
     }
+}
+
+/// The form of a worktree folder, as written and again as resolved.
+pub(crate) fn check_root_form(root: &Path) -> Result<(), String> {
+    let text = root.to_string_lossy();
+    if text.chars().any(char::is_control) {
+        return Err("root must not contain control characters".to_string());
+    }
+    if text.starts_with(r"\\") || text.starts_with("//") {
+        return Err("root must not be a network or device path".to_string());
+    }
+    if !root.is_absolute() {
+        return Err("root must be an absolute path".to_string());
+    }
+    if root
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err("root must not contain '..'".to_string());
+    }
+    if root.parent().is_none() {
+        return Err("root must be a folder, not a whole drive or file system".to_string());
+    }
+    Ok(())
 }
 
 impl ZealConfig {

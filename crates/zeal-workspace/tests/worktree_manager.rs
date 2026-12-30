@@ -466,8 +466,34 @@ fn cleanup_keeps_a_worktree_while_its_custom_root_is_away() {
     // As an unplugged drive: the files still exist, but cannot be looked at.
     let aside = root.path().with_extension("aside");
     std::fs::rename(root.path(), &aside).expect("unplug");
-    let kept = clean_up(&custom, &info);
+    assert_unavailable(&custom, &info);
     std::fs::rename(&aside, root.path()).expect("plug in");
-    assert!(matches!(kept, CleanRemoval::Kept(reason) if reason.contains("not available")));
+
+    // As a drive mounted on a folder: the root stays, what was in it does not.
+    let repo_folder = custom.worktrees_dir();
+    std::fs::rename(&repo_folder, &aside).expect("unmount");
+    assert_unavailable(&custom, &info);
+    std::fs::rename(&aside, &repo_folder).expect("mount");
+
+    let worktrees = run_git(dir.path(), &["worktree", "list", "--porcelain"]);
+    assert!(worktrees.contains(&info.branch), "{worktrees}");
     assert_eq!(clean_up(&custom, &info), CleanRemoval::Removed);
+}
+
+/// Neither cleanup nor discard may forget a worktree that cannot be looked at.
+fn assert_unavailable(mgr: &WorktreeManager, info: &WorktreeInfo) {
+    let kept = clean_up(mgr, info);
+    assert!(matches!(&kept, CleanRemoval::Kept(reason) if reason.contains("not available")));
+    for force in [false, true] {
+        let err = mgr.remove(&info.id, &info.path, force).expect_err("kept");
+        assert!(err.to_string().contains("not available"), "{err}");
+    }
+    let dir = mgr.repo_root();
+    let worktrees = run_git(dir, &["worktree", "list", "--porcelain"]);
+    assert!(worktrees.contains(&info.branch), "{worktrees}");
+    assert!(
+        !run_git(dir, &["branch", "--list", &info.branch])
+            .trim()
+            .is_empty()
+    );
 }

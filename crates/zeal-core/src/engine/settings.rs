@@ -311,7 +311,7 @@ impl SettingsChange {
             && new.worktrees.root != self.live.current().worktrees.root
             && let Some(root) = &new.worktrees.root
         {
-            self.worktree_locations.check_root(root)?;
+            self.worktree_locations.check_writable_root(root)?;
         }
         let config = settings::save(&self.path(), raw, expected)?;
         self.apply(config);

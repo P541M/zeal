@@ -93,7 +93,7 @@ use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
 use zeal_workspace::{
     RestoreTarget, Snapshot, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
     WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, compute_worktree_diff,
-    diff_stat, find_git, resolve_worktree_execution_dir, workspace_git_info,
+    diff_stat, find_git, leads_through_link, resolve_worktree_execution_dir, workspace_git_info,
 };
 
 /// How long deleting a session waits for its work to stop, and how often it looks.
@@ -5060,6 +5060,38 @@ async fn run_compaction(
         .await;
 }
 
+/// Whether `dir`, inside a worktree of `session`, is still the folder the turn was queued for.
+fn check_queued_worktree(
+    store: &EventStore,
+    session: &SessionRecord,
+    dir: &Path,
+) -> Result<(), CoreError> {
+    let worktree = store
+        .list_worktrees(&session.id)?
+        .into_iter()
+        .find(|worktree| dir.starts_with(&worktree.path))
+        .filter(|_| dir.is_dir())
+        .ok_or_else(|| {
+            CoreError::InvalidData(
+                "active worktree directory no longer exists; refusing to fall back to the \
+                 original checkout"
+                    .to_string(),
+            )
+        })?;
+    verify_worktree_path(
+        Path::new(&worktree.path),
+        Path::new(&session.workspace_root),
+    )
+    .map_err(CoreError::InvalidData)?;
+    if leads_through_link(dir) {
+        return Err(CoreError::InvalidData(format!(
+            "{} leads through a link; refusing to use it",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 async fn run_single_turn(
     shared: &EngineShared,
     sid_task: &str,
@@ -5070,11 +5102,18 @@ async fn run_single_turn(
     let sid = sid_task.to_string();
     let hooks_dir = shared.hooks_dir.clone();
     let backend_kind = queued.backend.kind();
+    let work_dir = queued.work_dir_override.clone();
     let loaded = blocking(move || {
         let session = match store.get_session(&sid) {
             Ok(session) => session,
             Err(err) => return Ok(Err((None, err))),
         };
+        // Checked again, because it may have changed while the turn waited.
+        if let Some(dir) = &work_dir
+            && let Err(err) = check_queued_worktree(&store, &session, dir)
+        {
+            return Ok(Err((Some(session), err)));
+        }
         let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
         let latest_globs = match store.latest_workspace_protected_globs(&session.workspace_root) {
             Ok(globs) => globs,

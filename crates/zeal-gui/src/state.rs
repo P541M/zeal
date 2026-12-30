@@ -5226,18 +5226,20 @@ impl GuiState {
 
     fn apply_repo_pull_discovery(&mut self, repos: Vec<RepoPullDiscovery>) {
         let origin = self.pull_origin.clone();
-        let Some(preferences) = self.settings.git_preferences.as_mut() else {
-            return;
-        };
-        let policy = |preferences: &GitPreferences| {
-            origin
-                .as_ref()
-                .map(|(owner, repo)| preferences.policy(owner, repo))
-        };
-        let before = policy(preferences);
-        preferences.repos = repos;
+        // Without the page or the repository, the change cannot be ruled out here.
+        let mut changed = true;
+        if let Some(preferences) = self.settings.git_preferences.as_mut() {
+            let policy = |preferences: &GitPreferences| {
+                origin
+                    .as_ref()
+                    .map(|(owner, repo)| preferences.policy(owner, repo))
+            };
+            let before = policy(preferences);
+            preferences.repos = repos;
+            changed = origin.is_none() || before != policy(preferences);
+        }
         // The open chat follows the choice for its repository.
-        if before != policy(preferences) && self.active_session_id.is_some() {
+        if changed && self.active_session_id.is_some() {
             let command = self.request_pulls(false);
             self.pending_git_commands.push(command);
         }

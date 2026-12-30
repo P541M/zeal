@@ -2105,3 +2105,17 @@ fn git_page_stays_local_and_saves_a_windows_worktree_folder() {
     };
     assert!(!raw_toml.expose().contains("root ="));
 }
+
+#[test]
+fn a_window_without_the_git_page_follows_a_discovery_choice_of_another() {
+    let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
+    state.select_session("sess-1".to_string());
+    let _ = state.take_git_commands();
+    state.apply_event(global_env(ServerEvent::RepoPullDiscoveryUpdated {
+        repos: Vec::new(),
+    }));
+    assert!(matches!(
+        state.take_git_commands().as_slice(),
+        [ClientCommand::GetSessionPulls { session_id, .. }] if session_id == "sess-1"
+    ));
+}

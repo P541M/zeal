@@ -2036,6 +2036,16 @@ async fn a_chosen_worktree_folder_is_checked_and_never_silently_replaced() {
     }
     assert_eq!(std::fs::read(&config_path).expect("config"), before);
 
+    // Agent files above the folder as written count, also when it is a link.
+    let outer = hub.folder("outer");
+    std::fs::write(outer.join(".mcp.json"), "{}").expect("agent file");
+    link_dir(&outer.join("link"), &root);
+    hub.update(&with_root(&outer.join("link"))).await;
+    let CommandOutcome::Rejected { reason } = hub.send(create()).await else {
+        panic!("expected a rejection");
+    };
+    assert!(reason.contains(".mcp.json"), "{reason}");
+
     hub.update(&with_root(&root)).await;
     let ServerEvent::WorktreeStatusChanged { worktree } = hub.direct(create()).await else {
         panic!("expected a worktree");
@@ -2046,6 +2056,8 @@ async fn a_chosen_worktree_folder_is_checked_and_never_silently_replaced() {
             .expect("worktree")
             .starts_with(chosen)
     );
+    let modified = || std::fs::metadata(&root).and_then(|meta| meta.modified());
+    let before_reading = modified().expect("time");
     let ServerEvent::GitPreferences { worktrees, .. } = hub
         .direct(ClientCommand::GetGitPreferences {
             workspace_root: text(&repo.root),
@@ -2056,6 +2068,11 @@ async fn a_chosen_worktree_folder_is_checked_and_never_silently_replaced() {
     };
     assert_eq!(worktrees.configured_root, Some(text(&root)));
     assert_eq!(worktrees.problem, None);
+    assert_eq!(
+        modified().expect("time"),
+        before_reading,
+        "reading the settings wrote into the folder"
+    );
 
     // Worktrees of both locations are cleaned up.
     let cleaned = hub
