@@ -2068,6 +2068,9 @@ fn one_card_per_pull() {
         Some("Add PR cards")
     );
     assert_eq!(state.pull_suggestions.len(), 1);
+    let badge = state.review_pull_badge(Some("feat/prs")).expect("badge");
+    assert_eq!(badge.key.number, 42);
+    assert_eq!(badge.label, "#42 · CI passed");
 
     // Assistant markdown blocks are untouched by PR card state.
     assert!(state.blocks.is_empty());
@@ -2105,6 +2108,8 @@ fn one_card_per_pull() {
     assert_eq!(state.pulls.len(), 1);
     assert_eq!(state.pulls[0].outcome, Some(PullLookupOutcome::Offline));
     assert!(state.pulls[0].metadata.as_ref().is_some_and(|m| m.stale));
+    let badge = state.review_pull_badge(None).expect("badge");
+    assert_eq!(badge.label, "#42 · Checks unavailable · Stale");
 
     // Switch chats (s1 -> s2 -> s1) and inject stale gen_a1 reply: must be dropped!
     state.select_session("s2".to_string());
@@ -2631,6 +2636,27 @@ fn activity_keyboard_toggle_pin_collapse_escape_and_close_transitions() {
     assert!(state.link_pr_open);
     assert_eq!(state.key_target(), KeyTarget::LinkPrInput);
     assert!(!state.activity.open);
+    // The form lives in Review, so a hidden form takes no keys.
+    assert!(state.right_pane_open);
+    assert!(state.right_pane.is_showing_tab(RightPaneTab::Diffs));
+    state.toggle_right_pane();
+    assert_ne!(state.key_target(), KeyTarget::LinkPrInput);
+
+    // Prepare PR leaves the head to core, which reads the real checkout, so a branch
+    // remembered from an earlier pull request lookup can not pick the target.
+    state.pull_branch = Some("stale/branch".to_string());
+    assert!(matches!(
+        state.open_prepare_pr().as_slice(),
+        [ClientCommand::BuildPullDraft {
+            head_branch: None,
+            ..
+        }]
+    ));
+    // Link PR from the draft view goes back to the form.
+    state.open_link_pr();
+    assert!(state.active_review().is_none());
+    assert_eq!(state.key_target(), KeyTarget::LinkPrInput);
+    state.close_link_pr();
 
     // Explicit close clears open, pinned, and collapsed, restoring trigger focus.
     state.open_activity();

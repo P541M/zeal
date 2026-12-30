@@ -43,8 +43,8 @@ use zeal_protocol::{
     CheckoutMode, CheckpointKind, CliSignIn, ClientCommand, ConnectionKey, EventEnvelope,
     HookStage, LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind,
     PermissionDecision, ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus,
-    RepoPullDiscovery, ServerEvent, SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus,
-    UpdateState, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    PullChecksState, RepoPullDiscovery, ServerEvent, SessionSearchMatch, SessionSummary,
+    SetupStatus, TaskStatus, UpdateState, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -2033,6 +2033,14 @@ pub enum ActivityAction {
     Refresh,
 }
 
+/// The linked pull request shown in the Review header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewPullBadge {
+    pub key: zeal_protocol::PullKey,
+    pub checks: PullChecksState,
+    pub label: String,
+}
+
 /// Formats an elapsed duration in seconds compactly (`14s`, `2m 14s`, `1h 02m`).
 #[must_use]
 pub fn format_elapsed(secs: u64) -> String {
@@ -3532,7 +3540,7 @@ impl GuiState {
             {
                 KeyTarget::ProjectRename
             }
-            InputFocus::LinkPrInput if self.link_pr_open => KeyTarget::LinkPrInput,
+            InputFocus::LinkPrInput if self.link_pr_visible() => KeyTarget::LinkPrInput,
             InputFocus::ActivityPanel if self.activity.is_expanded() => KeyTarget::ActivityPanel,
             InputFocus::ActivityTrigger => KeyTarget::ActivityTrigger,
             InputFocus::PullReview if self.pull_review.is_some() => KeyTarget::PullReview,
@@ -4255,8 +4263,62 @@ impl GuiState {
         }
     }
 
-    /// Opens the inline Link PR form and routes keyboard input to it.
+    /// Whether the Link PR form is on screen. It lives in the Review tab.
+    #[must_use]
+    pub fn link_pr_visible(&self) -> bool {
+        self.link_pr_open
+            && self.pull_review.is_none()
+            && self.right_pane_open
+            && self.right_pane.is_showing_tab(RightPaneTab::Diffs)
+    }
+
+    /// The linked pull request Review names in its header: the one whose head is `branch`,
+    /// else the newest link.
+    #[must_use]
+    pub fn review_pull_badge(&self, branch: Option<&str>) -> Option<ReviewPullBadge> {
+        let record = self
+            .pulls
+            .iter()
+            .find(|r| {
+                r.metadata
+                    .as_ref()
+                    .is_some_and(|m| Some(m.head_branch.as_str()) == branch)
+            })
+            .or_else(|| self.pulls.last())?;
+        let meta = record.metadata.as_ref();
+        // Never show a passing state when CI is unknown.
+        let checks = meta.map_or(PullChecksState::Unavailable, |m| m.checks);
+        let stale = if meta.is_some_and(|m| m.stale) {
+            " · Stale"
+        } else {
+            ""
+        };
+        let checks_label = match checks {
+            PullChecksState::Passed => "CI passed",
+            PullChecksState::Failed => "CI failed",
+            PullChecksState::Pending => "CI pending",
+            PullChecksState::Unavailable => "Checks unavailable",
+        };
+        Some(ReviewPullBadge {
+            key: record.link.key.clone(),
+            checks,
+            label: format!("#{} · {checks_label}{stale}", record.link.key.number),
+        })
+    }
+
+    /// Opens the Link PR form in Review and routes keyboard input to it.
     pub fn open_link_pr(&mut self) {
+        // Leaving a PR view can stop on an unsaved draft, which asks first.
+        while self.pull_review.is_some() {
+            if !self.close_pull_review() {
+                return;
+            }
+        }
+        if !self.right_pane_open || !self.right_pane.is_showing_tab(RightPaneTab::Diffs) {
+            self.right_pane_open = true;
+            self.saved_panes_before_focus = None;
+            self.right_pane.open_tab(RightPaneTab::Diffs);
+        }
         self.link_pr_open = true;
         self.link_pr_input.clear();
         self.link_pr_preview = None;
@@ -4530,7 +4592,9 @@ impl GuiState {
         let generation = self.next_review_generation();
         let request_id = self.next_review_request_id();
         let origin = self.pull_origin.clone();
-        let branch = self.pull_branch.clone();
+        // Only for display while loading: core reads the head from the checkout itself.
+        let branch = self.right_pane.active_diffs().visible_branch();
+        let branch = branch.map(str::to_string);
         self.pull_review = Some(PullReviewState {
             session_id: session_id.clone(),
             account_id,
@@ -4571,7 +4635,7 @@ impl GuiState {
             base_branch: None,
             head_owner: None,
             head_repo: None,
-            head_branch: branch,
+            head_branch: None,
             existing_pull: None,
         }]
     }
@@ -6767,7 +6831,7 @@ impl GuiState {
                     self.activity.collapsed = false;
                 }
                 self.open_link_pr();
-                None
+                self.request_summary_refresh()
             }
             ActivityAction::TogglePlan => {
                 self.toggle_session_plan();
@@ -7057,7 +7121,7 @@ impl GuiState {
             InputFocus::ProjectRename => {
                 self.left_pane_open && self.left_pane.renaming_project_workspace.is_some()
             }
-            InputFocus::LinkPrInput => self.link_pr_open,
+            InputFocus::LinkPrInput => self.link_pr_visible(),
             InputFocus::ActivityPanel => self.activity.is_expanded(),
             InputFocus::PullReview => self.pull_review.is_some(),
             InputFocus::MessageAction => {
