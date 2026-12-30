@@ -6,9 +6,10 @@ use zeal_gui::palette::{PaletteAction, build_palette_items};
 use zeal_gui::projects::{FolderStatus, probe_folder};
 use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::settings_model::{
-    HeatmapGrid, NewSkillForm, OriginList, SettingsFocus, SettingsSection, TomlEditError,
-    can_edit_skill, check_origin_entry, editor_lines, export_usage_csv, export_usage_json,
-    set_toml_value, step_value, validate_skill_markdown, weekday_from_iso,
+    HeatmapGrid, NewSkillForm, NewTabChoice, OriginList, SettingsFocus, SettingsSection,
+    TomlEditError, can_edit_skill, check_origin_entry, editor_lines, export_usage_csv,
+    export_usage_json, next_zoom, set_toml_value, step_value, validate_skill_markdown,
+    weekday_from_iso,
 };
 use zeal_gui::shortcuts::{Movement, ShortcutAction};
 use zeal_gui::state::{ChatBlock, GuiState};
@@ -2149,6 +2150,43 @@ fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
     state.blocks.push(ChatBlock::User("hi".to_string()));
     assert_eq!(offers_codex(&state), all);
     assert!(state.provider_off_notice().is_none());
+}
+
+#[test]
+fn browsing_preferences_are_saved_as_literals() {
+    assert_eq!(next_zoom(105, true), Some(110));
+    assert_eq!(next_zoom(105, false), Some(100));
+    assert_eq!(next_zoom(200, true), None);
+    assert_eq!(next_zoom(50, false), None);
+
+    let mut state = browser_settings("[browser]\nzoom_percent = 125\n");
+    let raw = saved_toml(state.settings.step_zoom(true));
+    assert!(raw.contains("zoom_percent = 150"), "{raw}");
+
+    let mut state = browser_settings("");
+    assert_eq!(state.settings.new_tab_choice(), NewTabChoice::Google);
+    assert_eq!(state.settings.select_new_tab(NewTabChoice::Custom), None);
+    assert_eq!(state.settings.focus, SettingsFocus::NewTabUrl);
+    state
+        .settings
+        .new_tab_input_mut()
+        .push_str("https://a.test/?q=\"x\"");
+    let raw = saved_toml(state.settings.save_new_tab_url());
+    assert!(raw.contains("new_tab_url"), "{raw}");
+    // Refused by the daemon: the typed address stays.
+    state.apply_event(EventEnvelope {
+        session_id: String::new(),
+        seq: 0,
+        event: ServerEvent::CommandRejected {
+            reason: "no".to_string(),
+        },
+    });
+    assert_eq!(state.settings.new_tab_input(), "https://a.test/?q=\"x\"");
+
+    let mut state = browser_settings("");
+    state.settings.new_tab_input_mut().push_str("file:///c:/x");
+    assert_eq!(state.settings.save_new_tab_url(), None);
+    assert!(state.settings.feedback_is_error);
 }
 
 fn summary(id: &str, root: &str, archived: bool, at: i64) -> SessionSummary {

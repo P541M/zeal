@@ -3,13 +3,14 @@
 
 use base64::Engine as _;
 use std::time::{Duration, Instant};
-use zeal_gui::actions::{InputFocus, KeyTarget};
+use zeal_core::LinkTarget;
+use zeal_gui::actions::{InputFocus, KeyTarget, commands_for_right_tab, commands_for_session};
 use zeal_gui::browser_model::{
-    BrowserDisplayState, BrowserView, DEFAULT_BROWSER_HOME_URL, MAX_FRAME_BYTES, complete_url,
-    from_page_point, key_to_input, to_page_point,
+    AddressEntry, BrowserDisplayState, BrowserView, DEFAULT_BROWSER_HOME_URL, MAX_FRAME_BYTES,
+    complete_url, from_page_point, key_to_input, parse_address, to_page_point,
 };
 use zeal_gui::right_pane::RightPaneTab;
-use zeal_gui::state::GuiState;
+use zeal_gui::state::{GuiState, WebLinkAction};
 use zeal_protocol::{
     BrowserInput, BrowserKey, BrowserLogEntry, BrowserLogKind, BrowserPhase, ClientCommand,
     EventEnvelope, SecretText, ServerEvent,
@@ -224,6 +225,14 @@ fn points_are_mapped_inside_the_letterbox() {
     );
     assert_eq!(to_page_point(pane, (390, 844), (300.0, 211.0)), None);
     assert_eq!(to_page_point(pane, (390, 844), (700.0, 211.0)), None);
+    // The pages of 150 % and 50 % zoom.
+    for page in [(853, 533), (2560, 1600)] {
+        for point in [(0, 0), (page.0 as i32 - 1, page.1 as i32 - 1)] {
+            let pane = (0.0, 0.0, 640.0, 400.0);
+            let at = from_page_point(pane, page, point).expect("on screen");
+            assert_eq!(to_page_point(pane, page, at), Some(point), "{page:?}");
+        }
+    }
     assert_eq!(to_page_point((0.0, 0.0, 0.0, 0.0), page, (0.0, 0.0)), None);
     assert_eq!(to_page_point(pane, (0, 0), (500.0, 211.0)), None);
 }
@@ -475,6 +484,167 @@ fn the_address_bar_opens_what_was_typed() {
 }
 
 #[test]
+fn typed_text_is_an_address_or_a_search() {
+    let open = |url: &str| Some(AddressEntry::Open(url.into()));
+    let search = |query: &str| Some(AddressEntry::Search(query.into()));
+    for (typed, expected) in [
+        ("  ", None),
+        ("rust", search("rust")),
+        (" rust lifetimes ", search("rust lifetimes")),
+        ("what is c#?", search("what is c#?")),
+        ("hello.", search("hello.")),
+        ("example.com", open("https://example.com")),
+        ("server:8080", open("https://server:8080")),
+        ("intranet/x", open("https://intranet/x")),
+        ("about:blank", open("about:blank")),
+        ("http://a.test/a b", open("http://a.test/a b")),
+        ("localhost:3000/a b", open("http://localhost:3000/a b")),
+        ("192.168.0.1 admin", open("https://192.168.0.1 admin")),
+        // Never searched: these are local or can hold credentials.
+        ("C:\\Users\\me\\my notes", open("C:\\Users\\me\\my notes")),
+        ("\\\\server\\share name", open("\\\\server\\share name")),
+        ("/etc/pass wd", open("/etc/pass wd")),
+        ("..\\secret file", open("..\\secret file")),
+        ("user:pw@a.test", open("https://user:pw@a.test")),
+        ("user:pw@a.test x", open("https://user:pw@a.test x")),
+        ("javascript:alert(1)", open("https://javascript:alert(1)")),
+        (
+            "\"C:\\Users\\me\\My Docs\\tax 2025.pdf\"",
+            open("C:\\Users\\me\\My Docs\\tax 2025.pdf"),
+        ),
+        (
+            "file:/C:/Users/me/my notes",
+            open("file:/C:/Users/me/my notes"),
+        ),
+        (
+            "src\\private\\my notes.txt",
+            open("src\\private\\my notes.txt"),
+        ),
+        ("%USERPROFILE%\\my notes", open("%USERPROFILE%\\my notes")),
+        ("%USERPROFILE%/my notes", open("%USERPROFILE%/my notes")),
+        ("user:pa ss@host.test", open("https://user:pa ss@host.test")),
+        ("user:p/w@host x", open("https://user:p/w@host x")),
+        ("https:/u:pw@h.test x", open("https:/u:pw@h.test x")),
+        ("localhost.:3000/a b", open("http://localhost.:3000/a b")),
+        ("server:8080/a b", open("https://server:8080/a b")),
+        // A quoted phrase is searched as it was typed.
+        ("\"exact phrase\"", search("\"exact phrase\"")),
+    ] {
+        assert_eq!(parse_address(typed), expected, "{typed:?}");
+    }
+
+    let mut state = browsing();
+    state.focus_address();
+    state.right_pane.browser.address_type("two words");
+    let search = Some(ClientCommand::SearchBrowser {
+        session_id: "s1".to_string(),
+        query: "two words".into(),
+    });
+    assert_eq!(state.navigate_command(), search);
+    // The daemon shows the search redacted; Retry searches again.
+    let redacted = "https://www.google.com/search?…";
+    let failed = status_event("s1", BrowserPhase::Failed, redacted, false);
+    apply(&mut state, "s1", failed);
+    assert_eq!(state.retry_browser_command(), search);
+    assert_eq!(state.reload_browser_command(), search);
+    // An open page is reloaded, not loaded from what the URL bar shows.
+    let ready = status_event("s1", BrowserPhase::Ready, redacted, false);
+    apply(&mut state, "s1", ready);
+    let reload = Some(ClientCommand::BrowserUserInput {
+        session_id: "s1".to_string(),
+        input: BrowserInput::Reload,
+    });
+    assert_eq!(state.reload_browser_command(), reload);
+    state.right_pane.browser.last_request = None;
+    assert_eq!(state.retry_browser_command(), reload);
+}
+
+#[test]
+fn only_opening_the_browser_asks_for_the_start_page() {
+    let mut state = browsing();
+    let mut commands = state.sync_browser_watch();
+    commands.extend(commands_for_session(&mut state, "s1", 24, 80));
+    commands.extend(commands_for_right_tab(
+        &mut state,
+        RightPaneTab::Browser,
+        24,
+        80,
+    ));
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, ClientCommand::OpenBrowserTab { .. }))
+    );
+}
+
+#[test]
+fn web_links_open_where_the_settings_say() {
+    let link = "https://github.com/a/b/pull/1";
+    let mut state = state();
+    assert_eq!(
+        state.web_link_action(link),
+        WebLinkAction::System(link.to_string())
+    );
+    for refused in ["file:///c:/x", "https://u:pw@a.test/", "about:blank"] {
+        assert!(
+            matches!(state.web_link_action(refused), WebLinkAction::Refused(_)),
+            "{refused}"
+        );
+    }
+    state.settings.parsed_config.browser.open_links = LinkTarget::Embedded;
+    let open = ClientCommand::BrowserNavigate {
+        session_id: "s1".to_string(),
+        url: link.into(),
+    };
+    assert_eq!(
+        state.web_link_action(link),
+        WebLinkAction::Embedded(open.clone())
+    );
+    // The URL bar drops what was typed, and Retry after a failure opens the link again.
+    state.right_pane_open = true;
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    state.right_pane.browser.address_type("draft");
+    state.prepare_embedded_link(&open);
+    assert_eq!(state.right_pane.browser.address_text(), "");
+    assert_eq!(state.retry_browser_command(), Some(open));
+    state.active_session_id = None;
+    assert!(matches!(
+        state.web_link_action(link),
+        WebLinkAction::Refused(_)
+    ));
+}
+
+#[test]
+fn a_change_of_the_zoom_drops_the_old_picture() {
+    let settings = |zoom: u16| ServerEvent::SettingsSnapshot {
+        raw_toml: SecretText::from(format!("[browser]\nzoom_percent = {zoom}\n")),
+        sha256: zoom.to_string(),
+        provider_keys: Vec::new(),
+        available_backends: Vec::new(),
+        restart_required: Vec::new(),
+        problem: None,
+        sandbox_support: None,
+        setup_status: None,
+        has_prior_sessions: false,
+        provider_health: Vec::new(),
+    };
+    let mut state = browsing();
+    apply(&mut state, "s1", frame(1, &jpeg(1280, 800)));
+    apply(&mut state, "", settings(100));
+    assert!(state.right_pane.browser.frame.is_some());
+    let _ = state.sync_browser_watch();
+    // A click on the old picture would land elsewhere.
+    apply(&mut state, "", settings(150));
+    assert!(state.right_pane.browser.frame.is_none());
+    // The new picture may have come before the settings, so the page is watched anew.
+    assert_eq!(
+        state.sync_browser_watch(),
+        vec![watch("s1", false), watch("s1", true), info()]
+    );
+    assert!(state.sync_browser_watch().is_empty());
+}
+
+#[test]
 fn urls_are_completed() {
     for (typed, url) in [
         ("localhost:3000", "http://localhost:3000"),
@@ -510,18 +680,14 @@ fn fresh_browser_open_navigates_to_google_once() {
 
     // Opening a genuinely fresh Browser tab emits Google once.
     state.right_pane.open_tab(RightPaneTab::Browser);
+    // The daemon opens the start page, and only if the session has no page.
     assert_eq!(
         state.fresh_browser_open_command(),
-        Some(ClientCommand::BrowserNavigate {
+        Some(ClientCommand::OpenBrowserTab {
             session_id: "s1".to_string(),
-            url: DEFAULT_BROWSER_HOME_URL.into(),
         })
     );
     assert_eq!(DEFAULT_BROWSER_HOME_URL, "https://www.google.com/");
-    assert_eq!(
-        state.right_pane.browser.last_url.as_deref(),
-        Some(DEFAULT_BROWSER_HOME_URL)
-    );
 
     // Calling again, switching tabs, or reopening the right pane does not re-navigate.
     assert_eq!(state.fresh_browser_open_command(), None);
