@@ -1963,7 +1963,12 @@ async fn the_registry_is_asked_only_on_request_and_a_failed_check_keeps_the_answ
         versioned(env, CliInstallState::UpdateAvailable, false)
     })
     .await;
-    let asked = [requests.try_recv(), requests.try_recv()].map(|path| path.expect("request"));
+    // Claude's answer can be broadcast before Codex has been asked.
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        let path = tokio::time::timeout(std::time::Duration::from_secs(10), requests.recv()).await;
+        asked.push(path.expect("request in time").expect("request"));
+    }
     assert_eq!(
         asked,
         [
