@@ -1752,6 +1752,7 @@ impl CoreEngine {
             self.config.clone(),
             launcher,
             self.browser_tx.clone(),
+            Arc::clone(&self.store),
         )));
         self
     }
@@ -4609,7 +4610,12 @@ impl CoreEngine {
             | ClientCommand::ResizeBrowser { .. }
             | ClientCommand::CloseBrowser { .. }
             | ClientCommand::ClearBrowserProfile { .. }
-            | ClientCommand::GetBrowserInfo { .. }) => self.handle_browser_command(command).await,
+            | ClientCommand::GetBrowserInfo { .. }
+            | ClientCommand::GetBrowserHistory { .. }
+            | ClientCommand::DeleteBrowserHistoryEntry { .. }
+            | ClientCommand::ClearBrowserHistory { .. }) => {
+                self.handle_browser_command(command).await
+            }
         }
     }
 

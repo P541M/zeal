@@ -3363,6 +3363,7 @@ impl TuiApp {
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::BrowserHistory { .. }
             | ServerEvent::SessionChanges { .. }
             | ServerEvent::BranchChanges { .. }
             | ServerEvent::CheckoutBranches { .. }

@@ -2023,6 +2023,17 @@ async fn browser_commands_are_refused_for_child_processes() {
         ClientCommand::GetBrowserInfo {
             workspace_root: None,
         },
+        ClientCommand::GetBrowserHistory {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            query: zeal_protocol::SecretText::from(""),
+        },
+        ClientCommand::DeleteBrowserHistoryEntry {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            entry_id: 1,
+        },
+        ClientCommand::ClearBrowserHistory {
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+        },
     ] {
         client.send_command(command.clone()).await.expect("send");
         let reply = recv_with_timeout(&mut client).await.event;
