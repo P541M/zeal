@@ -115,6 +115,7 @@ impl SignInState {
             Some(ProviderModels {
                 backend: BackendKind::Native,
                 llm_provider: Some(provider),
+                account: None,
                 catalog: self.api.get(&provider)?.catalog.clone()?,
             })
         })

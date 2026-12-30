@@ -52,16 +52,15 @@ pub use bridge::{
     InternalMcpBridge,
 };
 pub use checkpoints::{UnsafeDefaultWorkspace, check_default_workspace};
-pub use config::set_provider_enabled_toml;
 pub use config::{
-    AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
+    AccountsConfig, AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
     CheckpointConfig, CodexSettings, ContextConfig, DEFAULT_NEW_TAB_URL, DaemonConfig,
     DesktopConfig, KeybindingsConfig, LinkTarget, LiveConfig, LlmConfig, LoggingConfig, LspConfig,
     LspServerConfig, McpConfig, MemoryConfig, NotificationConfig, PermissionsConfig,
     PluginSettings, PrivacyConfig, ProvidersConfig, QueueConfig, RepoMapConfig, ReviewConfig,
     RoutingConfig, SandboxSettings, SearchProvider, SendShortcut, SideChatConfig, SidebarGrouping,
     TerminalConfig, TerminalCursorStyle, UpdateChannel, UpdateSettings, WorktreeConfig, ZealConfig,
-    web_link,
+    set_account_toml, set_provider_enabled_toml, web_link,
 };
 pub use engine::pull_requests::extract_created_pull;
 pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};

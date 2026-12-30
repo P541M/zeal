@@ -1574,6 +1574,12 @@ impl TuiApp {
 
     /// Replaces the model lists. An open `Ctrl+P` keeps its row selected.
     fn set_provider_models(&mut self, providers: Vec<ProviderModels>) {
+        // Step 1: ignore per-account catalogs so the default list cannot show
+        // another account's models.
+        let providers: Vec<ProviderModels> = providers
+            .into_iter()
+            .filter(|p| p.account.is_none())
+            .collect();
         let ActiveModal::ModelMode { selected } = self.active_modal else {
             self.provider_models = providers;
             return;
@@ -6690,6 +6696,7 @@ mod tests {
                     sign_in_checking: false,
                     setup: None,
                     accounts: Vec::new(),
+                    named_accounts: Vec::new(),
                     last_checked_at: now,
                 }],
             },
@@ -8773,6 +8780,7 @@ mod tests {
                 providers: vec![ProviderModels {
                     backend,
                     llm_provider: None,
+                    account: None,
                     catalog,
                 }],
             })
@@ -8837,6 +8845,7 @@ mod tests {
             providers: vec![ProviderModels {
                 backend: BackendKind::Native,
                 llm_provider: Some(LlmProviderKind::OpenAi),
+                account: None,
                 catalog: ModelCatalog::Live {
                     models: vec![
                         listed("openai/gpt-new", "gpt-new"),
@@ -9089,6 +9098,7 @@ mod tests {
                     sign_in_checking: false,
                     setup: None,
                     accounts: Vec::new(),
+                    named_accounts: Vec::new(),
                     last_checked_at: 1,
                 }],
             },

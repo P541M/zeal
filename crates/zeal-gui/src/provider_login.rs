@@ -149,6 +149,7 @@ impl ProviderLoginState {
                 backend,
                 method,
                 session_id,
+                account: None,
             });
     }
 
@@ -205,6 +206,7 @@ impl ProviderLoginState {
         self.pending_commands.push(ClientCommand::SignOutProvider {
             backend,
             session_id,
+            account: None,
         });
     }
 

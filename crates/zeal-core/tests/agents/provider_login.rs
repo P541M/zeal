@@ -190,6 +190,7 @@ async fn login_success_phases_health_settings_and_no_secret_leaks() {
                 backend: BackendKind::Codex,
                 method: ProviderLoginMethod::DeviceCode,
                 session_id: None,
+                account: None,
             },
             true,
             caller.id(),
@@ -249,6 +250,7 @@ async fn login_success_phases_health_settings_and_no_secret_leaks() {
                 backend: BackendKind::Claude,
                 method: ProviderLoginMethod::Browser,
                 session_id: None,
+                account: None,
             },
             true,
             caller.id(),
@@ -303,6 +305,7 @@ async fn login_success_phases_health_settings_and_no_secret_leaks() {
             ClientCommand::SignOutProvider {
                 backend: BackendKind::Codex,
                 session_id: None,
+                account: None,
             },
             true,
             caller.id(),
@@ -378,6 +381,7 @@ async fn login_prompt_owner_only_dedup_cancel_and_disconnect() {
                 backend: BackendKind::Codex,
                 method: ProviderLoginMethod::Browser,
                 session_id: None,
+                account: None,
             },
             true,
             owner.id(),
@@ -406,6 +410,7 @@ async fn login_prompt_owner_only_dedup_cancel_and_disconnect() {
                 backend: BackendKind::Codex,
                 method: ProviderLoginMethod::Browser,
                 session_id: None,
+                account: None,
             },
             true,
             other.id(),
@@ -477,6 +482,7 @@ async fn login_prompt_owner_only_dedup_cancel_and_disconnect() {
                 backend: BackendKind::Codex,
                 method: ProviderLoginMethod::Browser,
                 session_id: None,
+                account: None,
             },
             true,
             owner2.id(),
@@ -559,6 +565,7 @@ async fn failed_login_redacts_output_and_untrusted_program_is_refused() {
                 backend: BackendKind::Codex,
                 method: ProviderLoginMethod::Browser,
                 session_id: None,
+                account: None,
             },
             true,
         )
@@ -628,6 +635,7 @@ async fn failed_login_redacts_output_and_untrusted_program_is_refused() {
                     backend,
                     method: ProviderLoginMethod::Browser,
                     session_id: Some(sid.clone()),
+                    account: None,
                 },
                 true,
             )
@@ -655,6 +663,7 @@ async fn failed_login_redacts_output_and_untrusted_program_is_refused() {
                 backend: BackendKind::Codex,
                 method: ProviderLoginMethod::Browser,
                 session_id: None,
+                account: None,
             },
             true,
         )
@@ -780,6 +789,7 @@ async fn auth_failure_sets_expired_survives_probe_cleared_by_login_and_rate_limi
                 backend: BackendKind::Codex,
                 method: ProviderLoginMethod::Browser,
                 session_id: None,
+                account: None,
             },
             true,
         )
@@ -1074,6 +1084,7 @@ async fn codex_model_discovery_account_switch_and_settings_invalidation() {
                 backend: BackendKind::Codex,
                 method: ProviderLoginMethod::Browser,
                 session_id: None,
+                account: None,
             },
             true,
             caller.id(),
@@ -1269,6 +1280,7 @@ async fn claude_model_discovery_follows_the_account() {
                 backend: BackendKind::Claude,
                 method: ProviderLoginMethod::Browser,
                 session_id: None,
+                account: None,
             },
             true,
             caller.id(),
@@ -1360,6 +1372,7 @@ async fn claude_model_discovery_follows_the_account() {
             ClientCommand::SignOutProvider {
                 backend: BackendKind::Claude,
                 session_id: None,
+                account: None,
             },
             true,
             caller.id(),
@@ -1732,6 +1745,7 @@ async fn an_install_is_found_without_a_restart_and_survives_its_window() {
                     backend: BackendKind::Claude,
                     method: ProviderLoginMethod::Browser,
                     session_id: None,
+                    account: None,
                 },
                 true,
                 other.id(),
@@ -1986,5 +2000,642 @@ async fn the_registry_is_asked_only_on_request_and_a_failed_check_keeps_the_answ
         versioned(env, CliInstallState::UpdateAvailable, true)
     })
     .await;
+    engine.shutdown().await;
+}
+
+/// Temp folders can have a short name or a link in their path, which accounts refuse.
+fn real_path(dir: &TempDir) -> std::path::PathBuf {
+    zeal_core::permissions::canonicalize_with_ancestors(dir.path())
+}
+
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("mklink /J");
+        assert!(output.status.success(), "mklink /J failed");
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+async fn create_session(engine: &CoreEngine, workspace: &std::path::Path) {
+    engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: workspace.to_string_lossy().into_owned(),
+                title: None,
+                backend: Some(BackendKind::Echo),
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create session");
+}
+
+#[tokio::test]
+async fn two_isolated_accounts_report_independent_status_and_models() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("log.jsonl");
+    let default_state = dir.path().join("default_state.txt");
+    let default_models = dir.path().join("default_models.json");
+    let work_dir = real_path(&dir).join("codex-work");
+    let missing_dir = real_path(&dir).join("codex-missing");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    std::fs::write(&default_state, "signed_in").unwrap();
+    std::fs::write(
+        &default_models,
+        serde_json::json!({
+            "account": { "type": "chatgpt", "email": "default@example.test" },
+            "result": {
+                "data": [{ "id": "default-model", "displayName": "Default Model" }],
+                "nextCursor": null
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    std::fs::write(work_dir.join("fake_state.txt"), "signed_in").unwrap();
+    std::fs::write(
+        work_dir.join("fake_models.json"),
+        serde_json::json!({
+            "account": { "type": "chatgpt", "email": "work@example.test" },
+            "result": {
+                "data": [{ "id": "work-model", "displayName": "Work Model" }],
+                "nextCursor": null
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let work_str = work_dir.to_string_lossy().into_owned();
+    let missing_str = missing_dir.to_string_lossy().into_owned();
+    let config_toml = format!(
+        "{DEAD_LLM}\n[accounts.codex]\nWork = {}\nMissing = {}\n",
+        toml::Value::String(work_str.clone()),
+        toml::Value::String(missing_str.clone()),
+    );
+
+    let codex = codex_program(
+        "codex_ok",
+        &log,
+        &[
+            ("state", default_state.display().to_string()),
+            ("models", default_models.display().to_string()),
+        ],
+    );
+    let claude = claude_program("claude_signed_out", &dir.path().join("claude.jsonl"), &[]);
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let engine = engine_with(
+        &dir,
+        claude,
+        codex,
+        BackendRegistry::default(),
+        &config_toml,
+        secrets,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    engine
+        .handle_command(ClientCommand::CheckProviderHealth, true)
+        .await
+        .expect("check health");
+
+    // Wait for Default, Work (SignedIn), Missing (SignedOut without CLI spawn),
+    // and both model lists to arrive on the broadcast channel.
+    let mut saw_health = false;
+    let mut saw_models = false;
+    recv_until(&mut rx, |env| {
+        match &env.event {
+            ServerEvent::ProviderHealthUpdated { providers } => {
+                if providers.iter().any(|p| {
+                    p.backend == BackendKind::Codex
+                        && p.sign_in
+                            == Some(CliSignIn::SignedIn {
+                                method: CliAuthMethod::Subscription,
+                            })
+                        && !p.sign_in_checking
+                        && p.named_accounts.iter().any(|a| {
+                            a.name == "Work"
+                                && a.dir == work_str
+                                && a.sign_in
+                                    == Some(CliSignIn::SignedIn {
+                                        method: CliAuthMethod::Subscription,
+                                    })
+                                && !a.sign_in_checking
+                        })
+                        && p.named_accounts.iter().any(|a| {
+                            a.name == "Missing"
+                                && a.dir == missing_str
+                                && a.sign_in == Some(CliSignIn::SignedOut)
+                                && !a.sign_in_checking
+                        })
+                }) {
+                    saw_health = true;
+                }
+            }
+            ServerEvent::ProviderModelsUpdated { providers } => {
+                let has_default = providers.iter().any(|p| {
+                    p.backend == BackendKind::Codex
+                        && p.account.is_none()
+                        && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "default-model"))
+                });
+                let has_work = providers.iter().any(|p| {
+                    p.backend == BackendKind::Codex
+                        && p.account.as_deref() == Some(work_str.as_str())
+                        && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "work-model"))
+                });
+                if has_default && has_work {
+                    saw_models = true;
+                }
+            }
+            _ => {}
+        }
+        saw_health && saw_models
+    })
+    .await;
+
+    // Default probe had no CODEX_HOME; Work probe had CODEX_HOME = work_dir; Missing never spawned a CLI.
+    let entries = fake_login::read_log(&log);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["event"] == "started" && e["codex_home"].is_null()),
+        "default probe must not set CODEX_HOME: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| {
+            e["event"] == "started"
+                && e["codex_home"].as_str() == Some(work_str.as_str())
+                && e["cred_var_names"].as_array().is_some_and(Vec::is_empty)
+        }),
+        "Work probe must set CODEX_HOME and strip credential overrides: {entries:?}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["codex_home"].as_str() == Some(missing_str.as_str())),
+        "missing folder must not spawn a CLI during probe"
+    );
+    assert!(
+        !missing_dir.exists(),
+        "probe must not create missing folder"
+    );
+
+    // Signing out of Work leaves Default signed in with its models intact.
+    let caller = engine.register_caller();
+    let out = engine
+        .handle_command_from_caller(
+            ClientCommand::SignOutProvider {
+                backend: BackendKind::Codex,
+                session_id: None,
+                account: Some(work_str.clone()),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("sign out work");
+    assert!(matches!(
+        out,
+        CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { ref status })
+            if status.account.as_deref() == Some(work_str.as_str())
+    ));
+
+    recv_until(&mut rx, |env| {
+        let ServerEvent::ProviderHealthUpdated { providers } = &env.event else {
+            return false;
+        };
+        providers.iter().any(|p| {
+            p.backend == BackendKind::Codex
+                && p.sign_in
+                    == Some(CliSignIn::SignedIn {
+                        method: CliAuthMethod::Subscription,
+                    })
+                && p.named_accounts
+                    .iter()
+                    .any(|a| a.name == "Work" && a.sign_in == Some(CliSignIn::SignedOut))
+        })
+    })
+    .await;
+
+    // Signing in to Missing creates the folder owner-only and signs it in.
+    let login = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+                account: Some(missing_str.clone()),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("login missing");
+    assert!(matches!(
+        login,
+        CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { ref status })
+            if status.account.as_deref() == Some(missing_str.as_str())
+                && status.terminal_command.contains("CODEX_HOME")
+    ));
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if status.account.as_deref() == Some(missing_str.as_str())
+                    && status.phase == ProviderLoginPhase::Succeeded
+        )
+    })
+    .await;
+    assert!(missing_dir.is_dir(), "sign-in must create missing folder");
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_conflict_rejects_second_account_with_running_name() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("log.jsonl");
+    let work_dir = real_path(&dir).join("codex-work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let shared_gate = dir.path().join("release_login");
+    let ready = dir.path().join("login_ready");
+    let work_str = work_dir.to_string_lossy().into_owned();
+    let config_toml = format!(
+        "{DEAD_LLM}\n[accounts.codex]\nWork = {}\n",
+        toml::Value::String(work_str.clone()),
+    );
+
+    let codex = codex_program(
+        "codex_ok",
+        &log,
+        &[
+            ("gate", shared_gate.display().to_string()),
+            ("ready", ready.display().to_string()),
+        ],
+    );
+    let claude = claude_program("claude_signed_out", &dir.path().join("claude.jsonl"), &[]);
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let engine = engine_with(
+        &dir,
+        claude,
+        codex,
+        BackendRegistry::default(),
+        &config_toml,
+        secrets,
+    );
+    let mut rx = engine.subscribe_broadcast();
+    let caller = engine.register_caller();
+
+    // Start login for Work (held at shared_gate).
+    let started = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+                account: Some(work_str.clone()),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("start work login");
+    assert!(matches!(
+        started,
+        CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { .. })
+    ));
+
+    // Wait until Work's login is waiting for browser.
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if status.account.as_deref() == Some(work_str.as_str())
+                    && matches!(status.phase, ProviderLoginPhase::WaitingForBrowser { .. })
+        )
+    })
+    .await;
+
+    // Attempting login for Default while Work runs is rejected with Work's name.
+    let conflict = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+                account: None,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("conflict check");
+    match conflict {
+        CommandOutcome::Rejected { reason } => {
+            assert!(
+                reason.contains("Work"),
+                "expected running account name in: {reason}"
+            );
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
+
+    // Work's login does not stop checks of the default account.
+    engine
+        .handle_command(ClientCommand::CheckProviderHealth, true)
+        .await
+        .expect("check health");
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderHealthUpdated { providers }
+                if providers.iter().any(|p| {
+                    p.backend == BackendKind::Codex && p.sign_in.is_some() && !p.sign_in_checking
+                })
+        )
+    })
+    .await;
+
+    // Releasing the gate lets Work's login finish cleanly.
+    std::fs::write(&shared_gate, "go").unwrap();
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if status.account.as_deref() == Some(work_str.as_str())
+                    && status.phase == ProviderLoginPhase::Succeeded
+        )
+    })
+    .await;
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_discovery_dropped_when_account_removed_and_readded() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("log.jsonl");
+    let work_dir = real_path(&dir).join("codex-work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(work_dir.join("fake_state.txt"), "signed_in").unwrap();
+    std::fs::write(
+        work_dir.join("fake_models.json"),
+        serde_json::json!({
+            "account": { "type": "chatgpt", "email": "work@example.test" },
+            "result": {
+                "data": [{ "id": "stale-work-model", "displayName": "Stale Work Model" }],
+                "nextCursor": null
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hold_file = work_dir.join("fake_models_hold");
+    let ready_file = work_dir.join("fake_models_ready");
+    std::fs::write(&hold_file, "hold").unwrap();
+
+    let work_str = work_dir.to_string_lossy().into_owned();
+    let with_work = format!(
+        "{DEAD_LLM}\n[accounts.codex]\nWork = {}\n",
+        toml::Value::String(work_str.clone()),
+    );
+
+    let codex = codex_program("codex_signed_out", &log, &[]);
+    let claude = claude_program("claude_signed_out", &dir.path().join("claude.jsonl"), &[]);
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let engine = engine_with(
+        &dir,
+        claude,
+        codex,
+        BackendRegistry::default(),
+        &with_work,
+        secrets,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    // Start probe; Work's model/list is held at hold_file with "stale-work-model" already read.
+    engine
+        .handle_command(ClientCommand::CheckProviderHealth, true)
+        .await
+        .expect("check health");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !ready_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for fake_models_ready"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Remove Work via UpdateSettings (bumps generation, drops cached state).
+    let remove_out = engine
+        .handle_command(
+            ClientCommand::UpdateSettings {
+                raw_toml: DEAD_LLM.to_string().into(),
+                expected_sha256: None,
+            },
+            true,
+        )
+        .await
+        .expect("remove work");
+    assert!(matches!(remove_out, CommandOutcome::Accepted { .. }));
+
+    // Update fake_models.json for the re-added account, remove hold_file so the old probe
+    // finishes and the new probe runs without blocking.
+    std::fs::write(
+        work_dir.join("fake_models.json"),
+        serde_json::json!({
+            "account": { "type": "chatgpt", "email": "work@example.test" },
+            "result": {
+                "data": [{ "id": "fresh-work-model", "displayName": "Fresh Work Model" }],
+                "nextCursor": null
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let readd_out = engine
+        .handle_command(
+            ClientCommand::UpdateSettings {
+                raw_toml: with_work.into(),
+                expected_sha256: None,
+            },
+            true,
+        )
+        .await
+        .expect("re-add work");
+    assert!(matches!(readd_out, CommandOutcome::Accepted { .. }));
+
+    // Release the old probe; verify "stale-work-model" never appears and "fresh-work-model" does.
+    std::fs::remove_file(&hold_file).unwrap();
+    recv_until(&mut rx, |env| {
+        let ServerEvent::ProviderModelsUpdated { providers } = &env.event else {
+            return false;
+        };
+        for p in providers {
+            if let ModelCatalog::Live { models } | ModelCatalog::Stale { models } = &p.catalog {
+                assert!(
+                    !models.iter().any(|m| m.id == "stale-work-model"),
+                    "stale model list must never appear: {providers:?}"
+                );
+            }
+        }
+        providers.iter().any(|p| {
+            p.backend == BackendKind::Codex
+                && p.account.as_deref() == Some(work_str.as_str())
+                && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "fresh-work-model"))
+        })
+    })
+    .await;
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_folder_save_rules_reject_unsafe_paths() {
+    let dir = TempDir::new().unwrap();
+    let workspace = real_path(&dir).join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let a_dir = real_path(&dir).join("acct-a");
+    let nested_dir = a_dir.join("nested");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let in_workspace = workspace.join("claude-acct");
+    let in_state = real_path(&dir).join("state").join("claude-acct");
+    let file_path = real_path(&dir).join("not-a-dir");
+    std::fs::write(&file_path, "x").unwrap();
+
+    let codex = codex_program("codex_signed_out", &dir.path().join("codex.jsonl"), &[]);
+    let claude = claude_program("claude_signed_out", &dir.path().join("claude.jsonl"), &[]);
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let engine = engine_with(
+        &dir,
+        claude,
+        codex,
+        BackendRegistry::default(),
+        DEAD_LLM,
+        secrets,
+    );
+
+    // Record workspace in the store so D19 workspace containment check sees it.
+    create_session(&engine, &workspace).await;
+
+    let save = |toml_body: String| async {
+        engine
+            .handle_command(
+                ClientCommand::UpdateSettings {
+                    raw_toml: toml_body.into(),
+                    expected_sha256: None,
+                },
+                true,
+            )
+            .await
+            .expect("update settings")
+    };
+
+    // Inside workspace -> rejected (D19).
+    let out = save(format!(
+        "{DEAD_LLM}\n[accounts.claude]\nBad = {}\n",
+        toml::Value::String(in_workspace.to_string_lossy().into_owned())
+    ))
+    .await;
+    assert!(
+        matches!(out, CommandOutcome::Rejected { ref reason } if reason.contains("workspace")),
+        "{out:?}"
+    );
+
+    // Inside Zeal state dir -> rejected.
+    let out = save(format!(
+        "{DEAD_LLM}\n[accounts.claude]\nBad = {}\n",
+        toml::Value::String(in_state.to_string_lossy().into_owned())
+    ))
+    .await;
+    assert!(
+        matches!(out, CommandOutcome::Rejected { ref reason } if reason.contains("state")),
+        "{out:?}"
+    );
+
+    // Regular file instead of dir -> rejected.
+    let out = save(format!(
+        "{DEAD_LLM}\n[accounts.claude]\nBad = {}\n",
+        toml::Value::String(file_path.to_string_lossy().into_owned())
+    ))
+    .await;
+    assert!(matches!(out, CommandOutcome::Rejected { .. }), "{out:?}");
+
+    // Nested with another account -> rejected.
+    let out = save(format!(
+        "{DEAD_LLM}\n[accounts.claude]\nA = {}\nB = {}\n",
+        toml::Value::String(a_dir.to_string_lossy().into_owned()),
+        toml::Value::String(nested_dir.to_string_lossy().into_owned()),
+    ))
+    .await;
+    assert!(
+        matches!(out, CommandOutcome::Rejected { ref reason } if reason.contains("nested")),
+        "{out:?}"
+    );
+
+    // Containing a workspace -> rejected: its files could become trusted user settings.
+    let parent = real_path(&dir).join("parent");
+    let inner = parent.join("skills");
+    std::fs::create_dir_all(&inner).unwrap();
+    create_session(&engine, &inner).await;
+    let out = save(format!(
+        "{DEAD_LLM}\n[accounts.claude]\nBad = {}\n",
+        toml::Value::String(parent.to_string_lossy().into_owned())
+    ))
+    .await;
+    assert!(
+        matches!(out, CommandOutcome::Rejected { ref reason } if reason.contains("workspace")),
+        "{out:?}"
+    );
+
+    // A missing folder below a link -> rejected before anything is created there.
+    let link = real_path(&dir).join("link");
+    link_dir(&a_dir, &link);
+    let out = save(format!(
+        "{DEAD_LLM}\n[accounts.claude]\nBad = {}\n",
+        toml::Value::String(link.join("missing").to_string_lossy().into_owned())
+    ))
+    .await;
+    assert!(
+        matches!(out, CommandOutcome::Rejected { ref reason } if reason.contains("link")),
+        "{out:?}"
+    );
+
+    // Default ~/.claude folder -> rejected.
+    if let Some(home) = dirs::home_dir() {
+        let out = save(format!(
+            "{DEAD_LLM}\n[accounts.claude]\nBad = {}\n",
+            toml::Value::String(home.join(".claude").to_string_lossy().into_owned())
+        ))
+        .await;
+        assert!(
+            matches!(out, CommandOutcome::Rejected { ref reason } if reason.contains("default")),
+            "{out:?}"
+        );
+    }
+
+    // Valid folder outside workspace/state -> accepted.
+    let out = save(format!(
+        "{DEAD_LLM}\n[accounts.claude]\nWork = {}\n",
+        toml::Value::String(a_dir.to_string_lossy().into_owned())
+    ))
+    .await;
+    assert!(matches!(out, CommandOutcome::Accepted { .. }), "{out:?}");
+
     engine.shutdown().await;
 }

@@ -4231,6 +4231,7 @@ mod tests {
                     status: ProviderLoginStatus {
                         login_id: login_id.to_string(),
                         backend,
+                        account: None,
                         action: ProviderLoginAction::SignIn,
                         method: ProviderLoginMethod::Browser,
                         phase,
@@ -4304,6 +4305,7 @@ mod tests {
                 status: ProviderLoginStatus {
                     login_id: "lid-1".to_string(),
                     backend: BackendKind::Codex,
+                    account: None,
                     action: ProviderLoginAction::SignIn,
                     method: ProviderLoginMethod::DeviceCode,
                     phase: ProviderLoginPhase::WaitingForDeviceCode,

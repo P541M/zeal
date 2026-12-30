@@ -2395,6 +2395,7 @@ mod tests {
             sign_in_checking: false,
             setup: None,
             accounts: Vec::new(),
+            named_accounts: Vec::new(),
             last_checked_at: 1,
         }];
         if let Some(config) = state.config.as_mut() {

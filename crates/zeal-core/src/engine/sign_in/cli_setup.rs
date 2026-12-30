@@ -182,7 +182,11 @@ impl SignInService {
                     "A sign-in, sign-out, install or update of {name} is already running."
                 ));
             }
-            if state.in_flight_probes.contains_key(&backend) {
+            if state
+                .in_flight_probes
+                .keys()
+                .any(|(probe_backend, _)| *probe_backend == backend)
+            {
                 return Err(format!(
                     "Zeal is still checking {name}. Try again in a moment."
                 ));
@@ -194,10 +198,11 @@ impl SignInService {
                 ));
             };
             let previous = state.claim(backend).unwrap_or(None);
-            state.bump(backend);
+            state.bump((backend, None));
             let status = ProviderLoginStatus {
                 login_id: Uuid::new_v4().to_string(),
                 backend,
+                account: None,
                 action: plan.action,
                 method: ProviderLoginMethod::Browser,
                 phase: ProviderLoginPhase::Starting,
@@ -289,15 +294,16 @@ impl SignInService {
 
         {
             let mut state = self.lock_state();
-            state.bump(backend);
-            let generation = state.generation(backend);
-            state.cache.remove(&backend);
-            state.models.remove(&backend);
+            let default_key = (backend, None);
+            state.bump(default_key.clone());
+            let generation = state.generation(&default_key);
+            state.cache.remove(&default_key);
+            state.models.remove(&default_key);
             state.versions.remove(&backend);
             if let Some(probe) = &probe {
                 state.apply_version(backend, generation, probe.version.as_deref());
-                state.apply_probe(backend, generation, probe.sign_in);
-                state.apply_models(backend, generation, probe);
+                state.apply_probe(default_key.clone(), generation, probe.sign_in);
+                state.apply_models(default_key, generation, probe);
                 state.apply_incompatible(backend, probe.incompatible);
             }
         }

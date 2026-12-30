@@ -10467,7 +10467,12 @@ impl GuiState {
                 self.provider_login.apply_prompt(&login_id, url, user_code);
             }
             ServerEvent::ProviderModelsUpdated { providers } => {
-                self.provider_models = providers;
+                // Step 1: ignore per-account catalogs so the default list cannot show
+                // another account's models.
+                self.provider_models = providers
+                    .into_iter()
+                    .filter(|p| p.account.is_none())
+                    .collect();
                 self.sync_context_window_for_active_model();
             }
             ServerEvent::SettingsSnapshot {

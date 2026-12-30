@@ -2391,6 +2391,7 @@ fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
             sign_in_checking: false,
             setup: None,
             accounts: Vec::new(),
+            named_accounts: Vec::new(),
             last_checked_at: 1,
         }],
     );
@@ -2970,6 +2971,7 @@ fn provider_account_and_quota_formatting_distinguishes_routes_and_freshness() {
     let models = vec![ProviderModels {
         backend: BackendKind::Codex,
         llm_provider: None,
+        account: None,
         catalog: ModelCatalog::Stale {
             models: vec![AdvertisedModel {
                 id: "gpt-5.4".to_string(),

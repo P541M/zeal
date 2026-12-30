@@ -1140,6 +1140,7 @@ fn setup_health_is_evidence_based() {
         sign_in_checking: false,
         setup: None,
         accounts: Vec::new(),
+        named_accounts: Vec::new(),
         last_checked_at: 1,
     };
     let label = setup_provider_status_label(&cli_entry.status, true);
@@ -1165,6 +1166,7 @@ fn setup_health_is_evidence_based() {
             sign_in_checking: false,
             setup: None,
             accounts: Vec::new(),
+            named_accounts: Vec::new(),
             last_checked_at: 1,
         },
     ];
@@ -3592,6 +3594,7 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
     let waiting = ProviderLoginStatus {
         login_id: "login-1".to_string(),
         backend: BackendKind::Codex,
+        account: None,
         action: ProviderLoginAction::SignIn,
         method: ProviderLoginMethod::Browser,
         phase: ProviderLoginPhase::WaitingForBrowser { prompt_ready: true },
@@ -3646,6 +3649,7 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
     dev.apply_status(ProviderLoginStatus {
         login_id: "login-dev".to_string(),
         backend: BackendKind::Codex,
+        account: None,
         action: ProviderLoginAction::SignIn,
         method: ProviderLoginMethod::DeviceCode,
         phase: ProviderLoginPhase::WaitingForDeviceCode,
@@ -3672,6 +3676,7 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
     dev.apply_status(ProviderLoginStatus {
         login_id: "login-dev".to_string(),
         backend: BackendKind::Codex,
+        account: None,
         action: ProviderLoginAction::SignIn,
         method: ProviderLoginMethod::DeviceCode,
         phase: ProviderLoginPhase::Succeeded,
@@ -3692,7 +3697,8 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
         dev.take_commands(),
         vec![ClientCommand::SignOutProvider {
             backend: BackendKind::Codex,
-            session_id: None
+            session_id: None,
+            account: None,
         }]
     );
 
@@ -3710,6 +3716,7 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
         sign_in_checking: false,
         setup: None,
         accounts: Vec::new(),
+        named_accounts: Vec::new(),
         last_checked_at: 1,
     };
     assert_eq!(
@@ -3765,6 +3772,7 @@ fn provider_login_keyboard_focus_stale_end_and_disconnect() {
     let status = |login_id: &str, phase| ProviderLoginStatus {
         login_id: login_id.to_string(),
         backend: BackendKind::Codex,
+        account: None,
         action: ProviderLoginAction::SignIn,
         method: ProviderLoginMethod::Browser,
         phase,
@@ -4031,6 +4039,7 @@ fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() 
                 providers: vec![ProviderModels {
                     backend: BackendKind::Codex,
                     llm_provider: None,
+                    account: None,
                     catalog,
                 }],
             },
@@ -4102,6 +4111,7 @@ fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() 
                 providers: vec![ProviderModels {
                     backend: BackendKind::Claude,
                     llm_provider: None,
+                    account: None,
                     catalog,
                 }],
             },
@@ -4130,11 +4140,13 @@ fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() 
                 ProviderModels {
                     backend: BackendKind::Claude,
                     llm_provider: None,
+                    account: None,
                     catalog: ModelCatalog::Failed,
                 },
                 ProviderModels {
                     backend: BackendKind::Codex,
                     llm_provider: None,
+                    account: None,
                     catalog: ModelCatalog::Stale {
                         models: vec![codex_model],
                     },
@@ -4309,6 +4321,7 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
     state.provider_models = vec![ProviderModels {
         backend: BackendKind::Claude,
         llm_provider: None,
+        account: None,
         catalog: ModelCatalog::Stale { models: Vec::new() },
     }];
     assert_eq!(
@@ -4341,6 +4354,7 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
         sign_in_checking: false,
         setup: None,
         accounts: Vec::new(),
+        named_accounts: Vec::new(),
         last_checked_at: 0,
     }];
     assert_eq!(
@@ -4362,6 +4376,7 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
     let api = |catalog| ProviderModels {
         backend: BackendKind::Native,
         llm_provider: Some(LlmProviderKind::Anthropic),
+        account: None,
         catalog,
     };
     let models = vec![zeal_protocol::AdvertisedModel {
@@ -4653,6 +4668,7 @@ fn an_install_sends_the_shown_command_once_and_never_offers_sign_in_controls() {
     let mut status = ProviderLoginStatus {
         login_id: "setup-1".to_string(),
         backend: BackendKind::Codex,
+        account: None,
         action: ProviderLoginAction::Install,
         method: ProviderLoginMethod::Browser,
         phase: ProviderLoginPhase::Starting,
@@ -5105,4 +5121,54 @@ fn context_ring_popover_tracks_hover_focus_blur_escape_and_streaming() {
     assert!(!state.handle_context_ring_escape());
     state.model_menu_open = false;
     assert!(state.context_ring_popover_open());
+}
+
+#[test]
+fn provider_models_for_named_accounts_are_ignored_in_default_list() {
+    use zeal_protocol::{BackendKind, ModelCatalog, ProviderModels};
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::ProviderModelsUpdated {
+            providers: vec![
+                ProviderModels {
+                    backend: BackendKind::Codex,
+                    llm_provider: None,
+                    account: None,
+                    catalog: ModelCatalog::Live {
+                        models: vec![zeal_protocol::AdvertisedModel {
+                            id: "default-codex-model".to_string(),
+                            display_name: "Default Codex".to_string(),
+                            description: String::new(),
+                            is_default: true,
+                            reasoning_efforts: Vec::new(),
+                            default_reasoning_effort: None,
+                            input_modalities: Vec::new(),
+                            context_window_tokens: None,
+                        }],
+                    },
+                },
+                ProviderModels {
+                    backend: BackendKind::Codex,
+                    llm_provider: None,
+                    account: Some("C:\\Users\\me\\.codex-work".to_string()),
+                    catalog: ModelCatalog::Live {
+                        models: vec![zeal_protocol::AdvertisedModel {
+                            id: "work-only-model".to_string(),
+                            display_name: "Work Only".to_string(),
+                            description: String::new(),
+                            is_default: false,
+                            reasoning_efforts: Vec::new(),
+                            default_reasoning_effort: None,
+                            input_modalities: Vec::new(),
+                            context_window_tokens: None,
+                        }],
+                    },
+                },
+            ],
+        },
+    ));
+    assert_eq!(state.provider_models.len(), 1);
+    assert_eq!(state.provider_models[0].account, None);
 }

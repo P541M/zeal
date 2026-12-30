@@ -1372,6 +1372,7 @@ mod tests {
         let live = vec![ProviderModels {
             backend: BackendKind::Codex,
             llm_provider: None,
+            account: None,
             catalog: ModelCatalog::Live {
                 models: vec![
                     AdvertisedModel {
@@ -1467,6 +1468,7 @@ mod tests {
         let failed = vec![ProviderModels {
             backend: BackendKind::Codex,
             llm_provider: None,
+            account: None,
             catalog: ModelCatalog::Failed,
         }];
         let failed_groups =
@@ -1540,6 +1542,7 @@ mod tests {
         let live = vec![ProviderModels {
             backend: BackendKind::Claude,
             llm_provider: None,
+            account: None,
             catalog: ModelCatalog::Live {
                 models: vec![
                     AdvertisedModel {
@@ -1594,6 +1597,7 @@ mod tests {
         let failed = vec![ProviderModels {
             backend: BackendKind::Claude,
             llm_provider: None,
+            account: None,
             catalog: ModelCatalog::Failed,
         }];
         let failed_groups =
@@ -1655,6 +1659,7 @@ mod tests {
             vec![ProviderModels {
                 backend: BackendKind::Native,
                 llm_provider: Some(LlmProviderKind::Anthropic),
+                account: None,
                 catalog,
             }]
         };
