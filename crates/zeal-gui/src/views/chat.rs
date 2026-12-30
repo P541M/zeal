@@ -410,11 +410,14 @@ pub(crate) fn render_chat_canvas(
                             }),
                         )
                         .child(
+                            // A row here overestimates the column height in narrow windows, and
+                            // auto-scroll then lands in blank space.
                             div()
                                 .w_full()
                                 .min_w_0()
                                 .flex()
-                                .justify_center()
+                                .flex_col()
+                                .items_center()
                                 .px_6()
                                 .child(column),
                         ),
@@ -1372,21 +1375,29 @@ fn render_message_actions_popover(
 }
 
 fn render_user_bubble(text: &str, max_width: f32, tokens: &ThemeTokens) -> impl IntoElement {
-    div().w_full().min_w_0().flex().justify_end().child(
-        div()
-            .min_w_0()
-            .max_w(px(max_width))
-            .overflow_hidden()
-            .px_4()
-            .py_2p5()
-            .rounded_xl()
-            .bg(ThemeTokens::color(tokens.bg_user_bubble))
-            .border_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .text_sm()
-            .text_color(ThemeTokens::color(tokens.text_primary))
-            .child(text.to_string()),
-    )
+    // Keep this a column. As a row item, GPUI measures the text at a near-zero
+    // width and reuses it, which wraps one character per line.
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .items_end()
+        .child(
+            div()
+                .min_w_0()
+                .max_w(px(max_width))
+                .overflow_hidden()
+                .px_4()
+                .py_2p5()
+                .rounded_xl()
+                .bg(ThemeTokens::color(tokens.bg_user_bubble))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .text_sm()
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(text.to_string()),
+        )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
