@@ -43,7 +43,7 @@ use crate::settings_model::{OriginList, SettingsFocus, SettingsSection};
 use crate::shortcuts::{Movement, ShortcutAction, scrolled};
 use crate::state::{
     ActivityAction, GuiState, NewProjectField, NewProjectMode, SetupAgentMode, SetupFocus,
-    SetupStep, format_prompt_with_attachments,
+    SetupStep, WebLinkAction, format_prompt_with_attachments,
 };
 use crate::terminal_model::TerminalModifiers;
 use crate::text_cursor::{
@@ -649,6 +649,9 @@ impl ZealGuiApp {
             }
         }
         self.state.apply_event(envelope);
+        for cmd in self.state.take_git_commands() {
+            self.send(cmd);
+        }
         for cmd in self.state.take_connection_commands() {
             if !self.send(cmd) {
                 self.state.connections.apply_send_failure();
@@ -2642,6 +2645,36 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    /// Asks for a folder, and saves it as the place for new worktrees.
+    pub(crate) fn choose_worktree_root(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose worktree folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if let Some(cmd) = app
+                    .state
+                    .settings
+                    .build_set_worktree_root_command(&path.to_string_lossy())
+                    && !app.send(cmd)
+                {
+                    app.state.settings.saving_config = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn add_allowlist_host(&mut self, cx: &mut Context<Self>) {
         if let Some(cmd) = self.state.settings.build_add_host_command()
             && !self.send(cmd)
@@ -3219,7 +3252,27 @@ impl ZealGuiApp {
             self.send(cmd);
         }
         if let Some(url) = open_url {
-            cx.open_url(&url);
+            self.open_web_link(&url, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens a web link where the settings say.
+    pub(crate) fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        match self.state.web_link_action(url) {
+            WebLinkAction::System(url) => cx.open_url(&url),
+            WebLinkAction::Embedded(command) => {
+                self.state.right_pane_open = true;
+                self.state.saved_panes_before_focus = None;
+                // Not `select_right_tab`: the start page must not load in front of the link.
+                self.state.right_pane.open_tab(RightPaneTab::Browser);
+                self.state.prepare_embedded_link(&command);
+                self.after_right_tab_activated(RightPaneTab::Browser, cx);
+                self.send(command);
+            }
+            WebLinkAction::Refused(reason) => {
+                self.state.status_message = Some(reason.to_string());
+            }
         }
         cx.notify();
     }
@@ -3279,7 +3332,7 @@ impl ZealGuiApp {
         cx: &mut Context<Self>,
     ) {
         if pr.is_valid() {
-            cx.open_url(&pr.url());
+            self.open_web_link(&pr.url(), cx);
         }
     }
 
@@ -3694,6 +3747,7 @@ impl ZealGuiApp {
             SettingsFocus::AllowedOrigin => edit(&mut self.state.settings.allowed_origin_input),
             SettingsFocus::BlockedOrigin => edit(&mut self.state.settings.blocked_origin_input),
             SettingsFocus::SectionSearch => edit(&mut self.state.settings.section_search),
+            SettingsFocus::NewTabUrl => edit(self.state.settings.new_tab_input_mut()),
             SettingsFocus::ProjectSearch => edit(&mut self.state.projects_page.search),
             SettingsFocus::ArchiveSearch => edit(&mut self.state.projects_page.archive_search),
         }
@@ -3840,6 +3894,7 @@ impl ZealGuiApp {
                 SettingsFocus::DefaultModel => self.apply_default_model_input(cx),
                 SettingsFocus::AllowedOrigin => self.add_origin(OriginList::Allowed, cx),
                 SettingsFocus::BlockedOrigin => self.add_origin(OriginList::Blocked, cx),
+                SettingsFocus::NewTabUrl => self.save_new_tab_url(cx),
                 SettingsFocus::AllowlistHost => self.add_allowlist_host(cx),
                 SettingsFocus::MemoryFilter => {
                     if let Some(sid) = self.state.active_session_id.clone() {

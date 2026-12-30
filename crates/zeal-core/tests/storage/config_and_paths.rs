@@ -561,7 +561,9 @@ fn mcp_denylist_entries_that_can_never_match_are_errors() {
 
 #[test]
 fn browser_and_updates_sections_have_safe_defaults() {
-    use zeal_core::{BrowserViewport, UpdateChannel};
+    use zeal_core::{
+        BrowserViewport, DEFAULT_NEW_TAB_URL, LinkTarget, SearchProvider, UpdateChannel,
+    };
 
     let tmp = TempDir::new().expect("tempdir");
     let empty_path = tmp.path().join("empty.toml");
@@ -576,6 +578,10 @@ fn browser_and_updates_sections_have_safe_defaults() {
     assert!(cfg.browser.allowed_origins.is_empty());
     assert!(cfg.browser.blocked_origins.is_empty());
     assert!(cfg.browser.attach_errors);
+    assert_eq!(cfg.browser.open_links, LinkTarget::System);
+    assert_eq!(cfg.browser.search_provider, SearchProvider::Google);
+    assert_eq!(cfg.browser.new_tab_url, DEFAULT_NEW_TAB_URL);
+    assert_eq!(cfg.browser.zoom_percent, 100);
     assert_eq!(cfg.updates.channel, UpdateChannel::Off);
 
     let custom_path = tmp.path().join("custom.toml");
@@ -590,6 +596,10 @@ ephemeral_profile = true
 allowed_origins = ["example.com"]
 blocked_origins = ["ads.example.com"]
 attach_errors = false
+open_links = "embedded"
+search_provider = "duckduckgo"
+new_tab_url = "about:blank"
+zoom_percent = 150
 
 [updates]
 channel = "stable"
@@ -604,6 +614,10 @@ channel = "stable"
     assert_eq!(custom.browser.allowed_origins, vec!["example.com"]);
     assert_eq!(custom.browser.blocked_origins, vec!["ads.example.com"]);
     assert!(!custom.browser.attach_errors);
+    assert_eq!(custom.browser.open_links, LinkTarget::Embedded);
+    assert_eq!(custom.browser.search_provider, SearchProvider::DuckDuckGo);
+    assert_eq!(custom.browser.new_tab_url, "about:blank");
+    assert_eq!(custom.browser.zoom_percent, 150);
     assert_eq!(custom.updates.channel, UpdateChannel::Stable);
 
     let bad_channel = tmp.path().join("bad_channel.toml");
@@ -750,6 +764,17 @@ fn an_unreadable_origin_entry_is_a_config_error() {
         );
         assert!(!text.contains("hunter2"), "{text}");
     }
+    for (entry, key) in [
+        ("new_tab_url = \"file:///hunter2\"", "new_tab_url"),
+        ("new_tab_url = \"https://u:hunter2@a.test/\"", "new_tab_url"),
+        ("zoom_percent = 49", "zoom_percent"),
+        ("zoom_percent = 201", "zoom_percent"),
+    ] {
+        let err = ZealConfig::parse(path, &format!("[browser]\n{entry}\n")).expect_err(entry);
+        let text = err.to_string();
+        assert!(text.contains(&format!("[browser] {key}")), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
     let good = "[browser]\nallowed_origins = [\"a.test\", \"localhost:3000\", \"*.b.test\"]\n";
     ZealConfig::parse(path, good).expect("host patterns");
 }
@@ -786,4 +811,57 @@ fn owner_only_file_handles_spaces_unicode_and_long_paths_on_windows() {
         b"secret-long-path"
     );
     assert_windows_dacl_owner_only(&verbatim_file);
+}
+
+#[test]
+fn worktree_root_is_checked_by_form_only() {
+    let parse = |root: &str| {
+        let raw = format!(
+            "[worktrees]\nroot = {}\n",
+            toml::Value::String(root.to_string())
+        );
+        ZealConfig::parse(std::path::Path::new("config.toml"), &raw)
+    };
+    assert_eq!(ZealConfig::default().worktrees.root, None);
+    let tmp = TempDir::new().expect("tempdir");
+    // A folder that is not there, such as on an unplugged drive, still loads.
+    let missing = tmp.path().join("secret-name");
+    let cfg = parse(&missing.to_string_lossy()).expect("parse");
+    assert_eq!(cfg.worktrees.root.as_deref(), Some(missing.as_path()));
+    let climbing = tmp.path().join("..").join("secret-name");
+    let drive = if cfg!(windows) { r"C:\" } else { "/" };
+    for bad in [
+        "secret-name",
+        r"\\server\secret-name",
+        r"\\?\C:\secret-name",
+        &climbing.to_string_lossy(),
+        drive,
+    ] {
+        let err = parse(bad).expect_err(bad).to_string();
+        assert!(err.contains("[worktrees] root"), "{err}");
+        assert!(!err.contains("secret-name"), "{err}");
+    }
+}
+
+#[test]
+fn provider_switches_keep_the_rest_of_the_file() {
+    use zeal_core::{ProviderId, ZealConfig, set_provider_enabled_toml};
+
+    let raw = "# mine\r\n[logging]\r\nlevel = \"debug\"\r\nfuture_key = 1\r\n";
+    let off = set_provider_enabled_toml(raw, &ProviderId::Codex, false).expect("disable");
+    assert!(off.starts_with(raw), "{off}");
+    assert!(
+        off.contains("[providers]\r\ndisabled = [\"codex\"]\r\n"),
+        "{off}"
+    );
+    assert_eq!(
+        set_provider_enabled_toml(&off, &ProviderId::Codex, false).expect("no-op"),
+        off
+    );
+    let off = set_provider_enabled_toml(&off, &ProviderId::Claude, false).expect("second");
+    assert!(off.contains("[\"claude\", \"codex\"]"), "{off}");
+    let on = set_provider_enabled_toml(&off, &ProviderId::Claude, true).expect("enable");
+    let on = set_provider_enabled_toml(&on, &ProviderId::Codex, true).expect("enable");
+    let config = ZealConfig::parse(std::path::Path::new("config.toml"), &on).expect("parse");
+    assert!(config.providers.disabled.is_empty());
 }

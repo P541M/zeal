@@ -10,9 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeal_protocol::{
     ActivityKind, AuditLogEntry, AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary,
-    CrossReviewSummary, EventEnvelope, PermissionDecision, PlanEntry, ReviewFinding, ServerEvent,
-    SessionSearchMatch, SessionSummary, SubagentActivityStep, SubagentStatus, SubagentSummary,
-    TaskIsolation, TaskStatus, TaskSummary, WorktreeStatus, WorktreeSummary,
+    CrossReviewSummary, EventEnvelope, PermissionDecision, PlanEntry, PullDiscoveryPolicy,
+    RepoPullDiscovery, ReviewFinding, ServerEvent, SessionSearchMatch, SessionSummary,
+    SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary,
+    WorktreeStatus, WorktreeSummary,
 };
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
@@ -25,7 +26,7 @@ use zeal_protocol::{
 /// Version 13 adds session pull request links and discovery consent.
 /// Version 14 adds tool_call_details for bounded tool output paging.
 /// Version 15 adds delegated subagent prompt, progress, outcome, and completion metadata.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,6 +666,16 @@ impl EventStore {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS repo_pull_discovery (
+                owner_lower TEXT NOT NULL,
+                repo_lower TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                repo TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (owner_lower, repo_lower)
+            );
+
             CREATE TABLE IF NOT EXISTS tool_call_details (
                 session_id TEXT NOT NULL REFERENCES sessions(id),
                 call_id TEXT NOT NULL,
@@ -1213,6 +1224,41 @@ impl EventStore {
             conn.prepare("SELECT root_path FROM workspaces UNION SELECT path FROM worktrees")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Whether the conversation holds a message of the user. Messages that a rewind
+    /// removed do not count: clients no longer show them, so a fully rewound chat is
+    /// empty again for everyone.
+    pub fn has_user_message(&self, session_id: &str) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events
+             WHERE session_id = ?1 AND event_type = 'user_message'
+               AND superseded_by_checkpoint_id IS NULL)",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// The LLM provider of the last turn that this session ran on `backend`.
+    /// Compactions and side questions do not count.
+    pub(crate) fn last_turn_provider(
+        &self,
+        session_id: &str,
+        backend: BackendKind,
+    ) -> Result<Option<String>, CoreError> {
+        let conn = self.lock_conn()?;
+        let provider: Option<Option<String>> = conn
+            .query_row(
+                "SELECT provider FROM usage_ledger
+                 WHERE session_id = ?1 AND agent_backend = ?2 AND turn_count > 0
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![session_id, backend.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(provider.flatten())
     }
 
     /// Lists all persisted sessions ordered by creation time.
@@ -1988,6 +2034,94 @@ impl EventStore {
             )
             .optional()?;
         Ok(row.unwrap_or(0) != 0)
+    }
+
+    /// Stores the discovery choice for a GitHub repository. `PerChat` forgets it.
+    pub fn set_repo_pull_discovery(
+        &self,
+        owner: &str,
+        repo: &str,
+        policy: PullDiscoveryPolicy,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let (owner_lower, repo_lower) = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
+        if policy == PullDiscoveryPolicy::PerChat {
+            conn.execute(
+                "DELETE FROM repo_pull_discovery WHERE owner_lower = ?1 AND repo_lower = ?2",
+                params![owner_lower, repo_lower],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO repo_pull_discovery
+                     (owner_lower, repo_lower, owner, repo, enabled, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(owner_lower, repo_lower) DO UPDATE SET
+                     owner = excluded.owner,
+                     repo = excluded.repo,
+                     enabled = excluded.enabled,
+                     updated_at = excluded.updated_at",
+                params![
+                    owner_lower,
+                    repo_lower,
+                    owner,
+                    repo,
+                    i64::from(policy == PullDiscoveryPolicy::On),
+                    now_unix_secs()
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// All stored discovery choices, by name.
+    pub fn list_repo_pull_discovery(&self) -> Result<Vec<RepoPullDiscovery>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT owner, repo, enabled FROM repo_pull_discovery
+             ORDER BY owner_lower, repo_lower",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RepoPullDiscovery {
+                owner: row.get(0)?,
+                repo: row.get(1)?,
+                policy: if row.get::<_, i64>(2)? != 0 {
+                    PullDiscoveryPolicy::On
+                } else {
+                    PullDiscoveryPolicy::Off
+                },
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Whether a chat looks for pull requests of its branch. The choice for the repository
+    /// `origin` of the chat counts first when it is off, and last when it is on.
+    pub fn effective_pull_discovery(
+        &self,
+        session_id: &str,
+        origin: Option<&(String, String)>,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let flag = |row: &rusqlite::Row<'_>| row.get::<_, i64>(0).map(|v| v != 0);
+        let chat = conn
+            .query_row(
+                "SELECT enabled FROM session_pull_discovery WHERE session_id = ?1",
+                params![session_id],
+                flag,
+            )
+            .optional()?;
+        let repo = match origin {
+            Some((owner, repo)) => conn
+                .query_row(
+                    "SELECT enabled FROM repo_pull_discovery
+                     WHERE owner_lower = ?1 AND repo_lower = ?2",
+                    params![owner.to_ascii_lowercase(), repo.to_ascii_lowercase()],
+                    flag,
+                )
+                .optional()?,
+            None => None,
+        };
+        Ok(repo != Some(false) && chat.or(repo).unwrap_or(false))
     }
 
     /// Reads the persisted checkout baseline for `(session_id, checkout_key)`, if any.
@@ -3276,6 +3410,8 @@ fn insert_event(
             | ServerEvent::SessionPulls { .. }
             | ServerEvent::SessionPullsUpdated { .. }
             | ServerEvent::GitHubAccounts { .. }
+            | ServerEvent::GitPreferences { .. }
+            | ServerEvent::RepoPullDiscoveryUpdated { .. }
             | ServerEvent::PullReviewDetails { .. }
             | ServerEvent::PullJobLogExcerpt { .. }
             | ServerEvent::ReviewFeedbackPreview { .. }
@@ -4188,6 +4324,8 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SessionPulls { .. } => "session_pulls",
         ServerEvent::SessionPullsUpdated { .. } => "session_pulls_updated",
         ServerEvent::GitHubAccounts { .. } => "github_accounts",
+        ServerEvent::GitPreferences { .. } => "git_preferences",
+        ServerEvent::RepoPullDiscoveryUpdated { .. } => "repo_pull_discovery_updated",
         ServerEvent::PullReviewDetails { .. } => "pull_review_details",
         ServerEvent::PullJobLogExcerpt { .. } => "pull_job_log_excerpt",
         ServerEvent::ReviewFeedbackPreview { .. } => "review_feedback_preview",

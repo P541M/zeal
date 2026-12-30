@@ -1,3 +1,4 @@
+use zeal_core::{ProviderId, provider_rows};
 use zeal_gui::actions::{
     InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
 };
@@ -5,20 +6,22 @@ use zeal_gui::palette::{PaletteAction, build_palette_items};
 use zeal_gui::projects::{FolderStatus, probe_folder};
 use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::settings_model::{
-    HeatmapGrid, NewSkillForm, OriginList, SettingsFocus, SettingsSection, TomlEditError,
-    can_edit_skill, check_origin_entry, editor_lines, export_usage_csv, export_usage_json,
-    set_toml_value, step_value, validate_skill_markdown, weekday_from_iso,
+    HeatmapGrid, NewSkillForm, NewTabChoice, OriginList, SettingsFocus, SettingsSection,
+    TomlEditError, can_edit_skill, check_origin_entry, editor_lines, export_usage_csv,
+    export_usage_json, next_zoom, set_toml_value, step_value, validate_skill_markdown,
+    weekday_from_iso,
 };
 use zeal_gui::shortcuts::{Movement, ShortcutAction};
 use zeal_gui::state::{ChatBlock, GuiState};
 use zeal_gui::theme::{SurfaceStyle, ThemeMode, ThemePreference, ThemeTokens, UiDensity};
+use zeal_protocol::BackendAvailability;
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, AutonomyMode, BackendKind, ClientCommand, DailyActivityBucket,
     DetectedBrowser, DiskUsageReport, EventEnvelope, ExtensionScope, KeptWorktree, LlmProviderKind,
     McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
     NamedCount, PermissionDecision, PluginInfo, ProfileStats, ProviderKeyStatus, SecretText,
     ServerEvent, SessionSummary, SkillInfo, SkillState, UsageRow, WorkspaceRef,
-    WorkspaceTrustState,
+    WorkspaceTrustState, WorktreeLocation,
 };
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
@@ -331,8 +334,8 @@ fn opening_settings_sections_dispatches_expected_commands() {
     let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
     state.select_session("sess-1".to_string());
 
-    // All 18 sections exist, including BrowserPreview placeholder.
-    assert_eq!(SettingsSection::ALL.len(), 18);
+    // All 19 sections exist, including BrowserPreview placeholder.
+    assert_eq!(SettingsSection::ALL.len(), 19);
     assert_eq!(SettingsSection::BrowserPreview.label(), "Browser");
 
     let profile_cmds = state.open_settings(SettingsSection::Profile);
@@ -2059,6 +2062,201 @@ fn hub_projection() {
         state.connections.error.as_deref(),
         Some("Saved, refresh needed: daemon is unavailable.")
     );
+}
+
+#[test]
+fn git_page_stays_local_and_saves_a_windows_worktree_folder() {
+    let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
+    state.select_session("sess-1".to_string());
+    let commands = state.open_settings(SettingsSection::GitWorktrees);
+    assert!(commands.iter().any(|c| matches!(
+        c,
+        ClientCommand::GetGitPreferences { workspace_root } if workspace_root == "E:\\workspace\\zeal"
+    )));
+    assert!(commands.contains(&ClientCommand::GetGitHubAccounts));
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetSessionPulls { .. }))
+    );
+
+    let reply = |root: &str| {
+        global_env(ServerEvent::GitPreferences {
+            workspace_root: root.to_string(),
+            worktrees: WorktreeLocation::default(),
+            origin: Some(("Acme".to_string(), "Zeal".to_string())),
+            repos: Vec::new(),
+        })
+    };
+    state.apply_event(reply("E:\\workspace\\other"));
+    assert!(state.settings.git_preferences.is_none(), "stale reply");
+    state.apply_event(reply("E:\\workspace\\zeal"));
+    assert!(state.settings.git_preferences.is_some());
+
+    let path = r"D:\zeal worktrees\new";
+    state.settings.config_loaded = true;
+    state.settings.config_toml = SecretText::new("[logging]\nlevel = \"info\"\n".to_string());
+    let Some(ClientCommand::UpdateSettings { raw_toml, .. }) =
+        state.settings.build_set_worktree_root_command(path)
+    else {
+        panic!("expected a save");
+    };
+    let saved: zeal_core::ZealConfig = toml::from_str(raw_toml.expose()).expect("valid");
+    assert_eq!(
+        saved.worktrees.root.as_deref(),
+        Some(std::path::Path::new(path))
+    );
+    // A rejected save leaves the text that the page shows as it was.
+    assert!(!state.settings.config_toml.expose().contains("worktrees"));
+
+    state.settings.config_toml = raw_toml;
+    state.settings.saving_config = false;
+    let Some(ClientCommand::UpdateSettings { raw_toml, .. }) = state
+        .settings
+        .build_remove_config_key_command("worktrees", "root")
+    else {
+        panic!("expected a reset");
+    };
+    assert!(!raw_toml.expose().contains("root ="));
+}
+
+#[test]
+fn a_window_without_the_git_page_follows_a_discovery_choice_of_another() {
+    let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
+    state.select_session("sess-1".to_string());
+    let _ = state.take_git_commands();
+    state.apply_event(global_env(ServerEvent::RepoPullDiscoveryUpdated {
+        repos: Vec::new(),
+    }));
+    assert!(matches!(
+        state.take_git_commands().as_slice(),
+        [ClientCommand::GetSessionPulls { session_id, .. }] if session_id == "sess-1"
+    ));
+}
+
+#[test]
+fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
+    let raw = "[routing]\ndefault_backend = \"codex\"\n";
+    let mut state = GuiState::new_without_workspace();
+    state.available_backends = [BackendKind::Claude, BackendKind::Codex]
+        .map(|backend| BackendAvailability {
+            backend,
+            acp_agent: None,
+            available: true,
+        })
+        .to_vec();
+    let load = |state: &mut GuiState, raw: &str| {
+        state.apply_event(global_env(ServerEvent::SettingsSnapshot {
+            raw_toml: SecretText::new(raw.to_string()),
+            sha256: "hash".to_string(),
+            provider_keys: Vec::new(),
+            restart_required: Vec::new(),
+            problem: None,
+            available_backends: state.available_backends.clone(),
+            has_prior_sessions: true,
+            provider_health: Vec::new(),
+            sandbox_support: Default::default(),
+            setup_status: None,
+        }));
+    };
+    load(&mut state, raw);
+    state.active_backend = BackendKind::Codex;
+    let offers_codex = |state: &GuiState| {
+        state
+            .visible_model_groups()
+            .iter()
+            .flat_map(|group| &group.models)
+            .filter(|model| model.backend == BackendKind::Codex)
+            .count()
+    };
+    let all = offers_codex(&state);
+    assert!(all > 1);
+
+    // Turning off asks first, and cancelling sends nothing.
+    assert!(state.toggle_provider(&ProviderId::Codex).is_none());
+    let text = state
+        .pending_confirmation
+        .as_ref()
+        .expect("dialog")
+        .description();
+    assert!(text.contains("Codex is your default"), "{text}");
+    state.cancel_confirmation();
+    assert!(state.confirm_pending_action().is_empty());
+
+    state.toggle_provider(&ProviderId::Codex);
+    let commands = state.confirm_pending_action();
+    let [
+        ClientCommand::UpdateSettings {
+            raw_toml,
+            expected_sha256,
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected one save, got {commands:?}");
+    };
+    assert_eq!(expected_sha256.as_deref(), Some("hash"));
+    assert!(raw_toml.expose().contains("disabled = [\"codex\"]"));
+
+    load(&mut state, raw_toml.expose());
+    let rows = provider_rows(
+        &state.available_backends,
+        &state.settings.provider_keys,
+        &state.settings.parsed_config,
+    );
+    let codex = rows
+        .iter()
+        .find(|r| r.id == ProviderId::Codex)
+        .expect("row");
+    assert!(!codex.enabled && codex.ready);
+    // The empty chat keeps only the entry it is on, and says why.
+    assert_eq!(offers_codex(&state), 1);
+    assert!(
+        state
+            .provider_off_notice()
+            .expect("notice")
+            .contains("Codex is off")
+    );
+    // A chat with messages keeps its provider.
+    state.blocks.push(ChatBlock::User("hi".to_string()));
+    assert_eq!(offers_codex(&state), all);
+    assert!(state.provider_off_notice().is_none());
+}
+
+#[test]
+fn browsing_preferences_are_saved_as_literals() {
+    assert_eq!(next_zoom(105, true), Some(110));
+    assert_eq!(next_zoom(105, false), Some(100));
+    assert_eq!(next_zoom(200, true), None);
+    assert_eq!(next_zoom(50, false), None);
+
+    let mut state = browser_settings("[browser]\nzoom_percent = 125\n");
+    let raw = saved_toml(state.settings.step_zoom(true));
+    assert!(raw.contains("zoom_percent = 150"), "{raw}");
+
+    let mut state = browser_settings("");
+    assert_eq!(state.settings.new_tab_choice(), NewTabChoice::Google);
+    assert_eq!(state.settings.select_new_tab(NewTabChoice::Custom), None);
+    assert_eq!(state.settings.focus, SettingsFocus::NewTabUrl);
+    state
+        .settings
+        .new_tab_input_mut()
+        .push_str("https://a.test/?q=\"x\"");
+    let raw = saved_toml(state.settings.save_new_tab_url());
+    assert!(raw.contains("new_tab_url"), "{raw}");
+    // Refused by the daemon: the typed address stays.
+    state.apply_event(EventEnvelope {
+        session_id: String::new(),
+        seq: 0,
+        event: ServerEvent::CommandRejected {
+            reason: "no".to_string(),
+        },
+    });
+    assert_eq!(state.settings.new_tab_input(), "https://a.test/?q=\"x\"");
+
+    let mut state = browser_settings("");
+    state.settings.new_tab_input_mut().push_str("file:///c:/x");
+    assert_eq!(state.settings.save_new_tab_url(), None);
+    assert!(state.settings.feedback_is_error);
 }
 
 fn summary(id: &str, root: &str, archived: bool, at: i64) -> SessionSummary {

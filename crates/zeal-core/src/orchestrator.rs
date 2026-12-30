@@ -15,6 +15,7 @@ use crate::storage::{RootUse, WorktreeUse, WorktreeUses};
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use crate::usage::TurnUsage;
+use crate::worktree_location::{WorktreeLocations, verify_worktree_path};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29,7 +30,7 @@ use zeal_protocol::{
     ActivityKind, AutonomyMode, BackendKind, EventEnvelope, PlanEntry, ServerEvent,
     SubagentActivityStep, SubagentStatus, WorktreeStatus,
 };
-use zeal_workspace::{WorktreeManager, diff_stat, find_git};
+use zeal_workspace::{diff_stat, find_git};
 
 const MAX_AGENT_PROMPT_BYTES: usize = 4 * 1024;
 const MAX_AGENT_SUMMARY_BYTES: usize = 4 * 1024;
@@ -127,6 +128,7 @@ pub struct Orchestrator {
     state_dir: PathBuf,
     config: LiveConfig,
     worktree_uses: Arc<WorktreeUses>,
+    worktree_locations: Arc<WorktreeLocations>,
     sandbox_network: Arc<SandboxNetwork>,
     write_lock: Arc<tokio::sync::Mutex<()>>,
     tx: broadcast::Sender<EventEnvelope>,
@@ -161,6 +163,10 @@ impl Orchestrator {
             child_pid_hook: None,
             child_pid_exit_hook: None,
             sandbox_network: SandboxNetwork::new(state_dir.clone()),
+            worktree_locations: Arc::new(WorktreeLocations::new(
+                LiveConfig::default(),
+                state_dir.clone(),
+            )),
             state_dir,
             config: config.into(),
             worktree_uses: Arc::default(),
@@ -173,6 +179,10 @@ impl Orchestrator {
     /// Makes the next child use the current state of `config`.
     #[must_use]
     pub fn with_live_config(mut self, config: LiveConfig) -> Self {
+        self.worktree_locations = Arc::new(WorktreeLocations::new(
+            config.clone(),
+            self.state_dir.clone(),
+        ));
         self.config = config;
         self
     }
@@ -188,6 +198,13 @@ impl Orchestrator {
     #[must_use]
     pub(crate) fn with_worktree_uses(mut self, uses: Arc<WorktreeUses>) -> Self {
         self.worktree_uses = uses;
+        self
+    }
+
+    /// Shares where the engine makes worktrees.
+    #[must_use]
+    pub(crate) fn with_worktree_locations(mut self, locations: Arc<WorktreeLocations>) -> Self {
+        self.worktree_locations = locations;
         self
     }
 
@@ -401,9 +418,16 @@ impl Orchestrator {
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| self.config.current().acp.default_agent.clone())
         });
+        if let Some(off) = self.config.current().off_provider(
+            req.backend,
+            req.model.as_deref(),
+            acp_agent.as_deref(),
+        ) {
+            return Err(CoreError::InvalidData(off.off_reason()));
+        }
         let backend = self.resolve_backend(req.backend, acp_agent.as_deref(), &trust)?;
 
-        // Writers get an isolated worktree under `.zeal/worktrees/`; readers share the workspace.
+        // Writers get an isolated worktree; readers share the workspace.
         let mut worktree_use = None;
         let (work_dir, worktree_id, branch, base_oid) = if req.read_only {
             (parent_cap.workspace_root.clone(), None, None, None)
@@ -413,13 +437,14 @@ impl Orchestrator {
             let session_short = short_ident(&req.parent_session_id, "sub");
             let wt_id = format!("sub-{}", &Uuid::new_v4().simple().to_string()[..8]);
             worktree_use = self.worktree_uses.acquire(&wt_id);
+            let locations = Arc::clone(&self.worktree_locations);
             let info = tokio::task::spawn_blocking(move || {
                 let git = find_git(git_bin.as_deref(), &root)
                     .map_err(|err| CoreError::Internal(err.to_string()))?;
-                let mgr = WorktreeManager::new(git, root)
-                    .map_err(|err| CoreError::Internal(err.to_string()))?;
-                mgr.create(&session_short, &wt_id)
-                    .map_err(|err| CoreError::Internal(err.to_string()))
+                locations
+                    .create(git, &root, &session_short, &wt_id)
+                    .map(|(info, _)| info)
+                    .map_err(CoreError::Internal)
             })
             .await
             .map_err(|err| CoreError::Internal(format!("worktree task failed: {err}")))??;
@@ -544,6 +569,10 @@ impl Orchestrator {
             return Err(CoreError::InvalidData(format!(
                 "the worktree of agent '{agent_id}' was removed"
             )));
+        }
+        if let Some(path) = &worktree_path {
+            verify_worktree_path(path, &parent_cap.workspace_root)
+                .map_err(CoreError::InvalidData)?;
         }
         let child_cap = CapabilityRegistry::attenuate(
             parent_cap,

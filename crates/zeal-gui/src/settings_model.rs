@@ -5,12 +5,13 @@
 use crate::actions::{reveal_hidden_characters, sanitize_single_line};
 use crate::text_cursor::TextCursor;
 use std::fmt;
-use zeal_core::ZealConfig;
+use zeal_core::{DEFAULT_NEW_TAB_URL, ProviderId, ZealConfig, set_provider_enabled_toml};
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DetectedBrowser,
     DiskUsageReport, ExtensionScope, GitHubAccountSummary, KeptWorktree, LlmProviderKind,
-    McpServerInfo, MemoryEntry, PluginInfo, ProfileStats, ProviderKeyStatus, SandboxSupport,
-    SecretText, SkillInfo, SkillState, UsageRow, redact_secrets,
+    McpServerInfo, MemoryEntry, PluginInfo, ProfileStats, ProviderKeyStatus, PullDiscoveryPolicy,
+    RepoPullDiscovery, SandboxSupport, SecretText, SkillInfo, SkillState, UsageRow,
+    WorktreeLocation, redact_secrets,
 };
 
 /// Longest time that the daemon reports usage for.
@@ -72,7 +73,7 @@ impl SettingsGroup {
     }
 }
 
-/// All 18 sections listed in the Settings navigation rail.
+/// All 19 sections listed in the Settings navigation rail.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     #[default]
@@ -91,6 +92,7 @@ pub enum SettingsSection {
     BrowserPreview,
     Usage,
     Keybindings,
+    GitWorktrees,
     DataStorage,
     Projects,
     ArchivedChats,
@@ -98,7 +100,7 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Ordered list of every Settings section shown in the left navigation rail.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Profile,
         Self::General,
         Self::Appearance,
@@ -114,6 +116,7 @@ impl SettingsSection {
         Self::BrowserPreview,
         Self::Usage,
         Self::Keybindings,
+        Self::GitWorktrees,
         Self::DataStorage,
         Self::Projects,
         Self::ArchivedChats,
@@ -135,7 +138,7 @@ impl SettingsSection {
             | Self::Hooks
             | Self::BrowserPreview => SettingsGroup::Extensions,
             Self::Permissions => SettingsGroup::Safety,
-            Self::Usage | Self::DataStorage => SettingsGroup::System,
+            Self::Usage | Self::GitWorktrees | Self::DataStorage => SettingsGroup::System,
             Self::Projects | Self::ArchivedChats => SettingsGroup::Workspace,
         }
     }
@@ -159,6 +162,7 @@ impl SettingsSection {
             Self::BrowserPreview => "Browser",
             Self::Usage => "Usage & Export",
             Self::Keybindings => "Keybindings",
+            Self::GitWorktrees => "Git & Worktrees",
             Self::DataStorage => "Data & Storage",
             Self::Projects => "Projects",
             Self::ArchivedChats => "Archived Chats",
@@ -171,7 +175,7 @@ impl SettingsSection {
         match self {
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
             Self::General => {
-                "general default backend autonomy workspace checkout worktree logging daemon update version"
+                "general default backend autonomy workspace logging daemon update version"
             }
             Self::Appearance => {
                 "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"
@@ -180,7 +184,9 @@ impl SettingsSection {
             Self::Models => {
                 "models api keys keychain anthropic openai gemini claude codex provider default model"
             }
-            Self::Agents => "agents subagents acp parallel concurrency",
+            Self::Agents => {
+                "agents subagents acp parallel concurrency provider enable disable turn off"
+            }
             Self::SkillsHub => "skills hub skill.md custom prompt new skill",
             Self::Plugins => "plugins extensions marketplace",
             Self::McpServers => "mcp model context protocol servers stdio http restart",
@@ -190,10 +196,13 @@ impl SettingsSection {
             Self::Hooks => "hooks pre post tool lifecycle",
             Self::ContextMemory => "context memory compaction pin memories",
             Self::BrowserPreview => {
-                "browser preview web automation chromium viewport headless profile allowed blocked origins javascript"
+                "browser preview web automation chromium viewport headless profile allowed blocked origins javascript links search engine new tab start page zoom"
             }
             Self::Usage => "usage export csv json cost tokens analytics spend",
             Self::Keybindings => "keybindings shortcuts hotkeys keyboard",
+            Self::GitWorktrees => {
+                "git worktree location folder root github account pull request branch discovery"
+            }
             Self::DataStorage => "data storage disk cleanup orphan worktrees database sqlite",
             Self::Projects => "projects workspace folders locate missing add open trust sidebar",
             Self::ArchivedChats => "archived chats restore history conversations",
@@ -214,6 +223,28 @@ impl SettingsSection {
             let tok = tok.to_lowercase();
             label_lower.contains(&tok) || kw_lower.contains(&tok)
         })
+    }
+}
+
+/// What the Git & Worktrees page shows about the current project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitPreferences {
+    pub worktrees: WorktreeLocation,
+    /// GitHub repository of the project.
+    pub origin: Option<(String, String)>,
+    /// Stored discovery choices of all repositories.
+    pub repos: Vec<RepoPullDiscovery>,
+}
+
+impl GitPreferences {
+    #[must_use]
+    pub fn policy(&self, owner: &str, repo: &str) -> PullDiscoveryPolicy {
+        self.repos
+            .iter()
+            .find(|choice| {
+                choice.owner.eq_ignore_ascii_case(owner) && choice.repo.eq_ignore_ascii_case(repo)
+            })
+            .map_or(PullDiscoveryPolicy::PerChat, |choice| choice.policy)
     }
 }
 
@@ -238,6 +269,38 @@ pub enum SettingsFocus {
     BlockedOrigin,
     ProjectSearch,
     ArchiveSearch,
+    NewTabUrl,
+}
+
+/// The zoom steps of the browser's pages, in percent.
+pub const ZOOM_LEVELS: [u16; 11] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
+/// The step after `current` upwards or downwards, also from a value between two steps.
+/// `None` at the end.
+#[must_use]
+pub fn next_zoom(current: u16, up: bool) -> Option<u16> {
+    if up {
+        ZOOM_LEVELS.into_iter().find(|level| *level > current)
+    } else {
+        ZOOM_LEVELS.into_iter().rev().find(|level| *level < current)
+    }
+}
+
+/// What `[browser] new_tab_url` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewTabChoice {
+    Google,
+    Blank,
+    Custom,
+}
+
+/// The saved address for new tabs, if it is one of the user's own.
+fn saved_custom_url(url: &str) -> &str {
+    if url == DEFAULT_NEW_TAB_URL || url == "about:blank" {
+        ""
+    } else {
+        url
+    }
 }
 
 /// One of the two address lists of `[browser]`.
@@ -1361,6 +1424,12 @@ pub struct SettingsViewState {
     pub blocked_origin_input: String,
     /// The entry that is being saved; its field empties when the file holds it.
     origin_sent: Option<(OriginList, String)>,
+    /// The address typed for new tabs; `None` shows the saved one.
+    new_tab_input: Option<String>,
+    /// The address that is being saved.
+    new_tab_sent: Option<String>,
+    /// "Custom" was clicked for new tabs, so its field is shown.
+    new_tab_custom: bool,
     /// The workspace whose profile the next click on "Clear profile" deletes.
     clear_profile_armed: Option<String>,
 
@@ -1382,6 +1451,9 @@ pub struct SettingsViewState {
     pending_storage: usize,
     stale_storage: usize,
     storage_workspace: Option<String>,
+    pub git_preferences: Option<GitPreferences>,
+    /// Workspace that the Git preferences were last asked for.
+    git_workspace: Option<String>,
     expected_skill_name: Option<String>,
     /// Name and text of the skill that is being saved.
     skill_sent: Option<(String, String)>,
@@ -1455,6 +1527,9 @@ impl Default for SettingsViewState {
             allowed_origin_input: String::new(),
             blocked_origin_input: String::new(),
             origin_sent: None,
+            new_tab_input: None,
+            new_tab_sent: None,
+            new_tab_custom: false,
             clear_profile_armed: None,
             disk_usage: None,
             last_cleanup: None,
@@ -1469,6 +1544,8 @@ impl Default for SettingsViewState {
             pending_storage: 0,
             stale_storage: 0,
             storage_workspace: None,
+            git_preferences: None,
+            git_workspace: None,
             expected_skill_name: None,
             skill_sent: None,
             new_skill_sent: None,
@@ -1545,6 +1622,9 @@ impl SettingsViewState {
         self.allowed_origin_input.clear();
         self.blocked_origin_input.clear();
         self.origin_sent = None;
+        self.new_tab_input = None;
+        self.new_tab_sent = None;
+        self.new_tab_custom = false;
         self.host_input.clear();
         self.host_sent = None;
         self.clear_profile_armed = None;
@@ -1573,6 +1653,8 @@ impl SettingsViewState {
             self.stale_storage += self.pending_storage;
             self.pending_storage = 0;
             self.storage_workspace = None;
+            self.git_preferences = None;
+            self.git_workspace = None;
             self.disk_usage = None;
             self.last_cleanup = None;
             if std::mem::take(&mut self.cleaning_worktrees) {
@@ -1692,6 +1774,12 @@ impl SettingsViewState {
                     days: usage_query_days(self.usage_days),
                 });
             }
+            SettingsSection::GitWorktrees => {
+                // Never `GetSessionPulls`: opening the page must not contact GitHub.
+                cmds.push(ClientCommand::GetSettings);
+                cmds.extend(self.build_git_preferences_command(workspace_root));
+                cmds.push(ClientCommand::GetGitHubAccounts);
+            }
             SettingsSection::DataStorage => {
                 cmds.push(ClientCommand::GetSettings);
                 if !workspace_root.is_empty() {
@@ -1704,6 +1792,34 @@ impl SettingsViewState {
             }
         }
         cmds
+    }
+
+    /// Asks where worktrees of `workspace_root` go, and for the discovery choices.
+    pub fn build_git_preferences_command(&mut self, workspace_root: &str) -> Option<ClientCommand> {
+        if workspace_root.is_empty() {
+            return None;
+        }
+        if self.git_workspace.as_deref() != Some(workspace_root) {
+            self.git_preferences = None;
+        }
+        self.git_workspace = Some(workspace_root.to_string());
+        Some(ClientCommand::GetGitPreferences {
+            workspace_root: workspace_root.to_string(),
+        })
+    }
+
+    /// Stores an answer, unless it is for a workspace that was left.
+    pub fn apply_git_preferences(&mut self, workspace_root: &str, preferences: GitPreferences) {
+        if self.git_workspace.as_deref() == Some(workspace_root) {
+            self.git_preferences = Some(preferences);
+        }
+    }
+
+    /// Saves `path` as the folder for new worktrees.
+    pub fn build_set_worktree_root_command(&mut self, path: &str) -> Option<ClientCommand> {
+        // As a TOML string, so that the backslashes of a Windows path survive.
+        let literal = toml::Value::String(path.to_string()).to_string();
+        self.build_set_config_value_command("worktrees", "root", &literal)
     }
 
     /// Marks an outgoing `ListExtensions` refresh request.
@@ -1910,6 +2026,33 @@ impl SettingsViewState {
         }
     }
 
+    /// Builds `UpdateSettings` that turns one provider on or off for new work.
+    pub fn build_set_provider_enabled_command(
+        &mut self,
+        provider: &ProviderId,
+        enabled: bool,
+    ) -> Option<ClientCommand> {
+        if !self.can_save_config() {
+            return None;
+        }
+        match set_provider_enabled_toml(self.config_toml.expose(), provider, enabled) {
+            Ok(updated) => {
+                self.saving_config = true;
+                self.feedback_message = None;
+                self.feedback_is_error = false;
+                Some(ClientCommand::UpdateSettings {
+                    raw_toml: SecretText::new(updated),
+                    expected_sha256: (!self.config_sha256.is_empty())
+                        .then(|| self.config_sha256.clone()),
+                })
+            }
+            Err(message) => {
+                self.show_error(&message);
+                None
+            }
+        }
+    }
+
     /// Removes a key from `config.toml` via [`remove_toml_key`] and builds `UpdateSettings`.
     pub fn build_remove_config_key_command(
         &mut self,
@@ -1981,6 +2124,76 @@ impl SettingsViewState {
             }
             None => self.build_remove_config_key_command("browser", "executable"),
         }
+    }
+
+    /// What new tabs show, or "Custom" while the user enters an address.
+    #[must_use]
+    pub fn new_tab_choice(&self) -> NewTabChoice {
+        match self.parsed_config.browser.new_tab_url.as_str() {
+            _ if self.new_tab_custom => NewTabChoice::Custom,
+            DEFAULT_NEW_TAB_URL => NewTabChoice::Google,
+            "about:blank" => NewTabChoice::Blank,
+            _ => NewTabChoice::Custom,
+        }
+    }
+
+    /// The text of the address field for new tabs.
+    #[must_use]
+    pub fn new_tab_input(&self) -> &str {
+        match &self.new_tab_input {
+            Some(typed) => typed,
+            None => saved_custom_url(&self.parsed_config.browser.new_tab_url),
+        }
+    }
+
+    /// The same text, to edit it.
+    pub fn new_tab_input_mut(&mut self) -> &mut String {
+        self.new_tab_input.get_or_insert_with(|| {
+            saved_custom_url(&self.parsed_config.browser.new_tab_url).to_string()
+        })
+    }
+
+    /// Takes the choice for new tabs. "Custom" only shows the field; the others are saved.
+    pub fn select_new_tab(&mut self, choice: NewTabChoice) -> Option<ClientCommand> {
+        self.new_tab_custom = choice == NewTabChoice::Custom;
+        if self.new_tab_custom {
+            self.focus = SettingsFocus::NewTabUrl;
+            return None;
+        }
+        self.new_tab_input = None;
+        self.new_tab_sent = None;
+        if self.focus == SettingsFocus::NewTabUrl {
+            self.focus = SettingsFocus::None;
+        }
+        if choice == NewTabChoice::Google {
+            self.build_remove_config_key_command("browser", "new_tab_url")
+        } else {
+            self.build_set_config_value_command("browser", "new_tab_url", "\"about:blank\"")
+        }
+    }
+
+    /// Saves the typed address for new tabs. The text stays until the daemon has saved it.
+    pub fn save_new_tab_url(&mut self) -> Option<ClientCommand> {
+        let typed = self.new_tab_input.clone()?;
+        let url = typed.trim();
+        if url.len() > 2048 || zeal_core::web_link(url).is_none() {
+            self.feedback_message =
+                Some("Enter an http or https address without a password.".to_string());
+            self.feedback_is_error = true;
+            return None;
+        }
+        let literal = toml::Value::String(url.to_string()).to_string();
+        let command = self.build_set_config_value_command("browser", "new_tab_url", &literal);
+        if command.is_some() {
+            self.new_tab_sent = Some(typed);
+        }
+        command
+    }
+
+    /// Saves the next zoom step.
+    pub fn step_zoom(&mut self, up: bool) -> Option<ClientCommand> {
+        let next = next_zoom(self.parsed_config.browser.zoom_percent, up)?;
+        self.build_set_config_value_command("browser", "zoom_percent", &next.to_string())
     }
 
     fn origins(&self, list: OriginList) -> &[String] {
@@ -2228,6 +2441,14 @@ impl SettingsViewState {
                     self.origin_input(list).clear();
                 }
             }
+            if let Some(typed) = self
+                .new_tab_sent
+                .take_if(|typed| cfg.browser.new_tab_url == typed.trim())
+                && self.new_tab_input.as_ref() == Some(&typed)
+            {
+                // Text typed since then is a new entry.
+                self.new_tab_input = None;
+            }
             self.host_saved(&cfg.sandbox.network_allowlist);
         }
 
@@ -2414,6 +2635,7 @@ impl SettingsViewState {
         self.saving_api_key = false;
         self.cleaning_worktrees = false;
         self.origin_sent = None;
+        self.new_tab_sent = None;
         self.clear_profile_armed = None;
         self.feedback_message = Some(format!("Refused: {}", sanitize_single_line(reason)));
         self.feedback_is_error = true;
@@ -2437,6 +2659,7 @@ impl SettingsViewState {
         self.new_skill_sent = None;
         self.expected_skill_name = None;
         self.origin_sent = None;
+        self.new_tab_sent = None;
         self.clear_profile_armed = None;
         // No reply comes any more.
         self.forget_requests();

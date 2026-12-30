@@ -85,7 +85,7 @@ fn filters_in_the_repository_config_never_run() {
     repo.assert_nothing_ran("diff");
 
     std::fs::write(wt.path.join("a.txt"), "one\n").expect("write");
-    mgr.remove("wt", false).expect("remove");
+    mgr.remove("wt", &wt.path, false).expect("remove");
     repo.assert_nothing_ran("remove");
 }
 
@@ -123,7 +123,7 @@ fn filters_in_the_config_of_one_worktree_never_run() {
     repo.assert_nothing_ran("diff");
 
     std::fs::write(wt.path.join("a.txt"), "one\n").expect("write");
-    mgr.remove("wt", false).expect("remove");
+    mgr.remove("wt", &wt.path, false).expect("remove");
     repo.assert_nothing_ran("remove");
 }
 
@@ -147,7 +147,7 @@ fn hooks_in_the_repository_config_never_run() {
     std::fs::write(wt.path.join("a.txt"), "two\n").expect("write");
     let git = find_git(None, &repo.root).expect("git");
     compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
-    mgr.remove("wt", true).expect("remove");
+    mgr.remove("wt", &wt.path, true).expect("remove");
     repo.assert_nothing_ran("worktree commands");
 }
 
@@ -240,7 +240,7 @@ fn with_filters_of_the_user() {
     let git = find_git(None, &repo.root).expect("git");
     compute_worktree_diff(&git, &wt.path, &wt.base_oid).expect("diff");
     repo.assert_nothing_ran("diff");
-    mgr.remove("wt", true).expect("remove");
+    mgr.remove("wt", &wt.path, true).expect("remove");
     repo.assert_nothing_ran("remove");
 }
 

@@ -826,6 +826,7 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
     struct RootCaptureBackend {
         kind: BackendKind,
         seen_roots: Arc<Mutex<Vec<std::path::PathBuf>>>,
+        gate: Arc<tokio::sync::Semaphore>,
     }
     impl AgentBackend for RootCaptureBackend {
         fn kind(&self) -> BackendKind {
@@ -840,8 +841,10 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
             _cancel: CancellationToken,
         ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
             let roots = Arc::clone(&self.seen_roots);
+            let gate = Arc::clone(&self.gate);
             Box::pin(async move {
                 roots.lock().expect("roots").push(req.workspace_root);
+                gate.acquire().await.expect("gate").forget();
                 let _ = event_tx
                     .send(BackendEvent::TokenDelta("fixed".to_string()))
                     .await;
@@ -857,10 +860,12 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
     init_git_repo(&repo);
 
     let seen_roots = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
     let mut reg = BackendRegistry::new();
     reg.register(Arc::new(RootCaptureBackend {
         kind: BackendKind::Claude,
         seen_roots: Arc::clone(&seen_roots),
+        gate: Arc::clone(&gate),
     }));
     reg.register(Arc::new(StrictReviewerBackend {
         kind: BackendKind::Codex,
@@ -938,8 +943,8 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
     engine
         .handle_command(
             ClientCommand::AddressReviewFindings {
-                session_id,
-                review_id: review.id,
+                session_id: session_id.clone(),
+                review_id: review.id.clone(),
             },
             true,
         )
@@ -957,8 +962,138 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
     .await
     .expect("turn completed");
 
-    let roots = seen_roots.lock().expect("roots");
-    assert_eq!(roots.len(), 1);
-    assert_eq!(roots[0], Path::new(&worktree.path));
-    assert_ne!(roots[0], repo);
+    {
+        let roots = seen_roots.lock().expect("roots");
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0], Path::new(&worktree.path));
+        assert_ne!(roots[0], repo);
+    }
+
+    // A turn holds the session while another waits, and the worktree becomes a link.
+    let address = || ClientCommand::AddressReviewFindings {
+        session_id: session_id.clone(),
+        review_id: review.id.clone(),
+    };
+    let send = |command| engine.handle_command(command, true);
+    send(address()).await.expect("running");
+    let queued = send(ClientCommand::SendPrompt {
+        session_id: session_id.clone(),
+        content: "queued".to_string(),
+    })
+    .await
+    .expect("queued");
+    assert!(matches!(queued, CommandOutcome::Accepted { .. }));
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&worktree.path, &moved).expect("move");
+    link_dir(Path::new(&worktree.path), &moved);
+    gate.add_permits(2);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && matches!(&env.event, ServerEvent::Error { message } if message.contains("link"))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the queued turn is refused");
+    assert_eq!(seen_roots.lock().expect("roots").len(), 2);
+
+    // Nor does a follow-up start there, or in the original checkout.
+    let outcome = send(address()).await.expect("address");
+    assert!(
+        matches!(&outcome, CommandOutcome::Rejected { reason } if reason.contains("link")),
+        "{outcome:?}"
+    );
+}
+
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("mklink /J");
+        assert!(output.status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+#[tokio::test]
+async fn a_turned_off_reviewer_is_never_replaced_silently() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+    let mut reg = BackendRegistry::new();
+    for kind in [BackendKind::Claude, BackendKind::Echo] {
+        reg.register(Arc::new(AuthorBackend {
+            kind,
+            seen_prompts: Arc::new(Mutex::new(Vec::new())),
+        }));
+    }
+    reg.register(Arc::new(StrictReviewerBackend {
+        kind: BackendKind::Codex,
+        write_denied: Arc::new(Mutex::new(false)),
+        seen_prompt: Arc::new(Mutex::new(String::new())),
+        response: "[]".to_string(),
+    }));
+    let mut config = ZealConfig::default();
+    config.providers.disabled = vec![zeal_core::ProviderId::Codex];
+    let engine = CoreEngine::with_shared_store(
+        Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db")),
+        config,
+        tmp.path().join("state"),
+        reg,
+        BackendKind::Claude,
+    );
+    let send = |command| engine.handle_command(command, true);
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+    } = send(ClientCommand::CreateSession {
+        workspace_root: repo.to_string_lossy().into_owned(),
+        title: None,
+        backend: Some(BackendKind::Claude),
+        model: None,
+        autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+        acp_agent: None,
+        reasoning_effort: None,
+    })
+    .await
+    .expect("create session")
+    else {
+        panic!("expected Accepted");
+    };
+    let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) =
+        send(ClientCommand::CreateWorktree {
+            session_id: session_id.clone(),
+            label: None,
+        })
+        .await
+        .expect("create worktree")
+    else {
+        panic!("expected a worktree");
+    };
+
+    for (reviewer_backend, wanted) in [
+        (Some(BackendKind::Codex), "turned off"),
+        (None, "no enabled reviewer"),
+    ] {
+        let outcome = send(ClientCommand::RequestCrossReview {
+            session_id: session_id.clone(),
+            worktree_id: worktree.id.clone(),
+            reviewer_backend,
+            reviewer_model: None,
+        })
+        .await
+        .expect("request");
+        let CommandOutcome::Rejected { reason } = outcome else {
+            panic!("expected Rejected, got {outcome:?}");
+        };
+        assert!(reason.contains(wanted), "{reason}");
+    }
 }

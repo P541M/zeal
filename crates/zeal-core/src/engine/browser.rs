@@ -7,7 +7,7 @@ use super::{
 };
 use crate::CoreError;
 use crate::bridge::AgentCapability;
-use crate::config::{BrowserViewport, LiveConfig, ZealConfig};
+use crate::config::{BrowserViewport, LiveConfig, SearchProvider, ZealConfig};
 use crate::context::{Trust, frame};
 use crate::hooks::{HookContext, HookSet, run_hook};
 use crate::permissions::{
@@ -52,6 +52,8 @@ pub(super) const BRIDGE_ASK_LIMIT: Duration = Duration::from_secs(300);
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// Longest text that one call returns.
 const MAX_RESULT_CHARS: usize = 60_000;
+/// Longest search of the user.
+const MAX_QUERY_CHARS: usize = 2048;
 
 const NEEDS_INTERACTIVE: &str = "this needs approval in an interactive session";
 const NOT_OPEN: &str = "no page is open; call browser_open first";
@@ -65,6 +67,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What the user asked a page to do.
 pub(super) enum UserCommand {
     Navigate(PathBuf, PageUrl),
+    /// Opens the start page, unless there is a page.
+    OpenFirst(PathBuf, PageUrl),
     Input(BrowserInput),
     Watch(bool),
     Close,
@@ -113,7 +117,7 @@ impl BrowserService {
         service
     }
 
-    /// Passes the current settings to the browsers. The lists apply at once.
+    /// Passes the current settings to the browsers. The lists and the zoom apply at once.
     pub(super) fn refresh(&self) {
         let config = self.config.current();
         let NetworkLists {
@@ -128,6 +132,7 @@ impl BrowserService {
             headless: config.browser.headless,
             ephemeral: config.browser.ephemeral_profile,
             attach_errors: config.browser.attach_errors,
+            zoom_percent: config.browser.zoom_percent,
             allowed,
             approved,
             blocked,
@@ -145,6 +150,12 @@ impl BrowserService {
     /// Why agents cannot use the browser, if they cannot.
     pub(super) fn unavailable(&self) -> Option<&'static str> {
         unavailable(&self.config.current())
+    }
+
+    /// Shows `reason` in the browser pane of `session`, in the phase its page has.
+    fn notice(&self, session: &str, reason: &str) {
+        self.start();
+        self.manager.notice(session, Some(reason.to_string()));
     }
 
     pub(super) fn latest_status(&self, session: &str) -> Option<EventEnvelope> {
@@ -342,6 +353,10 @@ async fn run_user_command(
             .open_unless_closed(session, &workspace, &target, true, ticket)
             .await
             .map(|_| ()),
+        UserCommand::OpenFirst(workspace, target) => manager
+            .open_first(session, &workspace, &target, ticket)
+            .await
+            .map(|_| ()),
         UserCommand::Input(input) => manager.user_input(session, input).await,
         UserCommand::Watch(watch) => {
             manager.watch(session, watch).await;
@@ -419,6 +434,20 @@ fn unavailable(config: &ZealConfig) -> Option<&'static str> {
         None => !detect().is_empty(),
     };
     (!found).then_some("no supported browser was found")
+}
+
+/// The address that searches the web for `query`.
+fn search_url(provider: SearchProvider, query: &str) -> Result<PageUrl, BrowserError> {
+    let mut url = url::Url::parse(match provider {
+        SearchProvider::Google => "https://www.google.com/search",
+        SearchProvider::DuckDuckGo => "https://duckduckgo.com/",
+        SearchProvider::Bing => "https://www.bing.com/search",
+        SearchProvider::Brave => "https://search.brave.com/search",
+    })
+    // The message names no part of the search.
+    .map_err(|_| BrowserError::Refused("the search address is not valid".to_string()))?;
+    url.query_pairs_mut().append_pair("q", query);
+    parse_page_url(url.as_str())
 }
 
 /// The tool definitions as `(name, description, input schema)`.
@@ -1383,20 +1412,63 @@ impl CoreEngine {
             blocking(move || store.get_session(&session_id))
         };
         match command {
+            // A browser that is off is reported in its pane, not as a rejection: a client
+            // takes a rejection for the answer to whatever it is waiting for.
             ClientCommand::BrowserNavigate { session_id, url } => {
-                if let Some(reason) = service.unavailable() {
-                    return Ok(rejected(reason));
-                }
                 let target = match parse_page_url(url.expose()) {
                     Ok(target) => target,
                     Err(err) => return Ok(rejected(&err.to_string())),
                 };
                 let session = session_of(session_id.clone()).await?;
+                if let Some(reason) = service.unavailable() {
+                    service.notice(&session_id, reason);
+                    return accepted(Some(session_id));
+                }
+                let workspace = PathBuf::from(session.workspace_root);
+                queued(session_id, UserCommand::Navigate(workspace, target))
+            }
+            ClientCommand::OpenBrowserTab { session_id } => {
+                let target = match parse_page_url(&service.config.current().browser.new_tab_url) {
+                    Ok(target) => target,
+                    Err(err) => return Ok(rejected(&err.to_string())),
+                };
+                let session = session_of(session_id.clone()).await?;
+                if let Some(reason) = service.unavailable() {
+                    // A page that is open says for itself what became of it.
+                    if service.manager.origin(&session_id).is_none() {
+                        service.notice(&session_id, reason);
+                    }
+                    return accepted(Some(session_id));
+                }
+                let workspace = PathBuf::from(session.workspace_root);
+                queued(session_id, UserCommand::OpenFirst(workspace, target))
+            }
+            ClientCommand::SearchBrowser { session_id, query } => {
+                // No message and no log repeats the search.
+                let query = query.expose().trim();
+                if query.is_empty()
+                    || query.chars().count() > MAX_QUERY_CHARS
+                    || query.chars().any(char::is_control)
+                {
+                    return Ok(rejected(
+                        "a search must be one line of at most 2048 characters",
+                    ));
+                }
+                let provider = service.config.current().browser.search_provider;
+                let target = match search_url(provider, query) {
+                    Ok(target) => target,
+                    Err(err) => return Ok(rejected(&err.to_string())),
+                };
+                let session = session_of(session_id.clone()).await?;
+                if let Some(reason) = service.unavailable() {
+                    service.notice(&session_id, reason);
+                    return accepted(Some(session_id));
+                }
                 let workspace = PathBuf::from(session.workspace_root);
                 queued(session_id, UserCommand::Navigate(workspace, target))
             }
             ClientCommand::BrowserUserInput { session_id, input } => {
-                if !service.has_user_control(&session_id) {
+                if input != BrowserInput::Reload && !service.has_user_control(&session_id) {
                     return Ok(rejected("take control of the browser first"));
                 }
                 queued(session_id, UserCommand::Input(input))

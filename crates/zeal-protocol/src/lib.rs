@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -953,6 +953,43 @@ impl std::fmt::Debug for GitHubTokenInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<redacted>")
     }
+}
+
+/// Whether chats of one GitHub repository may look for pull requests of their branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullDiscoveryPolicy {
+    /// Each chat decides, which is off until it does.
+    PerChat,
+    /// On in every chat that was not turned off.
+    On,
+    /// Off in every chat, also in those that were turned on.
+    Off,
+}
+
+/// A stored discovery choice for one GitHub repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPullDiscovery {
+    pub owner: String,
+    pub repo: String,
+    pub policy: PullDiscoveryPolicy,
+}
+
+/// Where new Git worktrees of one workspace are made.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeLocation {
+    /// The folder that the user chose, if any.
+    #[serde(default)]
+    pub configured_root: Option<String>,
+    /// The folder in the repository. Absent if the workspace is not in one.
+    #[serde(default)]
+    pub default_dir: Option<String>,
+    /// The folder that the next worktree goes to.
+    #[serde(default)]
+    pub effective_dir: Option<String>,
+    /// Why the chosen folder cannot be used.
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 /// Non-secret summary of a configured GitHub account and its capabilities.
@@ -2520,6 +2557,16 @@ pub enum ClientCommand {
     },
     /// Lists non-secret summaries of configured GitHub accounts.
     GetGitHubAccounts,
+    /// Reads where worktrees go and the stored discovery choices. Stays on this computer.
+    GetGitPreferences {
+        workspace_root: String,
+    },
+    /// Stores the discovery choice for one GitHub repository.
+    SetRepoPullDiscovery {
+        owner: String,
+        repo: String,
+        policy: PullDiscoveryPolicy,
+    },
     /// Configures and verifies a read or write credential for a GitHub account.
     ConfigureGitHubAccount {
         account_id: String,
@@ -2944,7 +2991,17 @@ pub enum ClientCommand {
         session_id: String,
         url: SecretText,
     },
+    /// Opens the start page in `session_id`'s browser, if that session has no page yet.
+    OpenBrowserTab {
+        session_id: String,
+    },
+    /// Searches the web for `query` with the provider from the settings, on behalf of the user.
+    SearchBrowser {
+        session_id: String,
+        query: SecretText,
+    },
     /// Sends interactive pointer, wheel, text, or key input to `session_id`'s browser page.
+    /// All input but `Reload` needs control of the page.
     BrowserUserInput {
         session_id: String,
         input: BrowserInput,
@@ -3024,6 +3081,8 @@ impl ClientCommand {
                 | Self::GetSessionPulls { .. }
                 | Self::SetPullDiscovery { .. }
                 | Self::GetGitHubAccounts
+                | Self::GetGitPreferences { .. }
+                | Self::SetRepoPullDiscovery { .. }
                 | Self::ConfigureGitHubAccount { .. }
                 | Self::SetGitHubWriteRepos { .. }
                 | Self::ForgetGitHubAccount { .. }
@@ -3076,6 +3135,8 @@ impl ClientCommand {
                 | Self::ResizeTerminal { .. }
                 | Self::CloseTerminal { .. }
                 | Self::BrowserNavigate { .. }
+                | Self::OpenBrowserTab { .. }
+                | Self::SearchBrowser { .. }
                 | Self::BrowserUserInput { .. }
                 | Self::BrowserTakeover { .. }
                 | Self::WatchBrowser { .. }
@@ -3333,6 +3394,19 @@ pub enum ServerEvent {
         session_id: String,
         links: Vec<PullLink>,
         discovery_enabled: bool,
+    },
+    /// Requester-only answer to [`ClientCommand::GetGitPreferences`] (never persisted).
+    GitPreferences {
+        workspace_root: String,
+        worktrees: WorktreeLocation,
+        /// GitHub repository of the workspace.
+        #[serde(default)]
+        origin: Option<(String, String)>,
+        repos: Vec<RepoPullDiscovery>,
+    },
+    /// Non-persisted broadcast of all stored discovery choices.
+    RepoPullDiscoveryUpdated {
+        repos: Vec<RepoPullDiscovery>,
     },
     /// Requester-only non-secret summary of configured GitHub accounts (never persisted).
     GitHubAccounts {
@@ -3742,6 +3816,8 @@ impl ServerEvent {
             | Self::SessionPulls { .. }
             | Self::SessionPullsUpdated { .. }
             | Self::GitHubAccounts { .. }
+            | Self::GitPreferences { .. }
+            | Self::RepoPullDiscoveryUpdated { .. }
             | Self::PullReviewDetails { .. }
             | Self::PullJobLogExcerpt { .. }
             | Self::ReviewFeedbackPreview { .. }

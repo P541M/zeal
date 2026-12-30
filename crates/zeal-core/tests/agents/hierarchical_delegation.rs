@@ -15,7 +15,7 @@ use zeal_agents::{
 };
 use zeal_core::bridge::{AgentCapability, CapabilityRegistry};
 use zeal_core::orchestrator::{DelegationRequest, Orchestrator};
-use zeal_core::{BackendRegistry, EventStore, ZealConfig};
+use zeal_core::{BackendRegistry, EventStore, LiveConfig, ZealConfig};
 use zeal_protocol::{AutonomyMode, BackendKind, ClientCommand, EventEnvelope, ServerEvent};
 
 fn init_git_repo(dir: &Path) {
@@ -158,6 +158,7 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
     backends.register(backend.clone());
     let (tx, mut rx) = tokio::sync::broadcast::channel::<EventEnvelope>(64);
 
+    let worktree_root = TempDir::new().expect("worktree root");
     let orchestrator = Orchestrator::new(
         Arc::clone(&store),
         Arc::new(backends),
@@ -166,7 +167,12 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
         config.sandbox.clone(),
         config.checkpoints.git_binary.clone(),
         tx,
-    );
+    )
+    .with_live_config(LiveConfig::new({
+        let mut config = config.clone();
+        config.worktrees.root = Some(worktree_root.path().to_path_buf());
+        config
+    }));
 
     let parent_cap = AgentCapability {
         agent_id: "parent-root".to_string(),
@@ -237,7 +243,8 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
         "expected SubagentUpdated event for read-only child"
     );
 
-    // 2. Writing child gets an isolated worktree under .zeal/worktrees/ and primary checkout is untouched.
+    // 2. Writing child gets an isolated worktree under the chosen folder and primary checkout is
+    // untouched.
     let rw_result = orchestrator
         .spawn_child(
             DelegationRequest {
@@ -266,11 +273,10 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
     assert_ne!(child_root, repo);
     assert!(child_root.join("child.txt").exists());
     assert!(
-        child_root
-            .to_string_lossy()
-            .replace('\\', "/")
-            .contains(".zeal/worktrees/"),
-        "expected worktree under .zeal/worktrees/, got {child_root:?}"
+        std::fs::canonicalize(&child_root)
+            .expect("child root")
+            .starts_with(std::fs::canonicalize(worktree_root.path()).expect("root")),
+        "expected worktree under the chosen folder, got {child_root:?}"
     );
 
     // SQLite agents row must record worktree_path and branch_name.
@@ -1151,4 +1157,65 @@ async fn subagent_persists_progress_supports_targeted_cancel_and_recovers_on_res
     );
     assert!(stuck.finished_at.is_some());
     reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_turned_off_provider_gets_no_new_child_but_an_existing_one_still_answers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, session_id, repo) = setup_store(&tmp);
+    let orchestrator = |config: ZealConfig| {
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(RecordingChildBackend::new(
+            BackendKind::Codex,
+            None,
+        )));
+        Orchestrator::new(
+            Arc::clone(&store),
+            Arc::new(backends),
+            Arc::new(CapabilityRegistry::new()),
+            tmp.path().join("state"),
+            config.sandbox.clone(),
+            config.checkpoints.git_binary.clone(),
+            tokio::sync::broadcast::channel::<EventEnvelope>(64).0,
+        )
+        .with_live_config(zeal_core::LiveConfig::new(config))
+    };
+    let mut off = ZealConfig::default();
+    off.providers.disabled = vec![zeal_core::ProviderId::Codex];
+    let parent_cap = AgentCapability {
+        agent_id: "parent-root".to_string(),
+        session_id: session_id.clone(),
+        workspace_root: repo.clone(),
+        worktree_path: None,
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        depth: 0,
+        max_depth: 3,
+        enabled_plugins: HashSet::new(),
+    };
+    let request = DelegationRequest {
+        parent_session_id: session_id.clone(),
+        parent_agent_id: Some("parent-root".to_string()),
+        prompt: "step".to_string(),
+        backend: BackendKind::Codex,
+        model: None,
+        acp_agent: None,
+        read_only: false,
+    };
+    let cancel = CancellationToken::new();
+
+    let refused = orchestrator(off.clone())
+        .spawn_child(request.clone(), &parent_cap, None, &cancel)
+        .await
+        .expect_err("new child");
+    assert!(refused.to_string().contains("turned off"), "{refused}");
+    assert!(!repo.join(".zeal").join("worktrees").exists());
+
+    let child = orchestrator(ZealConfig::default())
+        .spawn_child(request, &parent_cap, None, &cancel)
+        .await
+        .expect("spawn while on");
+    orchestrator(off)
+        .message_child(&child.agent_id, "more", &parent_cap, None, &cancel)
+        .await
+        .expect("an existing child keeps working");
 }

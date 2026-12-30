@@ -1983,6 +1983,13 @@ async fn browser_commands_are_refused_for_child_processes() {
             session_id: session_id(),
             url: SecretText::from("http://localhost/"),
         },
+        ClientCommand::OpenBrowserTab {
+            session_id: session_id(),
+        },
+        ClientCommand::SearchBrowser {
+            session_id: session_id(),
+            query: SecretText::from("words"),
+        },
         ClientCommand::BrowserUserInput {
             session_id: session_id(),
             input: zeal_protocol::BrowserInput::Reload,

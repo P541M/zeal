@@ -78,6 +78,7 @@ impl EngineShared {
             origin.map(|(owner, repo)| {
                 let tx = self.tx.clone();
                 let session_id = scope.session_id.clone();
+                let chat_origin = (owner.clone(), repo.clone());
                 let cb: crate::extensions::CreatedPullCallback = Arc::new(move |key| {
                     if let Ok((links, discovery_enabled)) = store_for_origin.set_session_pull_link(
                         &session_id,
@@ -85,6 +86,9 @@ impl EngineShared {
                         true,
                         zeal_protocol::PullSource::Created,
                     ) {
+                        let discovery_enabled = store_for_origin
+                            .effective_pull_discovery(&session_id, Some(&chat_origin))
+                            .unwrap_or(discovery_enabled);
                         let _ = tx.send(zeal_protocol::EventEnvelope {
                             session_id: String::new(),
                             seq: 0,

@@ -4045,8 +4045,8 @@ fn render_pull_card(
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_primary))
                     .child("Open PR")
-                    .on_click(cx.listener(move |_app, _ev, _w, cx| {
-                        cx.open_url(&open_url);
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.open_web_link(&open_url, cx);
                     })),
             )
             .child(

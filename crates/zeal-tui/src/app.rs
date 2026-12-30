@@ -19,6 +19,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::cell::Cell;
 use std::path::Path;
+use zeal_core::ProviderId;
 use zeal_core::config::{
     TUI_THEMES, ZealConfig, reset_tui_shortcuts_toml, set_default_backend_toml, set_tui_theme_toml,
 };
@@ -204,6 +205,8 @@ pub(crate) struct ModelModeChoice {
     pub acp_agent: Option<String>,
     pub available: Option<bool>,
     pub is_active: bool,
+    /// The user turned this provider off for new chats.
+    pub off: bool,
 }
 
 /// Canonical model identifier used when selecting a specific native LLM provider.
@@ -1289,6 +1292,7 @@ impl TuiApp {
                         acp_agent: None,
                         available: None,
                         is_active: self.autonomy_mode == *mode,
+                        off: false,
                     });
                 }
                 ModelModeOption::SetBackend(BackendKind::Native) => {
@@ -1323,6 +1327,7 @@ impl TuiApp {
                                     Some(custom),
                                 ),
                                 is_active: true,
+                                off: false,
                             });
                         }
                         for provider in &configured_providers {
@@ -1339,6 +1344,7 @@ impl TuiApp {
                                 is_active: !is_custom_native
                                     && self.active_backend == BackendKind::Native
                                     && active_native_provider == Some(*provider),
+                                off: false,
                             });
                         }
                     } else if self.active_backend == BackendKind::Native
@@ -1351,6 +1357,7 @@ impl TuiApp {
                             acp_agent: None,
                             available: self.is_backend_available(BackendKind::Native, None, None),
                             is_active: true,
+                            off: false,
                         });
                         choices.push(ModelModeChoice {
                             option: opt.clone(),
@@ -1359,6 +1366,7 @@ impl TuiApp {
                             acp_agent: None,
                             available: self.is_backend_available(BackendKind::Native, None, None),
                             is_active: false,
+                            off: false,
                         });
                     } else {
                         choices.push(ModelModeChoice {
@@ -1368,6 +1376,7 @@ impl TuiApp {
                             acp_agent: None,
                             available: self.is_backend_available(BackendKind::Native, None, None),
                             is_active: self.active_backend == BackendKind::Native,
+                            off: false,
                         });
                     }
                 }
@@ -1383,6 +1392,7 @@ impl TuiApp {
                             acp_agent: None,
                             available,
                             is_active: true,
+                            off: false,
                         });
                         choices.push(ModelModeChoice {
                             option: opt.clone(),
@@ -1391,6 +1401,7 @@ impl TuiApp {
                             acp_agent: None,
                             available,
                             is_active: false,
+                            off: false,
                         });
                     } else {
                         choices.push(ModelModeChoice {
@@ -1400,6 +1411,7 @@ impl TuiApp {
                             acp_agent: None,
                             available,
                             is_active: self.active_backend == *backend,
+                            off: false,
                         });
                     }
                 }
@@ -1413,6 +1425,7 @@ impl TuiApp {
                         available: self.is_backend_available(BackendKind::Acp, Some(agent), None),
                         is_active: self.active_backend == BackendKind::Acp
                             && self.acp_agent.as_deref() == Some(*agent),
+                        off: false,
                     });
                 }
             }
@@ -1433,11 +1446,49 @@ impl TuiApp {
                     available: Some(true),
                     is_active: self.active_backend == BackendKind::Acp
                         && self.acp_agent.as_deref() == Some(agent),
+                    off: false,
                 });
             }
         }
 
+        for choice in &mut choices {
+            let backend = match choice.option {
+                ModelModeOption::SetAutonomy(_) => continue,
+                ModelModeOption::SetBackend(backend) => backend,
+                ModelModeOption::SetAcpAgent(_) => BackendKind::Acp,
+            };
+            // The plain Native row without a model stands for the config default.
+            if self
+                .off_provider(
+                    backend,
+                    choice.model.as_deref(),
+                    choice.acp_agent.as_deref(),
+                )
+                .is_some()
+            {
+                choice.off = true;
+                choice.label.push_str(" (off)");
+            }
+        }
+
         choices
+    }
+
+    /// The turned-off provider that this route would use, if any.
+    fn off_provider(
+        &self,
+        backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+    ) -> Option<ProviderId> {
+        self.parsed_settings_config()?
+            .off_provider(backend, model, acp_agent)
+    }
+
+    fn has_history(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, TranscriptItem::User { .. }))
     }
 
     /// Applies the selected `Ctrl+P` item. When `remember_default` is `true`, only
@@ -1499,10 +1550,47 @@ impl TuiApp {
     ) -> Option<ClientCommand> {
         let sid = self.session_id.clone()?;
         let resolved_model = if backend == BackendKind::Native && model.is_none() {
-            self.resolve_native_model_for_switch()
+            let off = self.off_provider(backend, None, None);
+            let keeps = off.is_some()
+                && self.has_history()
+                && self.active_backend == backend
+                && self.off_provider(backend, self.model.as_deref(), None) == off;
+            match off {
+                Some(off) if !keeps => {
+                    let label = escape_untrusted(&off.label());
+                    let Some(model) = self.resolve_native_model_for_switch() else {
+                        self.push_system(format!(
+                            "{label} is turned off for new chats and no other direct API has a \
+                             key. Set a key, or turn it on in Settings."
+                        ));
+                        return None;
+                    };
+                    self.push_system(format!("{label} is turned off, so this uses {model}."));
+                    Some(model)
+                }
+                Some(_) => None,
+                None => self.resolve_native_model_for_switch(),
+            }
         } else {
             model
         };
+        // A chat with messages may keep the provider it has, as the daemon allows.
+        if let Some(off) =
+            self.off_provider(backend, resolved_model.as_deref(), acp_agent.as_deref())
+        {
+            let current = self.parsed_settings_config().and_then(|config| {
+                ProviderId::for_route(
+                    self.active_backend,
+                    self.model.as_deref(),
+                    self.acp_agent.as_deref(),
+                    &config,
+                )
+            });
+            if !self.has_history() || current.as_ref() != Some(&off) {
+                self.push_system(escape_untrusted(&off.off_reason()));
+                return None;
+            }
+        }
         if remember_default {
             self.queue_default_backend_update(
                 backend,
@@ -1510,11 +1598,7 @@ impl TuiApp {
                 acp_agent.as_deref(),
             );
         }
-        let has_history = self
-            .items
-            .iter()
-            .any(|item| matches!(item, TranscriptItem::User { .. }));
-        if has_history && (backend != self.active_backend || acp_agent != self.acp_agent) {
+        if self.has_history() && (backend != self.active_backend || acp_agent != self.acp_agent) {
             // Another provider knows nothing of the conversation without a handoff.
             return Some(ClientCommand::SwitchBackend {
                 session_id: sid,
@@ -1573,7 +1657,10 @@ impl TuiApp {
     }
 
     fn resolve_native_model_for_switch(&self) -> Option<String> {
-        let configured = self.configured_native_providers();
+        let mut configured = self.configured_native_providers();
+        if let Some(config) = self.parsed_settings_config() {
+            configured.retain(|p| config.providers.is_enabled(&ProviderId::Native(*p)));
+        }
         if configured.is_empty() {
             return None;
         }
@@ -1699,11 +1786,24 @@ impl TuiApp {
             self.acp_agent.as_deref(),
             self.model.as_deref(),
         );
-        let Some(false) = available else {
+        let off = !self.has_history()
+            && self
+                .off_provider(
+                    self.active_backend,
+                    self.model.as_deref(),
+                    self.acp_agent.as_deref(),
+                )
+                .is_some();
+        if !off && available != Some(false) {
             if available == Some(true) {
                 self.startup_guidance_checked = true;
             }
             return;
+        }
+        let problem = if off {
+            "is turned off for new chats"
+        } else {
+            "is not available on this machine"
         };
 
         self.startup_guidance_checked = true;
@@ -1722,6 +1822,7 @@ impl TuiApp {
             .enumerate()
             .filter(|(_, c)| {
                 c.available == Some(true)
+                    && !c.off
                     && !matches!(
                         c.option,
                         ModelModeOption::SetAutonomy(_)
@@ -1741,14 +1842,14 @@ impl TuiApp {
                 })
                 .collect();
             self.push_system(format!(
-                "default backend '{unavailable_label}' is not available on this machine.\n\
+                "default backend '{unavailable_label}' {problem}.\n\
                  Available backends: {}.\n\
                  Pick one below (Enter: use for this session, d: use & remember as default, Esc: dismiss), or use Ctrl+P / `/backend <name> [--default]`.",
                 names.join(", ")
             ));
             if self.active_modal == ActiveModal::None {
                 self.startup_guidance_notice = Some(format!(
-                    "'{unavailable_label}' is not available — choose a backend"
+                    "'{unavailable_label}' {problem} — choose a backend"
                 ));
                 self.active_modal = ActiveModal::ModelMode {
                     selected: *first_idx,
@@ -1756,7 +1857,7 @@ impl TuiApp {
             }
         } else {
             self.push_system(format!(
-                "default backend '{unavailable_label}' is not available, and no alternative backend or API key is configured.\n\
+                "default backend '{unavailable_label}' {problem}, and no alternative backend or API key is configured.\n\
                  Configure a provider to start:\n\
                    - API key: `zeal auth set-key anthropic|openai|gemini`, or set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY, or press Ctrl+, -> Config\n\
                    - External CLI: install Claude Code (`claude`) or Codex CLI (`codex`)\n\
@@ -3046,6 +3147,7 @@ impl TuiApp {
                     raw_toml,
                     sha256,
                     provider_keys,
+                    available_backends,
                     restart_required,
                     problem,
                     sandbox_support,
@@ -3073,6 +3175,7 @@ impl TuiApp {
                     raw_toml,
                     sha256,
                     provider_keys,
+                    available_backends,
                     restart_required,
                     problem,
                     sandbox_support,
@@ -3098,6 +3201,15 @@ impl TuiApp {
             }
             ServerEvent::ProfileStatsReport { stats } => self.settings.set_stats(stats),
             ServerEvent::DiskUsageReportEvent { report } => self.settings.set_storage(report),
+            ServerEvent::GitPreferences {
+                worktrees,
+                origin,
+                repos,
+                ..
+            } => self.settings.set_git_preferences(worktrees, origin, repos),
+            ServerEvent::RepoPullDiscoveryUpdated { repos } => {
+                self.settings.set_repo_pull_discovery(repos);
+            }
             ServerEvent::OrphanWorktreesCleaned { removed, kept } => {
                 self.settings.set_cleaned(removed, kept);
             }
@@ -8826,6 +8938,56 @@ mod tests {
         assert!(rendered.contains("ANTHROPIC_API_KEY"), "{rendered}");
         assert!(rendered.contains("zeal health"), "{rendered}");
         assert!(rendered.contains("zeal --backend"), "{rendered}");
+    }
+
+    #[test]
+    fn a_turned_off_default_is_marked_and_not_switched_to() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let available = [BackendKind::Claude, BackendKind::Codex]
+            .map(|backend| BackendAvailability {
+                backend,
+                acp_agent: None,
+                available: true,
+            })
+            .to_vec();
+        let raw = "[providers]\ndisabled = [\"claude\"]\n";
+        app.apply_event(settings_event(raw, "sha", Vec::new(), available));
+
+        let rendered = render_to_string(&app, 120, 30);
+        assert!(rendered.contains("turned off for new chats"), "{rendered}");
+        assert!(rendered.contains("Claude Code (off)"), "{rendered}");
+        assert!(
+            app.switch_backend_command(BackendKind::Claude, None, None, false)
+                .is_none()
+        );
+        assert!(
+            app.switch_backend_command(BackendKind::Codex, None, None, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn backend_native_says_which_api_replaces_a_turned_off_default() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        let raw = "[providers]\ndisabled = [\"native/anthropic\"]\n";
+        let switch =
+            |app: &mut TuiApp| app.switch_backend_command(BackendKind::Native, None, None, false);
+        app.apply_event(settings_event(raw, "sha", Vec::new(), Vec::new()));
+        assert!(switch(&mut app).is_none());
+        let rendered = render_to_string(&app, 160, 30);
+        assert!(
+            rendered.contains("no other direct API has a key"),
+            "{rendered}"
+        );
+
+        let keys = vec![ProviderKeyStatus {
+            provider: LlmProviderKind::OpenAi,
+            source: ApiKeySource::Keychain,
+        }];
+        app.apply_event(settings_event(raw, "sha", keys, Vec::new()));
+        assert!(switch(&mut app).is_some());
+        let rendered = render_to_string(&app, 160, 30);
+        assert!(rendered.contains("turned off, so this uses"), "{rendered}");
     }
 
     #[test]

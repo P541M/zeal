@@ -1,13 +1,15 @@
-//! Full GPUI Settings overlay (`Ctrl/Cmd+,`) with 18-section left navigation rail,
+//! Full GPUI Settings overlay (`Ctrl/Cmd+,`) with 19-section left navigation rail,
 //! live Appearance controls, masked Keychain API key entry, Skills Hub (`SKILL.md`
 //! viewer/editor + New Skill wizard), Audit Log, Memory Browser, Usage export,
 //! Data & Storage cleanup, and comment-preserving raw `config.toml` editor.
 
 mod browser;
 mod general;
+mod git;
 mod keybindings;
 mod permissions;
 mod projects;
+mod provider_availability;
 
 use crate::actions::{PendingConfirmation, sanitize_single_line, sanitize_untrusted_text};
 use crate::anim::{ease_out_cubic, popup_duration};
@@ -62,6 +64,7 @@ fn section_icon(section: SettingsSection) -> Icon {
         SettingsSection::BrowserPreview => Icon::Globe,
         SettingsSection::Usage => Icon::ChartColumn,
         SettingsSection::Keybindings => Icon::Keyboard,
+        SettingsSection::GitWorktrees => Icon::GitBranch,
         SettingsSection::DataStorage => Icon::HardDrive,
         SettingsSection::Projects => Icon::Folder,
         SettingsSection::ArchivedChats => Icon::Archive,
@@ -469,6 +472,9 @@ pub(crate) fn render_settings_overlay(
             SettingsSection::Usage => render_usage_section(app, tokens, cx).into_any_element(),
             SettingsSection::Keybindings => {
                 keybindings::render_keybindings_section(app, tokens, cx).into_any_element()
+            }
+            SettingsSection::GitWorktrees => {
+                git::render_git_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::DataStorage => {
                 render_data_storage_section(app, tokens, cx).into_any_element()
@@ -2561,6 +2567,7 @@ fn render_agents_section(
             "Live subscription/CLI health, task queue concurrency, and review gates.",
             tokens,
         ))
+        .child(provider_availability::render(app, tokens, cx))
         .child(
             div()
                 .px_1()

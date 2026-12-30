@@ -14,11 +14,17 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
-use zeal_core::config::{BrowserViewport, ZealConfig, reset_tui_defaults_toml, set_tui_theme_toml};
+use zeal_core::config::{
+    BrowserViewport, LinkTarget, SearchProvider, ZealConfig, reset_tui_defaults_toml,
+    set_tui_theme_toml,
+};
+use zeal_core::{ProviderId, ProviderRow, provider_rows, set_provider_enabled_toml};
+use zeal_protocol::BackendAvailability;
 use zeal_protocol::{
     ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
-    NamedCount, ProfileStats, ProviderKeyStatus, SandboxMode, SandboxSupport, SecretText,
-    SkillInfo, SkillState, UsageRow, redact_secrets,
+    NamedCount, ProfileStats, ProviderKeyStatus, PullDiscoveryPolicy, RepoPullDiscovery,
+    SandboxMode, SandboxSupport, SecretText, SkillInfo, SkillState, UsageRow, WorktreeLocation,
+    redact_secrets,
 };
 
 /// Heatmap glyphs from no activity to the most.
@@ -71,6 +77,7 @@ impl<T> fmt::Debug for Hidden<T> {
 /// The settings file as the daemon last reported it.
 #[derive(Debug)]
 struct Config {
+    available_backends: Vec<BackendAvailability>,
     text: SecretText,
     sha256: String,
     provider_keys: Vec<ProviderKeyStatus>,
@@ -308,8 +315,9 @@ struct KeyEntry {
 }
 
 /// What a pressed `y` confirms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Confirm {
+    DisableProvider(ProviderId),
     CleanUp,
     DeleteKey(LlmProviderKind),
     ResetTuiDefaults,
@@ -320,6 +328,14 @@ enum Confirm {
 pub(crate) struct SettingsContext<'a> {
     pub session_id: Option<&'a str>,
     pub workspace_root: Option<&'a str>,
+}
+
+/// Where worktrees of the workspace go, and its stored discovery choice.
+#[derive(Debug)]
+struct GitPreferences {
+    worktrees: WorktreeLocation,
+    origin: Option<(String, String)>,
+    repos: Vec<RepoPullDiscovery>,
 }
 
 /// State of the settings modal.
@@ -340,7 +356,11 @@ pub struct SettingsModalState {
     editor: Option<Editor>,
     key_entry: Option<KeyEntry>,
     confirm: Option<Confirm>,
+    /// The Config tab shows the provider switches instead of its overview.
+    providers_open: bool,
+    provider_cursor: usize,
     storage: Option<DiskUsageReport>,
+    git: Option<GitPreferences>,
     cleaned: Option<(u32, Vec<KeptWorktree>)>,
     /// Result of the last action, or why it was refused.
     message: Option<String>,
@@ -391,6 +411,7 @@ impl SettingsModalState {
         self.skills = None;
         self.stale_lists += std::mem::take(&mut self.expected_lists);
         self.storage = None;
+        self.git = None;
         self.cleaned = None;
     }
 
@@ -414,13 +435,16 @@ impl SettingsModalState {
             }],
             SettingsTab::Skills => self.load_skills(context).into_iter().collect(),
             SettingsTab::Config => vec![ClientCommand::GetSettings],
-            SettingsTab::Storage => context
-                .workspace_root
-                .map(|root| ClientCommand::GetDiskUsage {
-                    workspace_root: root.to_string(),
-                })
-                .into_iter()
-                .collect(),
+            SettingsTab::Storage => context.workspace_root.map_or_else(Vec::new, |root| {
+                vec![
+                    ClientCommand::GetDiskUsage {
+                        workspace_root: root.to_string(),
+                    },
+                    ClientCommand::GetGitPreferences {
+                        workspace_root: root.to_string(),
+                    },
+                ]
+            }),
         }
     }
 
@@ -447,6 +471,9 @@ impl SettingsModalState {
                 return Some(Vec::new());
             }
             return Some(match (confirm, context.workspace_root) {
+                (Confirm::DisableProvider(provider), _) => {
+                    self.set_provider(&provider, false).into_iter().collect()
+                }
                 (Confirm::DeleteKey(provider), _) => {
                     vec![ClientCommand::DeleteProviderApiKey { provider }]
                 }
@@ -461,6 +488,15 @@ impl SettingsModalState {
                 (Confirm::CleanUp, None) => Vec::new(),
                 (Confirm::ResetTuiDefaults, _) => self.reset_tui_defaults().into_iter().collect(),
             });
+        }
+
+        if self.tab == SettingsTab::Config
+            && self.providers_open
+            && matches!(key.code, KeyCode::Esc | KeyCode::Char('p'))
+        {
+            self.providers_open = false;
+            self.scroll = 0;
+            return Some(Vec::new());
         }
 
         let mut commands = Vec::new();
@@ -505,12 +541,16 @@ impl SettingsModalState {
     fn switch(&mut self, tab: SettingsTab, context: SettingsContext<'_>) -> Vec<ClientCommand> {
         self.tab = tab;
         self.scroll = 0;
+        self.providers_open = false;
         self.message = None;
         self.load(context)
     }
 
     fn move_rows(&mut self, by: isize) {
-        if self.tab == SettingsTab::Skills {
+        if self.tab == SettingsTab::Config && self.providers_open {
+            let last = self.provider_rows().len().saturating_sub(1);
+            self.provider_cursor = self.provider_cursor.saturating_add_signed(by).min(last);
+        } else if self.tab == SettingsTab::Skills {
             let last = self.skills.as_ref().map_or(0, Vec::len).saturating_sub(1);
             self.skill_cursor = self.skill_cursor.saturating_add_signed(by).min(last);
         } else {
@@ -547,6 +587,40 @@ impl SettingsModalState {
         commands
     }
 
+    /// The switches, while the file that holds them is in effect.
+    fn provider_rows(&self) -> Vec<ProviderRow> {
+        let Some(config) = self.config.as_ref().filter(|c| c.problem.is_none()) else {
+            return Vec::new();
+        };
+        ZealConfig::parse(Path::new("config.toml"), config.text.expose())
+            .map(|parsed| provider_rows(&config.available_backends, &config.provider_keys, &parsed))
+            .unwrap_or_default()
+    }
+
+    /// Turning a provider on saves at once. Turning it off asks first.
+    fn toggle_provider(&mut self) -> Option<ClientCommand> {
+        let row = self.provider_rows().into_iter().nth(self.provider_cursor)?;
+        if row.enabled {
+            self.confirm = Some(Confirm::DisableProvider(row.id));
+            return None;
+        }
+        self.set_provider(&row.id, true)
+    }
+
+    fn set_provider(&mut self, id: &ProviderId, enabled: bool) -> Option<ClientCommand> {
+        let config = self.config.as_ref()?;
+        match set_provider_enabled_toml(config.text.expose(), id, enabled) {
+            Ok(updated) => Some(ClientCommand::UpdateSettings {
+                raw_toml: SecretText::new(updated),
+                expected_sha256: Some(config.sha256.clone()),
+            }),
+            Err(message) => {
+                self.message = Some(message);
+                None
+            }
+        }
+    }
+
     fn config_key(&mut self, c: char) -> Option<ClientCommand> {
         let provider = match c {
             'a' => LlmProviderKind::Anthropic,
@@ -569,6 +643,13 @@ impl SettingsModalState {
                 return None;
             }
             't' => return self.cycle_tui_theme(),
+            ' ' if self.providers_open => return self.toggle_provider(),
+            'p' => {
+                self.providers_open = true;
+                self.provider_cursor = 0;
+                self.scroll = 0;
+                return None;
+            }
             'R' => {
                 self.confirm = Some(Confirm::ResetTuiDefaults);
                 return None;
@@ -692,6 +773,7 @@ impl SettingsModalState {
         text: SecretText,
         sha256: String,
         provider_keys: Vec<ProviderKeyStatus>,
+        available_backends: Vec<BackendAvailability>,
         restart_required: Vec<String>,
         problem: Option<String>,
         sandbox_support: Option<SandboxSupport>,
@@ -718,6 +800,7 @@ impl SettingsModalState {
             text,
             sha256,
             provider_keys,
+            available_backends,
             restart_required,
             problem,
             sandbox_support,
@@ -730,6 +813,25 @@ impl SettingsModalState {
 
     pub(crate) fn set_storage(&mut self, report: DiskUsageReport) {
         self.storage = Some(report);
+    }
+
+    pub(crate) fn set_git_preferences(
+        &mut self,
+        worktrees: WorktreeLocation,
+        origin: Option<(String, String)>,
+        repos: Vec<RepoPullDiscovery>,
+    ) {
+        self.git = Some(GitPreferences {
+            worktrees,
+            origin,
+            repos,
+        });
+    }
+
+    pub(crate) fn set_repo_pull_discovery(&mut self, repos: Vec<RepoPullDiscovery>) {
+        if let Some(git) = &mut self.git {
+            git.repos = repos;
+        }
     }
 
     pub(crate) fn set_cleaned(&mut self, removed: u32, kept: Vec<KeptWorktree>) {
@@ -782,7 +884,15 @@ impl SettingsModalState {
         let (lines, focus) = match self.tab {
             SettingsTab::Profile => (self.profile_lines(width, theme), None),
             SettingsTab::Skills => self.skill_lines(width, context, theme),
-            SettingsTab::Config => (self.config_lines(theme), None),
+            SettingsTab::Config => {
+                let lines = self.config_lines(theme);
+                // The selected switch, or the warning that asks about it, stays visible.
+                let focus = self.providers_open.then(|| match self.confirm {
+                    Some(_) => lines.len().saturating_sub(1),
+                    None => self.provider_cursor + 1,
+                });
+                (lines, focus)
+            }
             SettingsTab::Storage => (self.storage_lines(context, theme), None),
         };
         let max_scroll = lines.len().saturating_sub(height);
@@ -827,13 +937,22 @@ impl SettingsModalState {
                 ask,
             );
         }
-        match self.confirm {
+        match &self.confirm {
+            Some(Confirm::DisableProvider(provider)) => {
+                return Line::styled(
+                    format!(
+                        "Turn off {}? Existing chats keep working. y / n",
+                        escape_untrusted(&provider.label())
+                    ),
+                    ask,
+                );
+            }
             Some(Confirm::CleanUp) => {
                 return Line::styled("Remove worktrees without work of their own? y / n", ask);
             }
             Some(Confirm::DeleteKey(provider)) => {
                 return Line::styled(
-                    format!("Delete the stored {} key? y / n", provider_label(provider)),
+                    format!("Delete the stored {} key? y / n", provider_label(*provider)),
                     ask,
                 );
             }
@@ -860,8 +979,11 @@ impl SettingsModalState {
             SettingsTab::Profile => "d: range | r: refresh | Up/Down: scroll",
             SettingsTab::Skills => "Space: enable/disable | r: refresh | Up/Down: select",
             SettingsTab::Config if self.editor.is_some() => "Ctrl+S: save | Esc: cancel",
+            SettingsTab::Config if self.providers_open => {
+                "Up/Down: select | Space: turn on or off | Esc/p: back"
+            }
             SettingsTab::Config => {
-                "e: edit | t: theme | R: reset TUI | a/o/g: set key | A/O/G: delete"
+                "e: edit | p: providers | t: theme | R: reset TUI | a/o/g: key | A/O/G: delete"
             }
             SettingsTab::Storage => "c: clean up worktrees | r: refresh",
         };
@@ -981,6 +1103,9 @@ impl SettingsModalState {
         let Some(config) = &self.config else {
             return vec![Line::from("Loading...")];
         };
+        if self.providers_open {
+            return self.provider_lines(theme);
+        }
         let mut lines = vec![heading("API Keys", theme)];
         for key in &config.provider_keys {
             let (source, style) = match key.source {
@@ -995,6 +1120,18 @@ impl SettingsModalState {
                 Span::raw(format!("  {:<10} ", provider_label(key.provider))),
                 Span::styled(source, style),
             ]));
+        }
+        let off: Vec<String> = self
+            .provider_rows()
+            .iter()
+            .filter(|row| !row.enabled)
+            .map(|row| escape_untrusted(&row.id.label()))
+            .collect();
+        if !off.is_empty() {
+            lines.push(Line::styled(
+                format!("Off for new chats: {}", off.join(", ")),
+                theme.warning(),
+            ));
         }
         if !config.restart_required.is_empty() {
             lines.push(Line::styled(
@@ -1038,6 +1175,42 @@ impl SettingsModalState {
         lines
     }
 
+    fn provider_lines(&self, theme: Theme) -> Vec<Line<'static>> {
+        let mut lines = vec![heading("Providers for new chats", theme)];
+        for (idx, row) in self.provider_rows().iter().enumerate() {
+            let selected = idx == self.provider_cursor;
+            let mark = if selected { "▶" } else { " " };
+            let (state, style) = if row.enabled {
+                ("on ", theme.success())
+            } else {
+                ("off", theme.warning())
+            };
+            lines.push(Line::from(vec![
+                Span::raw(format!(" {mark} ")),
+                Span::styled(state, style),
+                Span::raw(format!(
+                    " {} - {}",
+                    escape_untrusted(&row.id.label()),
+                    row.ready_text
+                )),
+            ]));
+            if selected && let Some(line) = lines.last_mut() {
+                *line = line.clone().patch_style(theme.selected());
+            }
+        }
+        if let Some(Confirm::DisableProvider(_)) = &self.confirm {
+            lines.push(Line::styled(
+                "New chats, tasks, reviews and subagents will stop using it.",
+                theme.warning(),
+            ));
+            lines.push(Line::styled(
+                "Queued tasks wait. Sign-in and keys are kept. No switch to a paid API.",
+                theme.warning(),
+            ));
+        }
+        lines
+    }
+
     fn storage_lines(&self, context: SettingsContext<'_>, theme: Theme) -> Vec<Line<'static>> {
         if context.workspace_root.is_none() {
             return vec![Line::from("The workspace is not known yet.")];
@@ -1057,6 +1230,9 @@ impl SettingsModalState {
             }
             None => lines.push(Line::from("Loading...")),
         }
+        if let Some(git) = &self.git {
+            lines.extend(git_lines(git, theme));
+        }
         if let Some((removed, kept)) = &self.cleaned {
             lines.push(heading(
                 &format!("Cleanup: {removed} removed, {} kept", kept.len()),
@@ -1072,6 +1248,46 @@ impl SettingsModalState {
         }
         lines
     }
+}
+
+/// Read-only. The folder is changed on the Config tab.
+fn git_lines(git: &GitPreferences, theme: Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let location = &git.worktrees;
+    if let Some(dir) = &location.effective_dir {
+        let kind = if location.configured_root.is_some() {
+            "Custom"
+        } else {
+            "Default"
+        };
+        lines.push(heading(&format!("New worktrees ({kind})"), theme));
+        lines.push(Line::from(format!("  {}", escape_untrusted(dir))));
+    }
+    if let Some(problem) = &location.problem {
+        lines.push(Line::from(format!(
+            "  [WARN] {}",
+            escape_untrusted(problem)
+        )));
+    }
+    if let Some((owner, repo)) = &git.origin {
+        let policy = git
+            .repos
+            .iter()
+            .find(|choice| {
+                choice.owner.eq_ignore_ascii_case(owner) && choice.repo.eq_ignore_ascii_case(repo)
+            })
+            .map_or("Per chat", |choice| match choice.policy {
+                PullDiscoveryPolicy::PerChat => "Per chat",
+                PullDiscoveryPolicy::On => "On",
+                PullDiscoveryPolicy::Off => "Off",
+            });
+        lines.push(Line::from(format!(
+            "Pull request discovery for {}/{}: {policy}",
+            escape_untrusted(owner),
+            escape_untrusted(repo)
+        )));
+    }
+    lines
 }
 
 fn is_text(modifiers: KeyModifiers) -> bool {
@@ -1216,6 +1432,16 @@ fn browser_lines(raw: &str, theme: Theme) -> Vec<Line<'static>> {
         BrowserViewport::Desktop => "desktop",
         BrowserViewport::Mobile => "mobile",
     };
+    let links = match browser.open_links {
+        LinkTarget::System => "system",
+        LinkTarget::Embedded => "embedded",
+    };
+    let search = match browser.search_provider {
+        SearchProvider::Google => "google",
+        SearchProvider::DuckDuckGo => "duckduckgo",
+        SearchProvider::Bing => "bing",
+        SearchProvider::Brave => "brave",
+    };
     let mut lines = vec![heading("Browser", theme)];
     lines.extend(
         [
@@ -1227,7 +1453,13 @@ fn browser_lines(raw: &str, theme: Theme) -> Vec<Line<'static>> {
             ),
             format!("allowed_origins: {}", list(&browser.allowed_origins)),
             format!("blocked_origins: {}", list(&browser.blocked_origins)),
-            "enabled and the lists apply at once, the rest at the next browser start.".to_string(),
+            format!(
+                "open_links: {links}  search_provider: {search}  zoom_percent: {}",
+                browser.zoom_percent
+            ),
+            format!("new_tab_url: {}", shown(&browser.new_tab_url)),
+            "These, enabled and the lists apply at once, the rest at the next browser start."
+                .to_string(),
             "Page JavaScript asks first, also in Auto-Workspace; only YOLO does not.".to_string(),
         ]
         .into_iter()
@@ -1544,6 +1776,7 @@ mod tests {
                 provider: LlmProviderKind::Anthropic,
                 source: ApiKeySource::Environment,
             }],
+            Vec::new(),
             vec!["logging.level".to_string()],
             None,
             None,
@@ -1642,6 +1875,8 @@ mod tests {
             "attach_errors: true",
             "allowed_origins: (none)",
             "blocked_origins: ads.test",
+            "open_links: system  search_provider: google  zoom_percent: 100",
+            "new_tab_url: https://www.google.com/",
             "at the next browser start",
             "only YOLO",
         ] {
@@ -1844,7 +2079,18 @@ mod tests {
             }],
         );
         state.set_rejected(EVIL);
-        screens.push(draw(&state, 100, 30));
+        state.set_git_preferences(
+            WorktreeLocation {
+                effective_dir: Some(EVIL.to_string()),
+                problem: Some(EVIL.to_string()),
+                ..WorktreeLocation::default()
+            },
+            Some((EVIL.to_string(), EVIL.to_string())),
+            Vec::new(),
+        );
+        let screen = draw(&state, 100, 30);
+        assert!(screen.contains("New worktrees (Default)"), "{screen}");
+        screens.push(screen);
 
         let mut state = with_config(&format!("# {EVIL}"));
         screens.push(draw(&state, 100, 30));
@@ -1928,6 +2174,7 @@ mod tests {
                 sha256.to_string(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 None,
                 None,
                 true,
@@ -1980,6 +2227,7 @@ mod tests {
             "hash".to_string(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             Some("this file is not in effect: line 1".to_string()),
             None,
             false,
@@ -1993,6 +2241,7 @@ mod tests {
         state.set_config(
             SecretText::new("[sandbox]\nmode = \"workspace_write\"\n".to_string()),
             "hash".to_string(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             None,
@@ -2021,6 +2270,7 @@ mod tests {
         state.set_config(
             SecretText::new("[sandbox]\nmode = \"off\"\n".to_string()),
             "hash-off".to_string(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             None,
@@ -2065,5 +2315,48 @@ mod tests {
         assert!(state.takes_text());
         state.handle_key(press(KeyCode::Esc), CONTEXT);
         assert!(!state.takes_text());
+    }
+
+    #[test]
+    fn space_turns_the_selected_provider_off_only_after_confirming() {
+        let mut state = with_config("# mine\n");
+        assert!(draw(&state, 80, 24).contains("p: providers"));
+        let press = |state: &mut SettingsModalState, code| {
+            state
+                .handle_key(
+                    KeyEvent::new(code, KeyModifiers::NONE),
+                    SettingsContext::default(),
+                )
+                .expect("handled")
+        };
+        assert!(press(&mut state, KeyCode::Char('p')).is_empty());
+        let screen = draw(&state, 80, 24);
+        assert!(screen.contains("on  Codex - Not installed"), "{screen}");
+        press(&mut state, KeyCode::Down);
+        assert!(press(&mut state, KeyCode::Char(' ')).is_empty());
+        let screen = draw(&state, 80, 24);
+        assert!(screen.contains("Turn off Codex?"), "{screen}");
+        assert!(screen.contains("No switch to a paid API."), "{screen}");
+        assert!(press(&mut state, KeyCode::Char('n')).is_empty());
+
+        // Every row is reachable, however many agents come before it.
+        for _ in 0..20 {
+            press(&mut state, KeyCode::Down);
+        }
+        let screen = draw(&state, 80, 12);
+        assert!(screen.contains("▶ on  Gemini API"), "{screen}");
+        for _ in 0..20 {
+            press(&mut state, KeyCode::Up);
+        }
+        press(&mut state, KeyCode::Down);
+        press(&mut state, KeyCode::Char(' '));
+        let commands = press(&mut state, KeyCode::Char('y'));
+        let [ClientCommand::UpdateSettings { raw_toml, .. }] = commands.as_slice() else {
+            panic!("expected one save, got {commands:?}");
+        };
+        assert_eq!(
+            raw_toml.expose(),
+            "# mine\n\n[providers]\ndisabled = [\"codex\"]\n"
+        );
     }
 }
