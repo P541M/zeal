@@ -2792,6 +2792,19 @@ impl GuiState {
     /// Returns the provider-grouped models visible in the composer model selector popup.
     #[must_use]
     pub fn visible_model_groups(&self) -> Vec<ProviderGroup> {
+        self.model_groups_for(
+            self.active_backend,
+            self.requested_model(),
+            self.acp_agent.as_deref(),
+        )
+    }
+
+    fn model_groups_for(
+        &self,
+        backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+    ) -> Vec<ProviderGroup> {
         let config = &self.settings.parsed_config;
         // A chat with messages keeps offering the provider it already uses.
         let kept = self
@@ -2822,13 +2835,118 @@ impl GuiState {
             })
             .cloned()
             .collect();
-        visible_provider_groups(
-            &keys,
-            &backends,
-            self.active_backend,
-            self.requested_model(),
-            self.acp_agent.as_deref(),
+        visible_provider_groups(&keys, &backends, backend, model, acp_agent)
+    }
+
+    fn side_default_target(&self) -> zeal_protocol::SideChatTarget {
+        if self.settings.config_loaded
+            && self.settings.config_problem.is_none()
+            && let Some(model) = zeal_protocol::explicit_model(
+                self.settings.parsed_config.side_chat.model.as_deref(),
+            )
+        {
+            return zeal_protocol::SideChatTarget {
+                backend: BackendKind::Native,
+                model: Some(model.to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            };
+        }
+        zeal_protocol::SideChatTarget {
+            backend: self.active_backend,
+            model: self.requested_model().map(str::to_string),
+            acp_agent: self.acp_agent.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+        }
+    }
+
+    /// Returns the effective route for side chat tab `tab_id`.
+    #[must_use]
+    pub fn side_target(&self, tab_id: u64) -> zeal_protocol::SideChatTarget {
+        self.right_pane
+            .side(tab_id)
+            .and_then(|s| s.target.clone())
+            .unwrap_or_else(|| self.side_default_target())
+    }
+
+    /// Pins open side chats that have no explicit target yet to the current default.
+    pub fn pin_side_targets(&mut self) {
+        let default = self.side_default_target();
+        self.right_pane.pin_side_targets(&default);
+    }
+
+    /// Returns the provider-grouped models visible in the model picker for side chat `tab_id`.
+    #[must_use]
+    pub fn side_model_groups(&self, tab_id: u64) -> Vec<ProviderGroup> {
+        let target = self.side_target(tab_id);
+        self.model_groups_for(
+            target.backend,
+            target.model.as_deref(),
+            target.acp_agent.as_deref(),
         )
+    }
+
+    /// Resolves the [`ModelSpec`] for side chat tab `tab_id`.
+    #[must_use]
+    pub fn side_model_spec(&self, tab_id: u64) -> ModelSpec {
+        let target = self.side_target(tab_id);
+        let groups = self.side_model_groups(tab_id);
+        resolve_active_model(
+            &groups,
+            target.backend,
+            target.model.as_deref(),
+            target.acp_agent.as_deref(),
+        )
+    }
+
+    /// Returns the effective [`ReasoningLevel`] displayed for side chat tab `tab_id`.
+    #[must_use]
+    pub fn side_reasoning_level(&self, tab_id: u64) -> Option<ReasoningLevel> {
+        let target = self.side_target(tab_id);
+        let spec = self.side_model_spec(tab_id);
+        effective_reasoning_level(&spec, target.reasoning_effort.as_deref())
+    }
+
+    /// Sets the model for side chat tab `tab_id` without touching the main session.
+    pub fn select_side_model(&mut self, tab_id: u64, spec: &ModelSpec) -> Result<(), String> {
+        if spec.backend != BackendKind::Native {
+            return Err(
+                "Side chat runs on API models only. Choose an Anthropic, OpenAI or Gemini API model."
+                    .to_string(),
+            );
+        }
+        let current = self.side_target(tab_id);
+        if crate::models::is_current_selection(
+            spec,
+            current.backend,
+            current.model.as_deref(),
+            current.acp_agent.as_deref(),
+            current.reasoning_effort.as_deref(),
+        ) {
+            return Ok(());
+        }
+        let clamped =
+            crate::models::reasoning_for_selection(spec, self.side_reasoning_level(tab_id));
+        let wire_effort = clamped.map(|lvl| lvl.as_wire_str().to_string());
+        let wire_model = (!spec.id.is_empty()).then(|| spec.id.clone());
+        if let Some(side) = self.right_pane.side_mut(tab_id) {
+            side.target = Some(zeal_protocol::SideChatTarget {
+                backend: spec.backend,
+                model: wire_model,
+                acp_agent: spec.acp_agent.clone(),
+                reasoning_effort: wire_effort,
+            });
+        }
+        Ok(())
+    }
+
+    /// Sets the reasoning level for side chat tab `tab_id` without touching the main session.
+    pub fn set_side_reasoning(&mut self, tab_id: u64, level: Option<ReasoningLevel>) {
+        let mut target = self.side_target(tab_id);
+        target.reasoning_effort = level.map(|lvl| lvl.as_wire_str().to_string());
+        if let Some(side) = self.right_pane.side_mut(tab_id) {
+            side.target = Some(target);
+        }
     }
 
     /// Resolves the [`ModelSpec`] for the active session's backend/model/acp_agent.
@@ -2920,44 +3038,35 @@ impl GuiState {
     /// Presentation model for the side-chat model trigger (selection only; side chat turns
     /// are not confirmed by main-session reports).
     #[must_use]
-    pub fn side_chat_model_trigger(&self) -> ModelTrigger {
-        let spec = self.active_model_spec();
-        if self.active_backend == BackendKind::Acp {
-            return ModelTrigger {
-                name: spec.display_name,
-                note: None,
-                tooltip: "Select model & reasoning mode".to_string(),
-            };
-        }
-        let is_native_config_default = self.active_backend == BackendKind::Native
-            && zeal_protocol::explicit_model(self.model.as_deref()).is_none()
-            && self.requested_model().is_some();
-        let prefix = if is_native_config_default {
-            "Default from config.toml. "
+    pub fn side_chat_model_trigger(&self, tab_id: u64) -> ModelTrigger {
+        let target = self.side_target(tab_id);
+        let spec = self.side_model_spec(tab_id);
+        let requested = zeal_protocol::explicit_model(target.model.as_deref());
+        let name = if target.backend == BackendKind::Acp {
+            spec.display_name.clone()
+        } else if let Some(requested) = requested {
+            let catalog = crate::models::curated_catalog(&self.available_backends);
+            catalog
+                .iter()
+                .find(|entry| {
+                    entry.backend == target.backend
+                        && zeal_protocol::same_model(&entry.id, requested)
+                })
+                .map_or_else(|| requested.to_string(), |entry| entry.display_name.clone())
         } else {
-            ""
+            spec.display_name.clone()
         };
-        match self.requested_model() {
-            None => ModelTrigger {
-                name: spec.display_name,
-                note: None,
-                tooltip: format!("{prefix}Provider default."),
-            },
-            Some(requested) => {
-                let catalog = crate::models::curated_catalog(&self.available_backends);
-                let name = catalog
-                    .iter()
-                    .find(|entry| {
-                        entry.backend == self.active_backend
-                            && zeal_protocol::same_model(&entry.id, requested)
-                    })
-                    .map_or_else(|| requested.to_string(), |entry| entry.display_name.clone());
-                ModelTrigger {
-                    name,
-                    note: None,
-                    tooltip: format!("{prefix}Requested `{requested}`."),
-                }
-            }
+        let tooltip = if target.backend != BackendKind::Native {
+            "Side chat runs on API models only. Choose an Anthropic, OpenAI or Gemini API model for this side chat.".to_string()
+        } else if let Some(requested) = requested {
+            format!("Requested `{requested}`.")
+        } else {
+            "Provider default.".to_string()
+        };
+        ModelTrigger {
+            name,
+            note: None,
+            tooltip,
         }
     }
 
@@ -3565,6 +3674,7 @@ impl GuiState {
 
     /// Remembers the backend settings, to show them again if the daemon refuses a change.
     pub fn snapshot_backend(&mut self) {
+        self.pin_side_targets();
         self.backend_before_change = Some(BackendSnapshot {
             backend: self.active_backend,
             model: self.model.clone(),
@@ -7839,6 +7949,8 @@ impl GuiState {
                     && active == Some(pending.session_id.as_str())
                 {
                     self.restore_submission();
+                    // shortcut: CommandRejected carries no command ID, so a concurrent rejection can restore a sent side draft.
+                    self.right_pane.restore_refused_side_question();
                     self.pending_submission = None;
                     self.status_message =
                         Some("Your last message was not sent. It is back in the composer.".into());
@@ -8307,6 +8419,8 @@ impl GuiState {
                     self.session_switch_failed = true;
                 }
                 self.restore_submission();
+                // shortcut: CommandRejected carries no command ID, so a concurrent rejection can restore a sent side draft.
+                self.right_pane.restore_refused_side_question();
                 if let Some(before) = self.backend_before_change.take() {
                     self.active_backend = before.backend;
                     self.model = before.model;

@@ -9,7 +9,7 @@ use zeal_protocol::{
     ChangeAttribution, CheckoutMode, CheckpointSummary, ClientCommand, CrossReviewSummary,
     DiffHunk, DiffLineKind, FileDiff, FileDiffStatus, ProviderHealthEntry, ReviewFinding,
     ReviewSeverity, SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity,
-    SessionSummary, SubagentSummary, TaskStatus, TaskSummary, WorkspaceFileEntry,
+    SessionSummary, SideChatTarget, SubagentSummary, TaskStatus, TaskSummary, WorkspaceFileEntry,
 };
 
 /// Lines of a file that are requested at once.
@@ -116,8 +116,12 @@ pub struct SideChatPanelState {
     pub source_session_id: Option<String>,
     /// Calm inline explanation shown when "Back to source" cannot reveal the quoted message.
     pub source_notice: Option<String>,
+    /// Per-thread model and reasoning override (`None` follows the default until pinned).
+    pub target: Option<SideChatTarget>,
     /// True between emitting a send command and receiving its question event.
     pub pending_send: bool,
+    /// Draft and attachments of a question that has been sent but not yet confirmed by an event.
+    unconfirmed: Option<(String, Vec<crate::state::AttachedFile>)>,
     /// When the latest question arrived; anchors its thinking animation.
     pub asked_at: Option<std::time::Instant>,
     /// Preserved scroll position for this tab's transcript.
@@ -134,13 +138,14 @@ impl SideChatPanelState {
         }
     }
 
-    /// Clears all side chat entries and pending state.
+    /// Clears all side chat entries and pending state while keeping this thread's target.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.pending_send = false;
+        self.unconfirmed = None;
     }
 
-    /// Clears transcript, draft, attachments, quote, and pending state for a session switch.
+    /// Clears transcript, draft, attachments, quote, target, and pending state for a session switch.
     pub fn reset_for_session(&mut self) {
         self.entries.clear();
         self.draft.clear();
@@ -149,7 +154,9 @@ impl SideChatPanelState {
         self.source_seq = None;
         self.source_session_id = None;
         self.source_notice = None;
+        self.target = None;
         self.pending_send = false;
+        self.unconfirmed = None;
         self.scroll_offset = 0;
         if self.thread_id.is_some() {
             self.thread_id = Some(new_side_thread_id());
@@ -179,6 +186,7 @@ impl SideChatPanelState {
             self.entries.clear();
         }
         self.pending_send = false;
+        self.unconfirmed = None;
         self.asked_at = Some(std::time::Instant::now());
         self.entries.push(SideChatEntry {
             question_seq: seq,
@@ -246,6 +254,14 @@ impl SideChatPanelState {
         self.pending_send || self.entries.last().is_some_and(|e| e.answer.is_none())
     }
 
+    /// Records that a side chat question was sent and holds the draft until the event arrives.
+    pub fn mark_sent(&mut self) {
+        self.pending_send = true;
+        let draft = std::mem::take(&mut self.draft);
+        let attachments = std::mem::take(&mut self.attachments);
+        self.unconfirmed = Some((draft, attachments));
+    }
+
     /// Builds a `SendSideChatMessage` command scoped to this tab's thread.
     #[must_use]
     pub fn build_send_command(
@@ -260,7 +276,7 @@ impl SideChatPanelState {
             fresh,
             thread_id: self.thread_id.clone(),
             quote: self.quote.clone(),
-            target: None,
+            target: self.target.clone(),
         }
     }
 
@@ -2297,6 +2313,31 @@ impl RightPaneState {
         self.default_side_chat.clear();
         for side in self.side_chats.values_mut() {
             side.clear();
+        }
+    }
+
+    /// Restores any pending side-chat draft after a `CommandRejected` event.
+    pub fn restore_refused_side_question(&mut self) {
+        for side in std::iter::once(&mut self.default_side_chat).chain(self.side_chats.values_mut())
+        {
+            if side.pending_send {
+                side.pending_send = false;
+                if let Some((draft, attachments)) = side.unconfirmed.take() {
+                    if side.draft.is_empty() {
+                        side.draft = draft;
+                    }
+                    if side.attachments.is_empty() {
+                        side.attachments = attachments;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pins every open side chat tab that has not chosen a target yet to `default`.
+    pub fn pin_side_targets(&mut self, default: &SideChatTarget) {
+        for side in self.side_chats.values_mut() {
+            side.target.get_or_insert_with(|| default.clone());
         }
     }
 

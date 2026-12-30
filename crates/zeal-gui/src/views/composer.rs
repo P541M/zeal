@@ -816,21 +816,22 @@ pub(crate) fn render_model_popover_anchored(
     } else {
         MODEL_POPUP_DURATION
     };
-    let all_groups = state.visible_model_groups();
+    let all_groups = app.picker_groups();
     let search_query = state.model_search_query.trim();
     let visible_groups = if search_query.is_empty() {
         all_groups
     } else {
         filter_provider_groups(&all_groups, search_query)
     };
-    let active_spec = state.active_model_spec();
-    let active_reasoning = state.active_reasoning_level();
+    let active_spec = app.picker_spec();
+    let active_reasoning = app.picker_reasoning();
     let display_reasoning = app.reasoning_drag_preview_level.or(active_reasoning);
     let any_connected =
         has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
-    let streaming = state.streaming;
+    let streaming = app.picker_locked();
     let popover_bg = tokens.popover_bg();
-    let search_focused = state.key_target() == KeyTarget::ModelSearch || app.side_model_menu_open;
+    let search_focused =
+        state.key_target() == KeyTarget::ModelSearch || app.side_model_menu_tab.is_some();
     let total_visible_rows: usize = visible_groups.iter().map(|g| g.models.len()).sum();
     let focused_row_idx = super::clamp_picker_index(app.model_picker_selected, total_visible_rows);
 
@@ -1181,7 +1182,7 @@ fn render_thermal_matrix_slider(
 ) -> gpui::AnyElement {
     let stops = &active_spec.supported_reasoning;
     let theme_mode = app.state.theme_mode;
-    let streaming = app.state.streaming;
+    let streaming = app.picker_locked();
 
     if stops.len() < 2 {
         return div()
@@ -1329,10 +1330,10 @@ fn render_thermal_matrix_slider(
                     }
                 }))
                 .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _w, cx| {
-                    if app.state.streaming || app.reasoning_dragging {
+                    if app.picker_locked() || app.reasoning_dragging {
                         return;
                     }
-                    let spec = app.state.active_model_spec();
+                    let spec = app.picker_spec();
                     if spec.supported_reasoning.len() < 2 {
                         return;
                     }
@@ -1354,10 +1355,10 @@ fn render_thermal_matrix_slider(
                     MouseButton::Left,
                     cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
-                        if app.state.streaming {
+                        if app.picker_locked() {
                             return;
                         }
-                        let spec = app.state.active_model_spec();
+                        let spec = app.picker_spec();
                         if spec.supported_reasoning.len() < 2 {
                             return;
                         }
