@@ -2021,6 +2021,7 @@ async fn hub_edit_conflict() {
 
 const CODEX_OFF: &str = "[providers]\ndisabled = [\"codex\"]\n";
 
+#[allow(clippy::type_complexity)]
 fn gated_codex() -> (
     impl FnOnce(&Arc<EventStore>, &LiveConfig, &Path) -> BackendRegistry,
     mpsc::UnboundedReceiver<Started>,

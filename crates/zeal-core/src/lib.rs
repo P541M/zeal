@@ -55,9 +55,9 @@ pub use config::{
     AcpAgentEntry, AcpSettings, AppearanceConfig, BrowserSettings, BrowserViewport,
     CheckpointConfig, CodexSettings, ContextConfig, DaemonConfig, KeybindingsConfig, LiveConfig,
     LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
-    NotificationConfig, PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig,
-    ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel, UpdateSettings,
-    ZealConfig,
+    NotificationConfig, PermissionsConfig, PluginSettings, ProvidersConfig, QueueConfig,
+    RepoMapConfig, ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel,
+    UpdateSettings, ZealConfig,
 };
 pub use engine::pull_requests::extract_created_pull;
 pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};
@@ -76,7 +76,7 @@ pub use permissions::{
     BrokerVerdict, BrowserAccess, BrowserActionKind, PermissionBroker, PolicyOverlay,
     ToolActionKind, ToolPermissionRequest, canonicalize_with_ancestors, redact_secrets,
 };
-pub use providers::{ProviderId, ProviderRow, ProvidersConfig, provider_rows};
+pub use providers::{ProviderId, ProviderRow, provider_rows};
 pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
 pub use review::{parse_review_findings, select_reviewer_backend};
 pub use routing::{RateLimitTracker, TRACKED_PROVIDERS};

@@ -1,6 +1,6 @@
 use crate::CoreError;
 use crate::permissions::redact_secrets;
-use crate::providers::{ProviderId, ProvidersConfig};
+use crate::providers::ProviderId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
@@ -885,6 +885,20 @@ impl ToolOutputConfig {
             return Err("inline_event_bytes must not exceed max_retained_bytes".to_string());
         }
         Ok(())
+    }
+}
+
+/// `[providers]` of the user's own `config.toml`. Project files cannot set it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProvidersConfig {
+    pub disabled: Vec<ProviderId>,
+}
+
+impl ProvidersConfig {
+    #[must_use]
+    pub fn is_enabled(&self, id: &ProviderId) -> bool {
+        !self.disabled.contains(id)
     }
 }
 

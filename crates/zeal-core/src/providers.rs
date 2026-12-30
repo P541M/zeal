@@ -117,20 +117,6 @@ impl ProviderId {
     }
 }
 
-/// `[providers]` of the user's own `config.toml`. Project files cannot set it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ProvidersConfig {
-    pub disabled: Vec<ProviderId>,
-}
-
-impl ProvidersConfig {
-    #[must_use]
-    pub fn is_enabled(&self, id: &ProviderId) -> bool {
-        !self.disabled.contains(id)
-    }
-}
-
 impl ZealConfig {
     /// The turned-off provider that this route would use, if any.
     #[must_use]
