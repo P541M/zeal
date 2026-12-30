@@ -2474,8 +2474,10 @@ fn render_link_pr_form(
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.accent_text))
                 .child(format!(
-                    "Preview: {}/{} #{}",
-                    preview.owner, preview.repo, preview.number
+                    "Preview: {} #{}",
+                    app.state
+                        .shown_name(&format!("{}/{}", preview.owner, preview.repo)),
+                    preview.number
                 )),
         );
     } else if let Some(err) = &app.state.link_pr_error {
@@ -2607,9 +2609,12 @@ fn render_review_menu(
         .filter(|b| Some(b) != head.as_ref());
     let shared = match (&app.state.pull_origin, &branch) {
         (Some((owner, repo)), Some(branch)) => format!(
-            "{}/{} and branch {branch}",
-            sanitize_single_line(owner),
-            sanitize_single_line(repo)
+            "{} and branch {branch}",
+            app.state.shown_name(&format!(
+                "{}/{}",
+                sanitize_single_line(owner),
+                sanitize_single_line(repo)
+            ))
         ),
         _ => "this repository and branch name".to_string(),
     };
@@ -3460,9 +3465,12 @@ fn render_diffs_tab(
                                     .text_color(ThemeTokens::color(color))
                                     .tooltip(text_tooltip(
                                         format!(
-                                            "Open checks and discussion of {}/{} #{}",
-                                            sanitize_single_line(&key.owner),
-                                            sanitize_single_line(&key.repo),
+                                            "Open checks and discussion of {} #{}",
+                                            app.state.shown_name(&format!(
+                                                "{}/{}",
+                                                sanitize_single_line(&key.owner),
+                                                sanitize_single_line(&key.repo)
+                                            )),
                                             key.number
                                         ),
                                         tokens,
