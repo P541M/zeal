@@ -4052,6 +4052,7 @@ impl ZealGuiApp {
             SettingsFocus::DefaultModel => edit(&mut self.state.settings.default_model_input),
             SettingsFocus::AllowlistHost => edit(&mut self.state.settings.host_input),
             SettingsFocus::MemoryFilter => edit(&mut self.state.settings.memory_filter),
+            SettingsFocus::HistorySearch => edit(&mut self.state.settings.history_query),
             SettingsFocus::AuditFilter => edit(&mut self.state.settings.audit_filter),
             SettingsFocus::AllowedOrigin => edit(&mut self.state.settings.allowed_origin_input),
             SettingsFocus::BlockedOrigin => edit(&mut self.state.settings.blocked_origin_input),
@@ -4259,6 +4260,7 @@ impl ZealGuiApp {
                 SettingsFocus::BlockedOrigin => self.add_origin(OriginList::Blocked, cx),
                 SettingsFocus::NewTabUrl => self.save_new_tab_url(cx),
                 SettingsFocus::AllowlistHost => self.add_allowlist_host(cx),
+                SettingsFocus::HistorySearch => self.search_history(cx),
                 SettingsFocus::MemoryFilter => {
                     if let Some(sid) = self.state.active_session_id.clone() {
                         let cmd = self.state.settings.build_list_memories_command(&sid);

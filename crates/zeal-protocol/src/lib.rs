@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 37;
+pub const PROTOCOL_VERSION: u32 = 39;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2596,6 +2596,17 @@ pub struct DetectedBrowser {
     pub path: String,
 }
 
+/// One page of a workspace's browsing history. Only the origin is kept: a path, query or
+/// fragment can hold a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserHistoryEntry {
+    pub id: i64,
+    pub origin: SecretText,
+    pub title: SecretText,
+    /// Seconds since the Unix epoch.
+    pub visited_at: i64,
+}
+
 /// Commands sent from a client (TUI, GUI, CLI, or test harness) to `zeal-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -3221,6 +3232,20 @@ pub enum ClientCommand {
         #[serde(default)]
         workspace_root: Option<String>,
     },
+    /// Lists the browsing history of `workspace_root` whose title or host contains `query`.
+    GetBrowserHistory {
+        workspace_root: String,
+        query: SecretText,
+    },
+    /// Deletes one history entry of `workspace_root`. Cookies and sign-ins stay.
+    DeleteBrowserHistoryEntry {
+        workspace_root: String,
+        entry_id: i64,
+    },
+    /// Deletes the whole browsing history of `workspace_root`. Cookies and sign-ins stay.
+    ClearBrowserHistory {
+        workspace_root: String,
+    },
     /// Triggers an on-demand signed release check.
     CheckForUpdate,
     /// Starts an interactive sign-in flow for an external CLI provider (`claude` or `codex`).
@@ -3340,6 +3365,9 @@ impl ClientCommand {
                 | Self::CloseBrowser { .. }
                 | Self::ClearBrowserProfile { .. }
                 | Self::GetBrowserInfo { .. }
+                | Self::GetBrowserHistory { .. }
+                | Self::DeleteBrowserHistoryEntry { .. }
+                | Self::ClearBrowserHistory { .. }
                 | Self::CheckForUpdate
                 | Self::StartProviderLogin { .. }
                 | Self::GetProviderLoginPrompt { .. }
@@ -4007,6 +4035,11 @@ pub enum ServerEvent {
         #[serde(default)]
         profile_bytes: Option<u64>,
     },
+    /// Browsing history of one workspace, newest first, for Settings -> History.
+    BrowserHistory {
+        workspace_root: String,
+        entries: Vec<BrowserHistoryEntry>,
+    },
     /// Result of a scheduled or on-demand signed update check.
     UpdateStatus {
         current_version: String,
@@ -4053,6 +4086,7 @@ impl ServerEvent {
             | Self::BrowserFrame { .. }
             | Self::BrowserConsoleEvent { .. }
             | Self::BrowserInfo { .. }
+            | Self::BrowserHistory { .. }
             | Self::UpdateStatus { .. }
             | Self::SessionChanges { .. }
             | Self::BranchChanges { .. }

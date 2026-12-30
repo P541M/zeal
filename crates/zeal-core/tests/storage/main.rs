@@ -1,3 +1,4 @@
+mod browser_history;
 mod checkpoint_store;
 mod config_and_paths;
 mod memory_store;

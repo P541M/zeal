@@ -850,6 +850,10 @@ pub struct BrowserSettings {
     pub new_tab_url: String,
     /// Zoom of every page, from 50 to 200.
     pub zoom_percent: u16,
+    /// Keeps a local history of the pages of the managed browser. Off unless turned on.
+    pub save_history: bool,
+    /// Days until a history entry is deleted, from 1 to 365.
+    pub history_retention_days: u16,
 }
 
 impl Default for BrowserSettings {
@@ -867,6 +871,8 @@ impl Default for BrowserSettings {
             search_provider: SearchProvider::Google,
             new_tab_url: DEFAULT_NEW_TAB_URL.to_string(),
             zoom_percent: 100,
+            save_history: false,
+            history_retention_days: 30,
         }
     }
 }
@@ -880,6 +886,9 @@ impl BrowserSettings {
         }
         if !(50..=200).contains(&self.zoom_percent) {
             return Err("zoom_percent must be between 50 and 200".to_string());
+        }
+        if !(1..=365).contains(&self.history_retention_days) {
+            return Err("history_retention_days must be between 1 and 365".to_string());
         }
         Ok(())
     }

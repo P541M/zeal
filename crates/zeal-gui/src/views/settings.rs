@@ -1229,6 +1229,10 @@ pub(super) fn inline_search_bar(
                             SettingsFocus::McpSearch => app.state.settings.mcp_search.clear(),
                             SettingsFocus::HooksSearch => app.state.settings.hooks_search.clear(),
                             SettingsFocus::MemoryFilter => app.state.settings.memory_filter.clear(),
+                            SettingsFocus::HistorySearch => {
+                                app.state.settings.history_query.clear();
+                                app.search_history(cx);
+                            }
                             SettingsFocus::AuditFilter => app.state.settings.audit_filter.clear(),
                             SettingsFocus::ProjectSearch => app.state.projects_page.search.clear(),
                             SettingsFocus::ArchiveSearch => {

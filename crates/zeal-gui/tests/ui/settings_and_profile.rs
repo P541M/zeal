@@ -6,10 +6,10 @@ use zeal_gui::palette::{PaletteAction, build_palette_items};
 use zeal_gui::projects::{FolderStatus, probe_folder};
 use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::settings_model::{
-    HeatmapGrid, NewSkillForm, NewTabChoice, OriginList, SettingsFocus, SettingsSection,
-    TomlEditError, can_edit_skill, check_origin_entry, editor_lines, export_usage_csv,
-    export_usage_json, next_zoom, set_toml_value, step_value, validate_skill_markdown,
-    weekday_from_iso,
+    HeatmapGrid, HistoryDeletion, NewSkillForm, NewTabChoice, OriginList, SettingsFocus,
+    SettingsSection, TomlEditError, can_edit_skill, check_origin_entry, editor_lines,
+    export_usage_csv, export_usage_json, next_zoom, set_toml_value, step_value,
+    validate_skill_markdown, weekday_from_iso,
 };
 use zeal_gui::shortcuts::{Movement, ShortcutAction};
 use zeal_gui::state::{ChatBlock, GuiState};
@@ -1614,6 +1614,71 @@ fn origin_entries_are_checked_before_saving() {
 
     let raw = saved_toml(state.settings.remove_origin(OriginList::Allowed, "a.test"));
     assert!(raw.contains("allowed_origins = []"), "{raw}");
+}
+
+#[test]
+fn deleting_history_needs_a_second_click_and_stays_in_the_workspace() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    let commands = state.open_settings(SettingsSection::History);
+    let list = ClientCommand::GetBrowserHistory {
+        workspace_root: "E:\\repo".to_string(),
+        query: "".into(),
+    };
+    assert!(commands.contains(&list));
+    state.apply_event(snapshot("", "h1"));
+
+    for (deletion, command) in [
+        (
+            HistoryDeletion::Entry(7),
+            ClientCommand::DeleteBrowserHistoryEntry {
+                workspace_root: "E:\\repo".to_string(),
+                entry_id: 7,
+            },
+        ),
+        (
+            HistoryDeletion::All,
+            ClientCommand::ClearBrowserHistory {
+                workspace_root: "E:\\repo".to_string(),
+            },
+        ),
+    ] {
+        let settings = &mut state.settings;
+        assert!(
+            settings
+                .click_delete_history("E:\\repo", deletion)
+                .is_empty()
+        );
+        // The first click of one workspace does not confirm for another.
+        assert!(
+            settings
+                .click_delete_history("E:\\other", deletion)
+                .is_empty()
+        );
+        assert!(
+            settings
+                .click_delete_history("E:\\repo", deletion)
+                .is_empty()
+        );
+        assert_eq!(
+            settings.click_delete_history("E:\\repo", deletion),
+            [command, list.clone()]
+        );
+        // Another deletion takes the first click back, and never touches the profile.
+        assert!(
+            settings
+                .click_delete_history("E:\\repo", deletion)
+                .is_empty()
+        );
+        assert!(settings.click_clear_profile("E:\\repo").is_empty());
+        assert!(!settings.history_armed("E:\\repo", deletion));
+    }
+
+    // A shorter retention deletes entries, so it asks first; a longer one does not.
+    assert!(state.settings.select_retention("E:\\repo", 7).is_empty());
+    let commands = state.settings.select_retention("E:\\repo", 7);
+    assert!(saved_toml(commands.first().cloned()).contains("history_retention_days = 7"));
+    state.apply_event(snapshot("[browser]\nhistory_retention_days = 7\n", "h2"));
+    assert!(!state.settings.select_retention("E:\\repo", 90).is_empty());
 }
 
 #[test]

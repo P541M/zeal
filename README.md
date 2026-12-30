@@ -320,6 +320,10 @@ Browsing preferences are under **Settings → Browser → Browsing**, in `[brows
 | Search engine (`"google"`, `"duckduckgo"`, `"bing"`, `"brave"`) | `search_provider` | `"google"` |
 | Page of a new Browser tab (`http`, `https` or `about:blank`) | `new_tab_url` | `"https://www.google.com/"` |
 | Zoom of every page, 50 to 200 percent | `zoom_percent` | `100` |
+| Keep a local browsing history | `save_history` | `false` |
+| Days until history is deleted, 1 to 365 | `history_retention_days` | `30` |
+
+**Settings → Browser → History & Site Data** shows the open workspace's profile and history. History is off until you turn it on. It keeps the site and page title of pages that Zeal's browser loads, never paths or query strings, and nothing from temporary profiles or your own browser. You can search it by title or host and delete one entry or all of the workspace's. Clearing the browser profile, which signs you out, is a separate action. Each deletion needs a second click.
 
 In the URL bar, Enter opens an address and searches everything else. Local paths, local addresses and text that looks like it holds a password are never searched. A new Browser tab loads its page only when the chat has no page yet. Zeal's browser has its own profile, so a link opened there may ask you to sign in. Zoom applies at once, to the pages that agents use too. Above 100 percent the live picture is softer; agent screenshots stay sharp.
 
