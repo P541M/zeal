@@ -13,6 +13,9 @@ pub const DEFAULT_SCROLLBACK_LEN: usize = 1000;
 /// problems in `vt100` when `scrollback_offset > rows`.
 const VT_PROBE_SCROLLBACK: usize = 32;
 
+/// Longest shell title that is kept.
+const MAX_TITLE_CHARS: usize = 200;
+
 /// Minimum dimensions passed to `vt100::Parser` to avoid a
 /// `col_wrap` underflow when `rows == 1` or when a wide character wraps on
 /// `cols == 1`.
@@ -140,13 +143,27 @@ pub struct TerminalInputModes {
     pub bracketed_paste: bool,
 }
 
+/// The window title the shell set, kept only to label the terminal's tab.
+#[derive(Default)]
+struct Title(String);
+
+impl vt100::Callbacks for Title {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.0 = String::from_utf8_lossy(title)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_TITLE_CHARS)
+            .collect();
+    }
+}
+
 /// Headless-testable VT100/ANSI screen state wrapping `vt100::Parser`.
 ///
 /// Terminal output is treated as untrusted: this model only updates its cell
-/// grid and input mode flags, never acting on OSC clipboard/title/hyperlink
-/// sequences and never generating responses back to the PTY.
+/// grid, input mode flags and tab label, never acting on OSC clipboard or
+/// hyperlink sequences and never generating responses back to the PTY.
 pub struct TerminalScreen {
-    parser: vt100::Parser,
+    parser: vt100::Parser<Title>,
     display_rows: u16,
     display_cols: u16,
     scrollback: VecDeque<Vec<TerminalCell>>,
@@ -179,7 +196,12 @@ impl TerminalScreen {
         let vt_rows = vt_dim(display_rows);
         let vt_cols = vt_dim(display_cols);
         Self {
-            parser: vt100::Parser::new(vt_rows, vt_cols, VT_PROBE_SCROLLBACK),
+            parser: vt100::Parser::new_with_callbacks(
+                vt_rows,
+                vt_cols,
+                VT_PROBE_SCROLLBACK,
+                Title::default(),
+            ),
             display_rows,
             display_cols,
             scrollback: VecDeque::new(),
@@ -208,7 +230,7 @@ impl TerminalScreen {
     ///
     /// Partial ANSI escape sequences and multi-byte UTF-8 sequences split
     /// across calls are handled seamlessly. Untrusted OSC sequences and
-    /// terminal queries are ignored without side effects or responses.
+    /// terminal queries cause no side effects or responses.
     pub fn process_bytes(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -265,14 +287,45 @@ impl TerminalScreen {
         self.parser.screen_mut().set_scrollback(0);
     }
 
+    /// The title the shell last set, without control characters.
+    #[must_use]
+    pub fn title(&self) -> Option<&str> {
+        Some(self.parser.callbacks().0.as_str()).filter(|title| !title.is_empty())
+    }
+
     /// Resizes the terminal grid. Zero dimensions are clamped to `1`.
     pub fn resize(&mut self, rows: u16, cols: u16) {
+        self.keep_rows_above(rows.max(1));
         self.display_rows = rows.max(1);
         self.display_cols = cols.max(1);
         let vt_rows = vt_dim(self.display_rows);
         let vt_cols = vt_dim(self.display_cols);
         self.parser.screen_mut().set_scrollback(0);
         self.parser.screen_mut().set_size(vt_rows, vt_cols);
+    }
+
+    /// Before the grid gets shorter than the cursor's line, moves the top lines into the
+    /// scrollback. `vt100` alone would drop the bottom lines, the newest ones.
+    fn keep_rows_above(&mut self, rows: u16) {
+        let screen = self.parser.screen();
+        let lines = (screen.cursor_position().0 + 1).saturating_sub(vt_dim(rows).get());
+        if lines == 0 || screen.alternate_screen() {
+            return;
+        }
+        for row in 0..lines {
+            let cells = extract_row_cells(self.parser.screen(), row, self.display_cols);
+            self.scrollback.push_back(cells);
+        }
+        while self.scrollback.len() > DEFAULT_SCROLLBACK_LEN {
+            self.scrollback.pop_front();
+        }
+        if self.scroll_offset > 0 {
+            self.scroll_offset =
+                (self.scroll_offset + usize::from(lines)).min(self.scrollback.len());
+        }
+        // Scroll the grid up and keep the cursor on its line.
+        self.parser
+            .process(format!("\x1b[{lines}S\x1b[{lines}A").as_bytes());
     }
 
     /// Returns the active `(rows, cols)` dimensions of the terminal grid.
@@ -799,6 +852,17 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_the_grid_keeps_the_newest_lines_and_the_history() {
+        let mut screen = TerminalScreen::new(6, 20);
+        screen.process_bytes(b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        screen.resize(3, 20);
+        assert_eq!(screen.visible_lines(), ["4", "5", "6"]);
+        assert_eq!(screen.cursor_position(), (2, 1));
+        screen.scroll_up(3);
+        assert_eq!(screen.visible_lines(), ["1", "2", "3"]);
+    }
+
+    #[test]
     fn vt100_screen_tracks_exit_code_and_ignores_untrusted_osc_and_queries() {
         let mut screen = TerminalScreen::new(6, 40);
         assert!(!screen.is_exited());
@@ -810,6 +874,7 @@ mod tests {
         );
         let lines = screen.visible_lines();
         assert_eq!(lines[0], "click");
+        assert_eq!(screen.title(), Some("evil-title"));
 
         screen.set_exited(Some(0));
         assert!(screen.is_exited());

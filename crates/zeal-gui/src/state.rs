@@ -6,7 +6,7 @@ use crate::activity_model::{
 };
 use crate::browser_model::{AddressEntry, key_to_input, parse_address};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
-use crate::markdown::{markdown_links, parse_streaming_markdown};
+use crate::markdown::{MarkdownBlock, markdown_links, parse_streaming_markdown};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
     visible_provider_groups,
@@ -14,7 +14,9 @@ use crate::models::{
 use crate::palette::CommandPaletteState;
 use crate::projects::ProjectsPage;
 use crate::provider_login::{ProviderLoginState, cli_sign_in_label};
-use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts};
+use crate::right_pane::{
+    ChangesViewState, LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts,
+};
 use crate::settings_model::{GitPreferences, SettingsFocus, SettingsSection, SettingsViewState};
 use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
 use crate::terminal_model::TerminalScreen;
@@ -24,7 +26,9 @@ use crate::theme::{
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use zeal_core::config::{LinkTarget, set_default_backend_toml, set_setup_status_toml};
+use zeal_core::config::{
+    LinkTarget, ReviewComparison, set_default_backend_toml, set_setup_status_toml,
+};
 use zeal_core::{AppearanceConfig, ProviderId, provider_rows, set_provider_enabled_toml};
 use zeal_protocol::ProviderKeyStatus;
 use zeal_protocol::TurnFailureKind;
@@ -2228,6 +2232,8 @@ pub enum MessageActionKind {
     Link(usize),
     /// Copies the destination of the nth web link of the message.
     CopyLink(usize),
+    /// Copies the body of the nth code block of the message.
+    CopyCode(usize),
 }
 
 /// Which transcript message action currently holds keyboard focus.
@@ -5725,6 +5731,7 @@ impl GuiState {
     ) -> Option<ClientCommand> {
         let session_id = self.active_session_id.clone()?;
         let next_gen = self.changes_generation.wrapping_add(1);
+        let (_, default_base) = self.settings.review_defaults(&self.workspace_root);
         let diffs = self.right_pane.diffs_mut(tab_id)?;
         let cmd = if let Some(p) = path {
             let revisions = diffs.branch.comparison.as_ref()?.revisions.clone()?;
@@ -5738,7 +5745,7 @@ impl GuiState {
             }
         } else {
             let branch = diffs.branch.branch.clone();
-            let base = diffs.branch.base.clone();
+            let base = diffs.branch.base.clone().or(default_base);
             diffs.branch.expect_summary(next_gen);
             ClientCommand::GetBranchChanges {
                 session_id,
@@ -5755,10 +5762,74 @@ impl GuiState {
     /// Requests a branch comparison summary if the active Review tab is in Branch mode.
     pub fn request_branch_refresh(&mut self) -> Option<ClientCommand> {
         let tab_id = self.right_pane.active_diffs_tab_id()?;
-        if !self.right_pane.diffs(tab_id)?.branch.active {
+        let (comparison, _) = self.settings.review_defaults(&self.workspace_root);
+        let branch = &mut self.right_pane.diffs_mut(tab_id)?.branch;
+        if !branch.mode_chosen {
+            branch.active = comparison == ReviewComparison::Branch;
+        }
+        if !branch.active {
             return None;
         }
         self.request_branch_changes(tab_id, None)
+    }
+
+    /// The base that the Review tab can save as the default of the open project: one that
+    /// was chosen in the tab and is not saved yet.
+    #[must_use]
+    pub fn project_base_candidate(&self, tab_id: u64) -> Option<String> {
+        let base = self.right_pane.diffs(tab_id)?.branch.base.clone()?;
+        let saved = self.settings.project_review(&self.workspace_root);
+        (self.has_workspace() && saved.and_then(|(_, p)| p.base.as_ref()) != Some(&base))
+            .then_some(base)
+    }
+
+    /// Saves [`Self::project_base_candidate`] and closes the menu of the tab.
+    pub fn save_project_base(&mut self, tab_id: u64) -> Option<ClientCommand> {
+        let base = self.project_base_candidate(tab_id)?;
+        self.right_pane.diffs_mut(tab_id)?.branch.menu = None;
+        let mut defaults = self
+            .settings
+            .project_review(&self.workspace_root)
+            .map(|(_, p)| p.clone())
+            .unwrap_or_default();
+        defaults.base = Some(base);
+        let command = self
+            .settings
+            .build_set_project_review_command(&self.workspace_root, &defaults);
+        if command.is_none() {
+            self.status_message = self.settings.feedback_message.clone();
+        }
+        command
+    }
+
+    /// Says that a failed comparison used a configured base, which is why it was not replaced.
+    #[must_use]
+    pub fn default_base_note(&self, tab_id: u64) -> Option<&'static str> {
+        let branch = &self.right_pane.diffs(tab_id)?.branch;
+        let Some(ChangesViewState::Unavailable { reason }) = &branch.list.state else {
+            return None;
+        };
+        let base = self.settings.review_defaults(&self.workspace_root).1?;
+        let name = base
+            .strip_prefix("refs/heads/")
+            .or_else(|| base.strip_prefix("refs/remotes/"))?;
+        if branch.base.is_some() || !reason.contains(&format!("'{name}'")) {
+            return None;
+        }
+        let project = self.settings.project_review(&self.workspace_root);
+        Some(if project.is_some_and(|(_, p)| p.base.is_some()) {
+            "This is the default base for this project."
+        } else {
+            "This is your default base."
+        })
+    }
+
+    /// Reloads the open Review tab when a settings change gave it other defaults.
+    fn apply_review_defaults(&mut self, before: (ReviewComparison, Option<String>)) {
+        if self.settings.review_defaults(&self.workspace_root) != before {
+            let command = self.request_branch_refresh();
+            self.pending_git_commands.extend(command);
+        }
     }
 
     /// Pops any queued follow-up connection commands (such as post-save refreshes).
@@ -6442,8 +6513,7 @@ impl GuiState {
                 self.saved_panes_before_focus = None;
                 self.right_pane.open_tab(RightPaneTab::Diffs);
                 let diffs = self.right_pane.active_diffs_mut();
-                diffs.branch.active = false;
-                diffs.branch.menu = None;
+                diffs.branch.choose_mode(false);
                 self.request_summary_refresh()
             }
             ActivityAction::OpenTerminal => self.open_terminal_from_activity(24, 80),
@@ -7399,6 +7469,26 @@ impl GuiState {
             .collect()
     }
 
+    /// Bodies of the code blocks that an assistant message shows, as Copy code writes them.
+    #[must_use]
+    pub fn message_code_blocks(&self, block_idx: usize) -> Vec<String> {
+        match (
+            self.blocks.get(block_idx),
+            self.copyable_message_text(block_idx),
+        ) {
+            (Some(ChatBlock::Assistant { .. }), Some(markdown)) => {
+                parse_streaming_markdown(&sanitize_untrusted_text(markdown))
+                    .into_iter()
+                    .filter_map(|block| match block {
+                        MarkdownBlock::CodeBlock { code, .. } => Some(code),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Destinations of the web links that an assistant message shows.
     #[must_use]
     pub fn message_links(&self, block_idx: usize) -> Vec<String> {
@@ -7413,7 +7503,8 @@ impl GuiState {
         }
     }
 
-    /// Steps keyboard focus across each message's links, Copy and Open in Side Chat.
+    /// Steps keyboard focus across each message's links, code blocks, Copy and Open in
+    /// Side Chat.
     /// Returns `false` when focus leaves message actions back to the composer.
     pub fn step_message_action_focus(&mut self, backwards: bool) -> bool {
         let indices = self.actionable_message_indices();
@@ -7426,6 +7517,10 @@ impl GuiState {
             .flat_map(|&block_idx| {
                 (0..self.message_links(block_idx).len())
                     .flat_map(|n| [MessageActionKind::Link(n), MessageActionKind::CopyLink(n)])
+                    .chain(
+                        (0..self.message_code_blocks(block_idx).len())
+                            .map(MessageActionKind::CopyCode),
+                    )
                     .chain([MessageActionKind::Copy, MessageActionKind::OpenInSideChat])
                     .map(move |action| MessageActionFocus { block_idx, action })
             })
@@ -7473,6 +7568,9 @@ impl GuiState {
             MessageActionKind::Link(n) | MessageActionKind::CopyLink(n)
                 if n >= self.message_links(block_idx).len() =>
             {
+                MessageActionKind::Copy
+            }
+            MessageActionKind::CopyCode(n) if n >= self.message_code_blocks(block_idx).len() => {
                 MessageActionKind::Copy
             }
             action => action,
@@ -9322,6 +9420,7 @@ impl GuiState {
                 let has_appearance_section = toml::from_str::<toml::Table>(raw_toml.expose())
                     .ok()
                     .is_some_and(|tbl| tbl.contains_key("appearance"));
+                let review = self.settings.review_defaults(&self.workspace_root);
                 let zoom = self.settings.parsed_config.browser.zoom_percent;
                 let parsed = self.settings.apply_settings_update(
                     raw_toml,
@@ -9332,6 +9431,7 @@ impl GuiState {
                     false,
                 );
                 self.drop_frame_after_zoom(zoom);
+                self.apply_review_defaults(review);
                 if let Some(cfg) = parsed {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
                     self.shortcuts = Shortcuts::from_config(
@@ -9371,6 +9471,7 @@ impl GuiState {
                     self.setup.provider_health = provider_health.clone();
                     self.left_pane.set_providers(provider_health);
                 }
+                let review = self.settings.review_defaults(&self.workspace_root);
                 let zoom = self.settings.parsed_config.browser.zoom_percent;
                 let parsed = self.settings.apply_settings_update(
                     raw_toml,
@@ -9381,6 +9482,7 @@ impl GuiState {
                     true,
                 );
                 self.drop_frame_after_zoom(zoom);
+                self.apply_review_defaults(review);
                 if let Some(cfg) = parsed {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
                     self.shortcuts = Shortcuts::from_config(

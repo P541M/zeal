@@ -79,7 +79,7 @@ const DRAIN_BUDGET: Duration = Duration::from_millis(8);
 const DRAIN_PAUSE: Duration = Duration::from_millis(4);
 /// Terminal output that is processed between two looks at the clock.
 const TERMINAL_SLICE_BYTES: usize = 2048;
-pub(crate) const TERM_PADDING_PX: f32 = 14.0;
+pub(crate) const TERM_PADDING_PX: f32 = 12.0;
 /// Files that the palette shows for a query.
 const PALETTE_FILE_LIMIT: u32 = 50;
 const DEFAULT_TERMINAL_GRID: (u16, u16) = (24, 80);
@@ -189,6 +189,8 @@ pub struct ZealGuiApp {
     pub(crate) hovered_link: Option<(chat::LinkRef, gpui::Point<Pixels>)>,
     /// The chat link whose destination a right-click pinned open.
     pub(crate) pinned_link: Option<chat::LinkRef>,
+    /// Code block whose button says "Copied".
+    copied_code: Option<chat::LinkRef>,
     /// The Cancel button of the sign-out confirmation, focused when it opens.
     pub(crate) sign_out_cancel_focus: FocusHandle,
     reconnect_paths: ZealPaths,
@@ -204,6 +206,11 @@ pub struct ZealGuiApp {
     pending_file_query: Option<(String, Instant)>,
     /// Space for the terminal, once it was laid out.
     terminal_areas: HashMap<u64, Size<Pixels>>,
+    /// Scroll position of the right pane's tab strip.
+    pub(crate) tab_strip_scroll: gpui::ScrollHandle,
+    /// Active tab and strip width that the strip was last scrolled for, and whether it was
+    /// scrolled again with the strip's new bounds.
+    pub(crate) tab_strip_revealed: Option<(u64, u32, bool)>,
     /// Width of one column of code.
     pub(crate) code_cell_width: f32,
     /// Scroll position of the text editor in Settings.
@@ -369,6 +376,7 @@ impl ZealGuiApp {
             sign_out_cancel_focus,
             hovered_link: None,
             pinned_link: None,
+            copied_code: None,
             reconnect_paths: opts.paths.clone(),
             reconnect_exe_path: opts.exe_path.clone(),
             no_daemon: opts.no_daemon,
@@ -381,6 +389,8 @@ impl ZealGuiApp {
             initial_list_requested,
             pending_file_query: None,
             terminal_areas: HashMap::new(),
+            tab_strip_scroll: gpui::ScrollHandle::new(),
+            tab_strip_revealed: None,
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
@@ -3383,6 +3393,25 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    /// Copies a code block's body and shows "Copied" on its button for a moment.
+    pub(crate) fn copy_code(&mut self, block: chat::LinkRef, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(block.url.clone()));
+        self.copied_code = Some(block.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.copied_code.as_ref() == Some(&block) {
+                    app.copied_code = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn select_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         let had_tab = self
             .state
@@ -3411,8 +3440,7 @@ impl ZealGuiApp {
         if let Some(tab_id) = self.state.right_pane.active_diffs_tab_id()
             && let Some(diffs) = self.state.right_pane.diffs_mut(tab_id)
         {
-            diffs.branch.active = false;
-            diffs.branch.menu = None;
+            diffs.branch.choose_mode(false);
             if let Some(ref path) = target_path {
                 diffs.focus_change_path(path);
             }
@@ -4395,7 +4423,10 @@ impl ZealGuiApp {
                 .diffs(diff_tab_id)
                 .map(|d| d.branch.menu_options(menu.side))
                 .unwrap_or_default();
-            let count = options.len();
+            // The base menu can end with "Use as default for this project".
+            let save_row = menu.side == crate::right_pane::BranchMenuSide::Base
+                && self.state.project_base_candidate(diff_tab_id).is_some();
+            let count = options.len() + usize::from(save_row);
             match key {
                 "escape" => {
                     if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id) {
@@ -4424,6 +4455,13 @@ impl ZealGuiApp {
                     {
                         m.selected_index = (m.selected_index + 1) % count;
                         self.branch_menu_scroll.scroll_to_item(m.selected_index);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "enter" if save_row && menu.selected_index == options.len() => {
+                    if let Some(cmd) = self.state.save_project_base(diff_tab_id) {
+                        self.send(cmd);
                     }
                     cx.notify();
                     return;
@@ -4515,6 +4553,17 @@ impl ZealGuiApp {
                                     self.state.message_links(focused.block_idx).get(n)
                                 {
                                     self.copy_link(url.clone(), cx);
+                                }
+                            }
+                            crate::state::MessageActionKind::CopyCode(n) => {
+                                if let Some(code) = self
+                                    .state
+                                    .message_code_blocks(focused.block_idx)
+                                    .into_iter()
+                                    .nth(n)
+                                {
+                                    let block = chat::code_ref(focused.block_idx, n, code);
+                                    self.copy_code(block, cx);
                                 }
                             }
                             crate::state::MessageActionKind::Copy => {
@@ -4809,6 +4858,9 @@ impl ZealGuiApp {
             .map(|screen| screen.input_modes())
             .unwrap_or_default();
         if paste {
+            if let Some(screen) = self.state.active_terminal_mut() {
+                screen.scroll_to_bottom();
+            }
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let bracketed = self
                     .state
@@ -4826,7 +4878,12 @@ impl ZealGuiApp {
         if let TerminalKeyDecision::Send(command) =
             route_terminal_key(key, modifiers, ks.key_char.as_deref(), &session_id, modes)
         {
+            // Typing returns to the prompt, also after reading scrollback.
+            if let Some(screen) = self.state.active_terminal_mut() {
+                screen.scroll_to_bottom();
+            }
             self.send(command);
+            cx.notify();
         }
         true
     }

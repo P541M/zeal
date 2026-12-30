@@ -36,6 +36,9 @@ pub enum MarkdownBlock {
     HorizontalRule,
 }
 
+/// An open code fence: its character, length, indent, language and code lines so far.
+type OpenFence = (char, usize, usize, Option<String>, Vec<String>);
+
 /// Parses potentially incomplete streaming Markdown into renderable blocks.
 ///
 /// Never panics on unclosed fences, unclosed inline markers, or arbitrary
@@ -44,12 +47,12 @@ pub enum MarkdownBlock {
 pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut paragraph_lines: Vec<&str> = Vec::new();
-    let mut fence: Option<(char, usize, Option<String>, Vec<String>)> = None;
+    let mut fence: Option<OpenFence> = None;
 
     for raw_line in input.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
-        if let Some((fence_char, fence_len, lang, mut code_lines)) = fence.take() {
+        if let Some((fence_char, fence_len, indent, lang, mut code_lines)) = fence.take() {
             if is_closing_fence(line, fence_char, fence_len) {
                 blocks.push(MarkdownBlock::CodeBlock {
                     lang,
@@ -57,15 +60,22 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
                     closed: true,
                 });
             } else {
-                code_lines.push(line.to_string());
-                fence = Some((fence_char, fence_len, lang, code_lines));
+                // The fence's own indentation is not part of the code.
+                code_lines.push(line[leading_spaces(line).min(indent)..].to_string());
+                fence = Some((fence_char, fence_len, indent, lang, code_lines));
             }
             continue;
         }
 
         if let Some((fence_char, fence_len, lang)) = parse_opening_fence(line) {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
-            fence = Some((fence_char, fence_len, lang, Vec::new()));
+            fence = Some((
+                fence_char,
+                fence_len,
+                leading_spaces(line),
+                lang,
+                Vec::new(),
+            ));
             continue;
         }
 
@@ -122,7 +132,15 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
         paragraph_lines.push(line);
     }
 
-    if let Some((_, _, lang, code_lines)) = fence {
+    if let Some((fence_char, fence_len, _, lang, mut code_lines)) = fence {
+        // A last line that may still become the closing fence is not code yet, so
+        // the block does not shrink when the fence completes.
+        if code_lines.last().is_some_and(|last| {
+            let last = last.trim();
+            last.len() < fence_len && last.chars().all(|ch| ch == fence_char)
+        }) {
+            code_lines.pop();
+        }
         blocks.push(MarkdownBlock::CodeBlock {
             lang,
             code: code_lines.join("\n"),
@@ -763,6 +781,21 @@ fn main() {
                 markdown_links(&parse_streaming_markdown(inert)).is_empty(),
                 "{inert}"
             );
+        }
+    }
+
+    #[test]
+    fn code_is_exact_and_keeps_its_height_when_the_fence_closes() {
+        let source = "  ```rust\n  fn a() {\n  \tlet s = \"→\";  \n\n  }\n  ```";
+        let code_of = |input: &str| match parse_streaming_markdown(input).pop() {
+            Some(MarkdownBlock::CodeBlock { code, .. }) => code,
+            other => panic!("expected a code block, got {other:?}"),
+        };
+        let exact = "fn a() {\n\tlet s = \"→\";  \n\n}";
+        assert_eq!(code_of(source), exact);
+        for partial in ["\n", "\n  ", "\n  `", "\n  ``"] {
+            let streaming = format!("{}{partial}", source.strip_suffix("\n  ```").unwrap_or(""));
+            assert_eq!(code_of(&streaming), exact);
         }
     }
 

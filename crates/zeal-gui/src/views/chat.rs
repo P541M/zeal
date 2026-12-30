@@ -1,7 +1,9 @@
 //! Centered ~720px streaming chat canvas with styled Markdown, auto-folding
 //! tool activity groups, inline permission queue, and Workspace Trust banner.
 
-use crate::actions::{KeyTarget, sanitize_single_line, sanitize_untrusted_text};
+use crate::actions::{
+    KeyTarget, reveal_hidden_characters, sanitize_single_line, sanitize_untrusted_text,
+};
 use crate::activity_model::{
     backend_display_label, first_line_preview, plan_status_label, subagent_status_label,
     task_status_label,
@@ -12,7 +14,8 @@ use crate::settings_model::SettingsSection;
 use crate::state::{
     ChatBlock, MessageActionKind, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines,
 };
-use crate::theme::{ThemeTokens, font_size, radius, space};
+use crate::syntax::{SyntaxLang, highlight_code_block};
+use crate::theme::{ThemeMode, ThemeTokens, font_size, radius, space};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
 use crate::zeal_mark::ZealMark;
 use gpui::{
@@ -32,6 +35,7 @@ use zeal_protocol::{
 };
 
 const CHAT_COLUMN_MAX_WIDTH: f32 = 720.0;
+const CHAT_MD_ID: &str = "chat-md-code";
 const USER_BUBBLE_MAX_WIDTH: f32 = 560.0;
 // chat-scroll uses px_6() (24px * 2 = 48px) + center pane border_1() (2px).
 const CHAT_HORIZONTAL_INSET: f32 = 50.0;
@@ -1465,21 +1469,34 @@ pub(crate) fn parse_sanitized_markdown(input: &str) -> Vec<MarkdownBlock> {
     parse_streaming_markdown(&sanitize_untrusted_text(input))
 }
 
-/// One link of one rendered message. The URL keeps a stale hover or pin from matching.
+/// One link or code block of one rendered message. The URL (the code, for a code block)
+/// keeps a stale hover, pin or "Copied" from matching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinkRef {
     message: (&'static str, u64),
     ordinal: usize,
-    url: String,
+    pub(crate) url: String,
 }
 
-/// What the links of one rendered message need to show state and act.
+/// The `ordinal`th code block of the transcript message at `block_idx`.
+pub(crate) fn code_ref(block_idx: usize, ordinal: usize, code: String) -> LinkRef {
+    LinkRef {
+        message: (CHAT_MD_ID, block_idx as u64),
+        ordinal,
+        url: code,
+    }
+}
+
+/// What the links and code blocks of one rendered message need to show state and act.
 pub(crate) struct LinkUi {
     app: Entity<ZealGuiApp>,
     hovered: Option<(LinkRef, Point<Pixels>)>,
     pinned: Option<LinkRef>,
     focused: Option<MessageActionKind>,
     next_ordinal: usize,
+    copied_code: Option<LinkRef>,
+    next_code: usize,
+    theme_mode: ThemeMode,
 }
 
 impl LinkUi {
@@ -1494,6 +1511,9 @@ impl LinkUi {
             pinned: app.pinned_link.clone(),
             focused,
             next_ordinal: 0,
+            copied_code: app.copied_code.clone(),
+            next_code: 0,
+            theme_mode: app.state.theme_mode,
         }
     }
 }
@@ -1648,7 +1668,7 @@ fn render_assistant_block(
         markdown,
         appearance,
         tokens,
-        ("chat-md-code", block_idx as u64),
+        (CHAT_MD_ID, block_idx as u64),
         links,
     ))
 }
@@ -1718,50 +1738,147 @@ fn render_markdown_block(
             .child(inline(spans))
             .into_any_element(),
         MarkdownBlock::HorizontalRule => div().w_full().h(px(12.0)).into_any_element(),
-        MarkdownBlock::CodeBlock { lang, code, closed } => div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .rounded_md()
-            .border_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .bg(ThemeTokens::color(tokens.bg_code))
-            .overflow_hidden()
-            .child(
-                div()
-                    .px_3()
-                    .pt_1p5()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(match (lang.as_deref(), *closed) {
-                        (Some(l), true) => l.to_string(),
-                        (Some(l), false) => format!("{l} (streaming…)"),
-                        (None, true) => "code".to_string(),
-                        (None, false) => "code (streaming…)".to_string(),
-                    }),
-            )
-            .child(
-                div()
-                    .id((
-                        id_prefix.0,
-                        id_prefix
-                            .1
-                            .saturating_mul(1_000)
-                            .saturating_add(block_idx as u64),
-                    ))
-                    .w_full()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .p_3()
-                    .font_family(mono_family)
-                    .text_size(px(mono_px))
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(code.clone()),
-            )
-            .into_any_element(),
+        MarkdownBlock::CodeBlock { lang, code, closed } => render_code_block(
+            lang.as_deref(),
+            code,
+            *closed,
+            mono_px,
+            mono_family,
+            tokens,
+            (
+                id_prefix.0,
+                id_prefix
+                    .1
+                    .saturating_mul(1_000)
+                    .saturating_add(block_idx as u64),
+            ),
+            id_prefix,
+            links,
+        ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_code_block(
+    lang: Option<&str>,
+    code: &str,
+    closed: bool,
+    mono_px: f32,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    element_id: (&'static str, u64),
+    message: (&'static str, u64),
+    ui: &mut LinkUi,
+) -> AnyElement {
+    let block = LinkRef {
+        message,
+        ordinal: ui.next_code,
+        url: code.to_string(),
+    };
+    ui.next_code += 1;
+    let focused = ui.focused == Some(MessageActionKind::CopyCode(block.ordinal));
+    let copied = ui.copied_code.as_ref() == Some(&block);
+    let (icon, label, color) = if copied {
+        (Icon::Check, "Copied", tokens.status_ready_text)
+    } else {
+        (Icon::Copy, "Copy code", tokens.text_secondary)
+    };
+    // Shown as in the Files view (tabs widened). Copy code keeps the original.
+    let shown = code
+        .split('\n')
+        .map(reveal_hidden_characters)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let highlights = highlight_code_block(&shown, SyntaxLang::from_fence(lang), ui.theme_mode);
+
+    // Wheel over the block scrolls the transcript. Shift+wheel and trackpads pan it.
+    let mut body = div()
+        .id(element_id)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .overflow_x_scroll()
+        .p_3()
+        .font_family(mono_family)
+        .text_size(px(mono_px))
+        .text_color(ThemeTokens::color(tokens.text_primary));
+    body.style().restrict_scroll_to_axis = Some(true);
+
+    let app = ui.app.clone();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.bg_code))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .pl_3()
+                .pr_1p5()
+                .pt_1()
+                .text_xs()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(match (lang, closed) {
+                            (Some(l), true) => l.to_string(),
+                            (Some(l), false) => format!("{l} (streaming…)"),
+                            (None, true) => "code".to_string(),
+                            (None, false) => "code (streaming…)".to_string(),
+                        }),
+                )
+                .child(
+                    div()
+                        .id(gpui::ElementId::NamedInteger(
+                            format!("{}-copy", element_id.0).into(),
+                            element_id.1,
+                        ))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(radius::TRIGGER))
+                        .border_1()
+                        .border_color(if focused {
+                            ThemeTokens::color(tokens.border_focus)
+                        } else {
+                            gpui::rgba(0x0000_0000)
+                        })
+                        .when(focused, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .text_color(ThemeTokens::color(color))
+                        .child(lucide_icon(icon, 12.0, color))
+                        .child(label)
+                        .on_click(move |_ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.update(cx, |app, cx| app.copy_code(block.clone(), cx));
+                        }),
+                ),
+        )
+        .child(
+            body.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child(StyledText::new(shown).with_highlights(highlights)),
+            ),
+        )
+        .into_any_element()
 }
 
 /// Inline text of one block. Blocks with links add hover, click and the destination.
