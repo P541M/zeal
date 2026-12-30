@@ -2731,6 +2731,23 @@ impl RightPaneState {
             .map(|e| e.id)
     }
 
+    /// Returns the tab ID owning `thread_id` (or the default Side Chat tab when `None`).
+    #[must_use]
+    pub fn side_tab_id_for_thread(&self, thread_id: Option<&str>) -> Option<u64> {
+        match thread_id {
+            Some(tid) => self
+                .side_chats
+                .iter()
+                .find(|(_, side)| side.thread_id.as_deref() == Some(tid))
+                .map(|(id, _)| *id),
+            None => self
+                .side_chats
+                .iter()
+                .find(|(_, side)| side.thread_id.is_none())
+                .map(|(id, _)| *id),
+        }
+    }
+
     /// Routes a `SideChatQuestion` to its exact thread owner.
     /// Returns `true` if a live owner received it; dropped if the owner tab closed.
     pub fn route_side_question(

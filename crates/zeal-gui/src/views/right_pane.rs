@@ -1182,11 +1182,29 @@ fn render_side_chat_tab(
     let inline_reasoning = active_reasoning.filter(|&lvl| lvl != ReasoningLevel::Off);
     let side_menu_open = app.side_model_menu_tab == Some(tab_id);
     let side_trigger = state.side_chat_model_trigger(tab_id);
+    let compact = state.appearance.density.is_compact();
+    let dock_progress = app.side_composer_dock_progress(tab_id).clamp(0.0, 1.0);
+    let stacked = side.draft.contains('\n')
+        || !side.attachments.is_empty()
+        || side.quote.is_some()
+        || other_busy;
+    let left_controls_w = 34.0;
+    let right_controls_w = if streaming { 96.0 } else { 34.0 };
+    let geom = crate::anim::ComposerDockGeometry::compute(
+        dock_progress,
+        compact,
+        stacked,
+        left_controls_w,
+        right_controls_w,
+    );
+    let open_downward = dock_progress < 0.5;
 
     let side_composer = div()
         .relative()
         .w_full()
+        .min_w_0()
         .max_w(px(520.0))
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap_2()
@@ -1195,9 +1213,10 @@ fn render_side_chat_tab(
                 .id(("side-chat-input", tab_id))
                 .cursor_text()
                 .w_full()
-                .px_3p5()
-                .py_3()
-                .rounded(px(radius::COMPOSER))
+                .min_w_0()
+                .px(px(geom.pad_x))
+                .py(px(geom.pad_y))
+                .rounded(px(geom.corner_radius))
                 .border_1()
                 .border_color(ThemeTokens::color(if focused {
                     tokens.border_focus
@@ -1213,7 +1232,7 @@ fn render_side_chat_tab(
                 }])
                 .flex()
                 .flex_col()
-                .gap_2p5()
+                .gap_2()
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.right_pane.activate_tab_id(tab_id);
                     app.state.input_focus = InputFocus::SideChatInput;
@@ -1408,57 +1427,75 @@ fn render_side_chat_tab(
                 })
                 .child(
                     div()
-                        .min_h(px(32.0))
-                        .pl(px(2.0))
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .text_size(px(font_size::COMPOSER))
-                        .text_color(ThemeTokens::color(if side.draft.is_empty() {
-                            tokens.text_secondary
-                        } else {
-                            tokens.text_primary
-                        }))
-                        .when(focused && side.draft.is_empty(), |row| {
-                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
-                        })
-                        .child(input_display)
-                        .when(focused && !side.draft.is_empty(), |row| {
-                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
-                        }),
-                )
-                .child(
-                    div()
+                        .relative()
                         .w_full()
+                        .min_w_0()
+                        .min_h(px(geom.body_min_h))
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
+                                .w_full()
+                                .min_w_0()
+                                .pl(px(geom.input_pad_left))
+                                .pr(px(geom.input_pad_right))
+                                .pb(px(geom.input_pad_bottom))
                                 .child(
                                     div()
-                                        .id(("side-attach-files-btn", tab_id))
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .size(px(26.0))
-                                        .rounded_full()
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                                        .hover(|s| {
-                                            s.bg(ThemeTokens::color(tokens.surface_active_item))
-                                        })
+                                        .w_full()
+                                        .min_w_0()
+                                        .min_h(px(28.0))
+                                        .pl(px(2.0))
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .child(lucide_icon(Icon::Plus, 13.5, tokens.text_secondary))
-                                        .tooltip(text_tooltip("Attach files or images", tokens))
-                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                            cx.stop_propagation();
-                                            app.open_side_attach_file_picker_for_tab(tab_id, cx);
-                                        })),
-                                )
+                                        .flex_wrap()
+                                        .text_size(px(font_size::COMPOSER))
+                                        .text_color(ThemeTokens::color(if side.draft.is_empty() {
+                                            tokens.text_secondary
+                                        } else {
+                                            tokens.text_primary
+                                        }))
+                                        .when(focused && side.draft.is_empty(), |row| {
+                                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
+                                        })
+                                        .child(input_display)
+                                        .when(focused && !side.draft.is_empty(), |row| {
+                                            row.child(caret_bar(app.caret_visible, 15.0, tokens))
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("side-attach-files-btn", tab_id))
+                                .absolute()
+                                .left_0()
+                                .bottom(px(1.0))
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .size(px(26.0))
+                                .rounded_full()
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(lucide_icon(Icon::Plus, 13.5, tokens.text_secondary))
+                                .tooltip(text_tooltip("Attach files or images", tokens))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    app.open_side_attach_file_picker_for_tab(tab_id, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .bottom(px(1.0))
+                                .h(px(26.0))
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
                                 .when(streaming, |slot| {
                                     slot.child(
                                         div()
@@ -1491,44 +1528,44 @@ fn render_side_chat_tab(
                                                 }
                                             })),
                                     )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id(("side-send-btn", tab_id))
-                                .when(can_send, |el| el.cursor_pointer())
-                                .flex_shrink_0()
-                                .size(px(26.0))
-                                .rounded_full()
-                                .bg(ThemeTokens::color(if can_send {
-                                    tokens.accent
-                                } else {
-                                    tokens.send_disabled_bg
-                                }))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .tooltip(text_tooltip(
-                                    if other_busy {
-                                        "Another Side Chat is currently answering"
-                                    } else {
-                                        "Send side question (Enter)"
-                                    },
-                                    tokens,
-                                ))
-                                .child(lucide_icon(
-                                    Icon::ArrowUp,
-                                    13.0,
-                                    if can_send {
-                                        tokens.surface_canvas
-                                    } else {
-                                        tokens.send_disabled_fg
-                                    },
-                                ))
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    app.submit_side_chat_tab(tab_id, cx);
-                                })),
+                                })
+                                .child(
+                                    div()
+                                        .id(("side-send-btn", tab_id))
+                                        .when(can_send, |el| el.cursor_pointer())
+                                        .flex_shrink_0()
+                                        .size(px(26.0))
+                                        .rounded_full()
+                                        .bg(ThemeTokens::color(if can_send {
+                                            tokens.accent
+                                        } else {
+                                            tokens.send_disabled_bg
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(text_tooltip(
+                                            if other_busy {
+                                                "Another Side Chat is currently answering"
+                                            } else {
+                                                "Send side question (Enter)"
+                                            },
+                                            tokens,
+                                        ))
+                                        .child(lucide_icon(
+                                            Icon::ArrowUp,
+                                            13.0,
+                                            if can_send {
+                                                tokens.surface_canvas
+                                            } else {
+                                                tokens.send_disabled_fg
+                                            },
+                                        ))
+                                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            app.submit_side_chat_tab(tab_id, cx);
+                                        })),
+                                ),
                         ),
                 ),
         )
@@ -1602,32 +1639,12 @@ fn render_side_chat_tab(
         .when(side_menu_open, |el| {
             el.child(composer::render_model_popover_anchored(
                 app,
-                is_empty_chat,
+                open_downward,
+                false,
                 tokens,
                 cx,
             ))
         });
-
-    if is_empty_chat {
-        return div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .px_4()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(font_size::TRIGGER))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("Quick side questions without polluting the main chat context."),
-            )
-            .child(side_composer)
-            .into_any_element();
-    }
 
     let mut entries_col = div()
         .w_full()
@@ -1747,13 +1764,24 @@ fn render_side_chat_tab(
         entries_col = entries_col.child(card);
     }
 
-    div()
-        .flex_1()
-        .min_h_0()
+    let mut top_region = div()
         .w_full()
+        .min_w_0()
+        .min_h_0()
+        .flex_basis(px(0.0))
         .flex()
-        .flex_col()
-        .child(
+        .flex_col();
+    top_region.style().flex_grow = Some(geom.top_flex_grow);
+
+    if is_empty_chat {
+        top_region = top_region.items_center().justify_end().px_4().pb_3().child(
+            div()
+                .text_size(px(font_size::TRIGGER))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child("Quick side questions without polluting the main chat context."),
+        );
+    } else {
+        top_region = top_region.child(
             div()
                 .id("side-chat-scroll")
                 .flex_1()
@@ -1768,18 +1796,36 @@ fn render_side_chat_tab(
                         .justify_center()
                         .child(entries_col),
                 ),
-        )
+        );
+    }
+
+    let mut root = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(top_region)
         .child(
             div()
                 .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .px_4()
-                .pb_3()
+                .pb_4()
                 .pt_2()
                 .flex()
                 .justify_center()
                 .child(side_composer),
-        )
-        .into_any_element()
+        );
+
+    if geom.bottom_flex_grow > 0.001 {
+        let mut bottom_spacer = div().w_full().min_w_0().min_h_0().flex_basis(px(0.0));
+        bottom_spacer.style().flex_grow = Some(geom.bottom_flex_grow);
+        root = root.child(bottom_spacer);
+    }
+
+    root.into_any_element()
 }
 
 pub(crate) fn middle_elide(text: &str, max_chars: usize) -> String {

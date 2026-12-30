@@ -2110,6 +2110,10 @@ pub struct GuiState {
     pub highlighted_source_at: Option<Instant>,
     pub streaming: bool,
     pub reply_reveal: Option<ReplyReveal>,
+    /// Eased docking state for the main composer (centered launchpad vs. bottom pill).
+    pub main_composer_dock: crate::anim::ComposerDockTransition,
+    /// Eased docking state per Side Chat tab ID.
+    pub side_composer_docks: HashMap<u64, crate::anim::ComposerDockTransition>,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
     pub pending_approvals: VecDeque<PendingApproval>,
@@ -2319,6 +2323,10 @@ impl GuiState {
             highlighted_source_at: None,
             streaming: false,
             reply_reveal: None,
+            main_composer_dock: crate::anim::ComposerDockTransition::new(
+                crate::anim::ComposerDockMode::Launchpad,
+            ),
+            side_composer_docks: HashMap::new(),
             turn_started_at: None,
             thinking_started_at: None,
             pending_approvals: VecDeque::new(),
@@ -2514,6 +2522,90 @@ impl GuiState {
     #[must_use]
     pub fn is_launchpad(&self) -> bool {
         self.blocks.is_empty() && self.pending_approvals.is_empty()
+    }
+
+    /// Returns the composer dock transition state for Side Chat `tab_id`.
+    #[must_use]
+    pub fn side_composer_dock(&self, tab_id: u64) -> crate::anim::ComposerDockTransition {
+        if let Some(dock) = self.side_composer_docks.get(&tab_id) {
+            return *dock;
+        }
+        let mode = if self
+            .right_pane
+            .side(tab_id)
+            .is_some_and(|s| !s.entries.is_empty())
+        {
+            crate::anim::ComposerDockMode::Docked
+        } else {
+            crate::anim::ComposerDockMode::Launchpad
+        };
+        crate::anim::ComposerDockTransition::new(mode)
+    }
+
+    /// Advances and settles main and side composer dock animations at `now`.
+    /// Returns `true` if any dock transition is still animating.
+    pub fn tick_composer_docks(&mut self, now: Instant) -> bool {
+        let mut animating = self.main_composer_dock.is_animating(now);
+        self.main_composer_dock.settle_if_done(now);
+        let live_side_ids: Vec<u64> = self
+            .right_pane
+            .tab_entries
+            .iter()
+            .filter(|t| t.kind == crate::right_pane::RightPaneTab::SideChat)
+            .map(|t| t.id)
+            .collect();
+        self.side_composer_docks
+            .retain(|id, _| live_side_ids.contains(id));
+        for dock in self.side_composer_docks.values_mut() {
+            if dock.is_animating(now) {
+                animating = true;
+            }
+            dock.settle_if_done(now);
+        }
+        animating
+    }
+
+    fn sync_main_composer_dock_after_event(&mut self) {
+        let target = if self.is_launchpad() {
+            crate::anim::ComposerDockMode::Launchpad
+        } else {
+            crate::anim::ComposerDockMode::Docked
+        };
+        if self.replaying {
+            self.main_composer_dock.snap(target);
+        } else if self.main_composer_dock.mode() != target {
+            self.main_composer_dock.transition_to(
+                target,
+                Instant::now(),
+                self.appearance.reduced_motion,
+            );
+        }
+    }
+
+    fn sync_all_side_composer_docks_snapped(&mut self) {
+        let side_tabs: Vec<(u64, bool)> = self
+            .right_pane
+            .tab_entries
+            .iter()
+            .filter(|t| t.kind == crate::right_pane::RightPaneTab::SideChat)
+            .map(|t| {
+                let has_entries = self
+                    .right_pane
+                    .side(t.id)
+                    .is_some_and(|s| !s.entries.is_empty());
+                (t.id, has_entries)
+            })
+            .collect();
+        self.side_composer_docks.clear();
+        for (tab_id, has_entries) in side_tabs {
+            let mode = if has_entries {
+                crate::anim::ComposerDockMode::Docked
+            } else {
+                crate::anim::ComposerDockMode::Launchpad
+            };
+            self.side_composer_docks
+                .insert(tab_id, crate::anim::ComposerDockTransition::new(mode));
+        }
     }
 
     /// Returns the currently selected pending permission approval, if any.
@@ -2720,6 +2812,9 @@ impl GuiState {
         self.session_title = "New chat".to_string();
         self.blocks.clear();
         self.block_seqs.clear();
+        self.main_composer_dock
+            .snap(crate::anim::ComposerDockMode::Launchpad);
+        self.side_composer_docks.clear();
         self.clear_source_reveal();
         self.reset_turn_progress();
         self.streaming = false;
@@ -6205,6 +6300,9 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.blocks.clear();
         self.block_seqs.clear();
+        self.main_composer_dock
+            .snap(crate::anim::ComposerDockMode::Launchpad);
+        self.side_composer_docks.clear();
         self.clear_source_reveal();
         self.reset_turn_progress();
         self.streaming = false;
@@ -8746,6 +8844,9 @@ impl GuiState {
                     self.awaiting_session_create = false;
                     self.session_switch_failed = false;
                     self.blocks.clear();
+                    self.main_composer_dock
+                        .snap(crate::anim::ComposerDockMode::Launchpad);
+                    self.side_composer_docks.clear();
                     self.focused_message_action = None;
                     self.copied_message = None;
                     self.clear_source_reveal();
@@ -8866,6 +8967,12 @@ impl GuiState {
             ServerEvent::ReplayComplete { last_seq, .. } => {
                 self.replaying = false;
                 self.session_switch_failed = false;
+                self.main_composer_dock.snap(if self.is_launchpad() {
+                    crate::anim::ComposerDockMode::Launchpad
+                } else {
+                    crate::anim::ComposerDockMode::Docked
+                });
+                self.sync_all_side_composer_docks_snapped();
                 // What the history holds is shown at once. Only later text is paced.
                 self.reply_reveal = self.live_reply().map(|(seq, markdown)| ReplyReveal {
                     seq,
@@ -8900,6 +9007,7 @@ impl GuiState {
                 }
                 self.chat_scroll_state.pin_to_bottom();
                 self.blocks.push(ChatBlock::User(content));
+                self.sync_main_composer_dock_after_event();
             }
             ServerEvent::AgentStateChanged { state } => {
                 if state == "streaming" {
@@ -9146,6 +9254,7 @@ impl GuiState {
                 self.turn_outcome = SessionTurnOutcome::WaitingApproval {
                     count: self.pending_approvals.len(),
                 };
+                self.sync_main_composer_dock_after_event();
             }
             ServerEvent::PermissionResolved {
                 request_id,
@@ -9718,8 +9827,26 @@ impl GuiState {
                 thread_id,
                 ..
             } => {
-                self.right_pane
-                    .route_side_question(envelope.seq, content, fresh, thread_id);
+                let target_tab = self.right_pane.side_tab_id_for_thread(thread_id.as_deref());
+                let routed =
+                    self.right_pane
+                        .route_side_question(envelope.seq, content, fresh, thread_id);
+                if routed && let Some(tab_id) = target_tab {
+                    let dock = self.side_composer_docks.entry(tab_id).or_insert_with(|| {
+                        crate::anim::ComposerDockTransition::new(
+                            crate::anim::ComposerDockMode::Launchpad,
+                        )
+                    });
+                    if self.replaying {
+                        dock.snap(crate::anim::ComposerDockMode::Docked);
+                    } else if dock.mode() != crate::anim::ComposerDockMode::Docked {
+                        dock.transition_to(
+                            crate::anim::ComposerDockMode::Docked,
+                            Instant::now(),
+                            self.appearance.reduced_motion,
+                        );
+                    }
+                }
             }
             ServerEvent::SideChatAnswer {
                 question_seq,
