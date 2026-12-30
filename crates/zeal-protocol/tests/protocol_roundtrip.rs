@@ -76,7 +76,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -365,6 +365,7 @@ fn privileged_command_classification() {
             backend: BackendKind::Codex,
             method: ProviderLoginMethod::Browser,
             session_id: None,
+            account: None,
         },
         ClientCommand::GetProviderLoginPrompt {
             login_id: "login-1".to_string(),
@@ -375,6 +376,7 @@ fn privileged_command_classification() {
         ClientCommand::SignOutProvider {
             backend: BackendKind::Claude,
             session_id: None,
+            account: None,
         },
         ClientCommand::CheckCliUpdates,
         ClientCommand::StartProviderSetup {
@@ -571,7 +573,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -768,7 +770,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -792,6 +794,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
@@ -806,6 +809,15 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: vec![zeal_protocol::CliAccount {
+                name: "Work".to_string(),
+                dir: "C:\\Users\\me\\.claude-work".to_string(),
+                sign_in: Some(CliSignIn::SignedIn {
+                    method: CliAuthMethod::Subscription,
+                }),
+                sign_in_checking: false,
+                rate_limited_until: Some(1_760_000_900),
+            }],
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
@@ -822,6 +834,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             cli_version: Some("0.180.0".to_string()),
             sign_in_checking: true,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         },
         ProviderHealthEntry {
@@ -836,6 +849,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         },
     ];
@@ -906,7 +920,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -1076,7 +1090,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1262,7 +1276,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1457,7 +1471,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1561,7 +1575,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1747,7 +1761,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2210,8 +2224,8 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_40() {
-    assert_eq!(PROTOCOL_VERSION, 40);
+fn protocol_version_is_41() {
+    assert_eq!(PROTOCOL_VERSION, 41);
 }
 
 #[tokio::test]
@@ -2659,7 +2673,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2811,7 +2825,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -2977,7 +2991,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3529,7 +3543,7 @@ async fn roundtrip_tool_activity_and_output_paging() {
 async fn roundtrip_live_task_plan_and_subagent_v19() {
     use zeal_protocol::{PlanEntry, PlanEntryStatus};
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
     let cmds = [
@@ -3795,7 +3809,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         TurnUsageSummary,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 40);
+    assert_eq!(PROTOCOL_VERSION, 41);
 
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
@@ -4041,6 +4055,7 @@ async fn provider_login_roundtrip_and_redaction() {
             backend: BackendKind::Codex,
             method: ProviderLoginMethod::DeviceCode,
             session_id: Some("sess-1".to_string()),
+            account: Some("C:\\Users\\me\\.codex-work".to_string()),
         },
         ClientCommand::GetProviderLoginPrompt {
             login_id: "login-1".to_string(),
@@ -4051,6 +4066,7 @@ async fn provider_login_roundtrip_and_redaction() {
         ClientCommand::SignOutProvider {
             backend: BackendKind::Claude,
             session_id: None,
+            account: Some("C:\\Users\\me\\.claude-work".to_string()),
         },
     ];
     for cmd in commands {
@@ -4064,6 +4080,7 @@ async fn provider_login_roundtrip_and_redaction() {
         status: ProviderLoginStatus {
             login_id: "login-1".to_string(),
             backend: BackendKind::Codex,
+            account: Some("C:\\Users\\me\\.codex-work".to_string()),
             action: ProviderLoginAction::SignIn,
             method: ProviderLoginMethod::Browser,
             phase: ProviderLoginPhase::WaitingForBrowser { prompt_ready: true },
@@ -4086,6 +4103,7 @@ async fn provider_login_roundtrip_and_redaction() {
             ProviderModels {
                 backend: BackendKind::Codex,
                 llm_provider: None,
+                account: None,
                 catalog: ModelCatalog::Live {
                     models: vec![AdvertisedModel {
                         id: "gpt-9-future".to_string(),
@@ -4106,11 +4124,13 @@ async fn provider_login_roundtrip_and_redaction() {
             ProviderModels {
                 backend: BackendKind::Claude,
                 llm_provider: None,
+                account: Some("C:\\Users\\me\\.claude-work".to_string()),
                 catalog: ModelCatalog::Failed,
             },
             ProviderModels {
                 backend: BackendKind::Native,
                 llm_provider: Some(LlmProviderKind::OpenAi),
+                account: None,
                 catalog: ModelCatalog::Live {
                     models: vec![AdvertisedModel {
                         id: "openai/gpt-9".to_string(),

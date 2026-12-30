@@ -2,13 +2,16 @@
 
 use crate::CoreError;
 use crate::acl::replace_owner_only_file;
-use crate::config::ZealConfig;
+use crate::config::{AccountsConfig, ZealConfig, check_root_form};
+use crate::permissions::{canonicalize_with_ancestors, path_starts_with};
+use crate::sandbox::{mcp_server_dir, sandbox_temp_root};
 use crate::trust::is_link;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeal_protocol::redact_secrets;
 use zeal_tools::sha256_hex;
+use zeal_workspace::leads_through_link;
 
 /// Largest accepted size of `config.toml` when it is changed through the engine.
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
@@ -71,6 +74,136 @@ pub(crate) fn save(path: &Path, raw: &str, expected: Option<&str>) -> Result<Zea
     }
     replace_owner_only_file(path, raw.as_bytes()).map_err(|err| err.to_string())?;
     Ok(config)
+}
+
+/// Validates a named CLI account folder against disk, link, default-folder,
+/// nesting, Zeal state/config overlap, and workspace containment (D19) rules.
+///
+/// The folder itself does not need to exist yet (it will be created owner-only
+/// on sign-in), but if it exists it must be a plain directory and no ancestor
+/// may lead through a link.
+pub(crate) fn validate_account_folder(
+    dir: &Path,
+    other_accounts: &[PathBuf],
+    state_dir: &Path,
+    config_dir: &Path,
+    workspaces: &[PathBuf],
+    home_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    check_root_form(dir).map_err(|err| format!("account folder {err}"))?;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if is_link(&meta) {
+            return Err("account folder must not be a link".to_string());
+        }
+        if !meta.is_dir() {
+            return Err("account folder must be a directory".to_string());
+        }
+    }
+    if leads_through_link(dir) {
+        return Err("account folder must not lead through a link".to_string());
+    }
+    let canonical = canonicalize_with_ancestors(dir);
+    check_root_form(&canonical).map_err(|err| format!("account folder leads elsewhere: {err}"))?;
+
+    // The default account uses these variables when Zeal itself was started with them.
+    let from_env = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let from_home = home_dir
+        .into_iter()
+        .flat_map(|home| [home.join(".claude"), home.join(".codex")]);
+    for default_dir in from_home.chain(from_env) {
+        let default_dir = canonicalize_with_ancestors(&default_dir);
+        if path_starts_with(&canonical, &default_dir) || path_starts_with(&default_dir, &canonical)
+        {
+            return Err(format!(
+                "account folder cannot be or overlap the default folder {}",
+                default_dir.display()
+            ));
+        }
+    }
+
+    for other in other_accounts {
+        let other_canon = canonicalize_with_ancestors(other);
+        if path_starts_with(&canonical, &other_canon) || path_starts_with(&other_canon, &canonical)
+        {
+            return Err(format!(
+                "account folder cannot be the same as or nested with another account folder ({})",
+                other.display()
+            ));
+        }
+    }
+
+    let forbidden = [
+        state_dir.to_path_buf(),
+        config_dir.to_path_buf(),
+        sandbox_temp_root(state_dir),
+        mcp_server_dir(state_dir),
+    ];
+    for private in forbidden.iter().map(|p| canonicalize_with_ancestors(p)) {
+        if path_starts_with(&canonical, &private) || path_starts_with(&private, &canonical) {
+            return Err(
+                "account folder cannot overlap Zeal's state or configuration directory".to_string(),
+            );
+        }
+    }
+
+    let home_canon = home_dir.map(canonicalize_with_ancestors);
+    for ws in workspaces {
+        let ws_canon = canonicalize_with_ancestors(ws);
+        // A workspace that contains the home folder is exempt, as `~/.claude` is today.
+        if home_canon
+            .as_ref()
+            .is_some_and(|home| path_starts_with(home, &ws_canon))
+        {
+            continue;
+        }
+        if path_starts_with(&canonical, &ws_canon) {
+            return Err(format!(
+                "account folder cannot be inside workspace {}",
+                ws.display()
+            ));
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// Validates every newly added or changed account folder in `new_accounts` against
+/// `old_accounts`, Zeal's state/config directories, and known workspaces.
+pub(crate) fn validate_changed_accounts(
+    old_accounts: &AccountsConfig,
+    new_accounts: &AccountsConfig,
+    state_dir: &Path,
+    config_dir: &Path,
+    workspaces: &[PathBuf],
+    home_dir: Option<&Path>,
+) -> Result<(), String> {
+    let old_dirs: std::collections::HashSet<(zeal_protocol::BackendKind, String)> = old_accounts
+        .all_entries()
+        .map(|(backend, _, dir)| (backend, dir.to_string_lossy().into_owned()))
+        .collect();
+    let all_new: Vec<(zeal_protocol::BackendKind, String, PathBuf)> = new_accounts
+        .all_entries()
+        .map(|(backend, name, dir)| (backend, name.to_string(), dir.to_path_buf()))
+        .collect();
+    for (idx, (backend, name, dir)) in all_new.iter().enumerate() {
+        let key = (*backend, dir.to_string_lossy().into_owned());
+        if old_dirs.contains(&key) {
+            continue;
+        }
+        let others: Vec<PathBuf> = all_new
+            .iter()
+            .enumerate()
+            .filter(|(other_idx, _)| *other_idx != idx)
+            .map(|(_, (_, _, other_dir))| other_dir.clone())
+            .collect();
+        validate_account_folder(dir, &others, state_dir, config_dir, workspaces, home_dir)
+            .map_err(|err| format!("[accounts.{}.{}] {err}", backend.as_str(), name))?;
+    }
+    Ok(())
 }
 
 /// Settings that are read only when Zeal starts, and that differ between `started` and

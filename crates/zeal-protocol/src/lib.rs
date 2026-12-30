@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 40;
+pub const PROTOCOL_VERSION: u32 = 41;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2021,10 +2021,25 @@ pub enum ProviderLoginPhase {
 pub struct ProviderLoginStatus {
     pub login_id: String,
     pub backend: BackendKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub action: ProviderLoginAction,
     pub method: ProviderLoginMethod,
     pub phase: ProviderLoginPhase,
     pub terminal_command: String,
+}
+
+/// Status of one named external CLI account under `[accounts.<backend>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliAccount {
+    pub name: String,
+    pub dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<CliSignIn>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in_checking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limited_until: Option<i64>,
 }
 
 /// Health snapshot for one agent backend (or ACP preset).
@@ -2050,6 +2065,9 @@ pub struct ProviderHealthEntry {
     /// Set for Claude Code and Codex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<CliSetup>,
+    /// Named accounts configured under `[accounts.claude]` or `[accounts.codex]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<CliAccount>,
     pub last_checked_at: i64,
 }
 
@@ -2099,6 +2117,9 @@ pub struct ProviderModels {
     /// Set only for `Native`: the API connection that listed these models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_provider: Option<LlmProviderKind>,
+    /// Named account folder string, or `None` for the default account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub catalog: ModelCatalog,
 }
 
@@ -3330,6 +3351,8 @@ pub enum ClientCommand {
         method: ProviderLoginMethod,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default)]
+        account: Option<String>,
     },
     /// Fetches the private sign-in URL and optional device code for a login started by this client.
     GetProviderLoginPrompt {
@@ -3344,6 +3367,8 @@ pub enum ClientCommand {
         backend: BackendKind,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default)]
+        account: Option<String>,
     },
     /// Requests a graceful daemon shutdown (`force: true` interrupts running turns/tasks/terminals).
     ShutdownDaemon {

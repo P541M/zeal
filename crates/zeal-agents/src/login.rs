@@ -129,6 +129,8 @@ pub struct LoginContext {
     /// Workspaces whose files must never be run as the provider CLI.
     pub excluded_roots: Vec<PathBuf>,
     pub working_dir: PathBuf,
+    /// Named account directory (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`), or `None` for default.
+    pub config_dir: Option<PathBuf>,
     pub on_spawn: Option<ChildPidCallback>,
     pub on_exit: Option<ChildPidCallback>,
 }
@@ -138,6 +140,7 @@ impl std::fmt::Debug for LoginContext {
         f.debug_struct("LoginContext")
             .field("excluded_roots", &self.excluded_roots)
             .field("working_dir", &self.working_dir)
+            .field("config_dir", &self.config_dir)
             .finish()
     }
 }
@@ -148,8 +151,9 @@ pub fn terminal_command(
     backend: BackendKind,
     method: ProviderLoginMethod,
     custom_codex_binary: Option<&str>,
+    config_dir: Option<&Path>,
 ) -> String {
-    match backend {
+    let base = match backend {
         BackendKind::Claude => "claude auth login".to_string(),
         BackendKind::Codex => {
             let sub = match method {
@@ -164,7 +168,29 @@ pub fn terminal_command(
                 None => format!("codex {sub}"),
             }
         }
-        _ => String::new(),
+        _ => return String::new(),
+    };
+    with_account_env_prefix(backend, config_dir, &base)
+}
+
+fn with_account_env_prefix(
+    backend: BackendKind,
+    config_dir: Option<&Path>,
+    command: &str,
+) -> String {
+    let Some(dir) = config_dir else {
+        return command.to_string();
+    };
+    let var = match backend {
+        BackendKind::Claude => "CLAUDE_CONFIG_DIR",
+        BackendKind::Codex => "CODEX_HOME",
+        _ => return command.to_string(),
+    };
+    let quoted = quote_argument(&dir.to_string_lossy());
+    if cfg!(windows) {
+        format!("$env:{var} = {quoted}; {command}")
+    } else {
+        format!("{var}={quoted} {command}")
     }
 }
 
@@ -190,8 +216,12 @@ pub(crate) fn quote_argument(argument: &str) -> String {
 
 /// Formats the manual terminal fallback command for signing out.
 #[must_use]
-pub fn logout_terminal_command(backend: BackendKind, custom_codex_binary: Option<&str>) -> String {
-    match backend {
+pub fn logout_terminal_command(
+    backend: BackendKind,
+    custom_codex_binary: Option<&str>,
+    config_dir: Option<&Path>,
+) -> String {
+    let base = match backend {
         BackendKind::Claude => "claude auth logout".to_string(),
         BackendKind::Codex => {
             let custom = custom_codex_binary
@@ -202,8 +232,9 @@ pub fn logout_terminal_command(backend: BackendKind, custom_codex_binary: Option
                 None => "codex logout".to_string(),
             }
         }
-        _ => String::new(),
-    }
+        _ => return String::new(),
+    };
+    with_account_env_prefix(backend, config_dir, &base)
 }
 
 /// Validates a sign-in URL returned by a CLI: `https` scheme, non-empty host,
@@ -504,8 +535,8 @@ pub(crate) fn build_cli_command(
         .stderr(stderr);
     let vars: Vec<_> = std::env::vars_os().collect();
     let env = match backend {
-        BackendKind::Codex => codex_child_env(vars),
-        BackendKind::Claude => claude_child_env(vars),
+        BackendKind::Codex => codex_child_env(vars, ctx.config_dir.as_deref()),
+        BackendKind::Claude => claude_child_env(vars, ctx.config_dir.as_deref()),
         _ => vars,
     };
     cmd.env_clear();

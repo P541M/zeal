@@ -18,7 +18,7 @@ use zeal_agents::process::{resolve_cli, resolve_outside_workspaces};
 use zeal_agents::setup::{Os, Places, install_state, plan};
 use zeal_llm::{SecretStore, parse_provider_and_model, provider_env_var};
 use zeal_protocol::{
-    ApiKeySource, BackendKind, CliInstallState, CliSetup, CliSignIn, LlmProviderKind,
+    ApiKeySource, BackendKind, CliAccount, CliInstallState, CliSetup, CliSignIn, LlmProviderKind,
     ProviderHealthEntry, ProviderHealthStatus, ProviderLoginMethod,
 };
 use zeal_workspace::find_git;
@@ -138,6 +138,7 @@ fn probe_native_providers(
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: now_unix,
         });
     }
@@ -177,6 +178,7 @@ fn probe_native_providers(
         cli_version: None,
         sign_in_checking: false,
         setup: None,
+        accounts: Vec::new(),
         last_checked_at: now_unix,
     });
     entries.extend(per_provider_entries);
@@ -312,6 +314,7 @@ fn probe_cli_entry(
         cli_version: None,
         sign_in_checking: false,
         setup,
+        accounts: Vec::new(),
         last_checked_at: now_unix,
     }
 }
@@ -327,6 +330,25 @@ fn overlay_cooldown(
     }
 }
 
+fn configured_cli_accounts(config: &ZealConfig, backend: BackendKind) -> Vec<CliAccount> {
+    config
+        .accounts
+        .for_backend(backend)
+        .map(|accounts| {
+            accounts
+                .iter()
+                .map(|(name, dir)| CliAccount {
+                    name: name.clone(),
+                    dir: dir.to_string_lossy().into_owned(),
+                    sign_in: None,
+                    sign_in_checking: false,
+                    rate_limited_until: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn probe_cli_providers(
     config: &ZealConfig,
     workspace_root: &Path,
@@ -336,14 +358,16 @@ fn probe_cli_providers(
     let mut entries = Vec::new();
 
     // Claude Code CLI.
-    entries.push(probe_cli_entry(
+    let mut claude_entry = probe_cli_entry(
         BackendKind::Claude,
         None,
         Path::new("claude"),
         workspace_root,
         rate_limits,
         now_unix,
-    ));
+    );
+    claude_entry.accounts = configured_cli_accounts(config, BackendKind::Claude);
+    entries.push(claude_entry);
 
     // Codex CLI.
     let codex_bin = config
@@ -352,14 +376,16 @@ fn probe_cli_providers(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("codex");
-    entries.push(probe_cli_entry(
+    let mut codex_entry = probe_cli_entry(
         BackendKind::Codex,
         None,
         Path::new(codex_bin),
         workspace_root,
         rate_limits,
         now_unix,
-    ));
+    );
+    codex_entry.accounts = configured_cli_accounts(config, BackendKind::Codex);
+    entries.push(codex_entry);
 
     // Built-in ACP presets (allowing user command overrides).
     let mut acp_names_seen = HashSet::new();
@@ -410,6 +436,7 @@ fn probe_cli_providers(
                     cli_version: None,
                     sign_in_checking: false,
                     setup: None,
+                    accounts: Vec::new(),
                     last_checked_at: now_unix,
                 });
             } else {
@@ -627,12 +654,18 @@ pub fn overlay_runtime_health(
                 entry.setup.clone_from(&runtime.setup);
             }
             entry.sign_in_checking = runtime.sign_in_checking;
+            if !runtime.accounts.is_empty() {
+                entry.accounts.clone_from(&runtime.accounts);
+            }
         }
         // An installed CLI always reports a state, also when the daemon has none.
         if matches!(entry.backend, BackendKind::Claude | BackendKind::Codex)
             && !matches!(entry.status, ProviderHealthStatus::Unavailable { .. })
         {
             entry.sign_in.get_or_insert(CliSignIn::Unknown);
+            for account in &mut entry.accounts {
+                account.sign_in.get_or_insert(CliSignIn::Unknown);
+            }
         }
     }
     advise_sign_in(report, custom_codex);
@@ -673,7 +706,7 @@ fn advise_sign_in(report: &mut HealthReport, custom_codex: Option<&str>) {
     }
     let name = backend.as_str();
     let sign_in = entry.sign_in.unwrap_or(CliSignIn::Unknown);
-    let command = terminal_command(backend, ProviderLoginMethod::Browser, custom_codex);
+    let command = terminal_command(backend, ProviderLoginMethod::Browser, custom_codex, None);
     match sign_in {
         CliSignIn::SignedIn { .. } => {}
         CliSignIn::SignedOut => {
@@ -1021,6 +1054,7 @@ mod tests {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         }];
         overlay_runtime_health(&mut report, &runtime, None);

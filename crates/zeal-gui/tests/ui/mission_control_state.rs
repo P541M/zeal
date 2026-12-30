@@ -592,6 +592,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1_760_000_000,
         }],
     }));
@@ -4115,6 +4116,7 @@ fn composer_separates_default_requested_and_reported_model() {
     state.provider_models = vec![ProviderModels {
         backend: BackendKind::Claude,
         llm_provider: None,
+        account: None,
         catalog: ModelCatalog::Live {
             models: vec![
                 AdvertisedModel {

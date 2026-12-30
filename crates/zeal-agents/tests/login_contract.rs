@@ -147,21 +147,32 @@ fn login_url_validation_and_host_extraction() {
 #[test]
 fn terminal_command_formatting() {
     assert_eq!(
-        terminal_command(BackendKind::Claude, ProviderLoginMethod::Browser, None),
+        terminal_command(
+            BackendKind::Claude,
+            ProviderLoginMethod::Browser,
+            None,
+            None
+        ),
         "claude auth login"
     );
     assert_eq!(
-        terminal_command(BackendKind::Codex, ProviderLoginMethod::Browser, None),
+        terminal_command(BackendKind::Codex, ProviderLoginMethod::Browser, None, None),
         "codex login"
     );
     assert_eq!(
-        terminal_command(BackendKind::Codex, ProviderLoginMethod::DeviceCode, None),
+        terminal_command(
+            BackendKind::Codex,
+            ProviderLoginMethod::DeviceCode,
+            None,
+            None
+        ),
         "codex login --device-auth"
     );
     let custom = terminal_command(
         BackendKind::Codex,
         ProviderLoginMethod::Browser,
         Some(r"C:\Program Files\Codex\codex.exe"),
+        None,
     );
     assert!(custom.contains(r"C:\Program Files\Codex\codex.exe"));
     assert!(custom.ends_with(" login"));
@@ -172,9 +183,45 @@ fn terminal_command_formatting() {
             BackendKind::Codex,
             ProviderLoginMethod::Browser,
             Some(r"C:\$x\it's\codex.exe"),
+            None,
         ),
         r"& 'C:\$x\it''s\codex.exe' login"
     );
+
+    let claude_dir = std::path::Path::new(r"C:\Users\me\.claude-work");
+    let codex_dir = std::path::Path::new(r"C:\Users\me\.codex-work");
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            terminal_command(
+                BackendKind::Claude,
+                ProviderLoginMethod::Browser,
+                None,
+                Some(claude_dir),
+            ),
+            r"$env:CLAUDE_CONFIG_DIR = 'C:\Users\me\.claude-work'; claude auth login"
+        );
+        assert_eq!(
+            zeal_agents::login::logout_terminal_command(BackendKind::Codex, None, Some(codex_dir),),
+            r"$env:CODEX_HOME = 'C:\Users\me\.codex-work'; codex logout"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            terminal_command(
+                BackendKind::Claude,
+                ProviderLoginMethod::Browser,
+                None,
+                Some(claude_dir),
+            ),
+            r"CLAUDE_CONFIG_DIR='C:\Users\me\.claude-work' claude auth login"
+        );
+        assert_eq!(
+            zeal_agents::login::logout_terminal_command(BackendKind::Codex, None, Some(codex_dir),),
+            r"CODEX_HOME='C:\Users\me\.codex-work' codex logout"
+        );
+    }
 }
 
 #[tokio::test]
@@ -615,6 +662,7 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
     let ctx = LoginContext {
         excluded_roots: vec![ws],
         working_dir: dir.path().to_path_buf(),
+        config_dir: None,
         on_spawn: None,
         on_exit: None,
     };
@@ -772,6 +820,7 @@ async fn claude_cancel_returns_while_a_surviving_child_holds_the_output() {
     let ctx = LoginContext {
         excluded_roots: Vec::new(),
         working_dir: dir.path().to_path_buf(),
+        config_dir: None,
         on_spawn: None,
         on_exit: None,
     };
@@ -874,6 +923,7 @@ async fn a_cli_that_rejects_what_zeal_needs_is_incompatible_and_a_silent_one_is_
     let ctx = LoginContext {
         excluded_roots: Vec::new(),
         working_dir: dir.path().to_path_buf(),
+        config_dir: None,
         on_spawn: None,
         on_exit: None,
     };

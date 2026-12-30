@@ -1641,7 +1641,9 @@ async fn run_health(
     };
     // Sign-in checks run in the background. Past the limit, report what is known.
     let checks_done = async {
-        while runtime_health.iter().any(|entry| entry.sign_in_checking) {
+        while runtime_health.iter().any(|entry| {
+            entry.sign_in_checking || entry.accounts.iter().any(|acc| acc.sign_in_checking)
+        }) {
             match conn.recv_event().await {
                 Ok(Some(env)) => {
                     if let ServerEvent::ProviderHealthUpdated { providers } = env.event {
@@ -1758,6 +1760,23 @@ async fn run_health(
                 println!("  {name:<18} {status}, {sign_in}");
             }
             _ => println!("  {name:<18} {status}"),
+        }
+        for account in &entry.accounts {
+            let acc_sign_in = account.sign_in.map_or_else(
+                || "not checked".to_string(),
+                |state| {
+                    let label = state.label();
+                    format!("{}{}", label[..1].to_lowercase(), &label[1..])
+                },
+            );
+            let rate = match account.rate_limited_until {
+                Some(ts) => format!(", rate_limited (reset_at={ts})"),
+                None => String::new(),
+            };
+            println!(
+                "    account {:<12} {} ({}){rate}",
+                account.name, acc_sign_in, account.dir
+            );
         }
         if let Some(setup) = &entry.setup
             && setup.state != CliInstallState::Current

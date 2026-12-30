@@ -156,6 +156,52 @@ fn serve() {
             .to_ascii_uppercase()
             .starts_with("ZEAL_")
     });
+    let claude_config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let codex_home = std::env::var("CODEX_HOME").ok();
+    let mut cred_var_names: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| {
+            let name = k.to_string_lossy().to_ascii_uppercase();
+            let interesting = matches!(
+                name.as_str(),
+                "ANTHROPIC_API_KEY"
+                    | "ANTHROPIC_AUTH_TOKEN"
+                    | "CLAUDE_CODE_OAUTH_TOKEN"
+                    | "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"
+                    | "ANTHROPIC_PROFILE"
+                    | "ANTHROPIC_FEDERATION_RULE_ID"
+                    | "OPENAI_API_KEY"
+                    | "AZURE_OPENAI_API_KEY"
+                    | "CODEX_API_KEY"
+                    | "CODEX_ACCESS_TOKEN"
+                    | "CODEX_SQLITE_HOME"
+            ) || name.starts_with("CLAUDE_CODE_USE_");
+            interesting.then_some(name)
+        })
+        .collect();
+    cred_var_names.sort();
+
+    // Per-account folder overrides when CLAUDE_CONFIG_DIR or CODEX_HOME is set.
+    let account_dir = if is_codex {
+        codex_home.as_deref()
+    } else {
+        claude_config_dir.as_deref()
+    };
+    if let Some(dir) = account_dir {
+        let dir_path = Path::new(dir);
+        state_path = Some(dir_path.join("fake_state.txt").display().to_string());
+        let dir_models = dir_path.join("fake_models.json");
+        if dir_models.exists() {
+            models_path = Some(dir_models.display().to_string());
+        }
+        let dir_gate = dir_path.join("fake_gate");
+        if dir_gate.exists() {
+            gate_path = Some(dir_gate.display().to_string());
+        }
+        let dir_ready_flag = dir_path.join("fake_ready_enabled");
+        if dir_ready_flag.exists() {
+            ready_path = Some(dir_path.join("fake_ready").display().to_string());
+        }
+    }
 
     if !log_path.is_empty() {
         append_log(
@@ -165,6 +211,9 @@ fn serve() {
                 "scenario": scenario,
                 "pid": std::process::id(),
                 "has_zeal_env": has_zeal_env,
+                "claude_config_dir": claude_config_dir,
+                "codex_home": codex_home,
+                "cred_var_names": cred_var_names,
                 "is_codex": is_codex,
                 "is_claude_status": is_claude_status,
                 "is_claude_login": is_claude_login,
@@ -540,6 +589,21 @@ fn run_fake_codex(
                     let models_override = models_path
                         .and_then(|p| std::fs::read_to_string(p).ok())
                         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                    // Optional per-account gate so tests can hold model discovery in flight
+                    // while keeping the already-read models_override payload for the old probe.
+                    if let Ok(home) = std::env::var("CODEX_HOME") {
+                        let hold = Path::new(&home).join("fake_models_hold");
+                        if hold.exists() {
+                            let _ = std::fs::write(
+                                Path::new(&home).join("fake_models_ready"),
+                                std::process::id().to_string(),
+                            );
+                            let start = Instant::now();
+                            while start.elapsed() < Duration::from_secs(15) && hold.exists() {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
                     let reply = match models_override {
                         Some(ref v) if v.get("error").is_some() => json!({
                             "jsonrpc": "2.0",

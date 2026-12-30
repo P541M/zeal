@@ -73,6 +73,7 @@ impl ProviderLoginModalState {
             backend,
             method,
             session_id,
+            account: None,
         }
     }
 
@@ -93,6 +94,7 @@ impl ProviderLoginModalState {
         Some(ClientCommand::SignOutProvider {
             backend,
             session_id,
+            account: None,
         })
     }
 
@@ -480,6 +482,7 @@ mod tests {
             ProviderLoginStatus {
                 login_id: "setup-1".to_string(),
                 backend: BackendKind::Claude,
+                account: None,
                 action: ProviderLoginAction::Install,
                 method: ProviderLoginMethod::Browser,
                 phase: ProviderLoginPhase::Starting,

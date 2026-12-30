@@ -59,11 +59,39 @@ pub fn parse_claude_models(response: &Value) -> Option<Vec<AdvertisedModel>> {
 /// Wait for an answer or cancellation unless the caller sets a finite timeout.
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
 
-/// Provider credentials intentionally inherited by the Claude Code CLI.
+/// Provider credentials intentionally inherited by the Claude Code CLI on the default account.
 pub(crate) const ALLOWED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
-pub(crate) fn claude_child_env(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
-    scrubbed_child_env_allowing(vars, ALLOWED_ENV_VARS)
+/// Environment variables that could override or share a named Claude account's login.
+const CLAUDE_ACCOUNT_STRIPPED_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "CLAUDE_CONFIG_DIR",
+];
+
+pub(crate) fn claude_child_env(
+    vars: Vec<(OsString, OsString)>,
+    config_dir: Option<&std::path::Path>,
+) -> Vec<(OsString, OsString)> {
+    let Some(dir) = config_dir else {
+        return scrubbed_child_env_allowing(vars, ALLOWED_ENV_VARS);
+    };
+    let mut env = scrubbed_child_env_allowing(vars, &[]);
+    env.retain(|(k, _)| {
+        let key = k.to_string_lossy();
+        let upper = key.to_ascii_uppercase();
+        !CLAUDE_ACCOUNT_STRIPPED_VARS.contains(&upper.as_str())
+            && !upper.starts_with("CLAUDE_CODE_USE_")
+    });
+    env.push((
+        OsString::from("CLAUDE_CONFIG_DIR"),
+        dir.as_os_str().to_os_string(),
+    ));
+    env
 }
 
 /// Configuration for [`ClaudeCodeBackend`].
@@ -72,6 +100,8 @@ pub struct ClaudeCodeConfig {
     pub binary: PathBuf,
     pub extra_args: Vec<String>,
     pub permission_timeout: Duration,
+    /// Named account directory (`CLAUDE_CONFIG_DIR`), or `None` for the default account.
+    pub config_dir: Option<PathBuf>,
 }
 
 impl Default for ClaudeCodeConfig {
@@ -80,6 +110,7 @@ impl Default for ClaudeCodeConfig {
             binary: PathBuf::from("claude"),
             extra_args: Vec::new(),
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+            config_dir: None,
         }
     }
 }
@@ -320,7 +351,10 @@ impl AgentBackend for ClaudeCodeBackend {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let env = claude_child_env(std::env::vars_os().collect());
+            let env = claude_child_env(
+                std::env::vars_os().collect(),
+                self.config.config_dir.as_deref(),
+            );
 
             let mut managed = spawn_agent_with_env(&mut cmd, env, req.sandbox_policy.as_ref())
                 .map_err(|err| {
@@ -969,7 +1003,7 @@ mod tests {
             ("ZEAL_CONTROL_TOKEN".into(), "synth-zeal".into()),
             ("PATH".into(), "/bin".into()),
         ];
-        let env = claude_child_env(vars);
+        let env = claude_child_env(vars, None);
         let has = |name: &str| env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
         assert!(has("ANTHROPIC_API_KEY"));
         assert!(has("ANTHROPIC_AUTH_TOKEN"));
@@ -978,5 +1012,40 @@ mod tests {
         assert!(!has("GEMINI_API_KEY"));
         assert!(!has("OPENROUTER_API_KEY"));
         assert!(!has("ZEAL_CONTROL_TOKEN"));
+        assert!(!has("CLAUDE_CONFIG_DIR"));
+    }
+
+    #[test]
+    fn claude_child_env_with_config_dir_drops_login_overrides_and_sets_dir() {
+        let dir = PathBuf::from("/tmp/claude-work");
+        let vars = vec![
+            ("ANTHROPIC_API_KEY".into(), "synth-ant".into()),
+            ("anthropic_auth_token".into(), "synth-tok".into()),
+            ("CLAUDE_CODE_OAUTH_TOKEN".into(), "synth-oauth".into()),
+            ("CLAUDE_CODE_OAUTH_REFRESH_TOKEN".into(), "synth-ref".into()),
+            ("ANTHROPIC_PROFILE".into(), "other".into()),
+            ("ANTHROPIC_FEDERATION_RULE_ID".into(), "rule-1".into()),
+            ("CLAUDE_CODE_USE_BEDROCK".into(), "1".into()),
+            ("claude_code_use_vertex".into(), "1".into()),
+            ("CLAUDE_CONFIG_DIR".into(), "/tmp/old".into()),
+            ("PATH".into(), "/bin".into()),
+        ];
+        let env = claude_child_env(vars, Some(&dir));
+        let has = |name: &str| env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+        assert!(has("PATH"));
+        assert!(!has("ANTHROPIC_API_KEY"));
+        assert!(!has("ANTHROPIC_AUTH_TOKEN"));
+        assert!(!has("CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(!has("CLAUDE_CODE_OAUTH_REFRESH_TOKEN"));
+        assert!(!has("ANTHROPIC_PROFILE"));
+        assert!(!has("ANTHROPIC_FEDERATION_RULE_ID"));
+        assert!(!has("CLAUDE_CODE_USE_BEDROCK"));
+        assert!(!has("CLAUDE_CODE_USE_VERTEX"));
+        let config_dirs: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"))
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(config_dirs, vec![dir.as_os_str().to_os_string()]);
     }
 }

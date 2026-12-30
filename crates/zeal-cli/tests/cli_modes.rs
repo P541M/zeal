@@ -575,10 +575,15 @@ const DEAD_LLM: &str = "[llm]\nanthropic_base_url = \"http://127.0.0.1:1\"\nopen
 fn cli_health_json_reports_providers_and_sandbox_capabilities() {
     let state_dir = TempDir::new().expect("state dir");
     let config_dir = TempDir::new().expect("config dir");
+    let work_dir = TempDir::new().expect("work dir");
+    let codex_work = work_dir.path().join("codex-work");
     let fake_openai = "sk-proj-health-check-never-leak-55555";
     std::fs::write(
         config_dir.path().join("config.toml"),
-        format!("{DEAD_LLM}default_model = \"claude-sonnet-4-6\"\n"),
+        format!(
+            "{DEAD_LLM}default_model = \"claude-sonnet-4-6\"\n\n[accounts.codex]\nWork = '{}'\n",
+            codex_work.to_string_lossy()
+        ),
     )
     .expect("write config.toml");
 
@@ -638,6 +643,25 @@ fn cli_health_json_reports_providers_and_sandbox_capabilities() {
     assert_eq!(
         openai_entry.get("configured").and_then(|v| v.as_bool()),
         Some(true)
+    );
+    let codex_accounts = json
+        .get("providers")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|p| p.get("backend").and_then(|b| b.as_str()) == Some("codex"))
+        })
+        .and_then(|p| p.get("accounts"))
+        .and_then(|a| a.as_array())
+        .expect("missing codex accounts array");
+    assert_eq!(codex_accounts.len(), 1);
+    assert_eq!(
+        codex_accounts[0].get("name").and_then(|v| v.as_str()),
+        Some("Work")
+    );
+    assert_eq!(
+        codex_accounts[0].get("dir").and_then(|v| v.as_str()),
+        Some(codex_work.to_string_lossy().as_ref())
     );
     assert!(
         json.pointer("/git/checkpoints_enabled")
@@ -1081,7 +1105,16 @@ fn invalid_config_and_inaccessible_dirs_fail_with_sanitized_diagnostics() {
 fn cli_health_human_output_explains_capabilities_and_default_limits() {
     let state_dir = TempDir::new().expect("create state temp dir");
     let config_dir = TempDir::new().expect("create config temp dir");
-    std::fs::write(config_dir.path().join("config.toml"), DEAD_LLM).expect("write config.toml");
+    let work_dir = TempDir::new().expect("create work account parent");
+    let claude_work = work_dir.path().join("claude-work");
+    std::fs::write(
+        config_dir.path().join("config.toml"),
+        format!(
+            "{DEAD_LLM}\n[accounts.claude]\nWork = '{}'\n",
+            claude_work.to_string_lossy()
+        ),
+    )
+    .expect("write config.toml");
 
     let path_dir = fake_cli_path();
     let output = Command::new(zeal_bin())
@@ -1106,6 +1139,10 @@ fn cli_health_human_output_explains_capabilities_and_default_limits() {
     assert!(
         stdout.contains("installed 2.1.358, signed out"),
         "expected the fake claude in:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("account Work") && stdout.contains("signed out"),
+        "expected configured Claude account in:\n{stdout}"
     );
     assert!(
         stdout.contains("Enforced capabilities:"),

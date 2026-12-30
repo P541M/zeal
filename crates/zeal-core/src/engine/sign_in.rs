@@ -7,12 +7,14 @@ use self::api_models::ApiModels;
 use self::cli_setup::{SetupHooks, SetupState};
 use super::CliLocks;
 use super::{CallerId, CoreEngine, SettingsChange, blocking, now_unix_secs};
-use crate::config::LiveConfig;
+use crate::acl::restrict_path_to_owner;
+use crate::config::{AccountsConfig, LiveConfig};
 use crate::health::evaluate_provider_health;
 use crate::routing::RateLimitTracker;
+use crate::settings::validate_account_folder;
 use crate::store::EventStore;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -47,29 +49,36 @@ pub(super) enum PromptReply {
     Over(ProviderLoginStatus),
 }
 
+/// Key for per-account sign-in, probe, model, and rate-limit state.
+/// `None` is the default account; `Some(dir)` is a named account's folder string.
+pub(super) type AccountKey = (BackendKind, Option<String>);
+
 #[derive(Default)]
 struct SignInState {
-    cache: HashMap<BackendKind, CliSignIn>,
+    cache: HashMap<AccountKey, CliSignIn>,
     versions: HashMap<BackendKind, String>,
     /// Generation of the probe that has not reported a sign-in state yet.
-    checking: HashMap<BackendKind, u64>,
-    models: HashMap<BackendKind, (Option<u64>, ModelCatalog)>,
+    checking: HashMap<AccountKey, u64>,
+    models: HashMap<AccountKey, (Option<u64>, ModelCatalog)>,
     active: HashMap<BackendKind, ActiveLogin>,
     setup: SetupState,
     last_final: HashMap<BackendKind, ProviderLoginStatus>,
-    in_flight_probes: HashMap<BackendKind, u64>,
+    in_flight_probes: HashMap<AccountKey, u64>,
     /// Bumped by every change that makes a running probe's answer stale.
-    generation: HashMap<BackendKind, u64>,
+    /// Entries are never deleted so late answers stay stale even if a folder is re-added.
+    generation: HashMap<AccountKey, u64>,
+    /// Rate-limit reset timestamps for named accounts only (keeps default `RateLimitTracker` isolated).
+    rate_limits: HashMap<AccountKey, i64>,
     api: HashMap<LlmProviderKind, ApiModels>,
 }
 
 impl SignInState {
-    fn generation(&self, backend: BackendKind) -> u64 {
-        self.generation.get(&backend).copied().unwrap_or(0)
+    fn generation(&self, key: &AccountKey) -> u64 {
+        self.generation.get(key).copied().unwrap_or(0)
     }
 
-    fn bump(&mut self, backend: BackendKind) {
-        *self.generation.entry(backend).or_default() += 1;
+    fn bump(&mut self, key: AccountKey) {
+        *self.generation.entry(key).or_default() += 1;
     }
 
     /// Frees the slot of `backend` for a new flow. Returns `Err` with the status
@@ -100,32 +109,32 @@ impl SignInState {
             .cloned()
     }
 
-    fn start_probe(&mut self, backend: BackendKind) -> Option<u64> {
-        if self.active.contains_key(&backend) {
+    fn start_probe(&mut self, key: AccountKey) -> Option<u64> {
+        if self.active.contains_key(&key.0) {
             return None;
         }
-        let generation = self.generation(backend);
-        if self.in_flight_probes.get(&backend) == Some(&generation) {
+        let generation = self.generation(&key);
+        if self.in_flight_probes.get(&key) == Some(&generation) {
             return None;
         }
-        self.in_flight_probes.insert(backend, generation);
-        self.checking.insert(backend, generation);
+        self.in_flight_probes.insert(key.clone(), generation);
+        self.checking.insert(key, generation);
         Some(generation)
     }
 
     /// Returns `true` if a check ended.
-    fn finish_probe(&mut self, backend: BackendKind, generation: u64) -> bool {
-        if self.in_flight_probes.get(&backend) == Some(&generation) {
-            self.in_flight_probes.remove(&backend);
+    fn finish_probe(&mut self, key: &AccountKey, generation: u64) -> bool {
+        if self.in_flight_probes.get(key) == Some(&generation) {
+            self.in_flight_probes.remove(key);
         }
-        self.end_check(backend, generation)
+        self.end_check(key, generation)
     }
 
     /// Returns `true` if the check of this `generation` was still running.
-    fn end_check(&mut self, backend: BackendKind, generation: u64) -> bool {
-        let running = self.checking.get(&backend) == Some(&generation);
+    fn end_check(&mut self, key: &AccountKey, generation: u64) -> bool {
+        let running = self.checking.get(key) == Some(&generation);
         if running {
-            self.checking.remove(&backend);
+            self.checking.remove(key);
         }
         running
     }
@@ -137,7 +146,7 @@ impl SignInState {
         generation: u64,
         version: Option<&str>,
     ) -> bool {
-        if self.generation(backend) != generation {
+        if self.generation(&(backend, None)) != generation {
             return false;
         }
         match version {
@@ -158,50 +167,47 @@ impl SignInState {
         }
     }
 
-    fn apply_probe(&mut self, backend: BackendKind, generation: u64, probed: CliSignIn) -> bool {
-        if self.generation(backend) != generation {
+    fn apply_probe(&mut self, key: AccountKey, generation: u64, probed: CliSignIn) -> bool {
+        if self.generation(&key) != generation {
             return false;
         }
-        match (self.cache.get(&backend), probed) {
+        match (self.cache.get(&key), probed) {
             // A `SignedIn` probe must not clear `Expired`, since the CLI may only
             // be reading a cached token that the server already rejected.
             (Some(CliSignIn::Expired), CliSignIn::SignedIn { .. }) => false,
             // `Unknown` says nothing new, but an old `SignedOut` must not keep blocking
             // a user who may have signed in since.
             (Some(CliSignIn::SignedIn { .. } | CliSignIn::Expired), CliSignIn::Unknown) => false,
-            _ => self.cache.insert(backend, probed) != Some(probed),
+            _ => self.cache.insert(key, probed) != Some(probed),
         }
     }
 
-    fn apply_models(&mut self, backend: BackendKind, generation: u64, probe: &CliProbe) -> bool {
-        if self.generation(backend) != generation {
+    fn apply_models(&mut self, key: AccountKey, generation: u64, probe: &CliProbe) -> bool {
+        if self.generation(&key) != generation {
             return false;
         }
-        let prev_catalog = self.models.get(&backend).map(|(_, c)| c.clone());
-        let new_entry =
-            match &probe.models {
-                None if probe.sign_in == CliSignIn::SignedOut => {
-                    return self.models.remove(&backend).is_some();
-                }
-                None => return false,
-                Some(Ok(models)) if models.is_empty() => (probe.account, ModelCatalog::Empty),
-                Some(Ok(models)) => {
-                    let catalog = if self.cache.get(&backend) == Some(&CliSignIn::Expired) {
-                        ModelCatalog::Stale {
-                            models: models.clone(),
-                        }
-                    } else {
-                        ModelCatalog::Live {
-                            models: models.clone(),
-                        }
-                    };
-                    (probe.account, catalog)
-                }
-                Some(Err(ModelListError::Unsupported)) => {
-                    (probe.account, ModelCatalog::Unsupported)
-                }
-                Some(Err(ModelListError::Failed)) => {
-                    let preserved = self.models.get(&backend).and_then(|(old_account, old_cat)| {
+        let prev_catalog = self.models.get(&key).map(|(_, c)| c.clone());
+        let new_entry = match &probe.models {
+            None if probe.sign_in == CliSignIn::SignedOut => {
+                return self.models.remove(&key).is_some();
+            }
+            None => return false,
+            Some(Ok(models)) if models.is_empty() => (probe.account, ModelCatalog::Empty),
+            Some(Ok(models)) => {
+                let catalog = if self.cache.get(&key) == Some(&CliSignIn::Expired) {
+                    ModelCatalog::Stale {
+                        models: models.clone(),
+                    }
+                } else {
+                    ModelCatalog::Live {
+                        models: models.clone(),
+                    }
+                };
+                (probe.account, catalog)
+            }
+            Some(Err(ModelListError::Unsupported)) => (probe.account, ModelCatalog::Unsupported),
+            Some(Err(ModelListError::Failed)) => {
+                let preserved = self.models.get(&key).and_then(|(old_account, old_cat)| {
                     let differs =
                         matches!((old_account, probe.account), (Some(a), Some(b)) if *a != b);
                     if differs {
@@ -213,14 +219,27 @@ impl SignInState {
                         }
                         _ => None,
                     }?;
-                    Some((probe.account.or(*old_account), ModelCatalog::Stale { models: earlier }))
+                    Some((
+                        probe.account.or(*old_account),
+                        ModelCatalog::Stale { models: earlier },
+                    ))
                 });
-                    preserved.unwrap_or((probe.account, ModelCatalog::Failed))
-                }
-            };
+                preserved.unwrap_or((probe.account, ModelCatalog::Failed))
+            }
+        };
         let changed = prev_catalog.as_ref() != Some(&new_entry.1);
-        self.models.insert(backend, new_entry);
+        self.models.insert(key, new_entry);
         changed
+    }
+
+    /// Drops cached state and models for a removed account while keeping its bumped generation.
+    fn remove_account(&mut self, key: &AccountKey) -> bool {
+        self.bump(key.clone());
+        self.cache.remove(key);
+        self.checking.remove(key);
+        self.in_flight_probes.remove(key);
+        self.rate_limits.remove(key);
+        self.models.remove(key).is_some()
     }
 }
 
@@ -232,6 +251,7 @@ pub(super) struct SignInService {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     shutdown: CancellationToken,
     config_dir: PathBuf,
+    state_dir: PathBuf,
     store: Arc<EventStore>,
     live_config: LiveConfig,
     rate_limits: Arc<RateLimitTracker>,
@@ -248,6 +268,7 @@ impl SignInService {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         config_dir: PathBuf,
+        state_dir: PathBuf,
         store: Arc<EventStore>,
         live_config: LiveConfig,
         rate_limits: Arc<RateLimitTracker>,
@@ -264,6 +285,7 @@ impl SignInService {
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             config_dir,
+            state_dir,
             store,
             live_config,
             rate_limits,
@@ -318,7 +340,7 @@ impl SignInService {
 
     /// Overlays cached CLI sign-in states, versions and running checks onto `providers`.
     pub(super) fn apply_cached_sign_in(&self, providers: &mut [ProviderHealthEntry]) {
-        apply_sign_in(&self.lock_state(), providers);
+        apply_sign_in(&self.lock_state(), providers, now_unix_secs());
     }
 
     /// Drops an effort that the CLI's own model list rules out. Without a list, or for
@@ -400,7 +422,15 @@ impl SignInService {
     /// Builds the run context. It excludes every known workspace and the
     /// client's, so that no repository can supply the CLI. `None` if the known
     /// workspaces cannot be read, which must stop the run.
-    async fn context(&self, client_root: Option<PathBuf>) -> Option<LoginContext> {
+    pub(super) async fn context(&self, client_root: Option<PathBuf>) -> Option<LoginContext> {
+        self.context_with_dir(client_root, None).await
+    }
+
+    async fn context_with_dir(
+        &self,
+        client_root: Option<PathBuf>,
+        config_dir: Option<PathBuf>,
+    ) -> Option<LoginContext> {
         let store = Arc::clone(&self.store);
         let known = blocking(move || store.workspace_and_worktree_paths())
             .await
@@ -411,9 +441,55 @@ impl SignInService {
         Some(LoginContext {
             excluded_roots,
             working_dir: self.config_dir.clone(),
+            config_dir,
             on_spawn: Some(Arc::clone(&self.on_spawn)),
             on_exit: Some(Arc::clone(&self.on_exit)),
         })
+    }
+
+    fn account_display_name(&self, backend: BackendKind, account: Option<&str>) -> String {
+        match account {
+            None => "Default".to_string(),
+            Some(dir) => self
+                .live_config
+                .current()
+                .accounts
+                .name_for_dir(backend, dir)
+                .unwrap_or(dir)
+                .to_string(),
+        }
+    }
+
+    /// Validates that `dir` is configured for `backend` and passes all safety checks
+    /// (no links, not inside a workspace unless home-exempt, not overlapping default or
+    /// state folders or another account).
+    fn validate_configured_account(
+        &self,
+        backend: BackendKind,
+        dir: &str,
+        workspaces: &[PathBuf],
+    ) -> Result<PathBuf, String> {
+        let cfg = self.live_config.current();
+        if !cfg.accounts.contains_dir(backend, dir) {
+            return Err("That account is not configured.".to_string());
+        }
+        let others: Vec<PathBuf> = cfg
+            .accounts
+            .all_entries()
+            .filter(|(other_backend, _, other_dir)| {
+                !(*other_backend == backend && other_dir.to_string_lossy() == dir)
+            })
+            .map(|(_, _, other_dir)| other_dir.to_path_buf())
+            .collect();
+        let home_dir = dirs::home_dir();
+        validate_account_folder(
+            Path::new(dir),
+            &others,
+            &self.state_dir,
+            &self.config_dir,
+            workspaces,
+            home_dir.as_deref(),
+        )
     }
 
     /// Records a real turn auth failure for `backend`, marking it `Expired`.
@@ -425,11 +501,12 @@ impl SignInService {
         if !matches!(backend, BackendKind::Claude | BackendKind::Codex) {
             return;
         }
+        let key = (backend, None);
         let changed = {
             let mut guard = self.lock_state();
-            guard.bump(backend);
-            let prev = guard.cache.insert(backend, CliSignIn::Expired);
-            if let Some((_, catalog)) = guard.models.get_mut(&backend)
+            guard.bump(key.clone());
+            let prev = guard.cache.insert(key.clone(), CliSignIn::Expired);
+            if let Some((_, catalog)) = guard.models.get_mut(&key)
                 && let ModelCatalog::Live { models } = catalog
             {
                 let models = std::mem::take(models);
@@ -452,11 +529,12 @@ impl SignInService {
         if !matches!(backend, BackendKind::Claude | BackendKind::Codex) {
             return;
         }
+        let key = (backend, None);
         let was_expired = {
             let mut guard = self.lock_state();
-            if guard.cache.get(&backend) == Some(&CliSignIn::Expired) {
-                guard.bump(backend);
-                guard.cache.remove(&backend);
+            if guard.cache.get(&key) == Some(&CliSignIn::Expired) {
+                guard.bump(key.clone());
+                guard.cache.remove(&key);
                 true
             } else {
                 false
@@ -468,81 +546,231 @@ impl SignInService {
     }
 
     /// Invalidates cached Codex sign-in and models after `[codex]` settings changed,
-    /// broadcasts the cleared list, and starts a fresh probe.
+    /// broadcasts the cleared list, and starts fresh probes for the default and all
+    /// configured Codex accounts.
     pub(super) fn codex_changed(self: &Arc<Self>, settings_change: Option<SettingsChange>) {
+        let configured: Vec<String> = self
+            .live_config
+            .current()
+            .accounts
+            .codex
+            .values()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .collect();
         {
             let mut guard = self.lock_state();
-            guard.bump(BackendKind::Codex);
-            guard.cache.remove(&BackendKind::Codex);
+            let mut keys: HashSet<AccountKey> = HashSet::new();
+            keys.insert((BackendKind::Codex, None));
+            for dir in &configured {
+                keys.insert((BackendKind::Codex, Some(dir.clone())));
+            }
+            for key in guard.cache.keys().chain(guard.models.keys()) {
+                if key.0 == BackendKind::Codex {
+                    keys.insert(key.clone());
+                }
+            }
+            for key in keys {
+                guard.bump(key.clone());
+                guard.cache.remove(&key);
+                guard.models.remove(&key);
+            }
             guard.versions.remove(&BackendKind::Codex);
-            guard.models.remove(&BackendKind::Codex);
             guard.setup.plans.remove(&BackendKind::Codex);
             guard.setup.incompatible.remove(&BackendKind::Codex);
             self.send_models(&guard);
         }
-        self.spawn_probe(BackendKind::Codex, settings_change);
+        self.spawn_probe(BackendKind::Codex, None, settings_change.clone());
+        for dir in configured {
+            self.spawn_probe(BackendKind::Codex, Some(dir), settings_change.clone());
+        }
     }
 
-    /// Triggers single-flight background probes for Claude and Codex.
+    /// Handles added and removed accounts after a settings reload.
+    ///
+    /// Removing an account bumps its generation (never deleting the counter) and
+    /// drops its cached sign-in and models. Adding an account starts a fresh probe.
+    pub(super) fn accounts_changed(
+        self: &Arc<Self>,
+        old: &AccountsConfig,
+        new: &AccountsConfig,
+        settings_change: Option<SettingsChange>,
+    ) {
+        let old_keys: HashSet<(BackendKind, String)> = old
+            .all_entries()
+            .map(|(backend, _, dir)| (backend, dir.to_string_lossy().into_owned()))
+            .collect();
+        let new_keys: HashSet<(BackendKind, String)> = new
+            .all_entries()
+            .map(|(backend, _, dir)| (backend, dir.to_string_lossy().into_owned()))
+            .collect();
+
+        let mut models_changed = false;
+        let mut any_removed = false;
+        {
+            let mut guard = self.lock_state();
+            for (backend, dir) in old_keys.difference(&new_keys) {
+                any_removed = true;
+                let key = (*backend, Some(dir.clone()));
+                if guard.remove_account(&key) {
+                    models_changed = true;
+                }
+            }
+            if models_changed {
+                self.send_models(&guard);
+            }
+        }
+        if any_removed {
+            self.spawn_sign_in_changed(settings_change.clone(), false);
+        }
+        for (backend, dir) in new_keys.difference(&old_keys) {
+            self.spawn_probe(*backend, Some(dir.clone()), settings_change.clone());
+        }
+    }
+
+    /// Triggers single-flight background probes for Claude, Codex, and all configured accounts.
     pub(super) fn spawn_probes(self: &Arc<Self>, settings_change: Option<SettingsChange>) {
         if self.shutdown.is_cancelled() {
             return;
         }
-        for backend in [BackendKind::Claude, BackendKind::Codex] {
-            self.spawn_probe(backend, settings_change.clone());
+        for (backend, account, generation) in self.claim_all_probes() {
+            self.run_probe(backend, account, generation, settings_change.clone());
         }
     }
 
-    /// Triggers a single-flight background probe for one `backend`.
+    /// Triggers a single-flight background probe for one `(backend, account)`.
     pub(super) fn spawn_probe(
         self: &Arc<Self>,
         backend: BackendKind,
+        account: Option<String>,
         settings_change: Option<SettingsChange>,
     ) {
-        if let Some(generation) = self.claim_probe(backend) {
-            self.run_probe(backend, generation, settings_change);
+        if let Some(generation) = self.claim_probe(backend, account.clone()) {
+            self.run_probe(backend, account, generation, settings_change);
         }
     }
 
-    /// Marks `backend` as being checked. The caller must pass the result to `run_probe`.
-    pub(super) fn claim_probe(&self, backend: BackendKind) -> Option<u64> {
+    /// Claims probes for Claude, Codex, and every configured named account.
+    pub(super) fn claim_all_probes(&self) -> Vec<(BackendKind, Option<String>, u64)> {
+        if self.shutdown.is_cancelled() {
+            return Vec::new();
+        }
+        let cfg = self.live_config.current();
+        let mut targets = Vec::new();
+        for backend in [BackendKind::Claude, BackendKind::Codex] {
+            targets.push((backend, None));
+            if let Some(accounts) = cfg.accounts.for_backend(backend) {
+                for dir in accounts.values() {
+                    targets.push((backend, Some(dir.to_string_lossy().into_owned())));
+                }
+            }
+        }
+        let mut guard = self.lock_state();
+        let mut claimed = Vec::new();
+        for (backend, account) in targets {
+            if let Some(generation) = guard.start_probe((backend, account.clone())) {
+                claimed.push((backend, account, generation));
+            }
+        }
+        claimed
+    }
+
+    /// Marks `(backend, account)` as being checked. The caller must pass the result to `run_probe`.
+    pub(super) fn claim_probe(&self, backend: BackendKind, account: Option<String>) -> Option<u64> {
         if self.shutdown.is_cancelled() {
             return None;
         }
-        self.lock_state().start_probe(backend)
+        self.lock_state().start_probe((backend, account))
     }
 
     pub(super) fn run_probe(
         self: &Arc<Self>,
         backend: BackendKind,
+        account: Option<String>,
         generation: u64,
         settings_change: Option<SettingsChange>,
     ) {
+        let key = (backend, account.clone());
         let Some(program) = self.program_for(backend) else {
             let mut guard = self.lock_state();
-            guard.finish_probe(backend, generation);
+            guard.finish_probe(&key, generation);
             return;
         };
         let service = Arc::clone(self);
         let handle = tokio::spawn(async move {
+            let is_default = account.is_none();
+            let ctx = service
+                .context_with_dir(None, account.as_ref().map(PathBuf::from))
+                .await;
+
+            // For named accounts, verify the folder is still configured and safe, and
+            // report missing folders as SignedOut without starting the CLI.
+            if let Some(dir) = &account {
+                let valid = match &ctx {
+                    Some(ctx) => service
+                        .validate_configured_account(backend, dir, &ctx.excluded_roots)
+                        .is_ok(),
+                    None => false,
+                };
+                if !valid {
+                    let ended = {
+                        let mut guard = service.lock_state();
+                        guard.finish_probe(&key, generation)
+                    };
+                    if ended {
+                        service
+                            .broadcast_sign_in_changed(settings_change, false)
+                            .await;
+                    }
+                    return;
+                }
+                if !Path::new(dir).is_dir() {
+                    let missing_probe = CliProbe {
+                        sign_in: CliSignIn::SignedOut,
+                        account: None,
+                        version: None,
+                        incompatible: false,
+                        models: None,
+                    };
+                    let (sign_in_changed, ended) = {
+                        let mut guard = service.lock_state();
+                        let ended = guard.finish_probe(&key, generation);
+                        let sign_in_changed =
+                            guard.apply_probe(key.clone(), generation, CliSignIn::SignedOut);
+                        if guard.apply_models(key.clone(), generation, &missing_probe) {
+                            service.send_models(&guard);
+                        }
+                        (sign_in_changed, ended)
+                    };
+                    if sign_in_changed || ended {
+                        service
+                            .broadcast_sign_in_changed(settings_change, sign_in_changed)
+                            .await;
+                    }
+                    return;
+                }
+            }
+
             // The model list can take much longer than the sign-in state.
             let on_sign_in = |sign_in, version: Option<&str>| {
                 let (changed, refresh) = {
                     let mut guard = service.lock_state();
-                    let changed = guard.apply_probe(backend, generation, sign_in);
-                    let version = guard.apply_version(backend, generation, version);
-                    let ended = guard.end_check(backend, generation);
+                    let changed = guard.apply_probe(key.clone(), generation, sign_in);
+                    let version = if is_default {
+                        guard.apply_version(backend, generation, version)
+                    } else {
+                        false
+                    };
+                    let ended = guard.end_check(&key, generation);
                     (changed, version || ended)
                 };
                 if changed || refresh {
                     service.spawn_sign_in_changed(settings_change.clone(), changed);
                 }
             };
-            let ctx = service.context(None).await;
             let probed = tokio::select! {
                 () = service.shutdown.cancelled() => {
                     let mut guard = service.lock_state();
-                    guard.finish_probe(backend, generation);
+                    guard.finish_probe(&key, generation);
                     return;
                 }
                 res = async {
@@ -559,27 +787,31 @@ impl SignInService {
                     }
                 } => res,
             };
-            {
+            if is_default {
                 let mut guard = service.lock_state();
                 guard.apply_version(backend, generation, probed.version.as_deref());
             }
-            let plan = match &ctx {
-                Some(ctx) => service.build_plan(backend, ctx).await,
-                None => None,
+            let plan = if is_default {
+                match &ctx {
+                    Some(ctx) => service.build_plan(backend, ctx).await,
+                    None => None,
+                }
+            } else {
+                None
             };
             let (sign_in_changed, refresh) = {
                 let mut guard = service.lock_state();
                 let mut planned = false;
-                if guard.generation(backend) == generation {
+                if is_default && guard.generation(&key) == generation {
                     planned = guard.apply_incompatible(backend, probed.incompatible);
                     if let Some(plan) = plan {
                         planned |= guard.setup.plans.get(&backend) != Some(&plan);
                         guard.setup.plans.insert(backend, plan);
                     }
                 }
-                let ended = guard.finish_probe(backend, generation);
-                let sign_in_changed = guard.apply_probe(backend, generation, probed.sign_in);
-                if guard.apply_models(backend, generation, &probed) {
+                let ended = guard.finish_probe(&key, generation);
+                let sign_in_changed = guard.apply_probe(key.clone(), generation, probed.sign_in);
+                if guard.apply_models(key.clone(), generation, &probed) {
                     service.send_models(&guard);
                 }
                 (sign_in_changed, ended || planned)
@@ -593,11 +825,12 @@ impl SignInService {
         self.record_task(handle);
     }
 
-    /// Starts a sign-in flow or returns the already-active status for `backend`.
-    pub(super) fn start_login(
+    /// Starts a sign-in flow or returns the already-active status for `(backend, account)`.
+    pub(super) async fn start_login(
         self: &Arc<Self>,
         backend: BackendKind,
         method: ProviderLoginMethod,
+        account: Option<String>,
         lookup_workspace_root: Option<PathBuf>,
         caller_id: CallerId,
         settings_change: Option<SettingsChange>,
@@ -608,10 +841,30 @@ impl SignInService {
         let Some(program) = self.program_for(backend) else {
             return Err("Provider program is not configured.".to_string());
         };
+        if let Some(dir) = &account {
+            let store = Arc::clone(&self.store);
+            let mut workspaces: Vec<PathBuf> =
+                blocking(move || store.workspace_and_worktree_paths())
+                    .await
+                    .map_err(|err| format!("could not list known workspaces: {err}"))?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+            if let Some(root) = &lookup_workspace_root {
+                workspaces.push(root.clone());
+            }
+            self.validate_configured_account(backend, dir, &workspaces)?;
+        }
         let custom_codex = (backend == BackendKind::Codex)
             .then(|| self.custom_codex_binary())
             .flatten();
-        let fallback_cmd = terminal_command(backend, method, custom_codex.as_deref());
+        let fallback_cmd = terminal_command(
+            backend,
+            method,
+            custom_codex.as_deref(),
+            account.as_deref().map(Path::new),
+        );
+        let key = (backend, account.clone());
 
         let (status, cancel, previous, done) = {
             let mut guard = self.lock_state();
@@ -619,13 +872,21 @@ impl SignInService {
                 Ok(previous) => previous,
                 Err(running) => {
                     Self::setup_rejects_sign_in(&running)?;
+                    if running.account != account {
+                        let running_name =
+                            self.account_display_name(backend, running.account.as_deref());
+                        return Err(format!(
+                            "A sign-in or sign-out for {running_name} is already running."
+                        ));
+                    }
                     return Ok(running);
                 }
             };
-            guard.bump(backend);
+            guard.bump(key.clone());
             let status = ProviderLoginStatus {
                 login_id: Uuid::new_v4().to_string(),
                 backend,
+                account: account.clone(),
                 action: ProviderLoginAction::SignIn,
                 method,
                 phase: ProviderLoginPhase::Starting,
@@ -698,15 +959,34 @@ impl SignInService {
                 }
             });
 
-            let outcome = match service.context(lookup_workspace_root).await {
-                _ if cancel.is_cancelled() => {
-                    drop(prog_tx);
-                    LoginOutcome::Cancelled
-                }
-                Some(ctx) => sign_in(backend, method, &program, &ctx, prog_tx, cancel).await,
-                None => {
-                    drop(prog_tx);
-                    LoginOutcome::Failed(ProviderLoginFailure::CliFailed)
+            let dir_ready = if let Some(dir) = &account {
+                let path = PathBuf::from(dir);
+                blocking(move || {
+                    create_owner_only_dir(&path).map_err(crate::CoreError::InvalidData)
+                })
+                .await
+                .is_ok()
+            } else {
+                true
+            };
+
+            let outcome = if !dir_ready {
+                drop(prog_tx);
+                LoginOutcome::Failed(ProviderLoginFailure::CliFailed)
+            } else {
+                match service
+                    .context_with_dir(lookup_workspace_root, account.as_ref().map(PathBuf::from))
+                    .await
+                {
+                    _ if cancel.is_cancelled() => {
+                        drop(prog_tx);
+                        LoginOutcome::Cancelled
+                    }
+                    Some(ctx) => sign_in(backend, method, &program, &ctx, prog_tx, cancel).await,
+                    None => {
+                        drop(prog_tx);
+                        LoginOutcome::Failed(ProviderLoginFailure::CliFailed)
+                    }
                 }
             };
             let _ = progress_task.await;
@@ -715,18 +995,18 @@ impl SignInService {
                 let mut guard = service.lock_state();
                 let mut notify_change = false;
                 let mut reprobe = false;
-                guard.bump(backend);
+                guard.bump(key.clone());
                 let final_phase = match outcome {
                     LoginOutcome::Succeeded(state) => {
-                        guard.cache.insert(backend, state);
-                        guard.models.remove(&backend);
+                        guard.cache.insert(key.clone(), state);
+                        guard.models.remove(&key);
                         service.send_models(&guard);
                         notify_change = true;
                         reprobe = true;
                         ProviderLoginPhase::Succeeded
                     }
                     LoginOutcome::Unconfirmed => {
-                        guard.models.remove(&backend);
+                        guard.models.remove(&key);
                         service.send_models(&guard);
                         reprobe = true;
                         ProviderLoginPhase::Unconfirmed
@@ -759,17 +1039,18 @@ impl SignInService {
                     .await;
             }
             if reprobe {
-                service.spawn_probe(backend, settings_change);
+                service.spawn_probe(backend, account, settings_change);
             }
         });
         self.record_task(handle);
         Ok(status)
     }
 
-    /// Starts a sign-out flow for `backend`.
-    pub(super) fn start_sign_out(
+    /// Starts a sign-out flow for `(backend, account)`.
+    pub(super) async fn start_sign_out(
         self: &Arc<Self>,
         backend: BackendKind,
+        account: Option<String>,
         lookup_workspace_root: Option<PathBuf>,
         caller_id: CallerId,
         settings_change: Option<SettingsChange>,
@@ -780,10 +1061,29 @@ impl SignInService {
         let Some(program) = self.program_for(backend) else {
             return Err("Provider program is not configured.".to_string());
         };
+        if let Some(dir) = &account {
+            let store = Arc::clone(&self.store);
+            let mut workspaces: Vec<PathBuf> =
+                blocking(move || store.workspace_and_worktree_paths())
+                    .await
+                    .map_err(|err| format!("could not list known workspaces: {err}"))?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+            if let Some(root) = &lookup_workspace_root {
+                workspaces.push(root.clone());
+            }
+            self.validate_configured_account(backend, dir, &workspaces)?;
+        }
         let custom_codex = (backend == BackendKind::Codex)
             .then(|| self.custom_codex_binary())
             .flatten();
-        let fallback_cmd = logout_terminal_command(backend, custom_codex.as_deref());
+        let fallback_cmd = logout_terminal_command(
+            backend,
+            custom_codex.as_deref(),
+            account.as_deref().map(Path::new),
+        );
+        let key = (backend, account.clone());
 
         let (status, previous, done) = {
             let mut guard = self.lock_state();
@@ -791,13 +1091,21 @@ impl SignInService {
                 Ok(previous) => previous,
                 Err(running) => {
                     Self::setup_rejects_sign_in(&running)?;
+                    if running.account != account {
+                        let running_name =
+                            self.account_display_name(backend, running.account.as_deref());
+                        return Err(format!(
+                            "A sign-in or sign-out for {running_name} is already running."
+                        ));
+                    }
                     return Ok(running);
                 }
             };
-            guard.bump(backend);
+            guard.bump(key.clone());
             let status = ProviderLoginStatus {
                 login_id: Uuid::new_v4().to_string(),
                 backend,
+                account: account.clone(),
                 action: ProviderLoginAction::SignOut,
                 method: ProviderLoginMethod::Browser,
                 phase: ProviderLoginPhase::Starting,
@@ -826,26 +1134,37 @@ impl SignInService {
             if let Some(previous) = previous {
                 previous.cancelled().await;
             }
-            let outcome = match service.context(lookup_workspace_root).await {
-                Some(ctx) => sign_out(backend, &program, &ctx).await,
-                None => LoginOutcome::Failed(ProviderLoginFailure::CliFailed),
+            let outcome = if account
+                .as_deref()
+                .is_some_and(|dir| !Path::new(dir).is_dir())
+            {
+                // A non-existent account folder is already signed out; do not create it.
+                LoginOutcome::Succeeded(CliSignIn::SignedOut)
+            } else {
+                match service
+                    .context_with_dir(lookup_workspace_root, account.as_ref().map(PathBuf::from))
+                    .await
+                {
+                    Some(ctx) => sign_out(backend, &program, &ctx).await,
+                    None => LoginOutcome::Failed(ProviderLoginFailure::CliFailed),
+                }
             };
             let (final_status, notify_change, reprobe) = {
                 let mut guard = service.lock_state();
                 let mut notify_change = false;
                 let mut reprobe = false;
-                guard.bump(backend);
+                guard.bump(key.clone());
                 let final_phase = match outcome {
                     LoginOutcome::Succeeded(state) => {
-                        guard.cache.insert(backend, state);
-                        guard.models.remove(&backend);
+                        guard.cache.insert(key.clone(), state);
+                        guard.models.remove(&key);
                         service.send_models(&guard);
                         notify_change = true;
                         reprobe = true;
                         ProviderLoginPhase::Succeeded
                     }
                     LoginOutcome::Unconfirmed => {
-                        guard.models.remove(&backend);
+                        guard.models.remove(&key);
                         service.send_models(&guard);
                         reprobe = true;
                         ProviderLoginPhase::Unconfirmed
@@ -878,7 +1197,7 @@ impl SignInService {
                     .await;
             }
             if reprobe {
-                service.spawn_probe(backend, settings_change);
+                service.spawn_probe(backend, account, settings_change);
             }
         });
         self.record_task(handle);
@@ -1000,27 +1319,56 @@ impl SignInService {
         if let Ok(mut providers) = providers {
             // Sent under the lock, so an older state never arrives last.
             let guard = self.lock_state();
-            apply_sign_in(&guard, &mut providers);
+            apply_sign_in(&guard, &mut providers, now_unix_secs());
             let _ = self.tx.send(health_event(providers));
         }
     }
 }
 
-fn apply_sign_in(state: &SignInState, providers: &mut [ProviderHealthEntry]) {
+fn create_owner_only_dir(path: &Path) -> Result<(), String> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|err| format!("failed to create account directory: {err}"))?;
+    restrict_path_to_owner(path)
+        .map_err(|err| format!("failed to restrict account directory permissions: {err}"))
+}
+
+fn apply_sign_in(state: &SignInState, providers: &mut [ProviderHealthEntry], now_unix: i64) {
     for entry in providers {
         if entry.acp_agent.is_none()
             && matches!(entry.backend, BackendKind::Claude | BackendKind::Codex)
         {
-            if let Some(sign_in) = state.cache.get(&entry.backend).copied() {
+            let default_key = (entry.backend, None);
+            if let Some(sign_in) = state.cache.get(&default_key).copied() {
                 entry.sign_in = Some(sign_in);
             }
             entry.cli_version = state.versions.get(&entry.backend).cloned();
-            entry.sign_in_checking = state.checking.contains_key(&entry.backend);
+            entry.sign_in_checking = state.checking.contains_key(&default_key);
             entry.setup = state.setup.view(
                 entry.backend,
                 entry.cli_version.as_deref(),
                 entry.setup.as_ref(),
             );
+            for account in &mut entry.accounts {
+                let key = (entry.backend, Some(account.dir.clone()));
+                account.sign_in = state.cache.get(&key).copied();
+                account.sign_in_checking = state.checking.contains_key(&key);
+                account.rate_limited_until = state
+                    .rate_limits
+                    .get(&key)
+                    .copied()
+                    .filter(|&ts| ts > now_unix);
+            }
         }
         if let Some(provider) = entry.llm_provider {
             entry.sign_in_checking = state.api.get(&provider).is_some_and(|api| api.checking);
@@ -1053,7 +1401,7 @@ fn listed_effort(
 ) -> Option<String> {
     let requested = effort.as_deref()?;
     let Some((_, ModelCatalog::Live { models } | ModelCatalog::Stale { models })) =
-        state.models.get(&backend)
+        state.models.get(&(backend, None))
     else {
         return effort;
     };
@@ -1085,10 +1433,31 @@ fn listed_effort(
 fn models_event_from(state: &SignInState) -> EventEnvelope {
     let mut providers = Vec::new();
     for backend in [BackendKind::Claude, BackendKind::Codex] {
-        if let Some((_, catalog)) = state.models.get(&backend) {
+        if let Some((_, catalog)) = state.models.get(&(backend, None)) {
             providers.push(ProviderModels {
                 backend,
                 llm_provider: None,
+                account: None,
+                catalog: catalog.clone(),
+            });
+        }
+        let mut named: Vec<(&String, &ModelCatalog)> = state
+            .models
+            .iter()
+            .filter_map(|((b, acc), (_, catalog))| {
+                if *b == backend {
+                    acc.as_ref().map(|dir| (dir, catalog))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        named.sort_by_key(|(a, _)| *a);
+        for (dir, catalog) in named {
+            providers.push(ProviderModels {
+                backend,
+                llm_provider: None,
+                account: Some(dir.clone()),
                 catalog: catalog.clone(),
             });
         }
@@ -1133,6 +1502,7 @@ impl CoreEngine {
         let (on_spawn, on_exit) = self.process_callbacks();
         let service = Arc::new(SignInService::new(
             config_dir,
+            self.state_dir.clone(),
             Arc::clone(&self.store),
             self.config.clone(),
             Arc::clone(&self.rate_limits),
@@ -1196,7 +1566,7 @@ mod tests {
         let listed = vec![model("opus", &["high", "max"]), model("haiku", &[])];
         let with = |catalog| {
             let mut state = SignInState::default();
-            state.models.insert(backend, (None, catalog));
+            state.models.insert((backend, None), (None, catalog));
             state
         };
         let live = with(ModelCatalog::Live {
@@ -1238,21 +1608,21 @@ mod tests {
     #[test]
     fn late_and_unknown_probes_do_not_overwrite_newer_state() {
         let mut state = SignInState::default();
-        let backend = BackendKind::Codex;
+        let key = (BackendKind::Codex, None);
         let signed_in = CliSignIn::SignedIn {
             method: CliAuthMethod::Subscription,
         };
-        let started = state.generation(backend);
+        let started = state.generation(&key);
         // A login finishes while the probe runs.
-        state.bump(backend);
-        state.cache.insert(backend, signed_in);
-        assert!(!state.apply_probe(backend, started, CliSignIn::SignedOut));
-        let current = state.generation(backend);
-        assert!(!state.apply_probe(backend, current, CliSignIn::Unknown));
-        assert_eq!(state.cache.get(&backend), Some(&signed_in));
-        assert!(state.apply_probe(backend, current, CliSignIn::SignedOut));
+        state.bump(key.clone());
+        state.cache.insert(key.clone(), signed_in);
+        assert!(!state.apply_probe(key.clone(), started, CliSignIn::SignedOut));
+        let current = state.generation(&key);
+        assert!(!state.apply_probe(key.clone(), current, CliSignIn::Unknown));
+        assert_eq!(state.cache.get(&key), Some(&signed_in));
+        assert!(state.apply_probe(key.clone(), current, CliSignIn::SignedOut));
         // Onboarding blocks on `SignedOut`, so a failed check must not keep it.
-        assert!(state.apply_probe(backend, current, CliSignIn::Unknown));
+        assert!(state.apply_probe(key, current, CliSignIn::Unknown));
     }
 
     #[test]
@@ -1272,17 +1642,17 @@ mod tests {
         let signed_in = CliSignIn::SignedIn {
             method: CliAuthMethod::Subscription,
         };
-        let backend = BackendKind::Codex;
+        let key = (BackendKind::Codex, None);
 
         let mut state = SignInState::default();
-        let g0 = state.start_probe(backend).expect("start probe g0");
+        let g0 = state.start_probe(key.clone()).expect("start probe g0");
         // Same generation blocks a second probe.
-        assert_eq!(state.start_probe(backend), None);
+        assert_eq!(state.start_probe(key.clone()), None);
 
         // Bumping generation allows a new probe even while g0 is still in flight.
-        state.bump(backend);
+        state.bump(key.clone());
         let g1 = state
-            .start_probe(backend)
+            .start_probe(key.clone())
             .expect("new generation may start while old probe is in flight");
         assert_ne!(g0, g1);
 
@@ -1294,10 +1664,10 @@ mod tests {
             incompatible: false,
             models: Some(Ok(vec![model("old-model")])),
         };
-        state.finish_probe(backend, g0);
-        assert_eq!(state.in_flight_probes.get(&backend), Some(&g1));
-        assert!(!state.apply_models(backend, g0, &late));
-        assert!(!state.models.contains_key(&backend));
+        state.finish_probe(&key, g0);
+        assert_eq!(state.in_flight_probes.get(&key), Some(&g1));
+        assert!(!state.apply_models(key.clone(), g0, &late));
+        assert!(!state.models.contains_key(&key));
 
         // Current g1 reply sets Live.
         let live_a = CliProbe {
@@ -1307,10 +1677,10 @@ mod tests {
             incompatible: false,
             models: Some(Ok(vec![model("gpt-a")])),
         };
-        state.finish_probe(backend, g1);
-        assert!(state.apply_models(backend, g1, &live_a));
+        state.finish_probe(&key, g1);
+        assert!(state.apply_models(key.clone(), g1, &live_a));
         assert_eq!(
-            state.models.get(&backend).map(|(_, c)| c),
+            state.models.get(&key).map(|(_, c)| c),
             Some(&ModelCatalog::Live {
                 models: vec![model("gpt-a")]
             })
@@ -1324,9 +1694,9 @@ mod tests {
             incompatible: false,
             models: Some(Err(ModelListError::Failed)),
         };
-        assert!(state.apply_models(backend, g1, &fail_same));
+        assert!(state.apply_models(key.clone(), g1, &fail_same));
         assert_eq!(
-            state.models.get(&backend).map(|(_, c)| c),
+            state.models.get(&key).map(|(_, c)| c),
             Some(&ModelCatalog::Stale {
                 models: vec![model("gpt-a")]
             })
@@ -1340,8 +1710,8 @@ mod tests {
             incompatible: false,
             models: Some(Err(ModelListError::Failed)),
         };
-        assert!(!state.apply_models(backend, g1, &fail_unknown));
-        assert_eq!(state.models.get(&backend).map(|(h, _)| *h), Some(Some(10)));
+        assert!(!state.apply_models(key.clone(), g1, &fail_unknown));
+        assert_eq!(state.models.get(&key).map(|(h, _)| *h), Some(Some(10)));
 
         // Different account + failure -> Failed with no models.
         let fail_other = CliProbe {
@@ -1351,14 +1721,14 @@ mod tests {
             incompatible: false,
             models: Some(Err(ModelListError::Failed)),
         };
-        assert!(state.apply_models(backend, g1, &fail_other));
+        assert!(state.apply_models(key.clone(), g1, &fail_other));
         assert_eq!(
-            state.models.get(&backend).map(|(_, c)| c),
+            state.models.get(&key).map(|(_, c)| c),
             Some(&ModelCatalog::Failed)
         );
 
         // Expired cached sign-in turns Ok models into Stale.
-        state.cache.insert(backend, CliSignIn::Expired);
+        state.cache.insert(key.clone(), CliSignIn::Expired);
         let live_b = CliProbe {
             sign_in: signed_in,
             account: Some(20),
@@ -1366,9 +1736,9 @@ mod tests {
             incompatible: false,
             models: Some(Ok(vec![model("gpt-b")])),
         };
-        assert!(state.apply_models(backend, g1, &live_b));
+        assert!(state.apply_models(key.clone(), g1, &live_b));
         assert_eq!(
-            state.models.get(&backend).map(|(_, c)| c),
+            state.models.get(&key).map(|(_, c)| c),
             Some(&ModelCatalog::Stale {
                 models: vec![model("gpt-b")]
             })
@@ -1382,7 +1752,7 @@ mod tests {
             incompatible: false,
             models: None,
         };
-        assert!(state.apply_models(backend, g1, &signed_out));
-        assert!(!state.models.contains_key(&backend));
+        assert!(state.apply_models(key.clone(), g1, &signed_out));
+        assert!(!state.models.contains_key(&key));
     }
 }

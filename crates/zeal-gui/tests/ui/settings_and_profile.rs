@@ -2390,6 +2390,7 @@ fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
             cli_version: None,
             sign_in_checking: false,
             setup: None,
+            accounts: Vec::new(),
             last_checked_at: 1,
         }],
     );

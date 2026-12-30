@@ -3595,18 +3595,16 @@ impl CoreEngine {
                             let sign_in = Arc::clone(sign_in);
                             blocking(move || {
                                 // CLIs count as checking before an API listing can report.
-                                let probes = [BackendKind::Claude, BackendKind::Codex]
-                                    .map(|backend| (backend, sign_in.claim_probe(backend)));
+                                let probes = sign_in.claim_all_probes();
                                 sign_in.refresh_api_models(&change, true);
                                 sign_in.announce_models();
-                                for (backend, generation) in probes {
-                                    if let Some(generation) = generation {
-                                        sign_in.run_probe(
-                                            backend,
-                                            generation,
-                                            Some(change.clone()),
-                                        );
-                                    }
+                                for (backend, account, generation) in probes {
+                                    sign_in.run_probe(
+                                        backend,
+                                        account,
+                                        generation,
+                                        Some(change.clone()),
+                                    );
                                 }
                                 Ok(())
                             })
@@ -4467,6 +4465,7 @@ impl CoreEngine {
                 backend,
                 method,
                 session_id,
+                account,
             } => {
                 let Some(sign_in) = &self.sign_in else {
                     return Ok(CommandOutcome::Rejected {
@@ -4487,13 +4486,17 @@ impl CoreEngine {
                 } else {
                     None
                 };
-                match sign_in.start_login(
-                    backend,
-                    method,
-                    lookup_root,
-                    caller_id,
-                    self.settings_change(),
-                ) {
+                match sign_in
+                    .start_login(
+                        backend,
+                        method,
+                        account,
+                        lookup_root,
+                        caller_id,
+                        self.settings_change(),
+                    )
+                    .await
+                {
                     Ok(status) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
                         status,
                     })),
@@ -4568,6 +4571,7 @@ impl CoreEngine {
             ClientCommand::SignOutProvider {
                 backend,
                 session_id,
+                account,
             } => {
                 let Some(sign_in) = &self.sign_in else {
                     return Ok(CommandOutcome::Rejected {
@@ -4588,12 +4592,16 @@ impl CoreEngine {
                 } else {
                     None
                 };
-                match sign_in.start_sign_out(
-                    backend,
-                    lookup_root,
-                    caller_id,
-                    self.settings_change(),
-                ) {
+                match sign_in
+                    .start_sign_out(
+                        backend,
+                        account,
+                        lookup_root,
+                        caller_id,
+                        self.settings_change(),
+                    )
+                    .await
+                {
                     Ok(status) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
                         status,
                     })),
