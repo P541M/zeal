@@ -2132,6 +2132,10 @@ pub struct GuiState {
     browser_watching: Option<String>,
     /// The watched page is to be watched anew.
     browser_rewatch: bool,
+    /// Settled logical size and display scale percent of the Browser page area.
+    pub browser_pane: Option<(u32, u32, u16)>,
+    /// Last browser pane size sent to the daemon, with its session.
+    browser_sized: Option<(String, (u32, u32, u16))>,
     pub left_pane_open: bool,
     pub right_pane_open: bool,
     pub saved_panes_before_focus: Option<(bool, bool)>,
@@ -2313,6 +2317,8 @@ impl GuiState {
             right_pane: RightPaneState::default(),
             browser_watching: None,
             browser_rewatch: false,
+            browser_pane: None,
+            browser_sized: None,
             left_pane_open: false,
             right_pane_open: false,
             saved_panes_before_focus: None,
@@ -6669,15 +6675,30 @@ impl GuiState {
         // The daemon forgets what a lost connection watched.
         if self.disconnected.is_some() {
             self.browser_watching = None;
+            self.browser_sized = None;
             return Vec::new();
         }
         let visible = self.visible_browser_session().map(str::to_string);
         let rewatch = std::mem::take(&mut self.browser_rewatch) && visible.is_some();
-        if visible == self.browser_watching && !rewatch {
-            return Vec::new();
+        let watch_changed = visible != self.browser_watching || rewatch;
+        let mut commands = if watch_changed {
+            self.close_browser_watch()
+        } else {
+            Vec::new()
+        };
+        if let (Some(session_id), Some(pane @ (width, height, scale_percent))) =
+            (&visible, self.browser_pane)
+            && self.browser_sized.as_ref() != Some(&(session_id.clone(), pane))
+        {
+            self.browser_sized = Some((session_id.clone(), pane));
+            commands.push(ClientCommand::ResizeBrowser {
+                session_id: session_id.clone(),
+                width,
+                height,
+                scale_percent,
+            });
         }
-        let mut commands = self.close_browser_watch();
-        if let Some(session_id) = visible {
+        if watch_changed && let Some(session_id) = visible {
             self.browser_watching = Some(session_id.clone());
             commands.push(ClientCommand::WatchBrowser {
                 session_id,
@@ -6706,6 +6727,7 @@ impl GuiState {
     /// command that could not be sent.
     pub fn forget_browser(&mut self) {
         self.browser_watching = None;
+        self.browser_sized = None;
         self.right_pane.reset_browser();
     }
 

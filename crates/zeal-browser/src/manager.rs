@@ -16,7 +16,7 @@ use crate::host::{BrowserProcess, ProcessCallbacks, spawn_browser};
 use crate::launch::LaunchSpec;
 use crate::logs::from_cdp;
 pub use crate::page::{ActionResult, OpenResult, PageAction};
-use crate::page::{Page, PageState, base_viewport, device_metrics, is_public, origin_of};
+use crate::page::{Page, PageState, Viewport, is_public, origin_of};
 use crate::url_policy::{Hop, Origin, PageUrl, decide_hop, display_url, parse_page_url};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -24,7 +24,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -41,7 +41,7 @@ const STEP_WAIT: Duration = Duration::from_secs(10);
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 const IDLE_CLOSE: Duration = Duration::from_secs(600);
 const FRAME_INTERVAL: Duration = Duration::from_millis(80);
-const MAX_FRAME_BYTES: usize = 512 * 1024;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const ATTACHED_ERRORS: usize = 20;
 const MAX_TRACKED_REQUESTS: usize = 500;
 /// Why the local gate stays closed for good, and what helps.
@@ -229,6 +229,8 @@ struct Session {
     taken_over: Arc<AtomicBool>,
     watched: bool,
     page: Option<Arc<Page>>,
+    /// Measured logical size and display scale percent of the pane showing this session.
+    pane: Option<(u32, u32, u16)>,
     /// How often the browser of this session was asked to close.
     closes: u64,
 }
@@ -404,18 +406,49 @@ impl BrowserManager {
         let policy = options.policy();
         let zoom = options.zoom_percent;
         let zoomed = std::mem::replace(&mut *lock(&self.options), options).zoom_percent != zoom;
-        let mut pages = Vec::new();
         for workspace in self.workspaces() {
             if let Some(browser) = lock(&workspace.running).as_ref() {
                 browser.proxy.set_policy(policy.clone());
-                if zoomed {
-                    pages.extend(
-                        browser
-                            .pages()
-                            .into_iter()
-                            .map(|page| (page, browser.mobile)),
-                    );
-                }
+            }
+        }
+        if zoomed {
+            self.refresh_viewports(|_| true);
+        }
+    }
+
+    /// Fits the browser page of `session` to a pane of logical size `width`x`height` at
+    /// `scale_percent`.
+    pub fn resize(&self, session: &str, width: u32, height: u32, scale_percent: u16) {
+        let pane = Some((width, height, scale_percent));
+        {
+            let mut sessions = lock(&self.sessions);
+            let entry = sessions.entry(session.to_string()).or_default();
+            if entry.pane == pane {
+                return;
+            }
+            entry.pane = pane;
+        }
+        self.refresh_viewports(|page| page.session == session);
+    }
+
+    fn viewport_of(&self, session: &str, mobile: bool) -> Viewport {
+        let pane = lock(&self.sessions)
+            .get(session)
+            .and_then(|entry| entry.pane);
+        Viewport::new(mobile, self.options().zoom_percent, pane)
+    }
+
+    fn refresh_viewports(&self, wanted: impl Fn(&Page) -> bool) {
+        let mut pages = Vec::new();
+        for workspace in self.workspaces() {
+            if let Some(browser) = lock(&workspace.running).as_ref() {
+                pages.extend(
+                    browser
+                        .pages()
+                        .into_iter()
+                        .filter(|page| wanted(page))
+                        .map(|page| (page, browser.mobile)),
+                );
             }
         }
         // Without a runtime there are no pages.
@@ -426,39 +459,63 @@ impl BrowserManager {
         };
         for (page, mobile) in pages {
             let manager = Arc::clone(&manager);
-            runtime.spawn(async move { manager.apply_zoom(&page, mobile).await });
+            runtime.spawn(async move { manager.apply_viewport(&page, mobile).await });
         }
     }
 
-    /// Gives an open page the zoom of the settings.
-    async fn apply_zoom(&self, page: &Page, mobile: bool) {
-        // Not between the place of an element and the click on it, of the agent or the user.
-        let _turn = page.turn.lock().await;
-        let _input = page.input_turn.lock().await;
-        // Read after the wait, so that quick changes end at the last one.
-        let zoom = self.options().zoom_percent;
-        if page.zoom.load(Ordering::SeqCst) == zoom {
-            return;
+    /// Gives an open page the viewport of its session and settings.
+    async fn apply_viewport(&self, page: &Page, mobile: bool) {
+        {
+            // Not between the place of an element and the click on it, of the agent or the user.
+            let _turn = page.turn.lock().await;
+            let _input = page.input_turn.lock().await;
+            // Read after the wait, so that quick changes end at the last one.
+            let previous = page.viewport();
+            let next = self.viewport_of(&page.session, mobile);
+            if next == previous {
+                return;
+            }
+            let zoomed = next.zoom_percent != previous.zoom_percent;
+            let changed = page
+                .call("Emulation.setDeviceMetricsOverride", next.metrics())
+                .await;
+            match changed {
+                Ok(_) => {
+                    *lock(&page.viewport) = next;
+                    page.update(|state| state.click = None);
+                    if zoomed {
+                        self.notice(&page.session, None);
+                    }
+                }
+                Err(err) => {
+                    if zoomed {
+                        tracing::warn!(error = %err, "could not change the zoom");
+                        self.notice(
+                            &page.session,
+                            Some("the zoom could not be changed".to_string()),
+                        );
+                    } else {
+                        tracing::warn!(error = %err, "could not resize the page");
+                    }
+                    return;
+                }
+            }
         }
-        let changed = page
-            .call(
-                "Emulation.setDeviceMetricsOverride",
-                device_metrics(mobile, zoom),
-            )
-            .await;
-        match changed {
-            Ok(_) => {
-                page.zoom.store(zoom, Ordering::SeqCst);
-                page.update(|state| state.click = None);
-                self.notice(&page.session, None);
+        self.sync_screencast(page).await;
+    }
+
+    async fn sync_screencast(&self, page: &Page) {
+        let mut casting = page.casting.lock().await;
+        if *casting {
+            if let Err(err) = page.call("Page.stopScreencast", json!({})).await {
+                tracing::debug!(error = %err, "could not stop the screencast");
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "could not change the zoom");
-                self.notice(
-                    &page.session,
-                    Some("the zoom could not be changed".to_string()),
-                );
-            }
+            *casting = false;
+        }
+        if self.watched(&page.session) {
+            // Set first: a start that timed out or was cancelled may still take effect.
+            *casting = true;
+            start_screencast(page).await;
         }
     }
 
@@ -766,7 +823,8 @@ impl BrowserManager {
             taken_over,
             turn: tokio::sync::Mutex::new(()),
             input_turn: tokio::sync::Mutex::new(()),
-            zoom: AtomicU16::new(100),
+            viewport: Mutex::new(Viewport::new(browser.mobile, 100, None)),
+            casting: tokio::sync::Mutex::new(false),
             main_frame: OnceLock::new(),
             acks,
             frames: AtomicU64::new(0),
@@ -774,11 +832,9 @@ impl BrowserManager {
         });
         // Registered first: events of the page may follow each command.
         lock(&browser.pages).insert(cdp_session.clone(), Arc::clone(&page));
-        // Held while the zoom is read and set, so that a change meanwhile comes after it.
+        // Held while the viewport is read and set, so that a change meanwhile comes after it.
         let turn = page.turn.lock().await;
-        let set_up = page
-            .setup(browser.mobile, self.options().zoom_percent)
-            .await;
+        let set_up = page.setup(self.viewport_of(session, browser.mobile)).await;
         drop(turn);
         if let Err(err) = set_up {
             lock(&browser.pages).remove(&cdp_session);
@@ -793,7 +849,7 @@ impl BrowserManager {
         };
         browser.update_gate();
         if watched {
-            start_screencast(&page, browser.mobile).await;
+            self.sync_screencast(&page).await;
         }
         Ok(page)
     }
@@ -1154,7 +1210,7 @@ impl BrowserManager {
         let reports = matches!(action, PageAction::Click { .. } | PageAction::Type { .. });
         // A click is shown to whoever watches, until the page is another one or moves.
         let marks = matches!(action, PageAction::Click { .. } | PageAction::Scroll { .. });
-        let mut result = page.act(expected, action, browser.mobile).await?;
+        let mut result = page.act(expected, action).await?;
         if marks {
             let phase = page.state().phase.unwrap_or(BrowserPhase::Ready);
             self.status(session, phase, None);
@@ -1304,11 +1360,9 @@ impl BrowserManager {
             return;
         };
         browser.touch();
+        self.sync_screencast(&page).await;
         if watch {
-            start_screencast(&page, browser.mobile).await;
             self.status(session, BrowserPhase::Ready, None);
-        } else if let Err(err) = page.call("Page.stopScreencast", json!({})).await {
-            tracing::debug!(error = %err, "could not stop the screencast");
         }
     }
 
@@ -1829,18 +1883,10 @@ impl BrowserManager {
             if !self.watched(&page.session) {
                 continue;
             }
-            let mobile = browser.mobile;
             let manager = self.weak.clone();
             tokio::spawn(async move {
-                if let Err(err) = page.call("Page.stopScreencast", json!({})).await {
-                    tracing::debug!(error = %err, "could not stop the screencast");
-                }
-                // The client may have stopped watching meanwhile.
-                if manager
-                    .upgrade()
-                    .is_some_and(|manager| manager.watched(&page.session))
-                {
-                    start_screencast(&page, mobile).await;
+                if let Some(manager) = manager.upgrade() {
+                    manager.sync_screencast(&page).await;
                 }
             });
         }
@@ -1968,9 +2014,8 @@ async fn stop_workers(page: &Page) -> Result<(), BrowserError> {
     Ok(())
 }
 
-async fn start_screencast(page: &Page, mobile: bool) {
-    // The size without zoom, so that pictures stay this small.
-    let (width, height, _) = base_viewport(mobile);
+async fn start_screencast(page: &Page) {
+    let (width, height) = page.viewport().picture_limit();
     let params = json!({ "format": "jpeg", "quality": 60, "maxWidth": width,
                          "maxHeight": height, "everyNthFrame": 1 });
     if let Err(err) = page.call("Page.startScreencast", params).await {

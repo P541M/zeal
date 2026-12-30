@@ -8,7 +8,7 @@ use crate::url_policy::{Origin, display_url, parse_page_url};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tokio::sync::{mpsc, watch};
 use zeal_protocol::{
@@ -177,8 +177,10 @@ pub(crate) struct Page {
     pub turn: tokio::sync::Mutex<()>,
     /// Keeps the order of the input of the user.
     pub input_turn: tokio::sync::Mutex<()>,
-    /// The zoom of the viewport that the page has.
-    pub zoom: AtomicU16,
+    /// The viewport that the page has.
+    pub viewport: Mutex<Viewport>,
+    /// Whether the screencast runs. Held while it starts or stops.
+    pub casting: tokio::sync::Mutex<bool>,
     pub main_frame: OnceLock<String>,
     /// Frames to acknowledge.
     pub acks: mpsc::UnboundedSender<Value>,
@@ -190,6 +192,13 @@ pub(crate) struct Page {
 impl Page {
     pub(crate) fn state(&self) -> MutexGuard<'_, PageState> {
         self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(crate) fn viewport(&self) -> Viewport {
+        *self
+            .viewport
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
@@ -219,8 +228,11 @@ impl Page {
     }
 
     /// Prepares a new page before its first navigation.
-    pub(crate) async fn setup(&self, mobile: bool, zoom_percent: u16) -> Result<(), BrowserError> {
-        self.zoom.store(zoom_percent, Ordering::SeqCst);
+    pub(crate) async fn setup(&self, viewport: Viewport) -> Result<(), BrowserError> {
+        *self
+            .viewport
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = viewport;
         let commands = [
             ("Runtime.runIfWaitingForDebugger", json!({})),
             (
@@ -235,13 +247,10 @@ impl Page {
             ("Log.enable", json!({})),
             // Reports a crash of the page.
             ("Inspector.enable", json!({})),
-            (
-                "Emulation.setDeviceMetricsOverride",
-                device_metrics(mobile, zoom_percent),
-            ),
+            ("Emulation.setDeviceMetricsOverride", viewport.metrics()),
             (
                 "Emulation.setTouchEmulationEnabled",
-                json!({ "enabled": mobile }),
+                json!({ "enabled": viewport.mobile }),
             ),
             (
                 "Page.setInterceptFileChooserDialog",
@@ -350,7 +359,6 @@ impl Page {
         &self,
         expected: &Origin,
         action: PageAction,
-        mobile: bool,
     ) -> Result<ActionResult, BrowserError> {
         self.guard(expected).await?;
         match action {
@@ -429,7 +437,7 @@ impl Page {
                         self.locate(element).await?
                     }
                     None => {
-                        let (width, height, _) = viewport(mobile, self.zoom.load(Ordering::SeqCst));
+                        let (width, height) = self.viewport().css_size();
                         (i64::from(width / 2), i64::from(height / 2))
                     }
                 };
@@ -524,13 +532,21 @@ impl Page {
     /// Sends pointer, text or key input of the user. Moves in the history are not handled
     /// here: they pass the network gate.
     pub(crate) async fn input(&self, input: BrowserInput) -> Result<(), BrowserError> {
+        let stale = |page: (u32, u32)| {
+            let (width, height) = self.viewport().css_size();
+            page.0.abs_diff(width) > 1 || page.1.abs_diff(height) > 1
+        };
         match input {
             BrowserInput::Mouse {
                 kind,
                 x,
                 y,
                 click_count,
+                page,
             } => {
+                if kind != BrowserMouseKind::Up && stale(page) {
+                    return Ok(());
+                }
                 let (kind, button) = match kind {
                     BrowserMouseKind::Move => ("mouseMoved", "none"),
                     BrowserMouseKind::Down => ("mousePressed", "left"),
@@ -539,7 +555,10 @@ impl Page {
                 self.mouse(kind, x.into(), y.into(), button, click_count)
                     .await?;
             }
-            BrowserInput::Wheel { x, y, dy } => {
+            BrowserInput::Wheel { x, y, dy, page } => {
+                if stale(page) {
+                    return Ok(());
+                }
                 self.call(
                     "Input.dispatchMouseEvent",
                     json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy }),
@@ -557,29 +576,80 @@ impl Page {
     }
 }
 
-/// Width, height and scale of the viewport without zoom.
-pub(crate) fn base_viewport(mobile: bool) -> (u32, u32, u32) {
-    if mobile {
-        (390, 844, 3)
-    } else {
-        (1280, 800, 1)
+/// The size that a page is shown at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Viewport {
+    width: u32,
+    height: u32,
+    scale_percent: u32,
+    pub mobile: bool,
+    pub zoom_percent: u16,
+}
+
+impl Viewport {
+    pub(crate) fn new(mobile: bool, zoom_percent: u16, pane: Option<(u32, u32, u16)>) -> Self {
+        let (width, height, scale_percent) = if mobile {
+            (390, 844, 300)
+        } else if let Some((width, height, scale_percent)) = pane {
+            (
+                width.clamp(100, 4096),
+                height.clamp(100, 4096),
+                u32::from(scale_percent.clamp(50, 400)),
+            )
+        } else {
+            (1280, 800, 100)
+        };
+        Self {
+            width,
+            height,
+            scale_percent,
+            mobile,
+            zoom_percent,
+        }
     }
-}
 
-/// CSS size and device scale of the viewport. Zoom shows the same area with fewer or more
-/// CSS pixels.
-fn viewport(mobile: bool, zoom_percent: u16) -> (u32, u32, f64) {
-    let (width, height, scale) = base_viewport(mobile);
-    let zoom = u32::from(zoom_percent.max(1));
-    // Rounded to the nearest pixel.
-    let side = |base: u32| (base * 100 + zoom / 2) / zoom;
-    (side(width), side(height), f64::from(scale * zoom) / 100.0)
-}
+    /// CSS size of the viewport. Zoom shows the same area with fewer or more CSS pixels.
+    pub(crate) fn css_size(&self) -> (u32, u32) {
+        let zoom = u32::from(self.zoom_percent.max(1));
+        // Rounded to the nearest pixel.
+        let side = |base: u32| (base * 100 + zoom / 2) / zoom;
+        (side(self.width), side(self.height))
+    }
 
-/// The parameters of `Emulation.setDeviceMetricsOverride`.
-pub(crate) fn device_metrics(mobile: bool, zoom_percent: u16) -> Value {
-    let (width, height, scale) = viewport(mobile, zoom_percent);
-    json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile })
+    fn scale(&self) -> f64 {
+        let zoom = u32::from(self.zoom_percent.max(1));
+        f64::from(self.scale_percent * zoom) / 10_000.0
+    }
+
+    /// The parameters of `Emulation.setDeviceMetricsOverride`.
+    pub(crate) fn metrics(&self) -> Value {
+        let (width, height) = self.css_size();
+        json!({
+            "width": width,
+            "height": height,
+            "deviceScaleFactor": self.scale(),
+            "mobile": self.mobile,
+        })
+    }
+
+    /// Screencast picture size limits.
+    pub(crate) fn picture_limit(&self) -> (u32, u32) {
+        if self.mobile {
+            return (390, 844);
+        }
+        // shortcut: pictures hold at most 2 megapixels, raise it together with MAX_FRAME_BYTES
+        let width = f64::from(self.width) * f64::from(self.scale_percent) / 100.0;
+        let height = f64::from(self.height) * f64::from(self.scale_percent) / 100.0;
+        let area = width * height;
+        let longest = width.max(height);
+        let factor = 1.0_f64
+            .min((2_000_000.0 / area).sqrt())
+            .min(4096.0 / longest);
+        (
+            (width * factor).floor().max(1.0) as u32,
+            (height * factor).floor().max(1.0) as u32,
+        )
+    }
 }
 
 fn key_codes(key: BrowserKey) -> (&'static str, &'static str, u32) {
@@ -626,7 +696,7 @@ fn eval_text(reply: &Value) -> String {
 
 #[cfg(test)]
 mod viewport_tests {
-    use super::viewport;
+    use super::Viewport;
 
     #[test]
     fn zoom_divides_the_size_and_multiplies_the_scale() {
@@ -638,7 +708,36 @@ mod viewport_tests {
             (true, 100, (390, 844, 3.0)),
             (true, 150, (260, 563, 4.5)),
         ] {
-            assert_eq!(viewport(mobile, zoom), expected, "{mobile} {zoom}");
+            let vp = Viewport::new(mobile, zoom, None);
+            let (width, height) = vp.css_size();
+            assert_eq!((width, height, vp.scale()), expected, "{mobile} {zoom}");
         }
+    }
+
+    #[test]
+    fn pane_sizing_clamping_and_picture_limits() {
+        let vp = Viewport::new(false, 100, Some((500, 900, 150)));
+        assert_eq!(vp.css_size(), (500, 900));
+        assert_eq!(vp.scale(), 1.5);
+        assert_eq!(vp.picture_limit(), (750, 1350));
+
+        let zoomed = Viewport::new(false, 200, Some((500, 900, 150)));
+        assert_eq!(zoomed.css_size(), (250, 450));
+        assert_eq!(zoomed.scale(), 3.0);
+        assert_eq!(zoomed.picture_limit(), (750, 1350));
+
+        let clamped = Viewport::new(false, 100, Some((0, 99_999, 0)));
+        assert_eq!(clamped.css_size(), (100, 4096));
+        assert_eq!(clamped.scale(), 0.5);
+
+        let huge = Viewport::new(false, 100, Some((4096, 4096, 400)));
+        let (pw, ph) = huge.picture_limit();
+        assert!(pw <= 4096 && ph <= 4096, "{pw}x{ph}");
+        assert!(u64::from(pw) * u64::from(ph) <= 2_000_000, "{pw}x{ph}");
+
+        let mobile = Viewport::new(true, 100, Some((500, 900, 150)));
+        assert_eq!(mobile.css_size(), (390, 844));
+        assert_eq!(mobile.scale(), 3.0);
+        assert_eq!(mobile.picture_limit(), (390, 844));
     }
 }
