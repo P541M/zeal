@@ -61,12 +61,31 @@ impl GitBinary {
         S: AsRef<OsStr>,
     {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
-        let output = self.run_isolated_raw(cwd, &args, &BTreeMap::new(), None)?;
+        let output = self.run_isolated_raw(cwd, &args, &BTreeMap::new(), None, None)?;
         if output.status.success() {
             Ok(Some(output.stdout))
         } else {
             Ok(None)
         }
+    }
+
+    /// Runs `cat-file` with input on stdin. Without `--filters` or `--textconv`
+    /// it starts no repository programs, so no overrides are needed.
+    pub(crate) fn run_in_repo_with_stdin<I, S>(
+        &self,
+        cwd: &Path,
+        args: I,
+        stdin: Vec<u8>,
+    ) -> Result<Vec<u8>, WorkspaceError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().into()).collect();
+        checked_stdout(
+            &args,
+            self.run_isolated_raw(cwd, &args, &BTreeMap::new(), None, Some(stdin))?,
+        )
     }
 
     /// Like [`Self::run_in_repo`], but reads at most `max_stdout` bytes and then stops git.
@@ -78,7 +97,7 @@ impl GitBinary {
         max_stdout: usize,
     ) -> Result<(Vec<u8>, bool), WorkspaceError> {
         let overrides = self.program_overrides(cwd)?;
-        let output = self.run_isolated_raw(cwd, args, &overrides, Some(max_stdout))?;
+        let output = self.run_isolated_raw(cwd, args, &overrides, Some(max_stdout), None)?;
         let cut = output.cut;
         Ok((checked_stdout(args, output)?, cut))
     }
@@ -135,7 +154,10 @@ impl GitBinary {
         args: &[OsString],
         overrides: &BTreeMap<String, &str>,
     ) -> Result<Vec<u8>, WorkspaceError> {
-        checked_stdout(args, self.run_isolated_raw(cwd, args, overrides, None)?)
+        checked_stdout(
+            args,
+            self.run_isolated_raw(cwd, args, overrides, None, None)?,
+        )
     }
 
     fn run_isolated_raw(
@@ -144,6 +166,7 @@ impl GitBinary {
         args: &[OsString],
         overrides: &BTreeMap<String, &str>,
         max_stdout: Option<usize>,
+        stdin: Option<Vec<u8>>,
     ) -> Result<CmdOutput, WorkspaceError> {
         let name = args
             .first()
@@ -203,7 +226,7 @@ impl GitBinary {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        run_with_timeout(&mut cmd, None, GIT_TIMEOUT, max_stdout).map_err(fail)
+        run_with_timeout(&mut cmd, stdin, GIT_TIMEOUT, max_stdout).map_err(fail)
     }
 }
 

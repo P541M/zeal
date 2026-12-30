@@ -435,25 +435,32 @@ pub(crate) fn try_rev_parse_commit(
     }
 }
 
-fn resolve_branch_base(git: &GitBinary, root: &Path) -> Result<String, WorkspaceError> {
+/// The default branch as `(full ref, commit)`, from local data only.
+pub(crate) fn default_base(
+    git: &GitBinary,
+    root: &Path,
+) -> Result<Option<(String, String)>, WorkspaceError> {
     if let Some(sym) =
         git.run_in_repo_optional(root, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])?
     {
         let target = String::from_utf8_lossy(&sym).trim().to_string();
-        if !target.is_empty()
+        if target.starts_with("refs/remotes/")
             && let Some(oid) = try_rev_parse_commit(git, root, &target)?
         {
-            return Ok(oid);
+            return Ok(Some((target, oid)));
         }
     }
-    for candidate in [
-        "refs/remotes/origin/HEAD",
-        "refs/heads/main",
-        "refs/heads/master",
-    ] {
+    for candidate in ["refs/heads/main", "refs/heads/master"] {
         if let Some(oid) = try_rev_parse_commit(git, root, candidate)? {
-            return Ok(oid);
+            return Ok(Some((candidate.to_string(), oid)));
         }
+    }
+    Ok(None)
+}
+
+fn resolve_branch_base(git: &GitBinary, root: &Path) -> Result<String, WorkspaceError> {
+    if let Some((_, oid)) = default_base(git, root)? {
+        return Ok(oid);
     }
     Err(WorkspaceError::Git {
         command: "merge-base".to_string(),

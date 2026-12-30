@@ -2,9 +2,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use tempfile::TempDir;
 use zeal_workspace::{
-    ReviewFileKind, ReviewUnavailableReason, WorkspaceDiffHunk, WorkspaceDiffLine,
-    WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff, WorkspaceFileDiffStatus,
-    WorktreeManager, apply_selected_hunks, compute_worktree_diff, find_git, review_changes,
+    ComparedRevisions, ReviewFileKind, ReviewUnavailableReason, WorkspaceDiffHunk,
+    WorkspaceDiffLine, WorkspaceDiffLineKind, WorkspaceError, WorkspaceFileDiff,
+    WorkspaceFileDiffStatus, WorktreeManager, apply_selected_hunks, branch_choices, compare_detail,
+    compare_summary, compute_worktree_diff, find_git, resolve_comparison, review_changes,
     review_changes_summary, review_detail,
 };
 
@@ -538,4 +539,332 @@ fn local_review_edge_cases() {
         (conflicted.added_lines, conflicted.removed_lines),
         (None, None)
     );
+}
+
+#[test]
+fn branch_comparison_uses_the_merge_base_and_changes_nothing() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["config", "core.autocrlf", "false"]);
+    std::fs::write(root.join("edit.txt"), "line1\nline2\n").expect("write");
+    std::fs::write(root.join("rename_src.txt"), "alpha\nbeta\ngamma\n").expect("write");
+    std::fs::write(root.join("delete_me.txt"), "bye1\nbye2\n").expect("write");
+    std::fs::write(root.join("main_only.txt"), "base\n").expect("write");
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "base"]);
+
+    run_git(root, &["checkout", "-b", "feature"]);
+    std::fs::write(root.join("edit.txt"), "line1\nline2-edited\nline3\n").expect("write");
+    std::fs::remove_file(root.join("rename_src.txt")).expect("rm");
+    std::fs::write(root.join("rename_dst.txt"), "alpha\nbeta\ngamma\ndelta\n").expect("write");
+    std::fs::remove_file(root.join("delete_me.txt")).expect("rm");
+    std::fs::write(root.join("blob.bin"), [0u8, 1, 2, 3, 0, 255]).expect("write bin");
+    std::fs::write(root.join(".env"), "SECRET=1\n").expect("write env");
+    std::fs::write(root.join("secret.key"), "private\n").expect("write protected");
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "feature changes"]);
+
+    // Advance main so merge-base != main tip.
+    run_git(root, &["checkout", "main"]);
+    std::fs::write(root.join("main_only.txt"), "base\nmain-advanced\n").expect("write");
+    run_git(root, &["add", "main_only.txt"]);
+    run_git(root, &["commit", "-m", "advance main"]);
+
+    // Back on feature with an uncommitted edit.
+    run_git(root, &["checkout", "feature"]);
+    std::fs::write(root.join("uncommitted.txt"), "dirty\n").expect("write");
+    std::fs::write(
+        root.join("edit.txt"),
+        "line1\nline2-edited\nline3\nuncommitted-line\n",
+    )
+    .expect("write");
+
+    let head_before = run_git(root, &["rev-parse", "HEAD"]);
+    let stage_before = run_git(root, &["ls-files", "--stage"]);
+    let status_before = run_git(root, &["status", "--porcelain"]);
+    let branches_before = run_git(root, &["for-each-ref", "refs/heads/"]);
+    let index_before = std::fs::read(root.join(".git").join("index")).expect("read index");
+
+    let git = find_git(None, root).expect("find git");
+    let protected = vec!["*.key".to_string()];
+
+    let choices = branch_choices(&git, root).expect("choices");
+    assert_eq!(choices.current.as_deref(), Some("refs/heads/feature"));
+    assert_eq!(choices.default_base.as_deref(), Some("refs/heads/main"));
+    assert!(!choices.partial);
+    assert!(choices.branches.contains(&"refs/heads/main".to_string()));
+    assert!(choices.branches.contains(&"refs/heads/feature".to_string()));
+
+    let revs = resolve_comparison(&git, root, None, "refs/heads/main").expect("resolve");
+    let summary = compare_summary(&git, root, &revs, &protected).expect("summary");
+    assert!(!summary.partial);
+    assert!(!summary.unborn);
+    assert_eq!(summary.base_oid.as_deref(), Some(revs.merge_base.as_str()));
+
+    let paths: Vec<&str> = summary.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["blob.bin", "delete_me.txt", "edit.txt", "rename_dst.txt"]
+    );
+
+    let renamed = summary
+        .files
+        .iter()
+        .find(|f| f.path == "rename_dst.txt")
+        .expect("renamed");
+    assert_eq!(renamed.kind, ReviewFileKind::Renamed);
+    assert_eq!(renamed.old_path.as_deref(), Some("rename_src.txt"));
+
+    let bin = summary
+        .files
+        .iter()
+        .find(|f| f.path == "blob.bin")
+        .expect("bin");
+    assert_eq!(bin.unavailable, Some(ReviewUnavailableReason::Binary));
+
+    // For every text file, summary counts equal the counted lines of its detail,
+    // and the uncommitted edit is absent from branch detail.
+    for file in &summary.files {
+        if file.unavailable.is_some() {
+            continue;
+        }
+        let (detail, old_path) =
+            compare_detail(&git, root, &revs, &protected, &file.path).expect("detail");
+        assert_eq!(old_path, file.old_path);
+        let mut added = 0u32;
+        let mut removed = 0u32;
+        for h in &detail.hunks {
+            for l in &h.lines {
+                assert!(
+                    !l.content.contains("uncommitted-line"),
+                    "uncommitted text leaked into branch diff"
+                );
+                match l.kind {
+                    WorkspaceDiffLineKind::Add => added += 1,
+                    WorkspaceDiffLineKind::Remove => removed += 1,
+                    WorkspaceDiffLineKind::Context => {}
+                }
+            }
+        }
+        assert_eq!(
+            file.added_lines,
+            Some(added),
+            "added mismatch for {}",
+            file.path
+        );
+        assert_eq!(
+            file.removed_lines,
+            Some(removed),
+            "removed mismatch for {}",
+            file.path
+        );
+    }
+
+    // Working-tree review returns only the uncommitted edits.
+    let wt = review_changes_summary(&git, root, None, &protected).expect("wt summary");
+    let wt_paths: Vec<&str> = wt.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(wt_paths, vec!["edit.txt", "uncommitted.txt"]);
+
+    // Repo state is completely unchanged.
+    assert_eq!(run_git(root, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(run_git(root, &["ls-files", "--stage"]), stage_before);
+    assert_eq!(run_git(root, &["status", "--porcelain"]), status_before);
+    assert_eq!(
+        run_git(root, &["for-each-ref", "refs/heads/"]),
+        branches_before
+    );
+    assert_eq!(
+        std::fs::read(root.join(".git").join("index")).expect("read index after"),
+        index_before
+    );
+
+    // Move feature one commit further; detail with the old RevisionPair returns the old content.
+    std::fs::write(root.join("edit.txt"), "completely-new-commit\n").expect("write");
+    run_git(root, &["add", "edit.txt"]);
+    run_git(root, &["commit", "-m", "second feature commit"]);
+    let (old_detail, _) =
+        compare_detail(&git, root, &revs, &protected, "edit.txt").expect("old detail");
+    let all_lines: String = old_detail
+        .hunks
+        .iter()
+        .flat_map(|h| h.lines.iter().map(|l| l.content.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_lines.contains("line2-edited"));
+    assert!(!all_lines.contains("completely-new-commit"));
+}
+
+#[test]
+fn branch_comparison_edge_cases() {
+    // 1. Unborn HEAD.
+    let unborn_dir = TempDir::new().expect("unborn");
+    run_git(unborn_dir.path(), &["init", "-b", "main"]);
+    let git = find_git(None, unborn_dir.path()).expect("git");
+    let unborn_choices = branch_choices(&git, unborn_dir.path()).expect("unborn choices");
+    assert!(unborn_choices.default_base.is_none());
+    assert_eq!(unborn_choices.current.as_deref(), Some("refs/heads/main"));
+
+    // 2. Repo with no default base (neither origin/HEAD, main, nor master) + detached HEAD +
+    //    unrelated histories + refused refs/OIDs + subfolder workspace.
+    let dir = TempDir::new().expect("repo");
+    let root = dir.path();
+    run_git(root, &["init", "-b", "trunk"]);
+    run_git(root, &["config", "core.autocrlf", "false"]);
+    std::fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+    std::fs::write(root.join("top.txt"), "top\n").expect("write");
+    std::fs::write(root.join("sub").join("inside.txt"), "one\n").expect("write");
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "root"]);
+    run_git(root, &["tag", "v1"]);
+
+    let choices = branch_choices(&git, root).expect("choices");
+    assert!(choices.default_base.is_none());
+
+    // Branch with a subfolder edit and a rename from outside the subfolder into sub/.
+    run_git(root, &["checkout", "-b", "topic"]);
+    std::fs::write(root.join("sub").join("inside.txt"), "one\ntwo\n").expect("write");
+    std::fs::remove_file(root.join("top.txt")).expect("rm");
+    std::fs::write(root.join("sub").join("moved_in.txt"), "top\n").expect("write");
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "topic"]);
+
+    let sub_root = root.join("sub");
+    let sub_revs =
+        resolve_comparison(&git, &sub_root, None, "refs/heads/trunk").expect("sub resolve");
+    let sub_summary = compare_summary(&git, &sub_root, &sub_revs, &[]).expect("sub summary");
+    let sub_paths: Vec<&str> = sub_summary.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(sub_paths, vec!["inside.txt", "moved_in.txt"]);
+    let moved_in = sub_summary
+        .files
+        .iter()
+        .find(|f| f.path == "moved_in.txt")
+        .expect("moved_in");
+    assert_eq!(moved_in.kind, ReviewFileKind::Added);
+    assert_eq!(moved_in.old_path, None);
+    assert_eq!(moved_in.added_lines, Some(1));
+    assert_eq!(moved_in.removed_lines, Some(0));
+
+    // Detached HEAD still resolves when branch is None.
+    run_git(root, &["checkout", "--detach", "HEAD"]);
+    let detached_choices = branch_choices(&git, root).expect("detached choices");
+    assert!(detached_choices.current.is_none());
+    let detached_revs =
+        resolve_comparison(&git, root, None, "refs/heads/trunk").expect("detached resolve");
+    assert_eq!(detached_revs, sub_revs);
+
+    // Unborn orphan branch with a valid base returns "no commits yet".
+    run_git(root, &["checkout", "--orphan", "empty-orphan"]);
+    run_git(root, &["rm", "-rf", "."]);
+    let unborn_err =
+        resolve_comparison(&git, root, None, "refs/heads/trunk").expect_err("unborn err");
+    assert!(
+        unborn_err.to_string().contains("no commits yet"),
+        "unexpected unborn error: {unborn_err}"
+    );
+
+    // Commit on orphan branch -> unrelated histories.
+    std::fs::write(root.join("orphan.txt"), "hi\n").expect("write");
+    run_git(root, &["add", "orphan.txt"]);
+    run_git(root, &["commit", "-m", "orphan"]);
+    let unrelated_err =
+        resolve_comparison(&git, root, None, "refs/heads/trunk").expect_err("unrelated");
+    assert!(
+        unrelated_err.to_string().contains("share no history"),
+        "unexpected unrelated error: {unrelated_err}"
+    );
+
+    // Refused refs.
+    for bad in [
+        "refs/heads/trunk~1",
+        "refs/heads/x..y",
+        "--help",
+        "HEAD",
+        "refs/tags/v1",
+    ] {
+        assert!(
+            resolve_comparison(&git, root, Some("refs/heads/topic"), bad).is_err(),
+            "expected base ref '{bad}' to be rejected"
+        );
+        assert!(
+            resolve_comparison(&git, root, Some(bad), "refs/heads/trunk").is_err(),
+            "expected branch ref '{bad}' to be rejected"
+        );
+    }
+
+    // Refused non-hex OID.
+    let bad_revs = ComparedRevisions {
+        merge_base: "not-a-hex-oid".to_string(),
+        tip: sub_revs.tip.clone(),
+    };
+    assert!(compare_summary(&git, root, &bad_revs, &[]).is_err());
+    assert!(compare_detail(&git, root, &bad_revs, &[], "sub/inside.txt").is_err());
+
+    // Blobless partial clone: diff falls back to --no-renames, returns partial with unreadable
+    // rows, does not error, and does not fetch missing blobs.
+    let src = TempDir::new().expect("src");
+    run_git(src.path(), &["init", "-b", "main"]);
+    run_git(src.path(), &["config", "uploadpack.allowFilter", "true"]);
+    std::fs::write(src.path().join("a.txt"), "hello\n").expect("write");
+    run_git(src.path(), &["add", "-A"]);
+    run_git(src.path(), &["commit", "-m", "init"]);
+    run_git(src.path(), &["checkout", "-b", "feat"]);
+    std::fs::remove_file(src.path().join("a.txt")).expect("rm a");
+    std::fs::write(src.path().join("b.txt"), "hello world\n").expect("write b");
+    run_git(src.path(), &["add", "-A"]);
+    run_git(src.path(), &["commit", "-m", "feat"]);
+
+    let clone_parent = TempDir::new().expect("clone_parent");
+    let clone_dir = clone_parent.path().join("clone");
+    let src_url = format!(
+        "file:///{}",
+        src.path()
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    run_git(
+        clone_parent.path(),
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            &src_url,
+            &clone_dir.to_string_lossy(),
+        ],
+    );
+    let clone_git = find_git(None, &clone_dir).expect("clone git");
+    let missing_before = run_git(
+        &clone_dir,
+        &["rev-list", "--objects", "--missing=print", "--all"],
+    );
+    assert!(
+        missing_before.contains('?'),
+        "expected missing blobs in blobless clone"
+    );
+
+    let clone_revs = resolve_comparison(
+        &clone_git,
+        &clone_dir,
+        Some("refs/remotes/origin/feat"),
+        "refs/remotes/origin/main",
+    )
+    .expect("clone resolve");
+    let clone_summary = compare_summary(&clone_git, &clone_dir, &clone_revs, &[])
+        .expect("blobless summary should not error");
+    assert!(clone_summary.partial, "expected partial on blobless clone");
+    assert!(!clone_summary.files.is_empty());
+    assert!(
+        clone_summary
+            .files
+            .iter()
+            .all(|f| f.unavailable == Some(ReviewUnavailableReason::MissingOrUnreadable)),
+        "expected unreadable rows for missing blobs: {:?}",
+        clone_summary.files
+    );
+    let missing_after = run_git(
+        &clone_dir,
+        &["rev-list", "--objects", "--missing=print", "--all"],
+    );
+    assert_eq!(missing_before, missing_after, "no blobs should be fetched");
 }
