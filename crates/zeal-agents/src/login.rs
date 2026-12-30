@@ -330,10 +330,17 @@ pub fn parse_codex_account_read_result(result: &Value) -> CliSignIn {
 }
 
 /// Probes the current CLI sign-in state (and Codex model catalog) for `backend`.
-pub async fn probe_cli(backend: BackendKind, program: &CliProgram, ctx: &LoginContext) -> CliProbe {
+///
+/// `on_sign_in` gets the Codex sign-in state before the model list is requested.
+pub async fn probe_cli(
+    backend: BackendKind,
+    program: &CliProgram,
+    ctx: &LoginContext,
+    on_sign_in: impl FnOnce(CliSignIn),
+) -> CliProbe {
     let started = Instant::now();
     let result = match backend {
-        BackendKind::Codex => probe_codex_cli(program, ctx).await,
+        BackendKind::Codex => probe_codex_cli(program, ctx, on_sign_in).await,
         BackendKind::Claude => CliProbe {
             sign_in: probe_claude_sign_in(program, ctx).await,
             account: None,
@@ -488,7 +495,11 @@ fn claude_args(program: &CliProgram, subcommand: &[&str]) -> Vec<String> {
     args
 }
 
-async fn probe_codex_cli(program: &CliProgram, ctx: &LoginContext) -> CliProbe {
+async fn probe_codex_cli(
+    program: &CliProgram,
+    ctx: &LoginContext,
+    on_sign_in: impl FnOnce(CliSignIn),
+) -> CliProbe {
     let failed = CliProbe {
         sign_in: CliSignIn::Unknown,
         account: None,
@@ -514,7 +525,8 @@ async fn probe_codex_cli(program: &CliProgram, ctx: &LoginContext) -> CliProbe {
         child.kill_tree();
         return failed;
     };
-    let probe = run_codex_probe_protocol(BufReader::new(stdout), stdin, PROBE_TIMEOUT).await;
+    let probe =
+        run_codex_probe_protocol(BufReader::new(stdout), stdin, PROBE_TIMEOUT, on_sign_in).await;
     child.kill_tree();
     let _ = child.wait().await;
     probe
@@ -986,10 +998,13 @@ where
 }
 
 /// Runs the Codex `account/read` and `model/list` JSON-RPC protocol over generic async streams.
+///
+/// `on_sign_in` gets the sign-in state before the model list is requested.
 pub async fn run_codex_probe_protocol<R, W>(
     mut reader: R,
     mut writer: W,
     timeout: Duration,
+    on_sign_in: impl FnOnce(CliSignIn),
 ) -> CliProbe
 where
     R: AsyncBufRead + Unpin,
@@ -1046,6 +1061,7 @@ where
         };
     }
 
+    on_sign_in(sign_in);
     let models = fetch_codex_model_list(&mut reader, &mut writer, timeout).await;
     CliProbe {
         sign_in,

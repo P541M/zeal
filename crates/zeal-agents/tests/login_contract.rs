@@ -274,6 +274,7 @@ async fn codex_browser_device_failed_and_account_read_fixtures() {
             BufReader::new(client_in),
             client_out,
             Duration::from_secs(5),
+            |_| {},
         )
         .await;
         assert_eq!(
@@ -301,6 +302,7 @@ async fn codex_model_list_pagination_fixture_and_error_cases() {
             BufReader::new(client_in),
             client_out,
             Duration::from_secs(5),
+            |_| {},
         )
         .await;
         assert_eq!(
@@ -432,6 +434,7 @@ async fn codex_model_list_pagination_fixture_and_error_cases() {
             BufReader::new(client_in),
             client_out,
             Duration::from_secs(5),
+            |_| {},
         )
         .await;
         assert_eq!(probe.sign_in, *expected_sign_in, "case: {name}");
@@ -457,6 +460,27 @@ async fn codex_model_list_pagination_fixture_and_error_cases() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn slow_model_list_does_not_hold_back_the_sign_in_state() {
+    let (mut server_out, client_in) = tokio::io::duplex(8192);
+    let (client_out, _server_in) = tokio::io::duplex(8192);
+    let fixture = include_str!("fixtures/codex_account_read.ndjson");
+    server_out.write_all(fixture.as_bytes()).await.unwrap();
+
+    // `server_out` stays open, so the model list never answers.
+    let started = tokio::time::Instant::now();
+    let mut reported = None;
+    let probe = run_codex_probe_protocol(
+        BufReader::new(client_in),
+        client_out,
+        Duration::from_secs(5),
+        |sign_in| reported = Some((sign_in, started.elapsed())),
+    )
+    .await;
+    assert_eq!(reported, Some((probe.sign_in, Duration::ZERO)));
+    assert_eq!(probe.models, Some(Err(ModelListError::Failed)));
+}
+
 #[tokio::test]
 async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
     let dir = tempfile::TempDir::new().expect("tempdir");
@@ -480,14 +504,18 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
         &[("state", state.display().to_string())],
     );
     assert_eq!(
-        probe_cli(BackendKind::Claude, &prog, &ctx).await.sign_in,
+        probe_cli(BackendKind::Claude, &prog, &ctx, |_| {})
+            .await
+            .sign_in,
         CliSignIn::SignedOut
     );
 
     // Exit 1 WITHOUT valid JSON => Unknown.
     std::fs::write(&state, "unknown").unwrap();
     assert_eq!(
-        probe_cli(BackendKind::Claude, &prog, &ctx).await.sign_in,
+        probe_cli(BackendKind::Claude, &prog, &ctx, |_| {})
+            .await
+            .sign_in,
         CliSignIn::Unknown
     );
 

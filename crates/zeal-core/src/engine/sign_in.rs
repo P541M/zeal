@@ -266,10 +266,15 @@ impl SignInService {
         }
     }
 
-    /// Returns current provider models snapshot envelope.
-    pub(super) fn models_event(&self) -> EventEnvelope {
-        let guard = self.lock_state();
-        models_event_from(&guard)
+    /// Broadcasts the current provider models snapshot.
+    pub(super) fn announce_models(&self) {
+        self.send_models(&self.lock_state());
+    }
+
+    /// Takes the locked state: sending after the lock is released could deliver an
+    /// older snapshot last and bring back the models of the previous account.
+    fn send_models(&self, state: &SignInState) {
+        let _ = self.tx.send(models_event_from(state));
     }
 
     /// Returns current active and last-final login status envelopes for lag resync.
@@ -354,26 +359,19 @@ impl SignInService {
         if !matches!(backend, BackendKind::Claude | BackendKind::Codex) {
             return;
         }
-        let (changed, models_env) = {
+        let changed = {
             let mut guard = self.lock_state();
             guard.bump(backend);
             let prev = guard.cache.insert(backend, CliSignIn::Expired);
-            let models_env = match guard.models.get_mut(&backend) {
-                Some((_, catalog @ ModelCatalog::Live { .. })) => {
-                    let models = match std::mem::replace(catalog, ModelCatalog::Failed) {
-                        ModelCatalog::Live { models } => models,
-                        _ => Vec::new(),
-                    };
-                    *catalog = ModelCatalog::Stale { models };
-                    Some(models_event_from(&guard))
-                }
-                _ => None,
-            };
-            (prev != Some(CliSignIn::Expired), models_env)
+            if let Some((_, catalog)) = guard.models.get_mut(&backend)
+                && let ModelCatalog::Live { models } = catalog
+            {
+                let models = std::mem::take(models);
+                *catalog = ModelCatalog::Stale { models };
+                self.send_models(&guard);
+            }
+            prev != Some(CliSignIn::Expired)
         };
-        if let Some(env) = models_env {
-            let _ = self.tx.send(env);
-        }
         if changed {
             self.spawn_sign_in_changed(settings_change);
         }
@@ -406,14 +404,13 @@ impl SignInService {
     /// Invalidates cached Codex sign-in and models after `[codex]` settings changed,
     /// broadcasts the cleared list, and starts a fresh probe.
     pub(super) fn codex_changed(self: &Arc<Self>, settings_change: Option<SettingsChange>) {
-        let env = {
+        {
             let mut guard = self.lock_state();
             guard.bump(BackendKind::Codex);
             guard.cache.remove(&BackendKind::Codex);
             guard.models.remove(&BackendKind::Codex);
-            models_event_from(&guard)
-        };
-        let _ = self.tx.send(env);
+            self.send_models(&guard);
+        }
         self.spawn_probe(BackendKind::Codex, settings_change);
     }
 
@@ -449,6 +446,15 @@ impl SignInService {
         };
         let service = Arc::clone(self);
         let handle = tokio::spawn(async move {
+            // The model list can take much longer than the sign-in state.
+            let on_sign_in = |sign_in| {
+                let changed = service
+                    .lock_state()
+                    .apply_probe(backend, generation, sign_in);
+                if changed {
+                    service.spawn_sign_in_changed(settings_change.clone());
+                }
+            };
             let probed = tokio::select! {
                 () = service.shutdown.cancelled() => {
                     let mut guard = service.lock_state();
@@ -457,7 +463,7 @@ impl SignInService {
                 }
                 res = async {
                     match service.context(None).await {
-                        Some(ctx) => probe_cli(backend, &program, &ctx).await,
+                        Some(ctx) => probe_cli(backend, &program, &ctx, on_sign_in).await,
                         None => CliProbe {
                             sign_in: CliSignIn::Unknown,
                             account: None,
@@ -467,17 +473,15 @@ impl SignInService {
                     }
                 } => res,
             };
-            let (sign_in_changed, models_env) = {
+            let sign_in_changed = {
                 let mut guard = service.lock_state();
                 guard.finish_probe(backend, generation);
                 let sign_in_changed = guard.apply_probe(backend, generation, probed.sign_in);
-                let models_changed = guard.apply_models(backend, generation, &probed);
-                let models_env = models_changed.then(|| models_event_from(&guard));
-                (sign_in_changed, models_env)
+                if guard.apply_models(backend, generation, &probed) {
+                    service.send_models(&guard);
+                }
+                sign_in_changed
             };
-            if let Some(env) = models_env {
-                let _ = service.tx.send(env);
-            }
             if sign_in_changed {
                 service.broadcast_sign_in_changed(settings_change).await;
             }
@@ -600,24 +604,23 @@ impl SignInService {
             };
             let _ = progress_task.await;
 
-            let (final_status, notify_change, models_env, reprobe_codex) = {
+            let (final_status, notify_change, reprobe_codex) = {
                 let mut guard = service.lock_state();
                 let mut notify_change = false;
-                let mut models_env = None;
                 let mut reprobe_codex = false;
                 guard.bump(backend);
                 let final_phase = match outcome {
                     LoginOutcome::Succeeded(state) => {
                         guard.cache.insert(backend, state);
                         guard.models.remove(&backend);
-                        models_env = Some(models_event_from(&guard));
+                        service.send_models(&guard);
                         notify_change = true;
                         reprobe_codex = backend == BackendKind::Codex;
                         ProviderLoginPhase::Succeeded
                     }
                     LoginOutcome::Unconfirmed => {
                         guard.models.remove(&backend);
-                        models_env = Some(models_event_from(&guard));
+                        service.send_models(&guard);
                         reprobe_codex = backend == BackendKind::Codex;
                         ProviderLoginPhase::Unconfirmed
                     }
@@ -637,14 +640,11 @@ impl SignInService {
                     }
                     None => None,
                 };
-                (final_status, notify_change, models_env, reprobe_codex)
+                (final_status, notify_change, reprobe_codex)
             };
 
             if let Some(final_status) = final_status {
                 let _ = service.tx.send(global_login_event(final_status));
-            }
-            if let Some(env) = models_env {
-                let _ = service.tx.send(env);
             }
             if notify_change {
                 service
@@ -720,24 +720,23 @@ impl SignInService {
                 Some(ctx) => sign_out(backend, &program, &ctx).await,
                 None => LoginOutcome::Failed(ProviderLoginFailure::CliFailed),
             };
-            let (final_status, notify_change, models_env, reprobe_codex) = {
+            let (final_status, notify_change, reprobe_codex) = {
                 let mut guard = service.lock_state();
                 let mut notify_change = false;
-                let mut models_env = None;
                 let mut reprobe_codex = false;
                 guard.bump(backend);
                 let final_phase = match outcome {
                     LoginOutcome::Succeeded(state) => {
                         guard.cache.insert(backend, state);
                         guard.models.remove(&backend);
-                        models_env = Some(models_event_from(&guard));
+                        service.send_models(&guard);
                         notify_change = true;
                         reprobe_codex = backend == BackendKind::Codex;
                         ProviderLoginPhase::Succeeded
                     }
                     LoginOutcome::Unconfirmed => {
                         guard.models.remove(&backend);
-                        models_env = Some(models_event_from(&guard));
+                        service.send_models(&guard);
                         reprobe_codex = backend == BackendKind::Codex;
                         ProviderLoginPhase::Unconfirmed
                     }
@@ -757,14 +756,11 @@ impl SignInService {
                     }
                     None => None,
                 };
-                (final_status, notify_change, models_env, reprobe_codex)
+                (final_status, notify_change, reprobe_codex)
             };
 
             if let Some(final_status) = final_status {
                 let _ = service.tx.send(global_login_event(final_status));
-            }
-            if let Some(env) = models_env {
-                let _ = service.tx.send(env);
             }
             if notify_change {
                 service

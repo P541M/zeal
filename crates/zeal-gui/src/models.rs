@@ -740,7 +740,9 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
         .collect();
     let allow_manual_codex = !trimmed.chars().any(char::is_whitespace);
 
-    groups
+    // Kept for the end, so that Enter picks a real match of a later provider first.
+    let mut manual_only = None;
+    let mut filtered: Vec<ProviderGroup> = groups
         .iter()
         .filter_map(|group| {
             let provider_lower = group.brand.label().to_ascii_lowercase();
@@ -758,6 +760,7 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
                 })
                 .cloned()
                 .collect();
+            let no_match = models.is_empty();
             if group.brand == ProviderBrand::Codex
                 && allow_manual_codex
                 && !group.models.iter().any(|m| m.id == trimmed)
@@ -778,15 +781,21 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
                 });
             }
             if models.is_empty() {
-                None
-            } else {
-                Some(ProviderGroup {
-                    brand: group.brand,
-                    models,
-                })
+                return None;
             }
+            let found = ProviderGroup {
+                brand: group.brand,
+                models,
+            };
+            if no_match {
+                manual_only = Some(found);
+                return None;
+            }
+            Some(found)
         })
-        .collect()
+        .collect();
+    filtered.extend(manual_only);
+    filtered
 }
 
 /// Filters the curated catalog to connected providers and synthesizes a fallback entry
@@ -1351,6 +1360,16 @@ mod tests {
             "Use \"custom-codex-1\" with Codex"
         );
         assert!(manual_codex.models[0].supported_reasoning.is_empty());
+
+        // A real match of a later provider stays ahead of the manual row.
+        let with_acp = [clis[0].clone(), cli(BackendKind::Acp, Some("agy"), true)];
+        let acp_groups =
+            visible_provider_groups(&[], &with_acp, &live, BackendKind::Codex, None, None);
+        let brands: Vec<_> = filter_provider_groups(&acp_groups, "agy")
+            .iter()
+            .map(|g| g.brand)
+            .collect();
+        assert_eq!(brands, [ProviderBrand::Acp, ProviderBrand::Codex]);
 
         let exact = filter_provider_groups(&groups, "gpt-9-future");
         let exact_codex = exact
