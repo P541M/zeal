@@ -72,6 +72,7 @@ pub enum KeyTarget {
     PermissionReview,
     Palette,
     ModelSearch,
+    RightToolChooser,
     Terminal,
     Search,
     SideChat,

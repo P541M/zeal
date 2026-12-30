@@ -4,7 +4,10 @@
 use crate::actions::sanitize_single_line;
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
-use crate::palette::{PaletteAction, PaletteDisplayRow, build_palette_display_rows};
+use crate::palette::{
+    CommandPaletteState, PaletteAction, PaletteDisplayRow, PaletteScrollPlan,
+    build_palette_display_rows, plan_palette_scroll,
+};
 use crate::state::{NewProjectField, NewProjectMode};
 use crate::theme::{ThemeTokens, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
@@ -12,6 +15,9 @@ use gpui::{
     Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, Styled, div,
     prelude::*, px, uniform_list,
 };
+
+pub(crate) const PALETTE_ROW_HEIGHT_PX: f32 = 36.0;
+pub(crate) const PALETTE_LIST_HEIGHT_PX: f32 = 360.0;
 
 fn icon_for_palette_action(action: &PaletteAction) -> Icon {
     match action {
@@ -39,8 +45,78 @@ fn icon_for_palette_action(action: &PaletteAction) -> Icon {
     }
 }
 
+/// Consumes any pending palette reveal request and applies minimal scroll adjustment
+/// to `scroll_handle` so manual wheel scrolling is never overwritten on idle renders.
+pub(crate) fn sync_palette_scroll(
+    palette: &mut CommandPaletteState,
+    scroll_handle: &gpui::UniformListScrollHandle,
+) {
+    let Some(req) = palette.take_pending_reveal() else {
+        return;
+    };
+    let filtered_refs = palette.filtered_items();
+    if filtered_refs.is_empty() {
+        let mut st = scroll_handle.0.borrow_mut();
+        st.base_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        st.deferred_scroll_to_item = None;
+        return;
+    }
+
+    let (scroll_top, viewport_h) = {
+        let st = scroll_handle.0.borrow();
+        let top = (-f32::from(st.base_handle.offset().y)).max(0.0);
+        let height = st
+            .last_item_size
+            .map(|s| f32::from(s.item.height))
+            .filter(|&h| h > 0.0)
+            .unwrap_or(PALETTE_LIST_HEIGHT_PX);
+        (top, height)
+    };
+
+    let display_rows = build_palette_display_rows(&filtered_refs);
+    let plan = plan_palette_scroll(
+        &display_rows,
+        palette.selected_filtered_index(),
+        req,
+        scroll_top,
+        viewport_h,
+        PALETTE_ROW_HEIGHT_PX,
+    );
+
+    match plan {
+        PaletteScrollPlan::KeepCurrent => {}
+        PaletteScrollPlan::ResetTop => {
+            scroll_handle
+                .0
+                .borrow_mut()
+                .base_handle
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+            scroll_handle.scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+        }
+        PaletteScrollPlan::ScrollToRow {
+            row_index,
+            align_top: true,
+            leading_context_rows,
+        } => {
+            scroll_handle.scroll_to_item_with_offset(
+                row_index,
+                gpui::ScrollStrategy::Top,
+                leading_context_rows,
+            );
+        }
+        PaletteScrollPlan::ScrollToRow {
+            row_index,
+            align_top: false,
+            ..
+        } => {
+            scroll_handle.scroll_to_item(row_index, gpui::ScrollStrategy::Bottom);
+        }
+    }
+}
+
 pub(crate) fn render_palette_modal(
     app: &ZealGuiApp,
+    scroll_handle: &gpui::UniformListScrollHandle,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -64,9 +140,9 @@ pub(crate) fn render_palette_modal(
             )
         })
         .collect();
-    let selected = palette.selected_index();
-    let selected_full_label = filtered
-        .get(selected)
+    let selected = palette.selected_filtered_index();
+    let selected_full_label = selected
+        .and_then(|idx| filtered.get(idx))
         .map(|(_, label, _)| label.clone())
         .filter(|label| label.chars().count() > 60);
     let row_count = display_rows.len();
@@ -92,7 +168,7 @@ pub(crate) fn render_palette_modal(
                         PaletteDisplayRow::Header { title, has_divider } => div()
                             .id(("palette-hdr", row_idx))
                             .w_full()
-                            .h(px(36.0))
+                            .h(px(PALETTE_ROW_HEIGHT_PX))
                             .px_3()
                             .flex()
                             .flex_col()
@@ -118,7 +194,7 @@ pub(crate) fn render_palette_modal(
                         PaletteDisplayRow::Item { filtered_index } => {
                             let idx = *filtered_index;
                             let (icon, label, shortcut) = &filtered[idx];
-                            let is_sel = idx == selected;
+                            let is_sel = selected == Some(idx);
                             let icon_color = if is_sel {
                                 tokens_copy.text_primary
                             } else {
@@ -128,7 +204,7 @@ pub(crate) fn render_palette_modal(
                                 .id(("palette-row", idx))
                                 .cursor_pointer()
                                 .w_full()
-                                .h(px(36.0))
+                                .h(px(PALETTE_ROW_HEIGHT_PX))
                                 .px_3()
                                 .rounded(px(radius::ROW))
                                 .flex()
@@ -190,8 +266,9 @@ pub(crate) fn render_palette_modal(
                     .collect()
             }),
         )
-        .h(px(360.0))
+        .h(px(PALETTE_LIST_HEIGHT_PX))
         .w_full()
+        .track_scroll(scroll_handle.clone())
         .into_any_element()
     };
 

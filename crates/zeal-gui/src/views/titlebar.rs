@@ -11,7 +11,7 @@ use crate::views::activity;
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Context, Decorations, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Styled, Window, WindowControlArea, div, prelude::*, px, rgba,
+    Styled, Window, WindowControlArea, canvas, div, prelude::*, px, rgba,
 };
 
 /// Horizontal padding on macOS to clear the native traffic lights when windowed.
@@ -226,13 +226,15 @@ pub(crate) fn render_titlebar(
                         )
                         .child(
                             title_icon_btn("titlebar-search", Icon::Search, true, tokens)
-                                .tooltip(text_tooltip(
-                                    format!(
-                                        "Search ({})",
-                                        state.shortcuts.label(ShortcutAction::Palette)
-                                    ),
-                                    tokens,
-                                ))
+                                .when(!state.palette.is_open(), |el| {
+                                    el.tooltip(text_tooltip(
+                                        format!(
+                                            "Search ({})",
+                                            state.shortcuts.label(ShortcutAction::Palette)
+                                        ),
+                                        tokens,
+                                    ))
+                                })
                                 .on_click(cx.listener(|app, _ev, window, cx| {
                                     app.focus_handle.focus(window);
                                     app.toggle_palette(cx);
@@ -440,13 +442,71 @@ pub(crate) fn render_titlebar(
                             trigger_spec.icon_color,
                         )),
                 )
-                .child(
-                    title_icon_btn("toggle-right", Icon::PanelRight, true, tokens)
-                        .tooltip(text_tooltip("Toggle inspector pane", tokens))
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                .child({
+                    let right_active = state.right_pane_open || state.right_pane.tool_chooser.open;
+                    let right_shortcut = state.shortcuts.label(ShortcutAction::RightPane);
+                    let right_tooltip = if state.right_pane_open {
+                        format!("Hide inspector pane ({right_shortcut})")
+                    } else if state.right_pane.has_restorable_content()
+                        || state.active_review().is_some()
+                    {
+                        format!("Show inspector pane ({right_shortcut})")
+                    } else {
+                        format!("Open tools ({right_shortcut})")
+                    };
+                    let trigger_bounds = app.right_pane_trigger_bounds.clone();
+                    div()
+                        .id("toggle-right")
+                        .relative()
+                        .cursor_pointer()
+                        .size(px(ACTIVITY_TRIGGER_SIZE_PX))
+                        .flex_shrink_0()
+                        .rounded(px(radius::CONTROL))
+                        .when(right_active, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!state.right_pane.tool_chooser.open, |el| {
+                            el.tooltip(text_tooltip(right_tooltip, tokens))
+                        })
+                        // Stop propagation on mouse-down so `zeal-root`'s outside-click
+                        // handler does not interfere before `on_click` toggles it.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(|app, _ev, window, cx| {
+                            cx.stop_propagation();
+                            app.focus_handle.focus(window);
                             app.toggle_right_pane(cx);
-                        })),
-                )
+                        }))
+                        .child(lucide_icon(
+                            Icon::PanelRight,
+                            15.0,
+                            if right_active {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            },
+                        ))
+                        .child(
+                            canvas(
+                                move |bounds, _w, _cx| {
+                                    *trigger_bounds.borrow_mut() = Some(bounds);
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                })
         })
         // Integrated OS window controls (Windows & Linux client-side decorations).
         .when(chrome.show_window_controls, |el| {
