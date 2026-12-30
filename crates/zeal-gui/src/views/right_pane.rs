@@ -1530,10 +1530,15 @@ fn render_side_chat_tab(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px_4()
-                .flex()
-                .justify_center()
-                .child(entries_col),
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_4()
+                        .flex()
+                        .justify_center()
+                        .child(entries_col),
+                ),
         )
         .child(
             div()

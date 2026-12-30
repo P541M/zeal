@@ -562,6 +562,50 @@ impl ChatScrollState {
         self.pinned_to_bottom = true;
         self.unseen_while_scrolled = false;
     }
+
+    /// Updates pin state from a mouse wheel event before GPUI applies `delta_y`.
+    /// Upward deltas (`delta_y > 0.0`) unpin immediately so deliberate scroll-back
+    /// is never snapped back to the bottom on the next frame.
+    pub fn apply_wheel_scroll(&mut self, offset_y: f32, max_offset_height: f32, delta_y: f32) {
+        let max = max_offset_height.max(0.0);
+        if max <= 0.0 {
+            self.pin_to_bottom();
+            return;
+        }
+        if delta_y == 0.0 {
+            return;
+        }
+        let next_y = (offset_y + delta_y).clamp(-max, 0.0);
+        if delta_y > 0.0 {
+            if next_y > -max {
+                self.pinned_to_bottom = false;
+            }
+        } else {
+            self.update_from_scroll(next_y, max);
+        }
+    }
+
+    /// Updates pin state after keyboard scrolling (`Up`, `PageUp`, `Home`, `Down`, `PageDown`, `End`).
+    pub fn apply_keyboard_scroll(
+        &mut self,
+        offset_y: f32,
+        max_offset_height: f32,
+        upward: bool,
+        to_end: bool,
+    ) {
+        let max = max_offset_height.max(0.0);
+        if to_end || max <= 0.0 {
+            self.pin_to_bottom();
+            return;
+        }
+        if upward {
+            if offset_y > -max {
+                self.pinned_to_bottom = false;
+            }
+        } else {
+            self.update_from_scroll(offset_y, max);
+        }
+    }
 }
 
 /// A turn that did not complete, with what the user can do about it.

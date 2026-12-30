@@ -361,6 +361,11 @@ pub(crate) fn render_chat_canvas(
 
     let active_approval = app.state.active_pending_approval();
 
+    if app.state.chat_scroll_state.pinned_to_bottom && app.state.pending_source_reveal_seq.is_none()
+    {
+        app.chat_scroll.scroll_to_bottom();
+    }
+
     div()
         .size_full()
         .min_h_0()
@@ -373,7 +378,6 @@ pub(crate) fn render_chat_canvas(
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .min_w_0()
                 .flex()
                 .flex_col()
                 .child(
@@ -384,12 +388,15 @@ pub(crate) fn render_chat_canvas(
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&app.chat_scroll)
-                        .on_scroll_wheel(cx.listener(|app, _ev, _w, cx| {
+                        .on_scroll_wheel(cx.listener(|app, ev: &gpui::ScrollWheelEvent, w, cx| {
                             let off = app.chat_scroll.offset();
                             let max = app.chat_scroll.max_offset();
-                            app.state
-                                .chat_scroll_state
-                                .update_from_scroll(f32::from(off.y), f32::from(max.height));
+                            let delta_y = f32::from(ev.delta.pixel_delta(w.line_height()).y);
+                            app.state.chat_scroll_state.apply_wheel_scroll(
+                                f32::from(off.y),
+                                f32::from(max.height),
+                                delta_y,
+                            );
                             cx.notify();
                         }))
                         .on_mouse_down(
@@ -399,10 +406,15 @@ pub(crate) fn render_chat_canvas(
                                 cx.notify();
                             }),
                         )
-                        .flex()
-                        .justify_center()
-                        .px_6()
-                        .child(column),
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .justify_center()
+                                .px_6()
+                                .child(column),
+                        ),
                 )
                 .when(app.state.chat_scroll_state.unseen_while_scrolled, |el| {
                     el.child(
@@ -423,9 +435,7 @@ pub(crate) fn render_chat_canvas(
                             .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
                             .on_click(cx.listener(|app, _ev, _w, cx| {
                                 app.state.chat_scroll_state.pin_to_bottom();
-                                let max = f32::from(app.chat_scroll.max_offset().height).max(0.0);
-                                let off = app.chat_scroll.offset();
-                                app.chat_scroll.set_offset(gpui::point(off.x, px(-max)));
+                                app.chat_scroll.scroll_to_bottom();
                                 cx.notify();
                             }))
                             .child("Jump to latest"),
