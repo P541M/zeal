@@ -211,6 +211,98 @@ pub(crate) fn compute_caret_scroll_offset(
     desired.clamp(-max_scroll, 0.0)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ComposerViewportSnapshot {
+    pub width: f32,
+    pub height: f32,
+    pub caret_visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ComposerScrollPlan {
+    pub target_y: f32,
+    pub next_snapshot: ComposerViewportSnapshot,
+}
+
+/// Plans the vertical scroll offset on layout/paint.
+///
+/// Reveals the caret whenever `reveal_caret` is explicitly requested or when the
+/// editor viewport resizes (window resize or pane toggle) while the caret was
+/// previously visible inside the viewport. Otherwise preserves manual scroll
+/// position, clamping only if `max_offset_height` shrank.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_composer_scroll_on_layout(
+    prev: Option<ComposerViewportSnapshot>,
+    reveal_caret: bool,
+    current_y: f32,
+    max_offset_height: f32,
+    viewport_top: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    caret: Option<(f32, f32)>,
+) -> ComposerScrollPlan {
+    let max_scroll = if max_offset_height.is_finite() {
+        max_offset_height.max(0.0)
+    } else {
+        0.0
+    };
+    let clamped_current = if current_y.is_finite() {
+        current_y.clamp(-max_scroll, 0.0)
+    } else {
+        0.0
+    };
+    let resized = prev.is_some_and(|p| {
+        (p.width - viewport_width).abs() > 0.5 || (p.height - viewport_height).abs() > 0.5
+    });
+    let prev_caret_visible = prev.is_some_and(|p| p.caret_visible);
+    let should_reveal = reveal_caret || (resized && prev_caret_visible);
+
+    let target_y = if should_reveal {
+        if let Some((caret_top, caret_h)) = caret {
+            compute_caret_scroll_offset(
+                clamped_current,
+                max_scroll,
+                viewport_top,
+                viewport_height,
+                caret_top,
+                caret_h,
+            )
+        } else {
+            clamped_current
+        }
+    } else {
+        clamped_current
+    };
+
+    let caret_visible = if let Some((caret_top, caret_h)) = caret
+        && viewport_top.is_finite()
+        && viewport_height.is_finite()
+        && viewport_height > 0.0
+        && caret_top.is_finite()
+        && caret_h.is_finite()
+    {
+        let shift = if current_y.is_finite() {
+            target_y - current_y
+        } else {
+            0.0
+        };
+        let after_top = caret_top + shift;
+        let after_bottom = after_top + caret_h.max(1.0);
+        after_top >= viewport_top - 1.0 && after_bottom <= viewport_top + viewport_height + 1.0
+    } else {
+        false
+    };
+
+    ComposerScrollPlan {
+        target_y,
+        next_snapshot: ComposerViewportSnapshot {
+            width: viewport_width,
+            height: viewport_height,
+            caret_visible,
+        },
+    }
+}
+
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/compact", "Summarize older turns to save context"),
     ("/rewind", "Restore workspace and chat to a checkpoint"),
@@ -458,6 +550,7 @@ pub(crate) fn render_composer(
                     let selection = app.composer_selected_range();
                     let input_content = if is_empty {
                         *app.composer_layout.borrow_mut() = None;
+                        *app.composer_last_viewport.borrow_mut() = None;
                         if f32::from(app.composer_scroll.offset().y).abs() > 0.5 {
                             app.composer_scroll.set_offset(point(px(0.0), px(0.0)));
                         }
@@ -493,6 +586,7 @@ pub(crate) fn render_composer(
                         let caret_color = ThemeTokens::color(tokens.accent);
                         let reveal_caret = app.composer_reveal_caret;
                         let scroll = app.composer_scroll.clone();
+                        let last_viewport = app.composer_last_viewport.clone();
                         let entity = cx.entity();
                         div()
                             .relative()
@@ -518,6 +612,7 @@ pub(crate) fn render_composer(
                                         }
 
                                         let vp_bounds = scroll.bounds();
+                                        let vp_w = f32::from(vp_bounds.size.width);
                                         let vp_h = f32::from(vp_bounds.size.height);
                                         if vp_h <= 0.0 {
                                             if reveal_caret {
@@ -532,24 +627,22 @@ pub(crate) fn render_composer(
                                         let current_offset = scroll.offset();
                                         let current_y = f32::from(current_offset.y);
                                         let max_offset_h = f32::from(scroll.max_offset().height);
-                                        let target_y = if reveal_caret {
-                                            if let Some(pos) = caret_pos {
-                                                compute_caret_scroll_offset(
-                                                    current_y,
-                                                    max_offset_h,
-                                                    f32::from(vp_bounds.origin.y),
-                                                    vp_h,
-                                                    f32::from(pos.y),
-                                                    f32::from(line_h).max(16.0),
-                                                )
-                                            } else {
-                                                current_y.clamp(-max_offset_h.max(0.0), 0.0)
-                                            }
-                                        } else {
-                                            current_y.clamp(-max_offset_h.max(0.0), 0.0)
-                                        };
+                                        let prev_snapshot = *last_viewport.borrow();
+                                        let plan = plan_composer_scroll_on_layout(
+                                            prev_snapshot,
+                                            reveal_caret,
+                                            current_y,
+                                            max_offset_h,
+                                            f32::from(vp_bounds.origin.y),
+                                            vp_w,
+                                            vp_h,
+                                            caret_pos.map(|pos| {
+                                                (f32::from(pos.y), f32::from(line_h).max(16.0))
+                                            }),
+                                        );
+                                        *last_viewport.borrow_mut() = Some(plan.next_snapshot);
 
-                                        let needs_scroll = (target_y - current_y).abs() > 0.5;
+                                        let needs_scroll = (plan.target_y - current_y).abs() > 0.5;
                                         if needs_scroll || reveal_caret {
                                             let entity = entity.clone();
                                             let scroll = scroll.clone();
@@ -559,7 +652,7 @@ pub(crate) fn render_composer(
                                                     if needs_scroll {
                                                         scroll.set_offset(point(
                                                             current_offset.x,
-                                                            px(target_y),
+                                                            px(plan.target_y),
                                                         ));
                                                         cx.notify();
                                                     }
@@ -2657,5 +2750,80 @@ mod tests {
             compute_caret_scroll_offset(-320.0, 0.0, 100.0, 200.0, 100.0, 20.0),
             0.0
         );
+    }
+
+    #[test]
+    fn resize_keeps_end_caret_visible_without_typing_and_respects_manual_scroll_away() {
+        // Initial layout at 1082x762: viewport height 272px, end caret (step 36) visible at bottom.
+        let initial = plan_composer_scroll_on_layout(
+            None,
+            true,
+            0.0,
+            268.0,
+            400.0,
+            680.0,
+            272.0,
+            Some((915.0, 20.0)),
+        );
+        assert_eq!(initial.target_y, -268.0);
+        assert!(initial.next_snapshot.caret_visible);
+
+        // Window shrinks to 1082x540 without any typing (reveal_caret = false):
+        // viewport height drops to 190px and max_offset grows to 350px, pushing step 36 below vp_bottom.
+        let after_short_resize = plan_composer_scroll_on_layout(
+            Some(initial.next_snapshot),
+            false,
+            -268.0,
+            350.0,
+            280.0,
+            680.0,
+            190.0,
+            Some((527.0, 20.0)),
+        );
+        assert_eq!(after_short_resize.target_y, -350.0);
+        assert!(after_short_resize.next_snapshot.caret_visible);
+
+        // Right pane opens so width narrows from 680px to 410px and text wraps taller (max_offset=460):
+        // caret stays visible automatically without typing.
+        let after_pane_toggle = plan_composer_scroll_on_layout(
+            Some(after_short_resize.next_snapshot),
+            false,
+            -350.0,
+            460.0,
+            280.0,
+            410.0,
+            190.0,
+            Some((555.0, 20.0)),
+        );
+        assert_eq!(after_pane_toggle.target_y, -460.0);
+        assert!(after_pane_toggle.next_snapshot.caret_visible);
+
+        // User manually scrolls up to line 1 while caret remains on step 36 (below viewport):
+        let scrolled_away = plan_composer_scroll_on_layout(
+            Some(after_pane_toggle.next_snapshot),
+            false,
+            0.0,
+            460.0,
+            280.0,
+            410.0,
+            190.0,
+            Some((915.0, 20.0)),
+        );
+        assert_eq!(scrolled_away.target_y, 0.0);
+        assert!(!scrolled_away.next_snapshot.caret_visible);
+
+        // Subsequent resize does NOT jump away from line 1 since caret was not visible.
+        let resized_while_scrolled_away = plan_composer_scroll_on_layout(
+            Some(scrolled_away.next_snapshot),
+            false,
+            0.0,
+            500.0,
+            260.0,
+            410.0,
+            150.0,
+            Some((895.0, 20.0)),
+        );
+        assert_eq!(resized_while_scrolled_away.target_y, 0.0);
+        assert!(!resized_while_scrolled_away.next_snapshot.caret_visible);
     }
 }
