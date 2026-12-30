@@ -83,57 +83,14 @@ pub(super) fn render_general_section(
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(section_heading(
-            "General",
-            "Daemon lifecycle, logging, and shadow checkpoint defaults.",
-            tokens,
-        ))
-        .child(group_label("Daemon & logging", tokens))
-        .child(
-            grouped_card(tokens)
-                .child(setting_row(
-                    app,
-                    "Log level",
-                    Some("Applies after restarting Zeal."),
-                    level_row,
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(setting_row(
-                    app,
-                    "Daemon idle shutdown",
-                    Some("Automatically stop the background daemon when idle."),
-                    idle_row,
-                    tokens,
-                )),
-        )
-        .child(super::search_row(app, "Updates", tokens).child(group_label("Updates", tokens)))
-        .child(
-            grouped_card(tokens)
-                .child(setting_row(
-                    app,
-                    "Check for new versions",
-                    Some("Once a day with Stable. Zeal never installs by itself."),
-                    channel_row,
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(setting_row(
-                    app,
-                    concat!("Version ", env!("CARGO_PKG_VERSION")),
-                    update_result.as_deref(),
-                    check_now,
-                    tokens,
-                )),
-        )
-        .child(group_label("Checkpoints", tokens))
+        .gap_2()
+        .child(section_heading("General", "", tokens))
         .child(
             grouped_card(tokens)
                 .child(setting_row(
                     app,
                     "Shadow Git checkpoints",
-                    Some("Snapshot workspace changes before each agent turn."),
+                    Some("Keep a local snapshot before each agent turn."),
                     toggle_switch(("cp-enabled", 0), cp_enabled, tokens).on_click(cx.listener(
                         move |app, _ev, _w, cx| {
                             let next = if cp_enabled { "false" } else { "true" };
@@ -146,7 +103,11 @@ pub(super) fn render_general_section(
                 .child(setting_row(
                     app,
                     "Max checkpointed file size",
-                    Some("Larger files are skipped when creating shadow snapshots."),
+                    Some(if cp_enabled {
+                        "Skip larger files when taking snapshots."
+                    } else {
+                        "Applies when checkpoints are enabled."
+                    }),
                     stepper_pill(
                         format!("{cp_mb} MiB"),
                         icon_pill(("cp-mb", 0), Icon::Minus, tokens).on_click(cx.listener(
@@ -180,11 +141,53 @@ pub(super) fn render_general_section(
                     tokens,
                 )),
         )
+        .child(super::search_row(app, "Updates", tokens).child(group_label("Updates", tokens)))
+        .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    app,
+                    "Check for new versions",
+                    Some("Once a day with Stable. Zeal never installs by itself."),
+                    channel_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    app,
+                    concat!("Version ", env!("CARGO_PKG_VERSION")),
+                    if app.state.disconnected.is_some() {
+                        Some("Reconnect to check for updates.")
+                    } else {
+                        update_result.as_deref()
+                    },
+                    check_now,
+                    tokens,
+                )),
+        )
+        .child(group_label("Daemon & logging", tokens))
+        .child(
+            grouped_card(tokens)
+                .child(setting_row(
+                    app,
+                    "Log level",
+                    Some("Applies after restarting Zeal."),
+                    level_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    app,
+                    "Daemon idle shutdown",
+                    Some("Stop the daemon after this much idle time. Applies after restart."),
+                    idle_row,
+                    tokens,
+                )),
+        )
         .child(group_label("Setup", tokens))
         .child(grouped_card(tokens).child(setting_row(
             app,
             "Run setup",
-            Some("Reopen agent and project setup without changing your current chat or draft."),
+            Some("Choose an agent and project again. Your chat and draft stay open."),
             option_pill(("run-setup", 0), "Run setup", false, tokens).on_click(cx.listener(
                 |app, _ev, _w, cx| {
                     app.state.open_setup_from_settings();
