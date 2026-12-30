@@ -179,10 +179,11 @@ def inspect_release(
 
     if event_mode == "ci_main":
         result["build_nightly"] = True
+        result["stable_reason"] = "stable releases are started by hand"
+        return result
 
     if parsed.is_prerelease:
-        result["stable_reason"] = f"version {parsed.raw} is a prerelease"
-        return result
+        raise ReleaseCheckError(f"version {parsed.raw} is a prerelease; only stable versions can be released")
 
     if parsed.build:
         raise ReleaseCheckError(
@@ -198,15 +199,9 @@ def inspect_release(
     current_sha = current_sha.strip()
 
     if existing_release_published:
-        if event_mode == "ci_main" and latest_parsed is not None and parsed.core == latest_parsed.core:
-            result["stable_reason"] = f"version {parsed.raw} is already published as {tag}"
-            return result
         raise ReleaseCheckError(f"stable release {tag} is already published; refusing to overwrite")
 
     if latest_parsed is not None and parsed.core == latest_parsed.core:
-        if event_mode == "ci_main":
-            result["stable_reason"] = f"version {parsed.raw} equals latest stable {latest_stable_tag.strip()}"
-            return result
         raise ReleaseCheckError(
             f"version {parsed.raw} is not greater than latest stable {latest_stable_tag.strip()}"
         )
@@ -488,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inspect = sub.add_parser("inspect", help="Inspect workspace version and release eligibility")
     p_inspect.add_argument("--cargo-toml", type=Path, default=Path("Cargo.toml"))
     p_inspect.add_argument("--cargo-lock", type=Path, default=Path("Cargo.lock"))
-    p_inspect.add_argument("--event-mode", choices=["ci_main", "tag_push", "manual"], default="ci_main")
+    p_inspect.add_argument("--event-mode", choices=["ci_main", "release", "manual"], default="ci_main")
     p_inspect.add_argument("--current-sha", default="")
     p_inspect.add_argument("--expected-tag", default="")
     p_inspect.add_argument("--latest-stable-tag", default="")

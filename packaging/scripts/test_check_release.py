@@ -74,36 +74,32 @@ def run_git(repo: Path, *args: str) -> str:
 
 
 class InspectReleaseTests(unittest.TestCase):
-    def test_unchanged_version_runs_nightly_only(self) -> None:
+    def test_main_ci_builds_nightly_only(self) -> None:
+        for version, latest in (("0.1.0", ""), ("0.2.0", "v0.1.0"), ("0.1.0", "v0.2.0")):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                toml_path, lock_path = make_workspace(Path(tmp), version)
+                res = check_release.inspect_release(
+                    cargo_toml=toml_path,
+                    cargo_lock=lock_path,
+                    event_mode="ci_main",
+                    current_sha="bbbbbbb",
+                    latest_stable_tag=latest,
+                )
+                self.assertTrue(res["build_nightly"])
+                self.assertFalse(res["build_stable"])
+
+    def test_release_rejects_published_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             toml_path, lock_path = make_workspace(Path(tmp), "0.1.0")
-            res = check_release.inspect_release(
-                cargo_toml=toml_path,
-                cargo_lock=lock_path,
-                event_mode="ci_main",
-                current_sha="bbbbbbb",
-                latest_stable_tag="v0.1.0",
-                existing_tag_sha="aaaaaaa",
-                existing_release_published=True,
-            )
-            self.assertTrue(res["build_nightly"])
-            self.assertFalse(res["build_stable"])
-            self.assertIn("already published", str(res["stable_reason"]))
-
-    def test_bumped_stable_version_runs_both_nightly_and_stable(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            toml_path, lock_path = make_workspace(Path(tmp), "0.2.0")
-            res = check_release.inspect_release(
-                cargo_toml=toml_path,
-                cargo_lock=lock_path,
-                event_mode="ci_main",
-                current_sha="ccccccc",
-                latest_stable_tag="v0.1.0",
-            )
-            self.assertTrue(res["build_nightly"])
-            self.assertTrue(res["build_stable"])
-            self.assertFalse(res["resume_draft"])
-            self.assertEqual(res["tag"], "v0.2.0")
+            with self.assertRaisesRegex(check_release.ReleaseCheckError, "already published"):
+                check_release.inspect_release(
+                    cargo_toml=toml_path,
+                    cargo_lock=lock_path,
+                    event_mode="release",
+                    current_sha="bbbbbbb",
+                    latest_stable_tag="v0.1.0",
+                    existing_release_published=True,
+                )
 
     def test_first_release_without_prior_stable_runs_stable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -111,27 +107,25 @@ class InspectReleaseTests(unittest.TestCase):
             res = check_release.inspect_release(
                 cargo_toml=toml_path,
                 cargo_lock=lock_path,
-                event_mode="ci_main",
+                event_mode="release",
                 current_sha="1111111",
                 latest_stable_tag="",
             )
-            self.assertTrue(res["build_nightly"])
+            self.assertFalse(res["build_nightly"])
             self.assertTrue(res["build_stable"])
             self.assertIn("first stable draft", str(res["stable_reason"]))
 
-    def test_prerelease_version_skips_stable(self) -> None:
+    def test_release_rejects_prerelease_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             toml_path, lock_path = make_workspace(Path(tmp), "0.2.0-rc.1")
-            res = check_release.inspect_release(
-                cargo_toml=toml_path,
-                cargo_lock=lock_path,
-                event_mode="ci_main",
-                current_sha="ddddddd",
-                latest_stable_tag="v0.1.0",
-            )
-            self.assertTrue(res["build_nightly"])
-            self.assertFalse(res["build_stable"])
-            self.assertTrue(res["is_prerelease"])
+            with self.assertRaisesRegex(check_release.ReleaseCheckError, "prerelease"):
+                check_release.inspect_release(
+                    cargo_toml=toml_path,
+                    cargo_lock=lock_path,
+                    event_mode="release",
+                    current_sha="ddddddd",
+                    latest_stable_tag="v0.1.0",
+                )
 
     def test_downgrade_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,7 +134,7 @@ class InspectReleaseTests(unittest.TestCase):
                 check_release.inspect_release(
                     cargo_toml=toml_path,
                     cargo_lock=lock_path,
-                    event_mode="ci_main",
+                    event_mode="release",
                     current_sha="eeeeeee",
                     latest_stable_tag="v0.2.0",
                 )
@@ -163,7 +157,7 @@ class InspectReleaseTests(unittest.TestCase):
             res = check_release.inspect_release(
                 cargo_toml=toml_path,
                 cargo_lock=lock_path,
-                event_mode="ci_main",
+                event_mode="release",
                 current_sha="abcdef123456",
                 latest_stable_tag="v0.1.0",
                 existing_tag_sha="abcdef123456",
@@ -180,7 +174,7 @@ class InspectReleaseTests(unittest.TestCase):
                 check_release.inspect_release(
                     cargo_toml=toml_path,
                     cargo_lock=lock_path,
-                    event_mode="ci_main",
+                    event_mode="release",
                     current_sha="111111111111",
                     latest_stable_tag="v0.1.0",
                     existing_tag_sha="222222222222",
@@ -188,14 +182,14 @@ class InspectReleaseTests(unittest.TestCase):
                     existing_release_published=False,
                 )
 
-    def test_tag_push_rejects_mismatched_tag(self) -> None:
+    def test_release_rejects_mismatched_tag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             toml_path, lock_path = make_workspace(Path(tmp), "0.2.0")
             with self.assertRaisesRegex(check_release.ReleaseCheckError, "does not match"):
                 check_release.inspect_release(
                     cargo_toml=toml_path,
                     cargo_lock=lock_path,
-                    event_mode="tag_push",
+                    event_mode="release",
                     current_sha="1111111",
                     expected_tag="v0.3.0",
                 )
