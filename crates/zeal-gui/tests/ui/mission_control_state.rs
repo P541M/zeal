@@ -4054,6 +4054,7 @@ fn composer_separates_default_requested_and_reported_model() {
     state.model = None;
     state.provider_models = vec![ProviderModels {
         backend: BackendKind::Claude,
+        llm_provider: None,
         catalog: ModelCatalog::Live {
             models: vec![
                 AdvertisedModel {
@@ -4068,6 +4069,7 @@ fn composer_separates_default_requested_and_reported_model() {
                     ],
                     default_reasoning_effort: None,
                     input_modalities: Vec::new(),
+                    context_window_tokens: None,
                 },
                 AdvertisedModel {
                     id: "claude-opus-4-6".to_string(),
@@ -4082,6 +4084,7 @@ fn composer_separates_default_requested_and_reported_model() {
                     ],
                     default_reasoning_effort: None,
                     input_modalities: Vec::new(),
+                    context_window_tokens: None,
                 },
             ],
         },

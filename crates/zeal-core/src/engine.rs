@@ -3526,6 +3526,14 @@ impl CoreEngine {
                 if let Some(sign_in) = &self.sign_in {
                     // Probes start first, so this reply says that a check is running.
                     if allow_privileged {
+                        if let Some(change) = self.settings_change() {
+                            let sign_in = Arc::clone(sign_in);
+                            blocking(move || {
+                                sign_in.refresh_api_models(&change, true);
+                                Ok(())
+                            })
+                            .await?;
+                        }
                         sign_in.announce_models();
                         sign_in.spawn_probes(self.settings_change());
                     }

@@ -2,7 +2,7 @@
 
 use zeal_protocol::{
     AdvertisedModel, ApiKeySource, BackendAvailability, BackendKind, LlmProviderKind, ModelCatalog,
-    ProviderKeyStatus, ProviderModels,
+    ProviderKeyStatus, ProviderModels, same_model,
 };
 
 /// Visual provider brand shown in the chat-pane pill and model selector headers.
@@ -309,10 +309,51 @@ fn advertised_to_spec(backend: BackendKind, m: &AdvertisedModel) -> ModelSpec {
         supported_reasoning,
         default_reasoning,
         unset_display_reasoning,
-        context_window_tokens: 0,
+        context_window_tokens: m.context_window_tokens.unwrap_or(0),
         // Claude's own entry is already named "Default (recommended)".
         tag: (backend == BackendKind::Codex && m.is_default).then_some("Recommended"),
     }
+}
+
+/// The API providers with the picker group of each.
+pub(crate) const API_BRANDS: [(LlmProviderKind, ProviderBrand); 3] = [
+    (LlmProviderKind::Anthropic, ProviderBrand::Anthropic),
+    (LlmProviderKind::Gemini, ProviderBrand::Gemini),
+    (LlmProviderKind::OpenAi, ProviderBrand::OpenAi),
+];
+
+/// What the API connection of `provider` reported, if anything.
+pub(crate) fn api_catalog(
+    provider_models: &[ProviderModels],
+    provider: LlmProviderKind,
+) -> Option<&ModelCatalog> {
+    provider_models
+        .iter()
+        .find(|p| p.llm_provider == Some(provider))
+        .map(|p| &p.catalog)
+}
+
+/// The row of a model that an API listed. What Zeal knows about the same model is kept.
+fn api_spec(brand: ProviderBrand, curated: &[ModelSpec], m: &AdvertisedModel) -> ModelSpec {
+    if let Some(known) = curated.iter().find(|c| c.id == m.id) {
+        let mut spec = known.clone();
+        if let Some(limit) = m.context_window_tokens {
+            spec.context_window_tokens = limit;
+        }
+        return spec;
+    }
+    let mut spec = advertised_to_spec(BackendKind::Native, m);
+    spec.provider = brand;
+    // A dated ID keeps its own name, or it would look like the undated one.
+    if let Some(known) = curated.iter().find(|c| same_model(&c.id, &m.id)) {
+        spec.supported_reasoning = known.supported_reasoning.clone();
+        spec.default_reasoning = known.default_reasoning;
+        spec.unset_display_reasoning = known.unset_display_reasoning;
+        if spec.context_window_tokens == 0 {
+            spec.context_window_tokens = known.context_window_tokens;
+        }
+    }
+    spec
 }
 
 /// Returns the full curated model catalog including any available ACP agents and
@@ -555,6 +596,20 @@ pub fn curated_catalog(
                 ModelCatalog::Unsupported | ModelCatalog::Failed => {}
             }
         }
+    }
+
+    // Replace API suggestions only when the connection listed something: an empty group
+    // would disappear and take manual ID entry with it.
+    for (provider, brand) in API_BRANDS {
+        let Some(ModelCatalog::Live { models: listed } | ModelCatalog::Stale { models: listed }) =
+            api_catalog(provider_models, provider)
+        else {
+            continue;
+        };
+        let (curated, rest): (Vec<_>, Vec<_>) =
+            models.into_iter().partition(|m| m.provider == brand);
+        models = rest;
+        models.extend(listed.iter().map(|m| api_spec(brand, &curated, m)));
     }
 
     // Dynamic ACP entries for installed/available ACP agents.
@@ -877,8 +932,12 @@ pub fn visible_provider_groups(
     if !active_present {
         // Check if active matches a catalog entry whose provider wasn't marked connected yet,
         // otherwise synthesize a clean fallback entry.
+        // The fixed suggestions come last: an API list can name only the dated ID, and
+        // the chat must not lose its reasoning slider over that.
+        let suggestions = curated_catalog(available_backends, &[]);
         let fallback = catalog
             .iter()
+            .chain(&suggestions)
             .find(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
             .cloned()
             .unwrap_or_else(|| {
@@ -1312,6 +1371,7 @@ mod tests {
         let clis = vec![cli(BackendKind::Codex, None, true)];
         let live = vec![ProviderModels {
             backend: BackendKind::Codex,
+            llm_provider: None,
             catalog: ModelCatalog::Live {
                 models: vec![
                     AdvertisedModel {
@@ -1327,6 +1387,7 @@ mod tests {
                         ],
                         default_reasoning_effort: Some("high".to_string()),
                         input_modalities: vec!["text".to_string()],
+                        context_window_tokens: None,
                     },
                     AdvertisedModel {
                         id: "gpt-9-ultra".to_string(),
@@ -1336,6 +1397,7 @@ mod tests {
                         reasoning_efforts: vec!["low".to_string(), "ultra".to_string()],
                         default_reasoning_effort: Some("ultra".to_string()),
                         input_modalities: vec!["text".to_string()],
+                        context_window_tokens: None,
                     },
                     AdvertisedModel {
                         id: "gpt-9-odd".to_string(),
@@ -1345,6 +1407,7 @@ mod tests {
                         reasoning_efforts: vec!["low".to_string()],
                         default_reasoning_effort: Some("future-level".to_string()),
                         input_modalities: vec!["text".to_string()],
+                        context_window_tokens: None,
                     },
                 ],
             },
@@ -1403,6 +1466,7 @@ mod tests {
         // Failed keeps curated suggestions, which claim no context size.
         let failed = vec![ProviderModels {
             backend: BackendKind::Codex,
+            llm_provider: None,
             catalog: ModelCatalog::Failed,
         }];
         let failed_groups =
@@ -1475,6 +1539,7 @@ mod tests {
         // Live discovered catalog replaces aliases.
         let live = vec![ProviderModels {
             backend: BackendKind::Claude,
+            llm_provider: None,
             catalog: ModelCatalog::Live {
                 models: vec![
                     AdvertisedModel {
@@ -1489,6 +1554,7 @@ mod tests {
                         ],
                         default_reasoning_effort: None,
                         input_modalities: Vec::new(),
+                        context_window_tokens: None,
                     },
                     AdvertisedModel {
                         id: "claude-future-9".to_string(),
@@ -1498,6 +1564,7 @@ mod tests {
                         reasoning_efforts: Vec::new(),
                         default_reasoning_effort: None,
                         input_modalities: Vec::new(),
+                        context_window_tokens: None,
                     },
                 ],
             },
@@ -1526,6 +1593,7 @@ mod tests {
         // Failed keeps alias fallbacks.
         let failed = vec![ProviderModels {
             backend: BackendKind::Claude,
+            llm_provider: None,
             catalog: ModelCatalog::Failed,
         }];
         let failed_groups =
@@ -1569,5 +1637,78 @@ mod tests {
                 ProviderBrand::Codex
             ]
         );
+    }
+
+    #[test]
+    fn a_listed_api_catalog_replaces_suggestions_and_keeps_what_is_known() {
+        let listed = |id: &str, context_window_tokens| AdvertisedModel {
+            id: id.to_string(),
+            display_name: format!("Listed {id}"),
+            description: String::new(),
+            is_default: false,
+            reasoning_efforts: Vec::new(),
+            default_reasoning_effort: None,
+            input_modalities: Vec::new(),
+            context_window_tokens,
+        };
+        let api = |catalog| {
+            vec![ProviderModels {
+                backend: BackendKind::Native,
+                llm_provider: Some(LlmProviderKind::Anthropic),
+                catalog,
+            }]
+        };
+        let keys = vec![key(LlmProviderKind::Anthropic, ApiKeySource::Keychain)];
+        let rows = |provider_models: &[ProviderModels], active| {
+            visible_provider_groups(
+                &keys,
+                &[],
+                provider_models,
+                BackendKind::Native,
+                Some(active),
+                None,
+            )
+            .remove(0)
+            .models
+        };
+        let suggested = rows(&[], "anthropic/claude-opus-4-6");
+        let opus = &suggested[0];
+        let haiku = suggested
+            .iter()
+            .find(|m| m.id == "anthropic/claude-haiku-4-5")
+            .expect("haiku suggestion");
+        let live = api(ModelCatalog::Live {
+            models: vec![
+                listed("anthropic/claude-opus-4-6", Some(123_000)),
+                listed("anthropic/claude-haiku-4-5-20251001", None),
+                listed("anthropic/claude-new", None),
+            ],
+        });
+
+        let shown = rows(&live, "anthropic/claude-opus-4-6");
+        assert_eq!(shown.len(), 3);
+        assert_eq!(shown[0].display_name, opus.display_name);
+        assert_eq!(shown[0].supported_reasoning, opus.supported_reasoning);
+        assert_eq!(shown[0].context_window_tokens, 123_000);
+        assert_eq!(
+            shown[1].display_name,
+            "Listed anthropic/claude-haiku-4-5-20251001"
+        );
+        assert_eq!(shown[1].supported_reasoning, haiku.supported_reasoning);
+        assert_eq!(shown[2].context_window_tokens, 0);
+        assert!(shown[2].supported_reasoning.is_empty());
+
+        // An active model that the API does not list keeps what Zeal knows about it.
+        let shown = rows(&live, "claude-haiku-4-5");
+        assert_eq!(&shown[0], haiku);
+        assert_eq!(rows(&live, "anthropic/my-own")[0].id, "anthropic/my-own");
+
+        for catalog in [
+            ModelCatalog::Empty,
+            ModelCatalog::Unsupported,
+            ModelCatalog::Failed,
+        ] {
+            assert_eq!(rows(&api(catalog), "anthropic/claude-opus-4-6"), suggested);
+        }
     }
 }

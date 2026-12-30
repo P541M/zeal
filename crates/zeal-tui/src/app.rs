@@ -26,12 +26,12 @@ use zeal_core::config::{
 use zeal_core::parse_provider_and_model;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt, reset_text};
 use zeal_protocol::{
-    ApiKeySource, AttachedItem, AutonomyMode, BackendAvailability, BackendKind, CheckpointKind,
-    CheckpointSummary, CliSignIn, ClientCommand, EventEnvelope, ExtensionScope, LlmProviderKind,
-    McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
-    ModelCatalog, PermissionRequestDetails, PinSource, PinnedItem, PluginInfo, ProviderHealthEntry,
-    ProviderHealthStatus, ProviderKeyStatus, ProviderModels, SecretText, ServerEvent,
-    SessionSummary, SkillInfo, SkillState, TurnFailureKind, UsageRow, WorkspaceRef,
+    AdvertisedModel, ApiKeySource, AttachedItem, AutonomyMode, BackendAvailability, BackendKind,
+    CheckpointKind, CheckpointSummary, CliSignIn, ClientCommand, EventEnvelope, ExtensionScope,
+    LlmProviderKind, McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance,
+    MemoryScope, ModelCatalog, PermissionRequestDetails, PinSource, PinnedItem, PluginInfo,
+    ProviderHealthEntry, ProviderHealthStatus, ProviderKeyStatus, ProviderModels, SecretText,
+    ServerEvent, SessionSummary, SkillInfo, SkillState, TurnFailureKind, UsageRow, WorkspaceRef,
     WorkspaceTrustState,
 };
 
@@ -1353,10 +1353,14 @@ impl TuiApp {
                         }
                         for provider in &configured_providers {
                             let model = canonical_native_model(*provider);
+                            let listed = self
+                                .listed_models(BackendKind::Native, Some(*provider))
+                                .is_some_and(|(models, _)| models.iter().any(|m| m.id == model));
+                            let suggested = if listed { "" } else { " (suggested)" };
                             choices.push(ModelModeChoice {
                                 option: ModelModeOption::SetBackend(BackendKind::Native),
                                 label: format!(
-                                    "Backend: Native ({} — {model})",
+                                    "Backend: Native ({} — {model}){suggested}",
                                     provider_display_name(*provider)
                                 ),
                                 model: Some(model.to_string()),
@@ -1367,6 +1371,13 @@ impl TuiApp {
                                     && active_native_provider == Some(*provider),
                                 off: false,
                             });
+                            self.push_listed_models(
+                                &mut choices,
+                                opt,
+                                BackendKind::Native,
+                                Some(*provider),
+                                Some(true),
+                            );
                         }
                     } else if self.active_backend == BackendKind::Native
                         && let Some(custom) = explicit_model
@@ -1435,7 +1446,7 @@ impl TuiApp {
                             off: false,
                         });
                     }
-                    self.push_listed_models(&mut choices, opt, *backend, available);
+                    self.push_listed_models(&mut choices, opt, *backend, None, available);
                 }
                 ModelModeOption::SetAcpAgent(agent) => {
                     seen_acp.push(agent);
@@ -1496,37 +1507,62 @@ impl TuiApp {
         choices
     }
 
-    /// One row for each model the CLI of `backend` listed. Picking it sends no effort,
-    /// which is the model's own default.
+    /// The models a CLI, or the API connection of `provider`, listed, and a note on
+    /// their age.
+    fn listed_models(
+        &self,
+        backend: BackendKind,
+        provider: Option<LlmProviderKind>,
+    ) -> Option<(&[AdvertisedModel], &'static str)> {
+        let entry = self
+            .provider_models
+            .iter()
+            .find(|p| p.backend == backend && p.llm_provider == provider)?;
+        match &entry.catalog {
+            ModelCatalog::Live { models } => Some((models, "")),
+            ModelCatalog::Stale { models } => Some((models, " (may be out of date)")),
+            ModelCatalog::Empty | ModelCatalog::Unsupported | ModelCatalog::Failed => None,
+        }
+    }
+
+    /// One row for each listed model. Picking it sends no effort, which is the model's
+    /// own default.
     fn push_listed_models(
         &self,
         choices: &mut Vec<ModelModeChoice>,
         option: &ModelModeOption,
         backend: BackendKind,
+        provider: Option<LlmProviderKind>,
         available: Option<bool>,
     ) {
-        let Some(provider) = self.provider_models.iter().find(|p| p.backend == backend) else {
+        let Some((models, age)) = self.listed_models(backend, provider) else {
             return;
-        };
-        let (models, age) = match &provider.catalog {
-            ModelCatalog::Live { models } => (models, ""),
-            ModelCatalog::Stale { models } => (models, " (may be out of date)"),
-            ModelCatalog::Empty | ModelCatalog::Unsupported | ModelCatalog::Failed => return,
         };
         let active = (self.active_backend == backend)
             .then(|| zeal_protocol::explicit_model(self.model.as_deref()))
             .flatten();
         for model in models {
-            if Some(model.id.as_str()) == active {
+            // An API model already has its own row if it is active or the suggestion.
+            let has_row = match provider {
+                None => Some(model.id.as_str()) == active,
+                Some(provider) => active
+                    .into_iter()
+                    .chain([canonical_native_model(provider)])
+                    .any(|id| parse_provider_and_model(id) == parse_provider_and_model(&model.id)),
+            };
+            if has_row {
                 continue;
             }
+            let name = escape_untrusted(&model.display_name);
             choices.push(ModelModeChoice {
                 option: option.clone(),
-                label: format!(
-                    "{}: {}{age}",
-                    option.label(),
-                    escape_untrusted(&model.display_name)
-                ),
+                label: match provider {
+                    None => format!("{}: {name}{age}", option.label()),
+                    Some(provider) => format!(
+                        "Backend: Native ({} — {name}){age}",
+                        provider_display_name(provider)
+                    ),
+                },
                 model: Some(model.id.clone()),
                 acp_agent: None,
                 available,
@@ -8724,10 +8760,15 @@ mod tests {
             reasoning_efforts: Vec::new(),
             default_reasoning_effort: None,
             input_modalities: Vec::new(),
+            context_window_tokens: None,
         };
         let catalog = |backend, catalog| {
             direct(ServerEvent::ProviderModelsUpdated {
-                providers: vec![ProviderModels { backend, catalog }],
+                providers: vec![ProviderModels {
+                    backend,
+                    llm_provider: None,
+                    catalog,
+                }],
             })
         };
         let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
@@ -8766,6 +8807,57 @@ mod tests {
                 reasoning_effort: None,
                 ..
             }) if model == "claude-a"
+        ));
+
+        // API lists belong to their provider, beside the labelled suggestion.
+        app.settings_loaded = true;
+        app.provider_keys = vec![ProviderKeyStatus {
+            provider: LlmProviderKind::OpenAi,
+            source: ApiKeySource::Keychain,
+        }];
+        app.open_model_mode_modal();
+        let native = |app: &TuiApp| {
+            app.model_mode_choices()
+                .into_iter()
+                .filter(|c| c.label.starts_with("Backend: Native ("))
+                .map(|c| c.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            native(&app),
+            ["Backend: Native (OpenAI — openai/gpt-5.4) (suggested)"]
+        );
+        app.apply_event(direct(ServerEvent::ProviderModelsUpdated {
+            providers: vec![ProviderModels {
+                backend: BackendKind::Native,
+                llm_provider: Some(LlmProviderKind::OpenAi),
+                catalog: ModelCatalog::Live {
+                    models: vec![
+                        listed("openai/gpt-new", "gpt-new"),
+                        listed("openai/gpt-5.4", "gpt-5.4"),
+                    ],
+                },
+            }],
+        }));
+        assert_eq!(
+            native(&app),
+            [
+                "Backend: Native (OpenAI — openai/gpt-5.4)",
+                "Backend: Native (OpenAI — gpt-new)"
+            ]
+        );
+        let row = app
+            .model_mode_choices()
+            .iter()
+            .position(|c| c.model.as_deref() == Some("openai/gpt-new"))
+            .expect("API row");
+        assert!(matches!(
+            app.apply_model_mode_choice(row, false),
+            Some(ClientCommand::SetSessionBackend {
+                backend: BackendKind::Native,
+                model: Some(ref model),
+                ..
+            }) if model == "openai/gpt-new"
         ));
     }
 

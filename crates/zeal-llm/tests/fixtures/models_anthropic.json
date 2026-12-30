@@ -1,0 +1,29 @@
+{
+  "data": [
+    {
+      "type": "model",
+      "id": "claude-opus-9",
+      "display_name": "Claude Opus 9",
+      "created_at": "2026-10-01T00:00:00Z",
+      "max_input_tokens": 1000000,
+      "capabilities": {
+        "effort": {
+          "supported": true,
+          "low": { "supported": true },
+          "medium": { "supported": true },
+          "high": { "supported": true },
+          "xhigh": null,
+          "max": { "supported": true }
+        }
+      }
+    },
+    {
+      "type": "model",
+      "id": "claude-haiku-4-5-20251001",
+      "display_name": "Claude Haiku 4.5",
+      "max_input_tokens": 200000,
+      "capabilities": null
+    }
+  ],
+  "has_more": false
+}

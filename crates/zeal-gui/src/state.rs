@@ -2989,24 +2989,43 @@ impl GuiState {
         if !connected {
             return Some("Not set up");
         }
-        let Some(backend) = cli else {
-            return Some("Suggested");
-        };
-        match self
-            .provider_models
+        let catalog = match crate::models::API_BRANDS
             .iter()
-            .find(|p| p.backend == backend)
-            .map(|p| &p.catalog)
+            .find(|(_, api)| *api == brand)
         {
-            Some(zeal_protocol::ModelCatalog::Live { .. } | zeal_protocol::ModelCatalog::Empty) => {
-                None
-            }
+            Some(&(provider, _)) => crate::models::api_catalog(&self.provider_models, provider),
+            None => self
+                .provider_models
+                .iter()
+                .find(|p| Some(p.backend) == cli)
+                .map(|p| &p.catalog),
+        };
+        match catalog {
+            Some(zeal_protocol::ModelCatalog::Live { .. }) => None,
+            // An empty API list keeps the suggestions, an empty CLI list has none.
+            Some(zeal_protocol::ModelCatalog::Empty) if cli.is_some() => None,
             Some(zeal_protocol::ModelCatalog::Stale { .. }) => Some("May be out of date"),
             Some(
-                zeal_protocol::ModelCatalog::Unsupported | zeal_protocol::ModelCatalog::Failed,
+                zeal_protocol::ModelCatalog::Empty
+                | zeal_protocol::ModelCatalog::Unsupported
+                | zeal_protocol::ModelCatalog::Failed,
             )
             | None => Some("Suggested"),
         }
+    }
+
+    /// Whether an API connection that is in use has not reported its models yet.
+    #[must_use]
+    pub fn api_models_unchecked(&self) -> bool {
+        crate::models::API_BRANDS.iter().any(|&(provider, _)| {
+            self.has_api_key(provider)
+                && self
+                    .settings
+                    .parsed_config
+                    .providers
+                    .is_enabled(&ProviderId::Native(provider))
+                && crate::models::api_catalog(&self.provider_models, provider).is_none()
+        })
     }
 
     fn has_api_key(&self, provider: LlmProviderKind) -> bool {
@@ -3180,8 +3199,8 @@ impl GuiState {
         }
     }
 
-    /// Returns the status notices shown below the model list for CLI model discovery,
-    /// in Claude, Codex order for visible provider groups only.
+    /// Returns the status notices shown below the model list for model discovery, for
+    /// visible provider groups only: Claude, Codex, then the API connections.
     #[must_use]
     pub fn catalog_notices(&self) -> Vec<&'static str> {
         let visible = self.visible_model_groups();
@@ -3239,6 +3258,26 @@ impl GuiState {
                 notices.push(text);
             }
         }
+        let (mut listed, mut suggested) = (false, false);
+        for (provider, brand) in crate::models::API_BRANDS {
+            if !self.has_api_key(provider) || !visible.iter().any(|g| g.brand == brand) {
+                continue;
+            }
+            match crate::models::api_catalog(&self.provider_models, provider) {
+                Some(
+                    zeal_protocol::ModelCatalog::Live { .. }
+                    | zeal_protocol::ModelCatalog::Stale { .. },
+                ) => listed = true,
+                _ => suggested = true,
+            }
+        }
+        // One line, so that the notices do not crowd out the model list.
+        notices.extend(match (listed, suggested) {
+            (true, false) => Some("Listed API models aren't checked for access."),
+            (false, true) => Some("Suggested API models. Search provider/model for others."),
+            (true, true) => Some("API access isn't checked. Search provider/model for others."),
+            (false, false) => None,
+        });
         notices
     }
 

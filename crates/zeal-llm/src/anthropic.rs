@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_protocol::LlmProviderKind;
 
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const ANTHROPIC_VERSION: &str = "2023-06-01";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Direct Anthropic Messages API provider (`POST /v1/messages`, `stream: true`).
 pub struct AnthropicProvider {
@@ -28,11 +28,7 @@ impl AnthropicProvider {
     /// Creates a new [`AnthropicProvider`].
     #[must_use]
     pub fn new(api_key: SecretString, base_url: Option<String>) -> Self {
-        let resolved_base = base_url
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
-            .trim_end_matches('/')
-            .to_string();
+        let resolved_base = crate::resolve_base(base_url.as_deref(), DEFAULT_BASE_URL);
         Self {
             client: crate::build_http_client(&resolved_base),
             api_key,

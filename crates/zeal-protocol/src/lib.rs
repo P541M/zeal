@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1950,13 +1950,13 @@ pub struct ProviderHealthEntry {
     /// Version the CLI reported, for example `2.1.358`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_version: Option<String>,
-    /// A sign-in status check for this CLI is still running.
+    /// A sign-in status check for this CLI, or an API model-list request, is still running.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sign_in_checking: bool,
     pub last_checked_at: i64,
 }
 
-/// One model that a provider's CLI lists, with the provider's own strings unchanged.
+/// One model that a provider's CLI or model-list API lists, with the provider's own strings unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvertisedModel {
     /// The value to send to the provider.
@@ -1973,6 +1973,9 @@ pub struct AdvertisedModel {
     pub default_reasoning_effort: Option<String>,
     #[serde(default)]
     pub input_modalities: Vec<String>,
+    /// Input context limit, only where the provider reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
 }
 
 /// What is known about the models of a provider's active account.
@@ -1987,7 +1990,7 @@ pub enum ModelCatalog {
         models: Vec<AdvertisedModel>,
     },
     Empty,
-    /// The CLI cannot list models.
+    /// The CLI or API endpoint cannot list models.
     Unsupported,
     Failed,
 }
@@ -1996,6 +1999,9 @@ pub enum ModelCatalog {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModels {
     pub backend: BackendKind,
+    /// Set only for `Native`: the API connection that listed these models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_provider: Option<LlmProviderKind>,
     pub catalog: ModelCatalog,
 }
 
