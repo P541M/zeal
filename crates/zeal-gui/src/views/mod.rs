@@ -5997,8 +5997,7 @@ mod model_picker_tests {
             default_reasoning: Some(ReasoningLevel::Medium),
             unset_display_reasoning: Some(ReasoningLevel::Medium),
             context_window_tokens: 128_000,
-            speed: 3,
-            intelligence: 4,
+            tag: None,
         }
     }
 

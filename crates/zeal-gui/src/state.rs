@@ -7,8 +7,8 @@ use crate::activity_model::{
 use crate::browser_model::{AddressEntry, key_to_input, parse_address};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::models::{
-    ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
-    visible_provider_groups,
+    ModelSpec, ProviderBrand, ProviderGroup, ReasoningLevel, effective_reasoning_level,
+    model_matches_active, resolve_active_model, visible_provider_groups,
 };
 use crate::palette::CommandPaletteState;
 use crate::projects::ProjectsPage;
@@ -2924,13 +2924,123 @@ impl GuiState {
             })
             .cloned()
             .collect();
-        visible_provider_groups(
+        let mut groups = visible_provider_groups(
             &keys,
             &backends,
             &self.provider_models,
             backend,
             model,
             acp_agent,
+        );
+        if self.settings.config_loaded && self.settings.config_problem.is_none() {
+            let default = config.llm.default_model.as_str();
+            for spec in groups.iter_mut().flat_map(|g| &mut g.models) {
+                if model_matches_active(spec, BackendKind::Native, Some(default), None) {
+                    spec.tag = Some("Default");
+                }
+            }
+        }
+        groups
+    }
+
+    /// What the picker says beside a provider's name, most urgent first.
+    #[must_use]
+    pub fn group_note(&self, brand: ProviderBrand) -> Option<&'static str> {
+        let cli = match brand {
+            ProviderBrand::ClaudeCode => Some(BackendKind::Claude),
+            ProviderBrand::Codex => Some(BackendKind::Codex),
+            _ => None,
+        };
+        if let Some(backend) = cli {
+            match self.setup.cli_health(backend, None).and_then(|e| e.sign_in) {
+                Some(CliSignIn::SignedOut) => return Some("Signed out"),
+                Some(CliSignIn::Expired) => return Some("Sign in again"),
+                _ => {}
+            }
+        }
+        let connected = match brand {
+            ProviderBrand::Anthropic => self.has_api_key(LlmProviderKind::Anthropic),
+            ProviderBrand::Gemini => self.has_api_key(LlmProviderKind::Gemini),
+            ProviderBrand::OpenAi => self.has_api_key(LlmProviderKind::OpenAi),
+            ProviderBrand::ClaudeCode | ProviderBrand::Codex => self
+                .available_backends
+                .iter()
+                .any(|b| Some(b.backend) == cli && b.available),
+            ProviderBrand::Acp => return None,
+        };
+        if !connected {
+            return Some("Not set up");
+        }
+        let Some(backend) = cli else {
+            return Some("Suggested");
+        };
+        match self
+            .provider_models
+            .iter()
+            .find(|p| p.backend == backend)
+            .map(|p| &p.catalog)
+        {
+            Some(zeal_protocol::ModelCatalog::Live { .. } | zeal_protocol::ModelCatalog::Empty) => {
+                None
+            }
+            Some(zeal_protocol::ModelCatalog::Stale { .. }) => Some("May be out of date"),
+            Some(
+                zeal_protocol::ModelCatalog::Unsupported | zeal_protocol::ModelCatalog::Failed,
+            )
+            | None => Some("Suggested"),
+        }
+    }
+
+    fn has_api_key(&self, provider: LlmProviderKind) -> bool {
+        self.settings
+            .provider_keys
+            .iter()
+            .any(|k| k.provider == provider && k.source != ApiKeySource::None)
+    }
+
+    /// Providers the user left on that the picker cannot use yet. `api_only` leaves
+    /// out the CLIs, for side chats. ACP agents are optional, so they never count.
+    #[must_use]
+    pub fn missing_providers(&self, api_only: bool) -> Vec<ProviderBrand> {
+        if !self.settings.config_loaded || self.available_backends.is_empty() {
+            return Vec::new();
+        }
+        let config = &self.settings.parsed_config;
+        ProviderBrand::ORDER
+            .into_iter()
+            .filter(|&brand| {
+                let (id, usable) = match brand {
+                    ProviderBrand::Anthropic => self.api_usable(LlmProviderKind::Anthropic),
+                    ProviderBrand::Gemini => self.api_usable(LlmProviderKind::Gemini),
+                    ProviderBrand::OpenAi => self.api_usable(LlmProviderKind::OpenAi),
+                    ProviderBrand::ClaudeCode | ProviderBrand::Codex if !api_only => {
+                        let backend = if brand == ProviderBrand::Codex {
+                            BackendKind::Codex
+                        } else {
+                            BackendKind::Claude
+                        };
+                        let signed_in = !matches!(
+                            self.setup.cli_health(backend, None).and_then(|e| e.sign_in),
+                            Some(CliSignIn::SignedOut | CliSignIn::Expired)
+                        );
+                        (
+                            ProviderId::for_route(backend, None, None, config),
+                            signed_in && self.cli_backend_launchable(backend, None),
+                        )
+                    }
+                    ProviderBrand::ClaudeCode | ProviderBrand::Codex | ProviderBrand::Acp => {
+                        return false;
+                    }
+                };
+                !usable && id.is_none_or(|id| config.providers.is_enabled(&id))
+            })
+            .collect()
+    }
+
+    fn api_usable(&self, provider: LlmProviderKind) -> (Option<ProviderId>, bool) {
+        (
+            Some(ProviderId::Native(provider)),
+            self.has_api_key(provider),
         )
     }
 

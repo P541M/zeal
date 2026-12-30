@@ -830,6 +830,7 @@ pub(crate) fn render_model_popover_anchored(
     let any_connected =
         has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
     let streaming = app.picker_locked();
+    let missing = state.missing_providers(app.side_model_menu_tab.is_some());
     let popover_bg = tokens.popover_bg();
     let search_focused =
         state.key_target() == KeyTarget::ModelSearch || app.side_model_menu_tab.is_some();
@@ -936,7 +937,7 @@ pub(crate) fn render_model_popover_anchored(
                     div()
                         .text_size(px(font_size::CAPTION))
                         .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("Try another model or provider."),
+                        .child("For an API model, type its full ID, like openai/model-id."),
                 ),
         );
     } else {
@@ -953,11 +954,26 @@ pub(crate) fn render_model_popover_anchored(
                     .child(provider_logo(group.brand, 10.5, tokens.text_muted))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(group.brand.label()),
-                    ),
+                            .child(match group.brand.connection_label() {
+                                "" => group.brand.label().to_string(),
+                                how => format!("{} · {how}", group.brand.label()),
+                            }),
+                    )
+                    .when_some(state.group_note(group.brand), |header, note| {
+                        header.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.0))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(note),
+                        )
+                    }),
             );
 
             for spec in &group.models {
@@ -1018,6 +1034,14 @@ pub(crate) fn render_model_popover_anchored(
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
+                                .when_some(spec.tag, |el, tag| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(tag),
+                                    )
+                                })
                                 .when(!ctx_label.is_empty(), |el| {
                                     el.child(
                                         div()
@@ -1086,7 +1110,34 @@ pub(crate) fn render_model_popover_anchored(
         .flex_col()
         .child(search_bar)
         .child(model_list)
-        .when(!any_connected, |card| {
+        .when(!missing.is_empty(), |card| {
+            let text = if any_connected {
+                let names: Vec<&str> = missing.iter().map(|brand| brand.label()).collect();
+                format!("Unavailable: {}", names.join(", "))
+            } else {
+                "No providers connected".to_string()
+            };
+            let api = missing.iter().any(|b| b.connection_label() == "API");
+            let cli = missing.iter().any(|b| b.connection_label() == "CLI");
+            let link = |id: &'static str, label: &'static str, section: SettingsSection| {
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(radius::TRIGGER))
+                    .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(label)
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.dismiss_model_picker(false);
+                        app.open_settings(section, cx);
+                    }))
+            };
             card.child(
                 div()
                     .mx_2()
@@ -1096,35 +1147,33 @@ pub(crate) fn render_model_popover_anchored(
                     .rounded(px(radius::CONTROL))
                     .bg(ThemeTokens::color(tokens.surface_subtle))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("No providers connected"),
+                            .child(text),
                     )
                     .child(
                         div()
-                            .id("open-models-settings-btn")
-                            .cursor_pointer()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(radius::TRIGGER))
-                            .bg(ThemeTokens::color(tokens.surface_button_secondary))
-                            .hover(|s| {
-                                s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover))
+                            .flex()
+                            .justify_end()
+                            .gap_1p5()
+                            .when(api, |row| {
+                                row.child(link(
+                                    "open-models-settings-btn",
+                                    "Models & Keys",
+                                    SettingsSection::Models,
+                                ))
                             })
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .child("Models & Keys")
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                cx.stop_propagation();
-                                app.dismiss_model_picker(false);
-                                app.open_settings(SettingsSection::Models, cx);
-                            })),
+                            .when(cli, |row| {
+                                row.child(link(
+                                    "open-agents-settings-btn",
+                                    "Agents",
+                                    SettingsSection::Agents,
+                                ))
+                            }),
                     ),
             )
         })
@@ -1247,31 +1296,9 @@ fn render_thermal_matrix_slider(
     let theme_mode = app.state.theme_mode;
     let streaming = app.picker_locked();
 
+    // Nothing to choose, so no control. The padding keeps the list off the edge.
     if stops.len() < 2 {
-        return div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(14.0))
-            .pt(px(8.0))
-            .pb(px(12.0))
-            .bg(ThemeTokens::color(tokens.popover_bg()))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("REASONING"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("Standard"),
-            )
-            .into_any_element();
+        return div().flex_shrink_0().pb_1p5().into_any_element();
     }
 
     let thumb_frac = app.reasoning_thumb_fraction.clamp(0.0, 1.0);

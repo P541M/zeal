@@ -4218,3 +4218,84 @@ fn a_displayed_codex_default_does_not_become_a_claude_effort() {
     state.reasoning_effort = Some("high".to_string());
     assert_eq!(state.effort_for_switch(opus), Some(ReasoningLevel::High));
 }
+
+#[test]
+fn picker_marks_providers_it_cannot_trust_or_use() {
+    use zeal_gui::models::ProviderBrand;
+    use zeal_protocol::{
+        ApiKeySource, BackendAvailability, BackendKind, CliSignIn, LlmProviderKind, ModelCatalog,
+        ProviderHealthEntry, ProviderHealthStatus, ProviderKeyStatus, ProviderModels,
+    };
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    assert!(state.missing_providers(false).is_empty(), "nothing loaded");
+    state.settings.config_loaded = true;
+    state.settings.provider_keys = vec![ProviderKeyStatus {
+        provider: LlmProviderKind::Anthropic,
+        source: ApiKeySource::Keychain,
+    }];
+    state.available_backends = vec![BackendAvailability {
+        backend: BackendKind::Claude,
+        acp_agent: None,
+        available: true,
+    }];
+    state.provider_models = vec![ProviderModels {
+        backend: BackendKind::Claude,
+        catalog: ModelCatalog::Stale { models: Vec::new() },
+    }];
+    assert_eq!(
+        state.group_note(ProviderBrand::Anthropic),
+        Some("Suggested")
+    );
+    assert_eq!(
+        state.group_note(ProviderBrand::ClaudeCode),
+        Some("May be out of date")
+    );
+    assert_eq!(state.group_note(ProviderBrand::OpenAi), Some("Not set up"));
+    assert_eq!(state.group_note(ProviderBrand::Codex), Some("Not set up"));
+    assert_eq!(
+        state.missing_providers(false),
+        vec![
+            ProviderBrand::Gemini,
+            ProviderBrand::OpenAi,
+            ProviderBrand::Codex
+        ]
+    );
+
+    state.setup.provider_health = vec![ProviderHealthEntry {
+        backend: BackendKind::Claude,
+        acp_agent: None,
+        llm_provider: None,
+        detail: None,
+        status: ProviderHealthStatus::Ready,
+        sign_in: Some(CliSignIn::SignedOut),
+        cli_version: None,
+        sign_in_checking: false,
+        last_checked_at: 0,
+    }];
+    assert_eq!(
+        state.group_note(ProviderBrand::ClaudeCode),
+        Some("Signed out")
+    );
+    assert!(
+        state
+            .missing_providers(false)
+            .contains(&ProviderBrand::ClaudeCode)
+    );
+    // A side chat runs on API models only.
+    assert_eq!(
+        state.missing_providers(true),
+        vec![ProviderBrand::Gemini, ProviderBrand::OpenAi]
+    );
+
+    // A provider the user turned off is not offered for setup.
+    state
+        .settings
+        .parsed_config
+        .providers
+        .disabled
+        .push(zeal_core::providers::ProviderId::Native(
+            LlmProviderKind::OpenAi,
+        ));
+    assert_eq!(state.missing_providers(true), vec![ProviderBrand::Gemini]);
+}
