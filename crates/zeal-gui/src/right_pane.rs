@@ -1,8 +1,6 @@
 //! Pure headless-testable state models for the Left and Right Mission Control panes.
 
-use crate::actions::{
-    reveal_hidden_characters, reveal_with_tabs, sanitize_single_line, wrap_columns,
-};
+use crate::actions::{reveal_with_tabs, sanitize_single_line, wrap_columns};
 use crate::browser_model::BrowserView;
 use crate::terminal_model::TerminalScreen;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -10,8 +8,8 @@ use std::sync::Arc;
 use zeal_core::config::FilesConfig;
 use zeal_protocol::{
     BranchComparison, ChangeAttribution, ChangeFileKind, CheckoutMode, CheckpointSummary,
-    ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus,
-    ProviderHealthEntry, ReviewFinding, ReviewSeverity, SessionChangeEntry, SessionChangesStatus,
+    ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff,
+    ProviderHealthEntry, ReviewFinding, SessionChangeEntry, SessionChangesStatus,
     SessionCheckoutIdentity, SessionSummary, SideChatTarget, SubagentStatus, SubagentSummary,
     TaskStatus, TaskSummary, WorkspaceFileEntry,
 };
@@ -446,25 +444,6 @@ impl SideChatPanelState {
     }
 }
 
-/// One row of the diff, which fits into the width it was made for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DiffRow {
-    Finding {
-        severity: ReviewSeverity,
-        text: String,
-    },
-    FileHeader(String),
-    HunkHeader {
-        hunk_id: String,
-        header: String,
-    },
-    Line {
-        kind: DiffLineKind,
-        text: String,
-    },
-}
-
-/// Rows of the last width, until what they show changes.
 type CachedRows<K, T> = Option<(K, Arc<Vec<T>>)>;
 
 /// View state for a session's read-only checkout change summary.
@@ -583,6 +562,11 @@ impl ChangesList {
         }
     }
 
+    /// Clears the active line selection.
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
     /// Selects a diff line of `path`, or extends the selection to it.
     pub fn select_line(&mut self, path: &str, row: usize, extend: bool) {
         let anchor = self
@@ -593,11 +577,35 @@ impl ChangesList {
         self.selected = Some((path.to_string(), anchor, row));
     }
 
+    /// Returns the normalized `(start_row, end_row)` selection if it belongs to `path`.
+    #[must_use]
+    pub fn selected_range_for(&self, path: &str) -> Option<(usize, usize)> {
+        self.selected
+            .as_ref()
+            .filter(|(selected, ..)| selected == path)
+            .map(|(_, a, b)| (*a.min(b), *a.max(b)))
+    }
+
     #[must_use]
     pub fn is_line_selected(&self, path: &str, row: usize) -> bool {
-        self.selected.as_ref().is_some_and(|(selected, a, b)| {
-            selected == path && row >= *a.min(b) && row <= *a.max(b)
-        })
+        self.selected_range_for(path)
+            .is_some_and(|(lo, hi)| row >= lo && row <= hi)
+    }
+
+    /// Returns the plain text of the currently selected diff lines, if any.
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
+        let (path, a, b) = self.selected.as_ref()?;
+        let detail = self.detail(path)?;
+        selected_diff_lines_text(&detail.file, *a, *b)
+    }
+
+    /// Formats the selected diff lines as a Zeal `@` mention using new-file line numbers.
+    #[must_use]
+    pub fn selected_mention(&self) -> Option<String> {
+        let (path, a, b) = self.selected.as_ref()?;
+        let detail = self.detail(path)?;
+        selected_diff_lines_mention(&detail.file, *a, *b)
     }
 
     /// Returns `(file_count, added_lines, removed_lines)` for non-index-only entries.
@@ -704,6 +712,13 @@ pub fn inline_diff_text(content: &str, tab_width: u8) -> String {
     }
 }
 
+/// [`inline_diff_text`] without the cut, for worktree lines that a merge writes.
+#[must_use]
+pub fn whole_diff_text(content: &str, tab_width: u8) -> String {
+    // A carriage return left at the end is part of the change, so it is written out.
+    reveal_with_tabs(content.strip_suffix('\n').unwrap_or(content), tab_width)
+}
+
 /// The lines of a hunk with their line numbers in the old and the new file.
 pub fn numbered_lines(
     hunk: &DiffHunk,
@@ -718,6 +733,94 @@ pub fn numbered_lines(
         new += usize::from(numbers.1.is_some());
         (numbers.0, numbers.1, line)
     })
+}
+
+/// Counts `(added_lines, removed_lines)` across all hunks of `file`.
+#[must_use]
+pub fn file_diff_line_counts(file: &FileDiff) -> (u32, u32) {
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    for line in file.hunks.iter().flat_map(|h| &h.lines) {
+        match line.kind {
+            DiffLineKind::Add => added = added.saturating_add(1),
+            DiffLineKind::Remove => removed = removed.saturating_add(1),
+            DiffLineKind::Context => {}
+        }
+    }
+    (added, removed)
+}
+
+/// Formats a 1-based inclusive line range as a Zeal `@` mention readable by
+/// `zeal-core`'s mention resolver (`@path:12-25`, `@path:12`, or
+/// `@"path with spaces":12-25`).
+#[must_use]
+pub fn format_path_line_range_mention(path: &str, start: usize, end: usize) -> Option<String> {
+    if path.is_empty() || start == 0 || end < start {
+        return None;
+    }
+    let norm = path.replace('\\', "/");
+    if norm.contains(['"', '\n', '\r']) {
+        return None;
+    }
+    let range = if start == end {
+        format!("{start}")
+    } else {
+        format!("{start}-{end}")
+    };
+    if norm.chars().any(char::is_whitespace) {
+        Some(format!("@\"{norm}\":{range}"))
+    } else {
+        Some(format!("@{norm}:{range}"))
+    }
+}
+
+/// Returns the plain text of diff lines in the inclusive `start_row..=end_row` range
+/// (0-based across all hunks of `file`), joined by `\n`.
+#[must_use]
+pub fn selected_diff_lines_text(
+    file: &FileDiff,
+    start_row: usize,
+    end_row: usize,
+) -> Option<String> {
+    let (lo, hi) = (start_row.min(end_row), start_row.max(end_row));
+    let lines: Vec<&str> = file
+        .hunks
+        .iter()
+        .flat_map(|h| h.lines.iter())
+        .enumerate()
+        .skip(lo)
+        .take(hi.saturating_sub(lo).saturating_add(1))
+        .map(|(_, line)| line.content.trim_end_matches(['\r', '\n']))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Formats the selected diff lines as a Zeal `@` mention using the new-file line numbers
+/// spanned by `start_row..=end_row`. Returns `None` when no selected line exists in the new file
+/// (for example, pure deletions).
+#[must_use]
+pub fn selected_diff_lines_mention(
+    file: &FileDiff,
+    start_row: usize,
+    end_row: usize,
+) -> Option<String> {
+    let (lo, hi) = (start_row.min(end_row), start_row.max(end_row));
+    let mut min_new: Option<usize> = None;
+    let mut max_new: Option<usize> = None;
+    for (_, (_, new_line, _)) in file
+        .hunks
+        .iter()
+        .flat_map(numbered_lines)
+        .enumerate()
+        .skip(lo)
+        .take(hi.saturating_sub(lo).saturating_add(1))
+    {
+        if let Some(n) = new_line {
+            min_new = Some(min_new.map_or(n, |cur| cur.min(n)));
+            max_new = Some(max_new.map_or(n, |cur| cur.max(n)));
+        }
+    }
+    format_path_line_range_mention(&file.path, min_new?, max_new?)
 }
 
 /// Which ref picker menu is open in Branch review mode.
@@ -873,18 +976,24 @@ pub struct DiffPanelState {
     pub branch: BranchReview,
     /// The overflow menu of the Review header is open.
     pub header_menu: bool,
+    /// Worktree file paths currently expanded in the Review list.
+    pub worktree_expanded: HashSet<String>,
+    /// Worktree file paths already seen, so auto-opening happens at most once per path.
+    worktree_seen: HashSet<String>,
+    /// Worktree files that show every line, past [`MAX_INLINE_DIFF_LINES`].
+    pub worktree_show_all: HashSet<String>,
+    /// Selected diff lines in worktree mode: path, anchor row and end row.
+    worktree_selected: Option<(String, usize, usize)>,
     /// Hunks that were merged, for each worktree. A diff still contains them, because it
     /// always starts at the commit that the worktree was made from.
     merged_hunks: HashMap<String, HashSet<String>>,
     /// The connection ended, so the diff can be out of date and no requested one arrives.
     outdated: bool,
-    rows: CachedRows<(usize, FilesConfig), DiffRow>,
 }
 
 impl DiffPanelState {
     /// Clears all diff and review state (used on session switch), but remembers merged hunks.
     pub fn reset(&mut self) {
-        self.rows = None;
         self.worktree_id = None;
         self.requested_worktree_id = None;
         self.files.clear();
@@ -893,6 +1002,7 @@ impl DiffPanelState {
         self.last_merge_report = None;
         self.branch = BranchReview::default();
         self.header_menu = false;
+        self.collapse_all_worktree();
         self.reset_session_changes();
     }
 
@@ -906,6 +1016,9 @@ impl DiffPanelState {
     /// Focuses and expands a specific changed file path in the Review tab.
     pub fn focus_change_path(&mut self, path: &str) {
         self.changes.focus_path(path);
+        if self.files.iter().any(|f| f.path == path) {
+            self.worktree_expanded.insert(path.to_string());
+        }
     }
 
     /// Returns the active checkout branch name reported by `SessionChanges`.
@@ -950,6 +1063,7 @@ impl DiffPanelState {
             self.worktree_id = None;
             self.requested_worktree_id = None;
             self.review = None;
+            self.collapse_all_worktree();
         }
         self.checkout = Some(checkout);
         self.changes.apply_status(status);
@@ -958,12 +1072,12 @@ impl DiffPanelState {
     /// Records the worktree the user is requesting a diff for so late responses
     /// for a previously viewed worktree are ignored.
     pub fn expect_worktree(&mut self, worktree_id: Option<String>) {
-        self.rows = None;
         if self.worktree_id != worktree_id {
             self.worktree_id = None;
             self.files.clear();
             self.accepted_hunks.clear();
             self.review = None;
+            self.collapse_all_worktree();
         }
         self.requested_worktree_id = worktree_id;
         self.outdated = false;
@@ -998,7 +1112,6 @@ impl DiffPanelState {
             return;
         }
         self.requested_worktree_id = None;
-        self.rows = None;
 
         if self
             .review
@@ -1009,6 +1122,19 @@ impl DiffPanelState {
         }
 
         let is_refresh = self.worktree_id.as_deref() == Some(worktree_id.as_str());
+        if !is_refresh {
+            self.collapse_all_worktree();
+        } else {
+            self.worktree_expanded
+                .retain(|path| files.iter().any(|f| &f.path == path));
+            if let Some((sel_path, ..)) = &self.worktree_selected {
+                let prev = self.files.iter().find(|f| &f.path == sel_path);
+                let next = files.iter().find(|f| &f.path == sel_path);
+                if !self.worktree_expanded.contains(sel_path) || prev != next {
+                    self.worktree_selected = None;
+                }
+            }
+        }
         let merged = self.merged_hunks.get(&worktree_id);
         self.accepted_hunks = files
             .iter()
@@ -1020,6 +1146,152 @@ impl DiffPanelState {
         self.files = files;
     }
 
+    /// Returns `true` when the Review tab is showing the managed worktree diff list.
+    #[must_use]
+    pub fn shows_worktree_diff(&self) -> bool {
+        !self.branch.active && self.worktree_id.is_some() && !self.files.is_empty()
+    }
+
+    /// Opens newly seen worktree files up to [`MAX_AUTO_EXPANDED_FILES`] when `open` is true.
+    pub fn open_new_worktree_files(&mut self, open: bool) {
+        for file in &self.files {
+            if self.worktree_seen.insert(file.path.clone())
+                && open
+                && self.worktree_expanded.len() < MAX_AUTO_EXPANDED_FILES
+            {
+                self.worktree_expanded.insert(file.path.clone());
+            }
+        }
+    }
+
+    /// Toggles expansion for `path` in the worktree file list.
+    pub fn toggle_worktree_expand(&mut self, path: &str) -> bool {
+        if self.worktree_expanded.remove(path) {
+            self.worktree_show_all.remove(path);
+            self.worktree_selected
+                .take_if(|(selected, ..)| selected == path);
+            false
+        } else if self.files.iter().any(|f| f.path == path) {
+            self.worktree_expanded.insert(path.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if `path` is currently expanded in the worktree file list.
+    #[must_use]
+    pub fn is_worktree_expanded(&self, path: &str) -> bool {
+        self.worktree_expanded.contains(path)
+    }
+
+    /// Collapses every expanded worktree file and clears worktree line selection.
+    pub fn collapse_all_worktree(&mut self) {
+        self.worktree_expanded.clear();
+        self.worktree_seen.clear();
+        self.worktree_show_all.clear();
+        self.worktree_selected = None;
+    }
+
+    /// Selects a diff line of `path` in worktree mode, or extends the selection to it.
+    pub fn select_worktree_line(&mut self, path: &str, row: usize, extend: bool) {
+        let anchor = self
+            .worktree_selected
+            .as_ref()
+            .filter(|(selected, ..)| extend && selected == path)
+            .map_or(row, |(_, anchor, _)| *anchor);
+        self.worktree_selected = Some((path.to_string(), anchor, row));
+    }
+
+    /// Clears the active worktree diff line selection.
+    pub fn clear_worktree_selection(&mut self) {
+        self.worktree_selected = None;
+    }
+
+    /// Returns the normalized `(start_row, end_row)` selection in worktree mode if it matches `path`.
+    #[must_use]
+    pub fn worktree_selected_range_for(&self, path: &str) -> Option<(usize, usize)> {
+        self.worktree_selected
+            .as_ref()
+            .filter(|(selected, ..)| selected == path)
+            .map(|(_, a, b)| (*a.min(b), *a.max(b)))
+    }
+
+    /// Returns `true` if `row` of `path` is selected in worktree mode.
+    #[must_use]
+    pub fn is_worktree_line_selected(&self, path: &str, row: usize) -> bool {
+        self.worktree_selected_range_for(path)
+            .is_some_and(|(lo, hi)| row >= lo && row <= hi)
+    }
+
+    /// Returns `(file_count, added_lines, removed_lines)` for the active worktree diff.
+    #[must_use]
+    pub fn worktree_totals(&self) -> Option<(usize, u32, u32)> {
+        if self.files.is_empty() {
+            return None;
+        }
+        let mut added = 0u32;
+        let mut removed = 0u32;
+        for file in &self.files {
+            let (a, r) = file_diff_line_counts(file);
+            added = added.saturating_add(a);
+            removed = removed.saturating_add(r);
+        }
+        Some((self.files.len(), added, removed))
+    }
+
+    /// Returns the plain text of the currently selected diff lines in the active Review view.
+    #[must_use]
+    pub fn selected_diff_text(&self) -> Option<String> {
+        if self.branch.active {
+            self.branch.list.selected_text()
+        } else if self.shows_worktree_diff() {
+            let (path, a, b) = self.worktree_selected.as_ref()?;
+            let file = self.files.iter().find(|f| &f.path == path)?;
+            selected_diff_lines_text(file, *a, *b)
+        } else {
+            self.changes.selected_text()
+        }
+    }
+
+    /// Formats the selected diff lines in the active Review view as a Zeal `@` mention.
+    #[must_use]
+    pub fn selected_diff_mention(&self) -> Option<String> {
+        if self.branch.active {
+            self.branch.list.selected_mention()
+        } else if self.shows_worktree_diff() {
+            let (path, a, b) = self.worktree_selected.as_ref()?;
+            let file = self.files.iter().find(|f| &f.path == path)?;
+            selected_diff_lines_mention(file, *a, *b)
+        } else {
+            self.changes.selected_mention()
+        }
+    }
+
+    /// Whether an `@` mention of a shown line in main chat, and in side chat, reads the shown
+    /// checkout. Side questions read the main checkout, and neither reads another branch.
+    #[must_use]
+    pub fn mention_targets(&self) -> (bool, bool) {
+        let main = !self.branch.active || self.branch.branch.is_none();
+        let in_worktree = self.worktree_id.is_some()
+            || self
+                .checkout
+                .as_ref()
+                .is_some_and(|checkout| checkout.mode == CheckoutMode::Worktree);
+        (main, main && !in_worktree)
+    }
+
+    /// Clears the diff line selection in the active Review view.
+    pub fn clear_diff_selection(&mut self) {
+        if self.branch.active {
+            self.branch.list.clear_selection();
+        } else if self.shows_worktree_diff() {
+            self.clear_worktree_selection();
+        } else {
+            self.changes.clear_selection();
+        }
+    }
+
     /// Stores a cross-agent review result when it matches the active or
     /// expected worktree.
     pub fn apply_review(&mut self, review: CrossReviewSummary) {
@@ -1028,7 +1300,6 @@ impl DiffPanelState {
             && self.requested_worktree_id.as_deref() == Some(review.worktree_id.as_str());
         if matches_active || matches_expected {
             self.review = Some(review);
-            self.rows = None;
         }
     }
 
@@ -1062,122 +1333,6 @@ impl DiffPanelState {
             .as_ref()
             .and_then(|id| self.merged_hunks.get(id))
             .is_some_and(|merged| merged.contains(hunk_id))
-    }
-
-    /// The diff with its review findings, in rows of at most `cols` columns.
-    pub fn rows(&mut self, cols: usize, view: &FilesConfig) -> Arc<Vec<DiffRow>> {
-        if let Some((shown, rows)) = &self.rows
-            && shown.0 == cols
-            && shown.1 == *view
-        {
-            return Arc::clone(rows);
-        }
-        let rows = Arc::new(self.build_rows(cols, view));
-        self.rows = Some(((cols, view.clone()), Arc::clone(&rows)));
-        rows
-    }
-
-    fn build_rows(&self, cols: usize, view: &FilesConfig) -> Vec<DiffRow> {
-        fn push_finding(
-            rows: &mut Vec<DiffRow>,
-            finding: &ReviewFinding,
-            place: &str,
-            cols: usize,
-        ) {
-            let tag = match finding.severity {
-                ReviewSeverity::Critical => "CRITICAL",
-                ReviewSeverity::Warning => "WARN",
-                ReviewSeverity::Info => "INFO",
-            };
-            let text = format!(
-                "[{tag}] {}{}",
-                sanitize_single_line(place),
-                sanitize_single_line(&finding.comment)
-            );
-            rows.extend(
-                wrap_columns(&text, cols)
-                    .into_iter()
-                    .map(|text| DiffRow::Finding {
-                        severity: finding.severity,
-                        text,
-                    }),
-            );
-        }
-
-        let mut rows = Vec::new();
-        for finding in self.findings_for_unknown_files() {
-            push_finding(&mut rows, finding, &format!("{}: ", finding.file), cols);
-        }
-        for file in &self.files {
-            let status = match file.status {
-                FileDiffStatus::Added => "A",
-                FileDiffStatus::Modified => "M",
-                FileDiffStatus::Deleted => "D",
-            };
-            let header = format!("[{status}] {}", reveal_hidden_characters(&file.path));
-            rows.extend(
-                wrap_columns(&header, cols)
-                    .into_iter()
-                    .map(DiffRow::FileHeader),
-            );
-            for finding in self.findings_for_file(&file.path) {
-                push_finding(&mut rows, finding, "", cols);
-            }
-            for hunk in &file.hunks {
-                rows.push(DiffRow::HunkHeader {
-                    hunk_id: hunk.id.clone(),
-                    header: format!(
-                        "@@ -{},{} +{},{} @@",
-                        hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-                    ),
-                });
-                let findings = self.findings_for_hunk(&file.path, hunk);
-                let mut new_line_no = hunk.new_start;
-                for (old, new, line) in numbered_lines(hunk) {
-                    let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
-                    let gutter = if view.line_numbers {
-                        format!("{:>5} {:>5} ", number(old), number(new))
-                    } else {
-                        String::new()
-                    };
-                    let sign = match line.kind {
-                        DiffLineKind::Context => ' ',
-                        DiffLineKind::Add => '+',
-                        DiffLineKind::Remove => '-',
-                    };
-                    let text = reveal_with_tabs(&line.content, view.tab_width);
-                    let room = if view.word_wrap {
-                        cols.saturating_sub(1 + gutter.len())
-                    } else {
-                        usize::MAX
-                    };
-                    let parts = wrap_columns(&text, room);
-                    rows.extend(parts.into_iter().enumerate().map(|(idx, part)| {
-                        let sign = if idx == 0 { sign } else { '…' };
-                        let gutter = if idx == 0 {
-                            gutter.clone()
-                        } else {
-                            " ".repeat(gutter.len())
-                        };
-                        DiffRow::Line {
-                            kind: line.kind,
-                            text: format!("{gutter}{sign}{part}"),
-                        }
-                    }));
-                    if line.kind != DiffLineKind::Remove {
-                        for finding in findings
-                            .iter()
-                            .filter(|f| f.line.map(|n| n as usize) == Some(new_line_no))
-                        {
-                            let place = format!("L{new_line_no}: ");
-                            push_finding(&mut rows, finding, &place, cols);
-                        }
-                        new_line_no += 1;
-                    }
-                }
-            }
-        }
-        rows
     }
 
     /// Toggles accept/reject for `hunk_id` if it belongs to the current diff.
@@ -1714,23 +1869,7 @@ impl FileViewerState {
     pub fn format_line_range_mention(&self) -> Option<String> {
         let path = self.open_path.as_deref()?;
         let (start, end) = self.selected_lines?;
-        if path.is_empty() || start == 0 || end < start {
-            return None;
-        }
-        let norm = path.replace('\\', "/");
-        if norm.contains(['"', '\n', '\r']) {
-            return None;
-        }
-        let range = if start == end {
-            format!("{start}")
-        } else {
-            format!("{start}-{end}")
-        };
-        if norm.chars().any(char::is_whitespace) {
-            Some(format!("@\"{norm}\":{range}"))
-        } else {
-            Some(format!("@{norm}:{range}"))
-        }
+        format_path_line_range_mention(path, start, end)
     }
 }
 

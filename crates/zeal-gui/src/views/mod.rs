@@ -5059,12 +5059,20 @@ impl ZealGuiApp {
                 cx.notify();
                 return;
             }
-            if key.eq_ignore_ascii_case("c")
-                && let Some(range) = self.composer_selected_range()
-            {
-                let selected = self.state.composer_text[range].to_string();
-                cx.write_to_clipboard(ClipboardItem::new_string(selected));
-                return;
+            if key.eq_ignore_ascii_case("c") {
+                if let Some(range) = self.composer_selected_range() {
+                    let selected = self.state.composer_text[range].to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                    return;
+                }
+                if self.state.right_pane_open
+                    && self.state.right_pane.visible_tab() == Some(RightPaneTab::Diffs)
+                    && let Some(selected) =
+                        self.state.right_pane.active_diffs().selected_diff_text()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                    return;
+                }
             }
             if key.eq_ignore_ascii_case("x")
                 && let Some(range) = self.composer_selected_range()

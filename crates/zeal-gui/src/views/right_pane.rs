@@ -2,19 +2,20 @@
 //! timeline, and Embedded PTY Terminal.
 
 use crate::actions::{
-    InputFocus, KeyTarget, PendingConfirmation, sanitize_single_line, sanitize_untrusted_text,
-    term_color_packed,
+    InputFocus, KeyTarget, PendingConfirmation, reveal_hidden_characters, sanitize_single_line,
+    sanitize_untrusted_text, term_color_packed,
 };
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::ReasoningLevel;
 use crate::right_pane::{
-    BranchMenu, BranchMenuSide, ChangesList, ChangesViewState, DiffRow, FILES_DIVIDER_PX,
+    BranchMenu, BranchMenuSide, ChangesList, ChangesViewState, DiffPanelState, FILES_DIVIDER_PX,
     FILES_MIN_TREE_PX, FILES_MIN_VIEWER_PX, FileDetail, FileRow, FileTreeRow,
     MAX_INLINE_DIFF_LINES, MAX_LISTED_ENTRIES, MAX_SIDE_COMBINED_CHARS, MAX_SIDE_QUOTE_CHARS,
-    RightPaneTab, RightPaneTabEntry, SPLIT_GUTTER_PX, can_show_split, files_shows_tree_and_code,
-    has_inline_diff, inline_diff_text, numbered_lines, split_cell_widths, tab_strip_viewport_width,
-    take_inline_lines, tool_min_width,
+    RightPaneTab, RightPaneTabEntry, SPLIT_GUTTER_PX, can_show_split, file_diff_line_counts,
+    files_shows_tree_and_code, has_inline_diff, inline_diff_text, numbered_lines,
+    selected_diff_lines_mention, selected_diff_lines_text, split_cell_widths,
+    tab_strip_viewport_width, take_inline_lines, tool_min_width, whole_diff_text,
 };
 use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::{TermColor, TerminalCell};
@@ -25,14 +26,16 @@ use crate::views::{
 };
 use crate::zeal_mark::ZealMark;
 use gpui::{
-    Animation, AnimationExt, BoxShadow, Context, CursorStyle, FontWeight, IntoElement,
-    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement, ScrollDelta, Styled,
-    StyledText, canvas, deferred, div, point, prelude::*, px, rgba, uniform_list,
+    Animation, AnimationExt, BoxShadow, ClipboardItem, Context, CursorStyle, FontWeight,
+    IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement,
+    ScrollDelta, Styled, StyledText, canvas, deferred, div, point, prelude::*, px, rgba,
+    uniform_list,
 };
 use zeal_protocol::PullChecksState;
 use zeal_protocol::{
     ChangeAttribution, ChangeFileKind, ChangeUnavailableReason, CheckoutMode, CheckpointKind,
-    ClientCommand, DiffLineKind, FileDiff, ReviewSeverity, SessionChangeEntry,
+    ClientCommand, DiffLineKind, FileDiff, FileDiffStatus, ReviewFinding, ReviewSeverity,
+    SessionChangeEntry,
 };
 
 /// Space at the left and right of code, and the border of the pane.
@@ -815,12 +818,9 @@ fn render_tool_cell(
     else {
         return div().flex_1().into_any_element();
     };
-    let diff_cols = ((cell_width - CODE_ROW_PADDING).max(0.0) / app.code_cell_width) as usize;
     match entry.kind {
         RightPaneTab::SideChat => render_side_chat_tab(app, tab_id, tokens, cx).into_any_element(),
-        RightPaneTab::Diffs => {
-            render_diffs_tab(app, tab_id, diff_cols, tokens, cx).into_any_element()
-        }
+        RightPaneTab::Diffs => render_diffs_tab(app, tab_id, tokens, cx).into_any_element(),
         RightPaneTab::Files => {
             render_files_tab(app, tab_id, cell_width, tokens, cx).into_any_element()
         }
@@ -1902,6 +1902,7 @@ fn render_change_file(
     idx: usize,
     file: &SessionChangeEntry,
     list: &ChangesList,
+    diffs: &DiffPanelState,
     line_budget: &mut usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -2055,10 +2056,14 @@ fn render_change_file(
         Some(FileDetail::Ready(detail)) => group.child(render_inline_diff(
             app,
             tab_id,
-            branch_mode,
+            if branch_mode {
+                InlineDiffMode::Branch
+            } else {
+                InlineDiffMode::WorkingTree
+            },
             idx,
             &detail.file,
-            list,
+            diffs,
             line_budget,
             tokens,
             cx,
@@ -2095,15 +2100,167 @@ fn toggle_change_file(app: &mut ZealGuiApp, tab_id: u64, branch_mode: bool, path
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineDiffMode {
+    WorkingTree,
+    Branch,
+    Worktree,
+}
+
+fn side_chat_mention_targets(app: &ZealGuiApp) -> Vec<(u64, String)> {
+    app.state
+        .right_pane
+        .side_chat_tabs()
+        .into_iter()
+        .map(|(id, inst)| {
+            let label = if inst > 1 {
+                format!("@Side {inst}")
+            } else {
+                "@Side".to_string()
+            };
+            (id, label)
+        })
+        .collect()
+}
+
+/// Shared `@Main` / `@Side` mention buttons used by both the Files code viewer and Review diffs.
+fn render_mention_attach_buttons(
+    id_prefix: &'static str,
+    tab_id: u64,
+    mention: String,
+    side_chat_targets: Option<&[(u64, String)]>,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::AnyElement {
+    let m_main = mention.clone();
+    let mut group = div().flex().items_center().gap_1().child(
+        div()
+            .id((id_prefix, tab_id * 1000 + 1))
+            .cursor_pointer()
+            .tooltip(text_tooltip("Attach selected lines to main chat", tokens))
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(radius::TRIGGER))
+            .bg(ThemeTokens::color(tokens.accent))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ThemeTokens::color(tokens.bg_canvas))
+            .child("@Main")
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                if !app.state.composer_text.is_empty() && !app.state.composer_text.ends_with(' ') {
+                    app.state.composer_text.push(' ');
+                }
+                app.state.composer_text.push_str(&m_main);
+                app.state.composer_text.push(' ');
+                app.state.composer_selection = None;
+                app.state.focus_composer();
+                cx.notify();
+            })),
+    );
+    let Some(side_chat_targets) = side_chat_targets else {
+        return group.into_any_element();
+    };
+    if side_chat_targets.len() > 1 {
+        for (target_id, label) in side_chat_targets {
+            let target_id = *target_id;
+            let m_side = mention.clone();
+            group = group.child(
+                div()
+                    .id((id_prefix, tab_id * 1000 + 10 + target_id))
+                    .cursor_pointer()
+                    .tooltip(text_tooltip(
+                        format!("Attach selected lines to {}", label.trim_start_matches('@')),
+                        tokens,
+                    ))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(radius::TRIGGER))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.accent_text))
+                    .child(label.clone())
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.state.right_pane.activate_tab_id(target_id);
+                        if let Some(side) = app.state.right_pane.side_mut(target_id) {
+                            if !side.draft.is_empty() && !side.draft.ends_with(' ') {
+                                side.draft.push(' ');
+                            }
+                            side.draft.push_str(&m_side);
+                            side.draft.push(' ');
+                        }
+                        app.state.input_focus = InputFocus::SideChatInput;
+                        cx.notify();
+                    })),
+            );
+        }
+    } else {
+        let m_side = mention;
+        group = group.child(
+            div()
+                .id((id_prefix, tab_id * 1000 + 2))
+                .cursor_pointer()
+                .tooltip(text_tooltip("Attach selected lines to Side Chat", tokens))
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(radius::TRIGGER))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemeTokens::color(tokens.accent_text))
+                .child("@Side")
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.right_pane.open_tab(RightPaneTab::SideChat);
+                    let draft = &mut app.state.right_pane.active_side_mut().draft;
+                    if !draft.is_empty() && !draft.ends_with(' ') {
+                        draft.push(' ');
+                    }
+                    draft.push_str(&m_side);
+                    draft.push(' ');
+                    app.state.input_focus = InputFocus::SideChatInput;
+                    cx.notify();
+                })),
+        );
+    }
+    group.into_any_element()
+}
+
+fn render_finding_row(
+    finding: &ReviewFinding,
+    place: &str,
+    tokens: &ThemeTokens,
+) -> gpui::AnyElement {
+    let (tag, color) = match finding.severity {
+        ReviewSeverity::Critical => ("CRITICAL", tokens.danger),
+        ReviewSeverity::Warning => ("WARN", tokens.warning),
+        ReviewSeverity::Info => ("INFO", tokens.accent_text),
+    };
+    let text = format!(
+        "[{tag}] {}{}",
+        sanitize_single_line(place),
+        sanitize_single_line(&finding.comment)
+    );
+    div()
+        .px_2()
+        .py_0p5()
+        .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+        .text_size(px(font_size::CAPTION))
+        .text_color(ThemeTokens::color(color))
+        .child(text)
+        .into_any_element()
+}
+
 /// A file's hunks with line numbers, signs and syntax colors. Long lines scroll sideways.
 #[allow(clippy::too_many_arguments)]
 fn render_inline_diff(
     app: &ZealGuiApp,
     tab_id: u64,
-    branch_mode: bool,
+    mode: InlineDiffMode,
     file_idx: usize,
     file: &FileDiff,
-    list: &ChangesList,
+    diffs: &DiffPanelState,
     line_budget: &mut usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -2116,6 +2273,11 @@ fn render_inline_diff(
     let wrap = view.word_wrap;
     let lang = SyntaxLang::from_path(Some(&file.path));
     let theme_mode = app.state.theme_mode;
+    let selected_range = match mode {
+        InlineDiffMode::WorkingTree => diffs.changes.selected_range_for(&file.path),
+        InlineDiffMode::Branch => diffs.branch.list.selected_range_for(&file.path),
+        InlineDiffMode::Worktree => diffs.worktree_selected_range_for(&file.path),
+    };
 
     let last_number = file
         .hunks
@@ -2128,13 +2290,25 @@ fn render_inline_diff(
     } else {
         0.0
     };
-    let (shown, hidden) = take_inline_lines(file, line_budget);
+    let mut unlimited = usize::MAX;
+    let show_all = mode == InlineDiffMode::Worktree && diffs.worktree_show_all.contains(&file.path);
+    let (shown, hidden) = take_inline_lines(
+        file,
+        if show_all {
+            &mut unlimited
+        } else {
+            line_budget
+        },
+    );
     let texts: Vec<String> = file
         .hunks
         .iter()
         .flat_map(|h| &h.lines)
         .take(shown)
-        .map(|l| inline_diff_text(&l.content, view.tab_width))
+        .map(|l| match mode {
+            InlineDiffMode::Worktree => whole_diff_text(&l.content, view.tab_width),
+            _ => inline_diff_text(&l.content, view.tab_width),
+        })
         .collect();
     let longest = texts
         .iter()
@@ -2174,20 +2348,66 @@ fn render_inline_diff(
     let mut rows = Vec::new();
     let mut row_idx = 0;
     let mut texts = texts.into_iter();
-    for hunk in &file.hunks {
-        if row_idx == shown {
+    for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        // An empty added or deleted file has a hunk without lines, which can be merged.
+        if row_idx == shown && !hunk.lines.is_empty() {
             break;
         }
-        rows.push(
-            line_row()
-                .px_2()
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(format!(
-                    "@@ -{},{} +{},{} @@",
-                    hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-                ))
-                .into_any_element(),
+        let header_text = format!(
+            "@@ -{},{} +{},{} @@",
+            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
         );
+        if mode == InlineDiffMode::Worktree {
+            let hunk_id = hunk.id.clone();
+            let merged = diffs.is_hunk_merged(&hunk_id);
+            let accepted = diffs.is_hunk_accepted(&hunk_id);
+            let (mark, color) = if merged {
+                ("merged", tokens.success)
+            } else if accepted {
+                ("[x]", tokens.accent_text)
+            } else {
+                ("[ ]", tokens.text_muted)
+            };
+            rows.push(
+                line_row()
+                    .id(("review-diff-hunk", (file_idx << 16) | hunk_idx))
+                    .px_2()
+                    .gap_1p5()
+                    .bg(ThemeTokens::color(tokens.bg_pill))
+                    .when(!merged, |el| {
+                        el.cursor_pointer()
+                            .tab_index(0)
+                            .focus(super::provider_login::focus_style(tokens))
+                            .tooltip(text_tooltip("Toggle hunk for merge", tokens))
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+                                    diffs.toggle_hunk(&hunk_id);
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .child(div().text_color(ThemeTokens::color(color)).child(mark))
+                    .child(
+                        div()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(header_text),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            rows.push(
+                line_row()
+                    .px_2()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(header_text)
+                    .into_any_element(),
+            );
+        }
+        let hunk_findings = if mode == InlineDiffMode::Worktree {
+            diffs.findings_for_hunk(&file.path, hunk)
+        } else {
+            Vec::new()
+        };
         for ((old, new, line), text) in numbered_lines(hunk).zip(texts.by_ref()) {
             let (sign, sign_color, tint) = match line.kind {
                 DiffLineKind::Add => ("+", tokens.success, Some(tokens.success)),
@@ -2195,12 +2415,12 @@ fn render_inline_diff(
                 DiffLineKind::Context => (" ", tokens.text_muted, None),
             };
             let highlights = highlight_code_line(&text, lang, theme_mode);
-            let selected = list.is_line_selected(&file.path, row_idx);
+            let selected = selected_range.is_some_and(|(lo, hi)| row_idx >= lo && row_idx <= hi);
             let path = file.path.clone();
             let row = row_idx;
             rows.push(
                 line_row()
-                    .id(("review-diff-line", row_idx))
+                    .id(("review-diff-line", (file_idx << 20) | row_idx))
                     .px_1()
                     .when_some(tint, |el, color| {
                         el.bg(ThemeTokens::color(diff_tint(color)))
@@ -2208,12 +2428,20 @@ fn render_inline_diff(
                     .when(selected, |el| el.bg(ThemeTokens::color(tokens.accent_soft)))
                     .on_click(cx.listener(move |app, ev: &gpui::ClickEvent, _w, cx| {
                         if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
-                            let list = if branch_mode {
-                                &mut diffs.branch.list
-                            } else {
-                                &mut diffs.changes
-                            };
-                            list.select_line(&path, row, ev.modifiers().shift);
+                            match mode {
+                                InlineDiffMode::Branch => {
+                                    diffs
+                                        .branch
+                                        .list
+                                        .select_line(&path, row, ev.modifiers().shift);
+                                }
+                                InlineDiffMode::WorkingTree => {
+                                    diffs.changes.select_line(&path, row, ev.modifiers().shift);
+                                }
+                                InlineDiffMode::Worktree => {
+                                    diffs.select_worktree_line(&path, row, ev.modifiers().shift);
+                                }
+                            }
                             cx.notify();
                         }
                     }))
@@ -2235,10 +2463,115 @@ fn render_inline_diff(
                     )
                     .into_any_element(),
             );
+            if let Some(new_line_no) = new {
+                for finding in hunk_findings
+                    .iter()
+                    .filter(|f| f.line.map(|n| n as usize) == Some(new_line_no))
+                {
+                    let place = format!("L{new_line_no}: ");
+                    rows.push(render_finding_row(finding, &place, tokens));
+                }
+            }
             row_idx += 1;
         }
     }
 
+    let selection_bar = selected_range.and_then(|(lo, hi)| {
+        let copy_text = selected_diff_lines_text(file, lo, hi)?;
+        let line_count = hi - lo + 1;
+        let (main_reads_it, side_reads_it) = diffs.mention_targets();
+        let mention = selected_diff_lines_mention(file, lo, hi).filter(|_| main_reads_it);
+        let side_targets = side_reads_it.then(|| side_chat_mention_targets(app));
+        Some(
+            div()
+                .id(("review-selection-bar", file_idx))
+                .px_2()
+                .py_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(if line_count == 1 {
+                            "1 line selected".to_string()
+                        } else {
+                            format!("{line_count} lines selected")
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(("review-copy-lines", file_idx))
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(radius::TRIGGER))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .tooltip(text_tooltip("Copy selected lines (Ctrl+C)", tokens))
+                                .child("Copy")
+                                .on_click(cx.listener(move |_app, _ev, _w, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                })),
+                        )
+                        .when_some(mention, |bar, mention| {
+                            bar.child(render_mention_attach_buttons(
+                                "review-attach-mention",
+                                tab_id.saturating_mul(1000).saturating_add(file_idx as u64),
+                                mention,
+                                side_targets.as_deref(),
+                                tokens,
+                                cx,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .id(("review-clear-selection", file_idx))
+                                .cursor_pointer()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(radius::TRIGGER))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(text_tooltip("Clear selection", tokens))
+                                .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+                                        match mode {
+                                            InlineDiffMode::Branch => {
+                                                diffs.branch.list.clear_selection();
+                                            }
+                                            InlineDiffMode::WorkingTree => {
+                                                diffs.changes.clear_selection();
+                                            }
+                                            InlineDiffMode::Worktree => {
+                                                diffs.clear_worktree_selection();
+                                            }
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                ),
+        )
+    });
+
+    let has_rows = !rows.is_empty();
     let mut block = div()
         .id(("review-detail-hunks", file_idx))
         .flex_shrink_0()
@@ -2255,21 +2588,241 @@ fn render_inline_diff(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .when(shown > 0, |el| el.child(block))
+        .when_some(selection_bar, |el, bar| el.child(bar))
+        .when(has_rows, |el| el.child(block))
         .when(hidden > 0, |el| {
-            el.child(
+            let note = |text: String| {
                 div()
                     .px_2()
                     .py_1()
                     .text_size(px(font_size::CAPTION))
                     .text_color(ThemeTokens::color(tokens.warning))
-                    .child(format!(
-                        "{hidden} more diff lines are not shown. Open files share \
-                         {MAX_INLINE_DIFF_LINES} lines; collapse others to see more."
-                    )),
+                    .child(text)
+            };
+            if mode != InlineDiffMode::Worktree {
+                return el.child(note(format!(
+                    "{hidden} more diff lines are not shown. Open files share \
+                     {MAX_INLINE_DIFF_LINES} lines; collapse others to see more."
+                )));
+            }
+            let path = file.path.clone();
+            el.child(note(format!(
+                "{hidden} more diff lines are not shown. Selected hunks still merge."
+            )))
+            .child(
+                div()
+                    .id(("review-show-all", file_idx))
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .focus(super::provider_login::focus_style(tokens))
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.accent_text))
+                    .child("Show all lines")
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+                            diffs.worktree_show_all.insert(path.clone());
+                            cx.notify();
+                        }
+                    })),
             )
         })
         .into_any_element()
+}
+
+/// Compact collapsible file rows for a managed worktree diff, keeping per-hunk
+/// review/apply checkboxes and inline cross-review findings.
+fn render_worktree_files(
+    app: &ZealGuiApp,
+    tab_id: u64,
+    diffs: &DiffPanelState,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::AnyElement {
+    let mono_family = app.state.appearance.mono_font_family();
+    let mut list_el = div()
+        .id(("review-worktree-list", tab_id))
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px_1()
+        .py_1()
+        .flex()
+        .flex_col();
+
+    for finding in diffs.findings_for_unknown_files() {
+        let place = format!("{}: ", finding.file);
+        list_el = list_el.child(render_finding_row(finding, &place, tokens));
+    }
+
+    let mut line_budget = MAX_INLINE_DIFF_LINES;
+    for (idx, file) in diffs.files.iter().enumerate() {
+        let is_expanded = diffs.is_worktree_expanded(&file.path);
+        let path = reveal_hidden_characters(&file.path);
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        let (status, status_color) = match file.status {
+            FileDiffStatus::Added => (Some("new"), tokens.success),
+            FileDiffStatus::Modified => (None, tokens.accent_text),
+            FileDiffStatus::Deleted => (Some("deleted"), tokens.danger),
+        };
+        let (added, removed) = file_diff_line_counts(file);
+        let total_hunks = file.hunks.len();
+        let accepted_hunks = file
+            .hunks
+            .iter()
+            .filter(|h| diffs.is_hunk_accepted(&h.id))
+            .count();
+        let merged_hunks = file
+            .hunks
+            .iter()
+            .filter(|h| diffs.is_hunk_merged(&h.id))
+            .count();
+        let tip = path.clone();
+        // Visible while collapsed, because these hunks merge even if the file was never opened.
+        let selection = (total_hunks > 0).then(|| {
+            if merged_hunks == total_hunks {
+                "merged".to_string()
+            } else {
+                format!("{accepted_hunks}/{total_hunks} selected")
+            }
+        });
+        let file_findings_count = diffs.findings_for_file(&file.path).len()
+            + file
+                .hunks
+                .iter()
+                .map(|h| diffs.findings_for_hunk(&file.path, h).len())
+                .sum::<usize>();
+        let path_for_click = file.path.clone();
+
+        let row = div()
+            .id(("review-wt-file-row", idx))
+            .h(px(28.0))
+            .flex_shrink_0()
+            .px_1p5()
+            .rounded(px(radius::ROW))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .cursor_pointer()
+            .tab_index(0)
+            .focus(super::provider_login::focus_style(tokens))
+            .when(is_expanded, |el| {
+                el.bg(ThemeTokens::color(tokens.surface_subtle))
+            })
+            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+            .tooltip(text_tooltip(tip, tokens))
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+                    diffs.toggle_worktree_expand(&path_for_click);
+                    cx.notify();
+                }
+            }))
+            .child(lucide_icon(Icon::FileText, 13.0, status_color))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(middle_elide(name, 34)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(parent.to_string()),
+            )
+            .children(status.map(|label| {
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(label)
+            }))
+            .children(selection.map(|label| {
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(font_size::CAPTION))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(label)
+            }))
+            .when(file_findings_count > 0, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.warning))
+                        .child(if file_findings_count == 1 {
+                            "1 finding".to_string()
+                        } else {
+                            format!("{file_findings_count} findings")
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .gap_1p5()
+                    .font_family(mono_family)
+                    .text_size(px(font_size::CAPTION))
+                    .child(
+                        div()
+                            .text_color(ThemeTokens::color(tokens.success))
+                            .child(format!("+{added}")),
+                    )
+                    .child(
+                        div()
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child(format!("−{removed}")),
+                    ),
+            )
+            .child(div().w(px(12.0)).flex_shrink_0().child(lucide_icon(
+                if is_expanded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                12.0,
+                tokens.text_secondary,
+            )));
+
+        let mut group = div().flex().flex_col().flex_shrink_0().child(row);
+        if is_expanded {
+            for finding in diffs.findings_for_file(&file.path) {
+                group = group.child(render_finding_row(finding, "", tokens));
+            }
+            if file.hunks.is_empty() {
+                group = group.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(font_size::CAPTION))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("No line changes."),
+                );
+            } else {
+                group = group.child(render_inline_diff(
+                    app,
+                    tab_id,
+                    InlineDiffMode::Worktree,
+                    idx,
+                    file,
+                    diffs,
+                    &mut line_budget,
+                    tokens,
+                    cx,
+                ));
+            }
+        }
+        list_el = list_el.child(group);
+    }
+
+    list_el.into_any_element()
 }
 
 /// The full-row background of an added or removed line, light enough for syntax colors.
@@ -2283,6 +2836,7 @@ fn render_changes_list(
     tab_id: u64,
     branch_mode: bool,
     list: &ChangesList,
+    diffs: &DiffPanelState,
     empty_base_label: &str,
     has_wt: bool,
     tokens: &ThemeTokens,
@@ -2429,6 +2983,7 @@ fn render_changes_list(
                         idx,
                         file,
                         list,
+                        diffs,
                         &mut line_budget,
                         tokens,
                         cx,
@@ -2827,22 +3382,16 @@ fn render_review_menu(
 fn render_diffs_tab(
     app: &mut ZealGuiApp,
     tab_id: u64,
-    cols: usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let view = app.state.settings.parsed_config.files.clone();
-    let wrap = view.word_wrap;
-    let rows = match app.state.right_pane.diffs_mut(tab_id) {
-        Some(diffs) => diffs.rows(cols, &view),
-        None => return div().flex_1().into_any_element(),
-    };
     let app = &*app;
     let Some(diffs) = app.state.right_pane.diffs(tab_id) else {
         return div().flex_1().into_any_element();
     };
     let branch_mode = diffs.branch.active;
     let has_wt = diffs.worktree_id.is_some();
+    let show_worktree = diffs.shows_worktree_diff();
     let accepted_count = diffs
         .files
         .iter()
@@ -2853,18 +3402,6 @@ fn render_diffs_tab(
     let busy = app.state.action_in_flight();
     let checkout = diffs.checkout.clone();
     let mono_family = app.state.appearance.mono_font_family();
-
-    let tokens_copy = *tokens;
-    let row_count = rows.len();
-    let longest_row = (!wrap).then(|| {
-        let len = |row: &DiffRow| match row {
-            DiffRow::Line { text, .. }
-            | DiffRow::FileHeader(text)
-            | DiffRow::Finding { text, .. }
-            | DiffRow::HunkHeader { header: text, .. } => text.len(),
-        };
-        (0..row_count).max_by_key(|idx| len(&rows[*idx]))
-    });
 
     // The actual checkout (Working tree mode). Commit and full path are in the tooltip and menu.
     let checkout_facts = checkout.as_ref().map(|co| {
@@ -2936,13 +3473,21 @@ fn render_diffs_tab(
     } else {
         &diffs.changes
     };
-    let totals = shown_list.totals().filter(|(files, ..)| *files > 0);
-    let index_only_count = if branch_mode {
+    let totals = if show_worktree {
+        diffs.worktree_totals()
+    } else {
+        shown_list.totals().filter(|(files, ..)| *files > 0)
+    };
+    let index_only_count = if branch_mode || show_worktree {
         0
     } else {
         shown_list.index_only_count()
     };
-    let any_expanded = !shown_list.expanded.is_empty();
+    let any_expanded = if show_worktree {
+        !diffs.worktree_expanded.is_empty()
+    } else {
+        !shown_list.expanded.is_empty()
+    };
     let pull_badge = app.state.review_pull_badge(diffs.visible_branch());
     let pull_notice = app
         .state
@@ -3291,100 +3836,8 @@ fn render_diffs_tab(
         None
     };
 
-    let list_el = if !branch_mode && has_wt && row_count > 0 {
-        // Managed worktree mode keeps selectable hunk checkboxes & cross-review findings.
-        uniform_list(
-            "diff-lines-list",
-            row_count,
-            cx.processor(
-                move |app: &mut ZealGuiApp, range: std::ops::Range<usize>, _w, cx| {
-                    let Some(diffs) = app.state.right_pane.diffs(tab_id) else {
-                        return Vec::new();
-                    };
-                    let code_row_height = app.state.appearance.mono_row_height_px();
-                    let mono_px = app.state.appearance.mono_px();
-                    let mono_family = app.state.appearance.mono_font_family();
-                    let code_row = |bg: u32, color: u32, text: String| {
-                        div()
-                            .w_full()
-                            .h(px(code_row_height))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .font_family(mono_family)
-                            .whitespace_nowrap()
-                            .when(wrap, |el| el.overflow_hidden())
-                            .text_size(px(mono_px))
-                            .bg(ThemeTokens::color(bg))
-                            .text_color(ThemeTokens::color(color))
-                            .child(text)
-                    };
-                    range
-                        .filter_map(|idx| rows.get(idx).map(|row| (idx, row)))
-                        .map(|(idx, row)| match row {
-                            DiffRow::FileHeader(text) => code_row(
-                                tokens_copy.bg_surface_elevated,
-                                tokens_copy.text_primary,
-                                text.clone(),
-                            )
-                            .into_any_element(),
-                            DiffRow::HunkHeader { hunk_id, header } => {
-                                let hunk_id = hunk_id.clone();
-                                let (mark, color) = if diffs.is_hunk_merged(&hunk_id) {
-                                    ("merged", tokens_copy.success)
-                                } else if diffs.is_hunk_accepted(&hunk_id) {
-                                    ("[x]", tokens_copy.accent_text)
-                                } else {
-                                    ("[ ]", tokens_copy.text_muted)
-                                };
-                                code_row(tokens_copy.bg_pill, color, format!("{mark} {header}"))
-                                    .id(("diff-hunk", idx))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id)
-                                        {
-                                            diffs.toggle_hunk(&hunk_id);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .into_any_element()
-                            }
-                            DiffRow::Line { kind, text } => {
-                                let (bg, color) = match kind {
-                                    DiffLineKind::Add => {
-                                        (diff_tint(tokens_copy.success), tokens_copy.text_primary)
-                                    }
-                                    DiffLineKind::Remove => {
-                                        (diff_tint(tokens_copy.danger), tokens_copy.text_primary)
-                                    }
-                                    DiffLineKind::Context => {
-                                        (tokens_copy.bg_code, tokens_copy.text_secondary)
-                                    }
-                                };
-                                code_row(bg, color, text.clone()).into_any_element()
-                            }
-                            DiffRow::Finding { severity, text } => {
-                                let color = match severity {
-                                    ReviewSeverity::Critical => tokens_copy.danger,
-                                    ReviewSeverity::Warning => tokens_copy.warning,
-                                    ReviewSeverity::Info => tokens_copy.accent_text,
-                                };
-                                code_row(tokens_copy.bg_surface_elevated, color, text.clone())
-                                    .into_any_element()
-                            }
-                        })
-                        .collect()
-                },
-            ),
-        )
-        .when_some(longest_row, |list, widest| {
-            list.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                .with_width_from_item(widest)
-        })
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .into_any_element()
+    let list_el = if show_worktree {
+        render_worktree_files(app, tab_id, diffs, tokens, cx)
     } else {
         let active_list = if branch_mode {
             &diffs.branch.list
@@ -3396,6 +3849,7 @@ fn render_diffs_tab(
             tab_id,
             branch_mode,
             active_list,
+            diffs,
             &empty_base_label,
             has_wt,
             tokens,
@@ -3573,6 +4027,8 @@ fn render_diffs_tab(
                                         {
                                             if branch_mode {
                                                 diffs.branch.list.collapse_all();
+                                            } else if diffs.shows_worktree_diff() {
+                                                diffs.collapse_all_worktree();
                                             } else {
                                                 diffs.changes.collapse_all();
                                             }
@@ -3856,20 +4312,7 @@ fn render_files_tab(
     let Some(files) = app.state.right_pane.files(tab_id) else {
         return div().flex_1().into_any_element();
     };
-    let side_chat_targets: Vec<(u64, String)> = app
-        .state
-        .right_pane
-        .side_chat_tabs()
-        .into_iter()
-        .map(|(id, inst)| {
-            let label = if inst > 1 {
-                format!("@Side {inst}")
-            } else {
-                "@Side".to_string()
-            };
-            (id, label)
-        })
-        .collect();
+    let side_chat_targets = side_chat_mention_targets(app);
     let tokens_copy = *tokens;
 
     let root_label = files
@@ -4380,103 +4823,14 @@ fn render_files_tab(
                 .items_center()
                 .gap_1()
                 .when_some(mention_preview, |row, mention| {
-                    let m_main = mention.clone();
-                    let mut group = row.child(
-                        div()
-                            .id(("attach-mention-main", tab_id))
-                            .cursor_pointer()
-                            .tooltip(text_tooltip("Attach selected lines to main chat", tokens))
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(radius::TRIGGER))
-                            .bg(ThemeTokens::color(tokens.accent))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.bg_canvas))
-                            .child("@Main")
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                if !app.state.composer_text.is_empty()
-                                    && !app.state.composer_text.ends_with(' ')
-                                {
-                                    app.state.composer_text.push(' ');
-                                }
-                                app.state.composer_text.push_str(&m_main);
-                                app.state.composer_text.push(' ');
-                                app.state.composer_selection = None;
-                                app.state.focus_composer();
-                                cx.notify();
-                            })),
-                    );
-                    if side_chat_targets.len() > 1 {
-                        for (target_id, label) in &side_chat_targets {
-                            let target_id = *target_id;
-                            let m_side = mention.clone();
-                            group = group.child(
-                                div()
-                                    .id(("attach-mention-side-target", tab_id * 1000 + target_id))
-                                    .cursor_pointer()
-                                    .tooltip(text_tooltip(
-                                        format!(
-                                            "Attach selected lines to {}",
-                                            label.trim_start_matches('@')
-                                        ),
-                                        tokens,
-                                    ))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(radius::TRIGGER))
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.accent_text))
-                                    .child(label.clone())
-                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        app.state.right_pane.activate_tab_id(target_id);
-                                        if let Some(side) = app.state.right_pane.side_mut(target_id)
-                                        {
-                                            if !side.draft.is_empty() && !side.draft.ends_with(' ')
-                                            {
-                                                side.draft.push(' ');
-                                            }
-                                            side.draft.push_str(&m_side);
-                                            side.draft.push(' ');
-                                        }
-                                        app.state.input_focus = InputFocus::SideChatInput;
-                                        cx.notify();
-                                    })),
-                            );
-                        }
-                    } else {
-                        let m_side = mention;
-                        group = group.child(
-                            div()
-                                .id(("attach-mention-side", tab_id))
-                                .cursor_pointer()
-                                .tooltip(text_tooltip("Attach selected lines to Side Chat", tokens))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(radius::TRIGGER))
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.accent_text))
-                                .child("@Side")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    app.state.right_pane.open_tab(RightPaneTab::SideChat);
-                                    let draft = &mut app.state.right_pane.active_side_mut().draft;
-                                    if !draft.is_empty() && !draft.ends_with(' ') {
-                                        draft.push(' ');
-                                    }
-                                    draft.push_str(&m_side);
-                                    draft.push(' ');
-                                    app.state.input_focus = InputFocus::SideChatInput;
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    group
+                    row.child(render_mention_attach_buttons(
+                        "attach-mention",
+                        tab_id,
+                        mention,
+                        Some(&side_chat_targets),
+                        tokens,
+                        cx,
+                    ))
                 })
                 .when(open_path.is_some(), |row| {
                     row.child(
