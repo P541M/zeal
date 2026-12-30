@@ -3,7 +3,9 @@
 use crate::config::ZealConfig;
 use serde::{Deserialize, Serialize};
 use zeal_llm::parse_provider_and_model;
-use zeal_protocol::{BackendKind, LlmProviderKind};
+use zeal_protocol::{
+    ApiKeySource, BackendAvailability, BackendKind, LlmProviderKind, ProviderKeyStatus,
+};
 
 /// One provider that can be turned off. Echo has no ID.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -151,6 +153,91 @@ impl ZealConfig {
     ) -> bool {
         self.off_provider(backend, model, acp_agent).is_none()
     }
+}
+
+/// One switch of "Available for new chats".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRow {
+    pub id: ProviderId,
+    pub enabled: bool,
+    /// Installed, or holding an API key.
+    pub ready: bool,
+    pub ready_text: &'static str,
+    pub account_text: &'static str,
+}
+
+/// The switches: both CLIs, every ACP agent and the three direct APIs.
+///
+/// Built from what the daemon can offer, not from health checks, which may not have run.
+#[must_use]
+pub fn provider_rows(
+    available_backends: &[BackendAvailability],
+    provider_keys: &[ProviderKeyStatus],
+    config: &ZealConfig,
+) -> Vec<ProviderRow> {
+    let installed = |backend, agent: Option<&str>| {
+        available_backends.iter().any(|b| {
+            b.available
+                && b.backend == backend
+                && (agent.is_none() || b.acp_agent.as_deref() == agent)
+        })
+    };
+    let mut ids = vec![ProviderId::Claude, ProviderId::Codex];
+    let agents = available_backends
+        .iter()
+        .filter(|b| b.backend == BackendKind::Acp)
+        .filter_map(|b| b.acp_agent.clone().map(ProviderId::Acp));
+    // An agent that was removed keeps its switch while it is off.
+    let removed = config
+        .providers
+        .disabled
+        .iter()
+        .filter(|id| matches!(id, ProviderId::Acp(_)))
+        .cloned();
+    for id in agents.chain(removed) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids.extend(
+        [
+            LlmProviderKind::Anthropic,
+            LlmProviderKind::OpenAi,
+            LlmProviderKind::Gemini,
+        ]
+        .map(ProviderId::Native),
+    );
+
+    ids.into_iter()
+        .map(|id| {
+            let (ready, ready_text, account_text) = match &id {
+                ProviderId::Native(provider) => {
+                    let ready = provider_keys
+                        .iter()
+                        .any(|k| k.provider == *provider && k.source != ApiKeySource::None);
+                    let text = if ready { "API key set" } else { "No API key" };
+                    (ready, text, "Direct API, billed separately")
+                }
+                cli => {
+                    let ready = match cli {
+                        ProviderId::Claude => installed(BackendKind::Claude, None),
+                        ProviderId::Codex => installed(BackendKind::Codex, None),
+                        ProviderId::Acp(agent) => installed(BackendKind::Acp, Some(agent)),
+                        ProviderId::Native(_) => false,
+                    };
+                    let text = if ready { "Installed" } else { "Not installed" };
+                    (ready, text, "Sign-in not verified")
+                }
+            };
+            ProviderRow {
+                enabled: config.providers.is_enabled(&id),
+                id,
+                ready,
+                ready_text,
+                account_text,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

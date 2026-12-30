@@ -12,7 +12,7 @@ use crate::models::{
 };
 use crate::palette::CommandPaletteState;
 use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts};
-use crate::settings_model::{SettingsFocus, SettingsSection, SettingsViewState, provider_rows};
+use crate::settings_model::{SettingsFocus, SettingsSection, SettingsViewState};
 use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
 use crate::terminal_model::TerminalScreen;
 use crate::theme::{
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
-use zeal_core::{AppearanceConfig, ProviderId, set_provider_enabled_toml};
+use zeal_core::{AppearanceConfig, ProviderId, provider_rows, set_provider_enabled_toml};
 use zeal_protocol::ProviderKeyStatus;
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};

@@ -2,10 +2,10 @@
 
 use super::{group_label, grouped_card, setting_row, toggle_switch};
 use crate::actions::sanitize_single_line;
-use crate::settings_model::provider_rows;
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*};
+use zeal_core::provider_rows;
 
 pub(super) fn render(
     app: &ZealGuiApp,

@@ -15,6 +15,8 @@ use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
 use zeal_core::config::{BrowserViewport, ZealConfig, reset_tui_defaults_toml, set_tui_theme_toml};
+use zeal_core::{ProviderId, ProviderRow, provider_rows, set_provider_enabled_toml};
+use zeal_protocol::BackendAvailability;
 use zeal_protocol::{
     ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
     NamedCount, ProfileStats, ProviderKeyStatus, SandboxMode, SandboxSupport, SecretText,
@@ -71,6 +73,7 @@ impl<T> fmt::Debug for Hidden<T> {
 /// The settings file as the daemon last reported it.
 #[derive(Debug)]
 struct Config {
+    available_backends: Vec<BackendAvailability>,
     text: SecretText,
     sha256: String,
     provider_keys: Vec<ProviderKeyStatus>,
@@ -308,8 +311,9 @@ struct KeyEntry {
 }
 
 /// What a pressed `y` confirms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Confirm {
+    DisableProvider(ProviderId),
     CleanUp,
     DeleteKey(LlmProviderKind),
     ResetTuiDefaults,
@@ -340,6 +344,8 @@ pub struct SettingsModalState {
     editor: Option<Editor>,
     key_entry: Option<KeyEntry>,
     confirm: Option<Confirm>,
+    /// The Config tab shows the provider switches instead of its overview.
+    providers_open: bool,
     storage: Option<DiskUsageReport>,
     cleaned: Option<(u32, Vec<KeptWorktree>)>,
     /// Result of the last action, or why it was refused.
@@ -447,6 +453,9 @@ impl SettingsModalState {
                 return Some(Vec::new());
             }
             return Some(match (confirm, context.workspace_root) {
+                (Confirm::DisableProvider(provider), _) => {
+                    self.set_provider(&provider, false).into_iter().collect()
+                }
                 (Confirm::DeleteKey(provider), _) => {
                     vec![ClientCommand::DeleteProviderApiKey { provider }]
                 }
@@ -461,6 +470,15 @@ impl SettingsModalState {
                 (Confirm::CleanUp, None) => Vec::new(),
                 (Confirm::ResetTuiDefaults, _) => self.reset_tui_defaults().into_iter().collect(),
             });
+        }
+
+        if self.tab == SettingsTab::Config
+            && self.providers_open
+            && matches!(key.code, KeyCode::Esc | KeyCode::Char('p'))
+        {
+            self.providers_open = false;
+            self.scroll = 0;
+            return Some(Vec::new());
         }
 
         let mut commands = Vec::new();
@@ -505,6 +523,7 @@ impl SettingsModalState {
     fn switch(&mut self, tab: SettingsTab, context: SettingsContext<'_>) -> Vec<ClientCommand> {
         self.tab = tab;
         self.scroll = 0;
+        self.providers_open = false;
         self.message = None;
         self.load(context)
     }
@@ -547,6 +566,41 @@ impl SettingsModalState {
         commands
     }
 
+    /// The switches, while the file that holds them is in effect.
+    fn provider_rows(&self) -> Vec<ProviderRow> {
+        let Some(config) = self.config.as_ref().filter(|c| c.problem.is_none()) else {
+            return Vec::new();
+        };
+        ZealConfig::parse(Path::new("config.toml"), config.text.expose())
+            .map(|parsed| provider_rows(&config.available_backends, &config.provider_keys, &parsed))
+            .unwrap_or_default()
+    }
+
+    /// Turning a provider on saves at once. Turning it off asks first.
+    fn toggle_provider(&mut self, digit: char) -> Option<ClientCommand> {
+        let index = digit.to_digit(10)?.checked_sub(1)?;
+        let row = self.provider_rows().into_iter().nth(index as usize)?;
+        if row.enabled {
+            self.confirm = Some(Confirm::DisableProvider(row.id));
+            return None;
+        }
+        self.set_provider(&row.id, true)
+    }
+
+    fn set_provider(&mut self, id: &ProviderId, enabled: bool) -> Option<ClientCommand> {
+        let config = self.config.as_ref()?;
+        match set_provider_enabled_toml(config.text.expose(), id, enabled) {
+            Ok(updated) => Some(ClientCommand::UpdateSettings {
+                raw_toml: SecretText::new(updated),
+                expected_sha256: Some(config.sha256.clone()),
+            }),
+            Err(message) => {
+                self.message = Some(message);
+                None
+            }
+        }
+    }
+
     fn config_key(&mut self, c: char) -> Option<ClientCommand> {
         let provider = match c {
             'a' => LlmProviderKind::Anthropic,
@@ -569,6 +623,12 @@ impl SettingsModalState {
                 return None;
             }
             't' => return self.cycle_tui_theme(),
+            '1'..='9' if self.providers_open => return self.toggle_provider(c),
+            'p' => {
+                self.providers_open = true;
+                self.scroll = 0;
+                return None;
+            }
             'R' => {
                 self.confirm = Some(Confirm::ResetTuiDefaults);
                 return None;
@@ -692,6 +752,7 @@ impl SettingsModalState {
         text: SecretText,
         sha256: String,
         provider_keys: Vec<ProviderKeyStatus>,
+        available_backends: Vec<BackendAvailability>,
         restart_required: Vec<String>,
         problem: Option<String>,
         sandbox_support: Option<SandboxSupport>,
@@ -718,6 +779,7 @@ impl SettingsModalState {
             text,
             sha256,
             provider_keys,
+            available_backends,
             restart_required,
             problem,
             sandbox_support,
@@ -827,13 +889,22 @@ impl SettingsModalState {
                 ask,
             );
         }
-        match self.confirm {
+        match &self.confirm {
+            Some(Confirm::DisableProvider(provider)) => {
+                return Line::styled(
+                    format!(
+                        "Turn off {}? Existing chats keep working. y / n",
+                        escape_untrusted(&provider.label())
+                    ),
+                    ask,
+                );
+            }
             Some(Confirm::CleanUp) => {
                 return Line::styled("Remove worktrees without work of their own? y / n", ask);
             }
             Some(Confirm::DeleteKey(provider)) => {
                 return Line::styled(
-                    format!("Delete the stored {} key? y / n", provider_label(provider)),
+                    format!("Delete the stored {} key? y / n", provider_label(*provider)),
                     ask,
                 );
             }
@@ -860,8 +931,9 @@ impl SettingsModalState {
             SettingsTab::Profile => "d: range | r: refresh | Up/Down: scroll",
             SettingsTab::Skills => "Space: enable/disable | r: refresh | Up/Down: select",
             SettingsTab::Config if self.editor.is_some() => "Ctrl+S: save | Esc: cancel",
+            SettingsTab::Config if self.providers_open => "1-9: turn on or off | Esc/p: back",
             SettingsTab::Config => {
-                "e: edit | t: theme | R: reset TUI | a/o/g: set key | A/O/G: delete"
+                "e: edit | p: providers | t: theme | R: reset TUI | a/o/g: key | A/O/G: delete"
             }
             SettingsTab::Storage => "c: clean up worktrees | r: refresh",
         };
@@ -981,6 +1053,9 @@ impl SettingsModalState {
         let Some(config) = &self.config else {
             return vec![Line::from("Loading...")];
         };
+        if self.providers_open {
+            return self.provider_lines(theme);
+        }
         let mut lines = vec![heading("API Keys", theme)];
         for key in &config.provider_keys {
             let (source, style) = match key.source {
@@ -995,6 +1070,18 @@ impl SettingsModalState {
                 Span::raw(format!("  {:<10} ", provider_label(key.provider))),
                 Span::styled(source, style),
             ]));
+        }
+        let off: Vec<String> = self
+            .provider_rows()
+            .iter()
+            .filter(|row| !row.enabled)
+            .map(|row| escape_untrusted(&row.id.label()))
+            .collect();
+        if !off.is_empty() {
+            lines.push(Line::styled(
+                format!("Off for new chats: {}", off.join(", ")),
+                theme.warning(),
+            ));
         }
         if !config.restart_required.is_empty() {
             lines.push(Line::styled(
@@ -1034,6 +1121,42 @@ impl SettingsModalState {
                 text.lines()
                     .map(|line| Line::from(format!("  {}", escape_untrusted(line)))),
             );
+        }
+        lines
+    }
+
+    fn provider_lines(&self, theme: Theme) -> Vec<Line<'static>> {
+        let mut lines = vec![heading("Providers for new chats", theme)];
+        for (idx, row) in self.provider_rows().iter().enumerate() {
+            let number = if idx < 9 {
+                format!("[{}]", idx + 1)
+            } else {
+                "   ".to_string()
+            };
+            let (state, style) = if row.enabled {
+                ("on ", theme.success())
+            } else {
+                ("off", theme.warning())
+            };
+            lines.push(Line::from(vec![
+                Span::raw(format!("  {number} ")),
+                Span::styled(state, style),
+                Span::raw(format!(
+                    " {} - {}",
+                    escape_untrusted(&row.id.label()),
+                    row.ready_text
+                )),
+            ]));
+        }
+        if let Some(Confirm::DisableProvider(_)) = &self.confirm {
+            lines.push(Line::styled(
+                "New chats, tasks, reviews and subagents will stop using it.",
+                theme.warning(),
+            ));
+            lines.push(Line::styled(
+                "Queued tasks wait. Sign-in and keys are kept. No switch to a paid API.",
+                theme.warning(),
+            ));
         }
         lines
     }
@@ -1544,6 +1667,7 @@ mod tests {
                 provider: LlmProviderKind::Anthropic,
                 source: ApiKeySource::Environment,
             }],
+            Vec::new(),
             vec!["logging.level".to_string()],
             None,
             None,
@@ -1928,6 +2052,7 @@ mod tests {
                 sha256.to_string(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 None,
                 None,
                 true,
@@ -1980,6 +2105,7 @@ mod tests {
             "hash".to_string(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             Some("this file is not in effect: line 1".to_string()),
             None,
             false,
@@ -1993,6 +2119,7 @@ mod tests {
         state.set_config(
             SecretText::new("[sandbox]\nmode = \"workspace_write\"\n".to_string()),
             "hash".to_string(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             None,
@@ -2021,6 +2148,7 @@ mod tests {
         state.set_config(
             SecretText::new("[sandbox]\nmode = \"off\"\n".to_string()),
             "hash-off".to_string(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             None,
@@ -2065,5 +2193,37 @@ mod tests {
         assert!(state.takes_text());
         state.handle_key(press(KeyCode::Esc), CONTEXT);
         assert!(!state.takes_text());
+    }
+
+    #[test]
+    fn a_digit_turns_a_provider_off_only_after_confirming() {
+        let mut state = with_config("# mine\n");
+        assert!(draw(&state, 80, 24).contains("p: providers"));
+        let press = |state: &mut SettingsModalState, c| {
+            state
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                    SettingsContext::default(),
+                )
+                .expect("handled")
+        };
+        assert!(press(&mut state, 'p').is_empty());
+        let screen = draw(&state, 80, 24);
+        assert!(screen.contains("[2] on  Codex - Not installed"), "{screen}");
+        assert!(press(&mut state, '2').is_empty());
+        let screen = draw(&state, 80, 24);
+        assert!(screen.contains("Turn off Codex?"), "{screen}");
+        assert!(screen.contains("No switch to a paid API."), "{screen}");
+        assert!(press(&mut state, 'n').is_empty());
+
+        press(&mut state, '2');
+        let commands = press(&mut state, 'y');
+        let [ClientCommand::UpdateSettings { raw_toml, .. }] = commands.as_slice() else {
+            panic!("expected one save, got {commands:?}");
+        };
+        assert_eq!(
+            raw_toml.expose(),
+            "# mine\n\n[providers]\ndisabled = [\"codex\"]\n"
+        );
     }
 }

@@ -1,4 +1,4 @@
-use zeal_core::ProviderId;
+use zeal_core::{ProviderId, provider_rows};
 use zeal_gui::actions::{
     InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_session,
 };
@@ -7,7 +7,7 @@ use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::settings_model::{
     HeatmapGrid, NewSkillForm, OriginList, SettingsFocus, SettingsSection, TomlEditError,
     can_edit_skill, check_origin_entry, editor_lines, export_usage_csv, export_usage_json,
-    provider_rows, set_toml_value, step_value, validate_skill_markdown, weekday_from_iso,
+    set_toml_value, step_value, validate_skill_markdown, weekday_from_iso,
 };
 use zeal_gui::shortcuts::{Movement, ShortcutAction};
 use zeal_gui::state::{ChatBlock, GuiState};
