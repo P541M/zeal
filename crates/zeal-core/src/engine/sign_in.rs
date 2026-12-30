@@ -148,8 +148,9 @@ impl SignInState {
             // A `SignedIn` probe must not clear `Expired`, since the CLI may only
             // be reading a cached token that the server already rejected.
             (Some(CliSignIn::Expired), CliSignIn::SignedIn { .. }) => false,
-            // `Unknown` says nothing new.
-            (Some(known), CliSignIn::Unknown) if *known != CliSignIn::Unknown => false,
+            // `Unknown` says nothing new, but an old `SignedOut` must not keep blocking
+            // a user who may have signed in since.
+            (Some(CliSignIn::SignedIn { .. } | CliSignIn::Expired), CliSignIn::Unknown) => false,
             _ => self.cache.insert(backend, probed) != Some(probed),
         }
     }
@@ -400,7 +401,7 @@ impl SignInService {
             prev != Some(CliSignIn::Expired)
         };
         if changed {
-            self.spawn_sign_in_changed(settings_change);
+            self.spawn_sign_in_changed(settings_change, true);
         }
     }
 
@@ -424,7 +425,7 @@ impl SignInService {
             }
         };
         if was_expired {
-            self.spawn_sign_in_changed(settings_change);
+            self.spawn_sign_in_changed(settings_change, true);
         }
     }
 
@@ -484,7 +485,7 @@ impl SignInService {
                     (changed, version || ended)
                 };
                 if changed || refresh {
-                    service.spawn_sign_in_changed(settings_change.clone().filter(|_| changed));
+                    service.spawn_sign_in_changed(settings_change.clone(), changed);
                 }
             };
             let probed = tokio::select! {
@@ -517,7 +518,7 @@ impl SignInService {
             };
             if sign_in_changed || refresh {
                 service
-                    .broadcast_sign_in_changed(settings_change.filter(|_| sign_in_changed))
+                    .broadcast_sign_in_changed(settings_change, sign_in_changed)
                     .await;
             }
         });
@@ -683,7 +684,7 @@ impl SignInService {
             }
             if notify_change {
                 service
-                    .broadcast_sign_in_changed(settings_change.clone())
+                    .broadcast_sign_in_changed(settings_change.clone(), true)
                     .await;
             }
             if reprobe {
@@ -799,7 +800,7 @@ impl SignInService {
             }
             if notify_change {
                 service
-                    .broadcast_sign_in_changed(settings_change.clone())
+                    .broadcast_sign_in_changed(settings_change.clone(), true)
                     .await;
             }
             if reprobe {
@@ -863,18 +864,29 @@ impl SignInService {
         Ok(status)
     }
 
-    fn spawn_sign_in_changed(self: &Arc<Self>, settings_change: Option<SettingsChange>) {
+    fn spawn_sign_in_changed(
+        self: &Arc<Self>,
+        settings_change: Option<SettingsChange>,
+        announce: bool,
+    ) {
         let service = Arc::clone(self);
         let handle = tokio::spawn(async move {
-            service.broadcast_sign_in_changed(settings_change).await;
+            service
+                .broadcast_sign_in_changed(settings_change, announce)
+                .await;
         });
         self.record_task(handle);
     }
 
-    async fn broadcast_sign_in_changed(&self, settings_change: Option<SettingsChange>) {
+    /// Sends the health list, and the settings too if `announce` is set.
+    async fn broadcast_sign_in_changed(
+        &self,
+        settings_change: Option<SettingsChange>,
+        announce: bool,
+    ) {
         let secrets = settings_change.as_ref().map(|sc| sc.source.secrets());
         self.broadcast_health(secrets).await;
-        if let Some(change) = settings_change {
+        if let Some(change) = settings_change.filter(|_| announce) {
             let res = blocking(move || {
                 let mut applied = change.source.lock();
                 let state = change.sync(&mut applied)?;
@@ -1043,6 +1055,8 @@ mod tests {
         assert!(!state.apply_probe(backend, current, CliSignIn::Unknown));
         assert_eq!(state.cache.get(&backend), Some(&signed_in));
         assert!(state.apply_probe(backend, current, CliSignIn::SignedOut));
+        // Onboarding blocks on `SignedOut`, so a failed check must not keep it.
+        assert!(state.apply_probe(backend, current, CliSignIn::Unknown));
     }
 
     #[test]

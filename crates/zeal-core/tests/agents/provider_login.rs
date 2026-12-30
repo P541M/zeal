@@ -16,11 +16,11 @@ use zeal_agents::{
     PermissionCallback,
 };
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
-use zeal_llm::InMemorySecretStore;
+use zeal_llm::{InMemorySecretStore, SecretStore as _, SecretString};
 use zeal_protocol::{
-    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, EventEnvelope, ModelCatalog,
-    ProviderHealthEntry, ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase,
-    ServerEvent,
+    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, EventEnvelope, LlmProviderKind,
+    ModelCatalog, ProviderHealthEntry, ProviderHealthStatus, ProviderLoginFailure,
+    ProviderLoginMethod, ProviderLoginPhase, ServerEvent,
 };
 
 struct FailingBackend {
@@ -78,6 +78,12 @@ fn build_test_engine(
     std::fs::create_dir_all(&state_dir).unwrap();
     let store = EventStore::open(&db).expect("open store");
     let secrets = Arc::new(InMemorySecretStore::default());
+    secrets
+        .set_api_key(
+            LlmProviderKind::OpenAi,
+            &SecretString::new("fake-key".to_string()),
+        )
+        .unwrap();
     CoreEngine::with_shared_store(
         Arc::new(store),
         ZealConfig::default(),
@@ -896,6 +902,12 @@ async fn health_check_reports_when_each_cli_check_ends() {
             }
         }
         let providers = done.unwrap();
+        // A check that changed nothing still reports the stored API keys.
+        let openai = providers
+            .iter()
+            .find(|p| p.llm_provider == Some(LlmProviderKind::OpenAi))
+            .expect("OpenAI entry");
+        assert_eq!(openai.status, ProviderHealthStatus::Ready);
         let claude = cli(&providers, BackendKind::Claude);
         assert_eq!(claude.sign_in, Some(CliSignIn::SignedOut));
         assert_eq!(claude.cli_version, None);

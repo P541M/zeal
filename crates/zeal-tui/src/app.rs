@@ -1267,8 +1267,6 @@ impl TuiApp {
         self.close_modal();
     }
 
-    /// Builds the ordered list of rows shown in `Ctrl+P`, expanding the Native entry
-    /// per configured provider key when key statuses are known.
     /// The badge of a CLI choice that cannot run a turn until the user signs
     /// in. It stays selectable, because `/login` works from there.
     fn sign_in_problem(&self, option: &ModelModeOption) -> Option<&'static str> {
@@ -1286,6 +1284,8 @@ impl TuiApp {
         }
     }
 
+    /// Builds the ordered list of rows shown in `Ctrl+P`, expanding the Native entry
+    /// per configured provider key when key statuses are known.
     pub(crate) fn model_mode_choices(&self) -> Vec<ModelModeChoice> {
         let mut choices = Vec::new();
         let default_model = self
