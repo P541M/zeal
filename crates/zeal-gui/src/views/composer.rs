@@ -975,6 +975,7 @@ pub(crate) fn render_model_popover_anchored(
                         .when(!streaming, |el| el.cursor_pointer())
                         .when(streaming, |el| el.opacity(0.55))
                         .h(px(28.0))
+                        .flex_shrink_0()
                         .px_2()
                         .rounded(px(radius::ROW))
                         .when(selected, |el| {

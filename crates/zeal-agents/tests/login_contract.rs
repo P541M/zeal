@@ -692,6 +692,14 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
     );
     assert_eq!(old_probe.models, Some(Err(ModelListError::Unsupported)));
 
+    // Without `--safe-mode` the user's hooks would run, so no probe may omit it or retry without it.
+    let model_runs: Vec<_> = fake_login::read_log(&log)
+        .into_iter()
+        .filter(|e| e["is_claude_models"] == true)
+        .collect();
+    assert_eq!(model_runs.len(), 3);
+    assert!(model_runs.iter().all(|e| e["safe_mode"] == true));
+
     // DeviceCode on Claude => Unsupported without spawning.
     let (tx, _rx) = mpsc::channel(4);
     assert_eq!(

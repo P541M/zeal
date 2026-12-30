@@ -152,6 +152,7 @@ fn serve() {
                 "is_claude_login": is_claude_login,
                 "is_claude_logout": is_claude_logout,
                 "is_claude_models": is_claude_models,
+                "safe_mode": args.iter().any(|a| a == "--safe-mode"),
             }),
         );
     }
