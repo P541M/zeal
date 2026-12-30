@@ -3418,8 +3418,7 @@ impl ZealGuiApp {
         if let Some(tab_id) = self.state.right_pane.active_diffs_tab_id()
             && let Some(diffs) = self.state.right_pane.diffs_mut(tab_id)
         {
-            diffs.branch.active = false;
-            diffs.branch.menu = None;
+            diffs.branch.choose_mode(false);
             if let Some(ref path) = target_path {
                 diffs.focus_change_path(path);
             }
@@ -4402,7 +4401,10 @@ impl ZealGuiApp {
                 .diffs(diff_tab_id)
                 .map(|d| d.branch.menu_options(menu.side))
                 .unwrap_or_default();
-            let count = options.len();
+            // The base menu can end with "Use as default for this project".
+            let save_row = menu.side == crate::right_pane::BranchMenuSide::Base
+                && self.state.project_base_candidate(diff_tab_id).is_some();
+            let count = options.len() + usize::from(save_row);
             match key {
                 "escape" => {
                     if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id) {
@@ -4431,6 +4433,13 @@ impl ZealGuiApp {
                     {
                         m.selected_index = (m.selected_index + 1) % count;
                         self.branch_menu_scroll.scroll_to_item(m.selected_index);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "enter" if save_row && menu.selected_index == options.len() => {
+                    if let Some(cmd) = self.state.save_project_base(diff_tab_id) {
+                        self.send(cmd);
                     }
                     cx.notify();
                     return;

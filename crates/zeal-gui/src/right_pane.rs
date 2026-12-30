@@ -498,9 +498,11 @@ pub struct BranchMenu {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BranchReview {
     pub active: bool,
+    /// The user picked the mode in this tab, so the configured one no longer applies.
+    pub mode_chosen: bool,
     /// Full ref name, or `None` for the checkout's current `HEAD`.
     pub branch: Option<String>,
-    /// Full ref name, or `None` for the repository's default base.
+    /// Full ref name, or `None` for the configured or the repository's default base.
     pub base: Option<String>,
     pub comparison: Option<BranchComparison>,
     pub list: ChangesList,
@@ -528,6 +530,13 @@ impl BranchReview {
     #[must_use]
     pub(crate) fn awaits_generation(&self, generation: u64) -> bool {
         self.awaiting_summary == Some(generation) || self.awaiting_detail == Some(generation)
+    }
+
+    /// Picks Branch or Working tree mode for this tab.
+    pub fn choose_mode(&mut self, branch: bool) {
+        self.active = branch;
+        self.mode_chosen = true;
+        self.menu = None;
     }
 
     /// Selects a branch ref (`None` = current checkout), clearing the current file list.

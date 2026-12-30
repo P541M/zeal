@@ -417,6 +417,11 @@ Sandboxed processes cannot trace other processes, mount, create namespaces, or l
   [review]
   # default_reviewer = "codex"
   require_pre_merge_review = false
+  comparison = "branch"               # Desktop Review starts in "working_tree" (default) or "branch"
+  base = "refs/heads/develop"         # Absent: the repository's default branch
+
+  [review.projects]                   # Per project; also set from Settings and Review
+  'C:\code\app' = { comparison = "branch", base = "refs/heads/release" }
   ```
 
   ```bash

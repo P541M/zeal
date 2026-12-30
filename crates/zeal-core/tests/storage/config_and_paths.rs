@@ -865,3 +865,24 @@ fn provider_switches_keep_the_rest_of_the_file() {
     let config = ZealConfig::parse(std::path::Path::new("config.toml"), &on).expect("parse");
     assert!(config.providers.disabled.is_empty());
 }
+
+#[test]
+fn review_defaults_parse_and_refuse_a_base_that_is_not_a_full_ref() {
+    let parse = |raw: &str| ZealConfig::parse(std::path::Path::new("config.toml"), raw);
+    let cfg = parse(
+        "[review]\ncomparison = \"branch\"\nbase = \"refs/heads/develop\"\n\
+         [review.projects]\n'C:\\code\\app' = { base = \"refs/remotes/origin/release\" }\n",
+    )
+    .expect("parse");
+    assert_eq!(cfg.review.base.as_deref(), Some("refs/heads/develop"));
+    assert_eq!(cfg.review.projects[r"C:\code\app"].comparison, None);
+    for bad in [
+        "[review]\nbase = \"secret-name\"\n",
+        "[review.projects]\napp = { base = \"--secret-name\" }\n",
+        "[review]\nbase = \"refs/heads/secret-name\\n\"\n",
+    ] {
+        let err = parse(bad).expect_err(bad).to_string();
+        assert!(err.contains("[review] base"), "{err}");
+        assert!(!err.contains("secret-name"), "{err}");
+    }
+}

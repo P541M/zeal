@@ -1673,6 +1673,17 @@ fn render_changes_list(
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(sanitize_single_line(&reason)),
             )
+            .children(
+                app.state
+                    .default_base_note(tab_id)
+                    .filter(|_| branch_mode)
+                    .map(|note| {
+                        div()
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(note)
+                    }),
+            )
             .child(
                 div()
                     .flex()
@@ -2184,12 +2195,20 @@ fn render_diffs_tab(
 
     // Header describing the branch comparison (Branch mode).
     let comparison = diffs.branch.comparison.as_ref();
+    let (_, configured_base) = app
+        .state
+        .settings
+        .review_defaults(&app.state.workspace_root);
+    // What "Default" in the base menu stands for.
+    let fallback_base = configured_base
+        .as_deref()
+        .or_else(|| comparison.and_then(|c| c.default_base.as_deref()));
     let effective_base_ref = diffs
         .branch
         .base
         .as_deref()
         .or_else(|| comparison.and_then(|c| c.base.as_deref()))
-        .or_else(|| comparison.and_then(|c| c.default_base.as_deref()));
+        .or(fallback_base);
     let empty_base_label = effective_base_ref
         .map(|r| middle_elide(&sanitize_single_line(short_branch_ref(r)), 28))
         .unwrap_or_else(|| "the base branch".to_string());
@@ -2201,9 +2220,8 @@ fn render_diffs_tab(
             BranchMenuSide::Branch => diffs.branch.branch.clone(),
             BranchMenuSide::Base => diffs.branch.base.clone(),
         };
-        let default_base_short = comparison
-            .and_then(|c| c.default_base.as_deref())
-            .map(|r| middle_elide(&sanitize_single_line(short_branch_ref(r)), 22));
+        let default_base_short =
+            fallback_base.map(|r| middle_elide(&sanitize_single_line(short_branch_ref(r)), 22));
         let branches_partial = comparison.is_some_and(|c| c.branches_partial);
 
         let mut popover = div()
@@ -2239,8 +2257,7 @@ fn render_diffs_tab(
                     BranchMenuSide::Base => match &default_base_short {
                         Some(name) => (
                             format!("Default ({name})"),
-                            comparison
-                                .and_then(|c| c.default_base.as_deref())
+                            fallback_base
                                 .map(sanitize_single_line)
                                 .unwrap_or_else(|| "Repository default base".to_string()),
                         ),
@@ -2295,6 +2312,36 @@ fn render_diffs_tab(
                             }
                         }
                         if let Some(cmd) = app.state.request_branch_changes(tab_id, None) {
+                            app.send(cmd);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        if menu.side == BranchMenuSide::Base && app.state.project_base_candidate(tab_id).is_some() {
+            let save_index = diffs.branch.menu_options(menu.side).len();
+            popover = popover.child(
+                div()
+                    .id("review-base-save")
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .px_2()
+                    .rounded(px(radius::ROW))
+                    .when(menu.selected_index == save_index, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_row_hover))
+                    })
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                    .flex()
+                    .items_center()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.accent_text))
+                    .child("Use as default for this project")
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        if let Some(cmd) = app.state.save_project_base(tab_id) {
                             app.send(cmd);
                         }
                         cx.notify();
@@ -2608,8 +2655,7 @@ fn render_diffs_tab(
                                 move |app, _ev, _w, cx| {
                                     let needs_load =
                                         if let Some(d) = app.state.right_pane.diffs_mut(tab_id) {
-                                            d.branch.active = false;
-                                            d.branch.menu = None;
+                                            d.branch.choose_mode(false);
                                             d.changes.state.is_none()
                                         } else {
                                             false
@@ -2632,8 +2678,7 @@ fn render_diffs_tab(
                             .on_click(cx.listener(
                                 move |app, _ev, _w, cx| {
                                     if let Some(d) = app.state.right_pane.diffs_mut(tab_id) {
-                                        d.branch.active = true;
-                                        d.branch.menu = None;
+                                        d.branch.choose_mode(true);
                                     }
                                     if let Some(cmd) =
                                         app.state.request_branch_changes(tab_id, None)
