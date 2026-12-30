@@ -340,6 +340,17 @@ fn opening_settings_sections_dispatches_expected_commands() {
         ("browser", SettingsSection::BrowserPreview, None),
         ("agents", SettingsSection::Agents, None),
         ("profile", SettingsSection::Profile, None),
+        ("hex", SettingsSection::Appearance, Some("Accent color")),
+        (
+            "task errors",
+            SettingsSection::Notifications,
+            Some("Background task failed"),
+        ),
+        (
+            "idle timeout",
+            SettingsSection::General,
+            Some("Daemon idle shutdown"),
+        ),
         ("history", SettingsSection::History, None),
         ("git", SettingsSection::GitWorktrees, None),
         ("data", SettingsSection::DataStorage, None),

@@ -229,9 +229,7 @@ pub struct ZealGuiApp {
     last_applied_theme_mode: ThemeMode,
     last_applied_window_opacity: u8,
     last_applied_rem_size: f32,
-    pub(crate) theme_preset_menu_open: bool,
-    pub(crate) ui_font_menu_open: bool,
-    pub(crate) mono_font_menu_open: bool,
+    appearance_menu: Option<&'static str>,
     /// Side chat tab whose inline model picker popover is open, if any.
     pub(crate) side_model_menu_tab: Option<u64>,
     pub(crate) model_picker_selected: usize,
@@ -418,9 +416,7 @@ impl ZealGuiApp {
             last_applied_theme_mode,
             last_applied_window_opacity,
             last_applied_rem_size,
-            theme_preset_menu_open: false,
-            ui_font_menu_open: false,
-            mono_font_menu_open: false,
+            appearance_menu: None,
             side_model_menu_tab: None,
             model_picker_selected: 0,
             model_picker_origin: ModelPickerOrigin::Main,
@@ -2706,6 +2702,7 @@ impl ZealGuiApp {
     }
 
     fn open_settings_raw(&mut self) {
+        self.dismiss_settings_menus();
         self.state.settings.section_search.clear();
         self.state.settings.search_index = 0;
         self.state.settings.open_raw_editor();
@@ -2722,12 +2719,7 @@ impl ZealGuiApp {
     }
 
     fn dismiss_settings_menus(&mut self) -> bool {
-        let open =
-            self.theme_preset_menu_open || self.ui_font_menu_open || self.mono_font_menu_open;
-        self.theme_preset_menu_open = false;
-        self.ui_font_menu_open = false;
-        self.mono_font_menu_open = false;
-        open
+        self.appearance_menu.take().is_some()
     }
 
     pub(crate) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
@@ -2778,6 +2770,9 @@ impl ZealGuiApp {
             && !self.send(cmd)
         {
             self.state.settings.saving_config = false;
+            self.state
+                .settings
+                .show_error("Could not save. Reconnect and try again.");
         }
         cx.notify();
     }

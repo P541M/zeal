@@ -104,7 +104,7 @@ pub(super) fn render_about_section(
             }))
         });
     let detail = if disconnected {
-        Some("Not connected to Zeal.".to_string())
+        Some("Reconnect to check for updates.".to_string())
     } else if checking {
         None
     } else {
@@ -114,12 +114,8 @@ pub(super) fn render_about_section(
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(section_heading(
-            "About & Updates",
-            "This build of Zeal and newer releases.",
-            tokens,
-        ))
+        .gap_2()
+        .child(section_heading("About & Updates", "", tokens))
         .child(group_label("This build", tokens))
         .child(build_card)
         .child(group_label("Updates", tokens))
