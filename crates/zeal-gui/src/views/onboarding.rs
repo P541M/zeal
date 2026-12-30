@@ -1,11 +1,7 @@
-//! Single-dialog desktop first-run onboarding flow (issue #22).
-//!
-//! Renders inside the main desktop window with a 480 px max-width modal,
-//! 16 px corners and gutters, scrollable body, fixed Back / Skip / Continue
-//! footer, and secret-free provider health evidence.
-
+//! First-run connection choices and project setup.
+use super::Loading;
 use crate::actions::sanitize_single_line;
-use crate::icons::{Icon, brand_mark, lucide_icon};
+use crate::icons::{Icon, lucide_icon, provider_logo};
 use crate::models::{ProviderBrand, curated_catalog};
 use crate::state::{
     GuiState, NewProjectField, NewProjectMode, SetupAgentMode, SetupFocus, SetupStep,
@@ -13,12 +9,13 @@ use crate::state::{
 };
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, palette_modal, provider_login};
-use gpui::{
-    BoxShadow, Context, FontWeight, IntoElement, ParentElement, Styled, div, point, prelude::*, px,
-    rgba,
+use crate::zeal_mark::{
+    LAUNCH_FINAL_SIZE_PX, LAUNCH_TOTAL_DURATION, ZealMark, sample_launch_content,
 };
+use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use std::time::Instant;
 use zeal_protocol::{
-    ApiKeySource, BackendKind, ClientCommand, LlmProviderKind, ProviderHealthStatus, SetupStatus,
+    ApiKeySource, BackendKind, LlmProviderKind, ProviderHealthStatus, SetupStatus,
 };
 
 const DIALOG_MAX_WIDTH: f32 = 480.0;
@@ -109,16 +106,82 @@ pub(crate) fn render_onboarding(
     let resolving = app.state.setup.resolving;
     let step = app.state.setup.step;
 
-    let content = if resolving {
-        render_resolving(tokens, cx).into_any_element()
+    let reduced = app.state.appearance.reduced_motion;
+    let content = if let Some(reason) = &app.state.disconnected {
+        div()
+            .max_w(px(DIALOG_MAX_WIDTH))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .text_color(ThemeTokens::color(tokens.text_primary))
+            .when(app.state.reconnecting, |el| {
+                el.child(Loading::new("Reconnecting…", 74., tokens, reduced))
+            })
+            .when(!app.state.reconnecting, |el| {
+                el.text_size(px(font_size::BASE))
+                    .child(sanitize_single_line(reason))
+                    .when(!app.no_daemon && app.state.can_reconnect, |el| {
+                        el.child(
+                            div()
+                                .id("setup-reconnect")
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                .cursor_pointer()
+                                .p_2()
+                                .rounded(px(radius::CONTROL))
+                                .bg(ThemeTokens::color(tokens.surface_raised))
+                                .child("Reconnect")
+                                .on_click(cx.listener(|app, _, _, cx| app.reconnect_daemon(cx))),
+                        )
+                    })
+            })
+            .into_any_element()
+    } else if resolving {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .when(!app.setup_failed, |el| {
+                let mut loading = Loading::new("Checking local setup…", 74., tokens, reduced);
+                if !app.state.setup.skip_requested_while_resolving {
+                    loading.action = Some(
+                        div()
+                            .id("setup-later")
+                            .cursor_pointer()
+                            .p_2()
+                            .rounded(px(radius::CONTROL))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                            .child("Set up later")
+                            .on_click(cx.listener(|app, _, _, cx| app.skip_onboarding(cx)))
+                            .into_any_element(),
+                    );
+                }
+                el.child(loading)
+            })
+            .when(app.setup_failed, |el| {
+                el.child(
+                    div()
+                        .id("setup-retry")
+                        .cursor_pointer()
+                        .p_2()
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child("Couldn’t check local setup. Retry")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.retry_setup(cx);
+                        })),
+                )
+            })
+            .into_any_element()
     } else if step == SetupStep::Welcome {
-        render_welcome(tokens, cx).into_any_element()
+        render_welcome(app, tokens, cx).into_any_element()
     } else {
         render_dialog(app, tokens, progress, cx).into_any_element()
     };
 
     div()
         .id("onboarding-backdrop")
+        .overflow_y_scroll()
         .occlude()
         .size_full()
         .bg(ThemeTokens::color(tokens.surface_canvas))
@@ -130,126 +193,168 @@ pub(crate) fn render_onboarding(
         .child(content)
 }
 
-fn render_resolving(tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>) -> impl IntoElement {
-    div()
-        .id("onboarding-resolving")
-        .w_full()
-        .max_w(px(DIALOG_MAX_WIDTH))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap_4()
-        .child(brand_mark(48.0, tokens.text_primary))
-        .child(
-            div()
-                .text_size(px(28.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ThemeTokens::color(tokens.text_primary))
-                .child("Zeal"),
-        )
-        .child(
-            div()
-                .text_size(px(font_size::BASE))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child("Checking local setup…"),
-        )
-        .child(
-            div()
-                .id("onboarding-resolving-skip")
-                .cursor_pointer()
-                .px_3p5()
-                .py_1p5()
-                .rounded(px(radius::CONTROL))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                .focus(|s| s.border_color(ThemeTokens::color(tokens.border_focus)))
-                .text_size(px(font_size::BUTTON))
-                .text_color(ThemeTokens::color(tokens.text_primary))
-                .child("Set up later")
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    app.skip_onboarding(cx);
-                })),
-        )
+#[derive(Default)]
+pub(super) enum Intro {
+    #[default]
+    Ready,
+    Playing(Instant, f32, f32),
+    Done,
 }
 
-fn render_welcome(tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>) -> impl IntoElement {
+impl Intro {
+    pub(super) fn frame(
+        &mut self,
+        now: Instant,
+        eligible: bool,
+        reduced: bool,
+        w: f32,
+        h: f32,
+    ) -> Option<Instant> {
+        if eligible && !reduced {
+            match *self {
+                Self::Ready => {
+                    *self = Self::Playing(now, w, h);
+                    return Some(now);
+                }
+                Self::Playing(start, x, y)
+                    if (x, y) == (w, h) && now.duration_since(start) < LAUNCH_TOTAL_DURATION =>
+                {
+                    return Some(start);
+                }
+                _ => {}
+            }
+        }
+        *self = Self::Done;
+        None
+    }
+}
+
+fn render_welcome(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let (mark, elapsed) = match app.intro {
+        Intro::Playing(start, ..) => (ZealMark::launch(start), start.elapsed()),
+        _ => (ZealMark::rest(LAUNCH_FINAL_SIZE_PX), LAUNCH_TOTAL_DURATION),
+    };
+    let reveal = |index| {
+        let pose = sample_launch_content(elapsed, index, false);
+        div()
+            .relative()
+            .top(px(pose.translate_y_px))
+            .opacity(pose.opacity)
+            .when(pose.opacity == 0., |el| el.invisible())
+    };
+    let primary = ThemeTokens::color(tokens.text_primary);
+    let secondary = ThemeTokens::color(tokens.text_secondary);
+    let hover = ThemeTokens::color(tokens.bg_pill);
+    let focus = ThemeTokens::color(tokens.border_focus);
+    let setup = &app.state.setup;
+    let choice = |index, mode, icon, title: &'static str, detail: &'static str| {
+        let focused = setup.focus == SetupFocus::Primary && setup.agent_mode == mode;
+        reveal(index)
+            .id(("welcome-choice", index))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_3()
+            .rounded(px(radius::ROW))
+            .px_4()
+            .py_3()
+            .cursor_pointer()
+            .border_1()
+            .border_color(if focused {
+                focus
+            } else {
+                ThemeTokens::color(tokens.border_subtle)
+            })
+            .bg(ThemeTokens::color(tokens.surface_raised))
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.border_color(focus))
+            .child(lucide_icon(icon, 18., tokens.text_primary))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(
+                        div()
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(secondary)
+                            .child(detail),
+                    ),
+            )
+            .child(lucide_icon(Icon::ChevronRight, 15., tokens.text_secondary))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.state.setup.agent_mode = mode;
+                app.onboarding_continue(cx);
+            }))
+    };
     div()
-        .id("onboarding-welcome")
+        .id("welcome-column")
         .w_full()
-        .max_w(px(DIALOG_MAX_WIDTH))
+        .max_w(px(392.))
         .flex()
         .flex_col()
         .items_center()
-        .gap_6()
+        .text_color(primary)
+        .text_size(px(font_size::BASE))
+        .child(mark.foreground(tokens))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .child(brand_mark(64.0, tokens.text_primary))
-                .child(
-                    div()
-                        .text_size(px(32.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Zeal"),
-                )
-                .child(
-                    div()
-                        .text_size(px(font_size::BASE))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("Work on your code with the AI agent you choose."),
-                ),
+            reveal(0)
+                .mt_5()
+                .text_size(px(22.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Welcome to Zeal"),
         )
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .id("onboarding-get-started")
-                        .cursor_pointer()
-                        .px_4()
-                        .py_2()
-                        .rounded(px(radius::CONTROL))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.accent))
-                        .bg(ThemeTokens::color(tokens.accent))
-                        .hover(|s| s.opacity(0.92))
-                        .focus(|s| s.border_color(ThemeTokens::color(tokens.border_focus)))
-                        .text_size(px(font_size::BUTTON))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.surface_canvas))
-                        .child("Get started")
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.set_setup_step(SetupStep::Agent);
-                            app.send(ClientCommand::CheckProviderHealth);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("onboarding-set-up-later")
-                        .cursor_pointer()
-                        .px_4()
-                        .py_2()
-                        .rounded(px(radius::CONTROL))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                        .focus(|s| s.border_color(ThemeTokens::color(tokens.border_focus)))
-                        .text_size(px(font_size::BUTTON))
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child("Set up later")
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.skip_onboarding(cx);
-                        })),
-                ),
+            reveal(1)
+                .mt_1()
+                .mb_5()
+                .text_color(secondary)
+                .child("Choose how you’d like to connect."),
+        )
+        .child(choice(
+            2,
+            SetupAgentMode::Cli,
+            Icon::Terminal,
+            "Connect a coding agent",
+            "Use Codex, Claude Code or another CLI.",
+        ))
+        .child(
+            choice(
+                3,
+                SetupAgentMode::ApiKey,
+                Icon::KeyRound,
+                "Use an API key",
+                "Connect directly with your provider.",
+            )
+            .mt_2(),
+        )
+        .child(
+            reveal(4)
+                .id("welcome-skip")
+                .mt_4()
+                .px_3()
+                .py_1()
+                .cursor_pointer()
+                .rounded(px(radius::CONTROL))
+                .text_size(px(font_size::TRIGGER))
+                .text_color(secondary)
+                .when(setup.focus == SetupFocus::Skip, |s| {
+                    s.bg(hover).text_color(primary)
+                })
+                .hover(move |s| s.text_color(primary).bg(hover))
+                .child(if setup.manual_reopen {
+                    "Close"
+                } else {
+                    "Set up later in Settings"
+                })
+                .on_click(cx.listener(|app, _, _, cx| app.skip_onboarding(cx))),
         )
 }
 
@@ -265,7 +370,7 @@ fn render_dialog(
     let title = match step {
         SetupStep::Agent => "Connect an agent",
         SetupStep::Project => "Open a project",
-        SetupStep::Pending => "Opening workspace",
+        SetupStep::Pending => "Project",
         SetupStep::Welcome | SetupStep::Done => "Zeal",
     };
     let primary_label = match step {
@@ -277,247 +382,207 @@ fn render_dialog(
                 "Open project"
             }
         }
-        SetupStep::Pending => "Opening…",
+        SetupStep::Pending => "Continue",
         SetupStep::Welcome => "Get started",
         SetupStep::Done => "Done",
     };
     let status_error = app.state.setup.status_save_error.clone();
     let summary_text = (step == SetupStep::Agent).then(|| selected_summary(&app.state));
-    let wordmark_offset = (1.0 - progress) * 18.0;
-
     div()
+        .id("onboarding-dialog")
         .w_full()
         .max_w(px(DIALOG_MAX_WIDTH))
         .max_h_full()
+        .min_h_0()
+        .opacity(progress)
+        .mt(px((1.0 - progress) * 10.0))
         .flex()
         .flex_col()
-        .items_center()
-        .gap_4()
+        .overflow_hidden()
+        // Dialog header
         .child(
             div()
-                .mt(px(wordmark_offset))
-                .text_size(px(20.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ThemeTokens::color(tokens.text_primary))
-                .child("Zeal"),
-        )
-        .child(
-            div()
-                .id("onboarding-dialog")
-                .w_full()
-                .max_w(px(DIALOG_MAX_WIDTH))
-                .max_h_full()
-                .min_h_0()
-                .opacity(progress)
-                .mt(px((1.0 - progress) * 10.0))
-                .rounded(px(radius::MODAL))
-                .border_1()
+                .px_4()
+                .pt_4()
+                .pb_3()
+                .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.popover_bg()))
-                .shadow(vec![BoxShadow {
-                    color: rgba(0x0000_0040).into(),
-                    offset: point(px(0.0), px(12.0)),
-                    blur_radius: px(32.0),
-                    spread_radius: px(0.0),
-                }])
                 .flex()
-                .flex_col()
-                .overflow_hidden()
-                // Dialog header
+                .items_center()
+                .justify_between()
                 .child(
                     div()
-                        .px_4()
-                        .pt_4()
-                        .pb_3()
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                        .text_size(px(font_size::PAGE_TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id("onboarding-header-skip")
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(radius::CONTROL))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .focus(|s| {
+                            s.border_1()
+                                .border_color(ThemeTokens::color(tokens.border_focus))
+                        })
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(if app.state.setup.manual_reopen {
+                            "Close"
+                        } else {
+                            "Set up later"
+                        })
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.skip_onboarding(cx);
+                        })),
+                ),
+        )
+        // Scrollable body
+        .child(
+            div()
+                .id("onboarding-dialog-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_4()
+                .py_4()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(match step {
+                    SetupStep::Agent => render_agent_step(app, tokens, cx).into_any_element(),
+                    SetupStep::Project => render_project_step(app, tokens, cx).into_any_element(),
+                    SetupStep::Pending if status_error.is_none() => {
+                        render_pending_step(app, tokens).into_any_element()
+                    }
+                    SetupStep::Pending => div().into_any_element(),
+                    SetupStep::Welcome | SetupStep::Done => div().into_any_element(),
+                })
+                .when_some(status_error, |body, err| {
+                    body.child(
+                        div()
+                            .p_3()
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.danger))
+                            .bg(ThemeTokens::color(tokens.surface_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(font_size::TRIGGER))
+                                    .text_color(ThemeTokens::color(tokens.danger))
+                                    .child(format!(
+                                        "Could not save setup preference: {}",
+                                        sanitize_single_line(&err)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("onboarding-retry-status-save")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.bg_pill))
+                                    .text_size(px(font_size::TRIGGER))
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child("Retry")
+                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                        let target = if app.state.setup.session_confirmed {
+                                            SetupStatus::Complete
+                                        } else {
+                                            SetupStatus::Dismissed
+                                        };
+                                        if let Some(cmd) =
+                                            app.state.build_save_setup_status_command(target)
+                                        {
+                                            app.send(cmd);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                }),
+        )
+        // Fixed footer
+        .child(
+            div()
+                .px_4()
+                .py_3()
+                .border_t_1()
+                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when_some(summary_text, |footer, summary| {
+                    footer.child(
+                        div()
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .truncate()
+                            .child(format!("Selected: {}", sanitize_single_line(&summary))),
+                    )
+                })
+                .child(
+                    div()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
-                                .text_size(px(font_size::PAGE_TITLE))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .id("onboarding-back-btn")
+                                .when(!is_pending, |el| el.cursor_pointer())
+                                .when(is_pending, |el| el.opacity(0.45))
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(radius::CONTROL))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                                .when(!is_pending, |el| {
+                                    el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                                            app.onboarding_back(cx);
+                                        }))
+                                })
+                                .focus(|s| s.border_color(ThemeTokens::color(tokens.border_focus)))
+                                .text_size(px(font_size::BUTTON))
                                 .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(title),
+                                .child("Back"),
                         )
                         .child(
                             div()
-                                .id("onboarding-header-skip")
-                                .cursor_pointer()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(radius::CONTROL))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                .focus(|s| {
-                                    s.border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_focus))
-                                })
-                                .text_size(px(font_size::TRIGGER))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(if app.state.setup.manual_reopen {
-                                    "Close"
-                                } else {
-                                    "Set up later"
-                                })
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.skip_onboarding(cx);
-                                })),
-                        ),
-                )
-                // Scrollable body
-                .child(
-                    div()
-                        .id("onboarding-dialog-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px_4()
-                        .py_4()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(match step {
-                            SetupStep::Agent => {
-                                render_agent_step(app, tokens, cx).into_any_element()
-                            }
-                            SetupStep::Project => {
-                                render_project_step(app, tokens, cx).into_any_element()
-                            }
-                            SetupStep::Pending => {
-                                render_pending_step(app, tokens).into_any_element()
-                            }
-                            SetupStep::Welcome | SetupStep::Done => div().into_any_element(),
-                        })
-                        .when_some(status_error, |body, err| {
-                            body.child(
-                                div()
-                                    .p_3()
-                                    .rounded(px(radius::CONTROL))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.danger))
-                                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(font_size::TRIGGER))
-                                            .text_color(ThemeTokens::color(tokens.danger))
-                                            .child(format!(
-                                                "Could not save setup preference: {}",
-                                                sanitize_single_line(&err)
-                                            )),
+                                .id("onboarding-continue-btn")
+                                .when(continue_enabled && !is_pending, |el| {
+                                    el.cursor_pointer().hover(|s| s.opacity(0.92)).on_click(
+                                        cx.listener(|app, _ev, _w, cx| {
+                                            app.onboarding_continue(cx);
+                                        }),
                                     )
-                                    .child(
-                                        div()
-                                            .id("onboarding-retry-status-save")
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(px(radius::CONTROL))
-                                            .bg(ThemeTokens::color(tokens.bg_pill))
-                                            .text_size(px(font_size::TRIGGER))
-                                            .text_color(ThemeTokens::color(tokens.text_primary))
-                                            .child("Retry")
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                                let target = if app.state.setup.session_confirmed {
-                                                    SetupStatus::Complete
-                                                } else {
-                                                    SetupStatus::Dismissed
-                                                };
-                                                if let Some(cmd) = app
-                                                    .state
-                                                    .build_save_setup_status_command(target)
-                                                {
-                                                    app.send(cmd);
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                        }),
-                )
-                // Fixed footer
-                .child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .border_t_1()
-                        .border_color(ThemeTokens::color(tokens.border_hairline))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .when_some(summary_text, |footer, summary| {
-                            footer.child(
-                                div()
-                                    .text_size(px(font_size::TRIGGER))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .truncate()
-                                    .child(format!("Selected: {}", sanitize_single_line(&summary))),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .id("onboarding-back-btn")
-                                        .when(!is_pending, |el| el.cursor_pointer())
-                                        .when(is_pending, |el| el.opacity(0.45))
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded(px(radius::CONTROL))
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                                        .when(!is_pending, |el| {
-                                            el.hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                                    app.onboarding_back(cx);
-                                                }))
-                                        })
-                                        .focus(|s| {
-                                            s.border_color(ThemeTokens::color(tokens.border_focus))
-                                        })
-                                        .text_size(px(font_size::BUTTON))
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child("Back"),
-                                )
-                                .child(
-                                    div()
-                                        .id("onboarding-continue-btn")
-                                        .when(continue_enabled && !is_pending, |el| {
-                                            el.cursor_pointer().hover(|s| s.opacity(0.92)).on_click(
-                                                cx.listener(|app, _ev, _w, cx| {
-                                                    app.onboarding_continue(cx);
-                                                }),
-                                            )
-                                        })
-                                        .when(!continue_enabled || is_pending, |el| {
-                                            el.opacity(0.45)
-                                        })
-                                        .px_4()
-                                        .py_1p5()
-                                        .rounded(px(radius::CONTROL))
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.accent))
-                                        .bg(ThemeTokens::color(tokens.accent))
-                                        .focus(|s| {
-                                            s.border_color(ThemeTokens::color(tokens.border_focus))
-                                        })
-                                        .text_size(px(font_size::BUTTON))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.surface_canvas))
-                                        .child(primary_label),
-                                ),
+                                })
+                                .when(!continue_enabled || is_pending, |el| el.opacity(0.45))
+                                .px_4()
+                                .py_1p5()
+                                .rounded(px(radius::CONTROL))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.accent))
+                                .bg(ThemeTokens::color(tokens.accent))
+                                .focus(|s| s.border_color(ThemeTokens::color(tokens.border_focus)))
+                                .text_size(px(font_size::BUTTON))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.surface_canvas))
+                                .child(primary_label),
                         ),
                 ),
         )
@@ -573,7 +638,7 @@ fn render_agent_step(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child("Use an existing coding agent")
+                        .child("Coding agent")
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.clear_setup_secret_draft();
                             app.state.setup.agent_mode = SetupAgentMode::Cli;
@@ -766,6 +831,13 @@ fn render_cli_choices(
     let selected_launchable = app
         .state
         .cli_backend_launchable(selected_backend, selected_acp.as_deref());
+    let billing = app
+        .state
+        .setup
+        .offline_notice
+        .as_deref()
+        .unwrap_or("Your CLI manages sign-in and billing.")
+        .to_owned();
     let install_hint = (!selected_launchable).then(|| cli_install_hint(selected_backend));
 
     div()
@@ -784,9 +856,12 @@ fn render_cli_choices(
                         .min_w_0()
                         .text_size(px(font_size::TRIGGER))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("Your coding agent CLI manages sign-in and subscription terms."),
+                        .child(billing),
                 )
-                .child(
+                .when(app.checking_providers, |el| {
+                    el.child(Loading::new("Checking agents…", 16., tokens, app.state.appearance.reduced_motion))
+                })
+                .when(!app.checking_providers, |el| el.child(
                     div()
                         .id("onboarding-check-again")
                         .cursor_pointer()
@@ -802,21 +877,22 @@ fn render_cli_choices(
                         .text_color(ThemeTokens::color(tokens.text_primary))
                         .child("Check again")
                         .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.setup.offline_notice = None;
-                            app.send(ClientCommand::CheckProviderHealth);
+                            app.check_agents();
                             cx.notify();
                         })),
-                ),
+                )),
         )
         .children(rows.into_iter().enumerate().map(
             |(idx, (backend, acp, name, label, launchable))| {
                 let selected = backend == selected_backend && acp == selected_acp;
                 div()
                     .id(("onboarding-cli-row", idx))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                    .active(|s| s.border_color(ThemeTokens::color(tokens.border_focus)))
                     .cursor_pointer()
                     .w_full()
                     .px_3()
-                    .py_2()
+                    .py_1p5()
                     .rounded(px(radius::ROW))
                     .border_1()
                     .border_color(ThemeTokens::color(if selected {
@@ -844,15 +920,11 @@ fn render_cli_choices(
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(lucide_icon(
-                                Icon::Terminal,
-                                14.0,
-                                if selected {
-                                    tokens.accent_text
-                                } else {
-                                    tokens.text_secondary
-                                },
-                            ))
+                            .child(match backend {
+                                BackendKind::Claude => provider_logo(ProviderBrand::ClaudeCode, 16., tokens.text_primary),
+                                BackendKind::Codex => provider_logo(ProviderBrand::Codex, 16., tokens.text_primary),
+                                _ => lucide_icon(Icon::Terminal, 16., tokens.text_secondary),
+                            })
                             .child(
                                 div()
                                     .text_size(px(font_size::BASE))
@@ -865,9 +937,9 @@ fn render_cli_choices(
                         div()
                             .text_size(px(font_size::TRIGGER))
                             .text_color(ThemeTokens::color(if launchable {
-                                tokens.text_secondary
+                                tokens.text_primary
                             } else {
-                                tokens.warning
+                                tokens.text_secondary
                             }))
                             .child(label),
                     )
@@ -948,7 +1020,7 @@ fn render_api_key_choices(
                 .text_size(px(font_size::TRIGGER))
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(
-                    "Direct API usage is billed separately by your provider. Keys are stored in your OS keychain only when you click Save key.",
+                    "Your provider bills API usage separately. Save key stores it in your OS keychain.",
                 ),
         )
         .child(
@@ -998,7 +1070,7 @@ fn render_api_key_choices(
                             } else {
                                 tokens.text_primary
                             }))
-                            .child(provider_display_name(provider))
+                            .gap_1().child(provider_logo(provider_brand(provider),15.,tokens.text_primary)).child(provider_display_name(provider))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 // Always clear unsubmitted secret draft when switching providers.
                                 app.state.clear_setup_secret_draft();
@@ -1244,33 +1316,35 @@ fn render_project_step(
 }
 
 fn render_pending_step(app: &ZealGuiApp, tokens: &ThemeTokens) -> impl IntoElement {
-    let target = app
-        .state
-        .setup
-        .pending_project_root
-        .as_deref()
-        .map(sanitize_single_line)
-        .unwrap_or_default();
-    div()
-        .py_6()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .text_size(px(font_size::BASE))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(tokens.text_primary))
-                .child("Opening your project…"),
-        )
-        .when(!target.is_empty(), |col| {
-            col.child(
-                div()
-                    .text_size(px(font_size::TRIGGER))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .truncate()
-                    .child(target),
-            )
-        })
+    div().flex().justify_center().child(Loading::new(
+        "Opening your project…",
+        40.,
+        tokens,
+        app.state.appearance.reduced_motion,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    #[test]
+    fn intro_is_one_shot_and_settles_on_interruption() {
+        let now = Instant::now();
+        let mut intro = Intro::default();
+        assert_eq!(intro.frame(now, true, false, 800., 600.), Some(now));
+        assert_eq!(intro.frame(now, true, false, 790., 600.), None);
+        assert_eq!(intro.frame(now, true, false, 800., 600.), None);
+        for (eligible, reduced) in [(false, false), (true, true)] {
+            let mut intro = Intro::default();
+            assert_eq!(intro.frame(now, eligible, reduced, 800., 600.), None);
+            assert_eq!(intro.frame(now, true, false, 800., 600.), None);
+        }
+        let mut intro = Intro::default();
+        intro.frame(now, true, false, 800., 600.);
+        assert_eq!(
+            intro.frame(now + LAUNCH_TOTAL_DURATION, true, false, 800., 600.),
+            None
+        );
+    }
 }

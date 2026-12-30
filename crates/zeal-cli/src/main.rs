@@ -19,7 +19,7 @@ use zeal_core::{
 use zeal_daemon::{DaemonClient, DaemonServer};
 #[cfg(feature = "gui")]
 use zeal_gui::{
-    GuiError, GuiLaunchOptions, StartupErrorReport, SurfaceStyle, ThemeMode, run_gui,
+    GuiLaunchOptions, StartupErrorReport, SurfaceStyle, ThemeMode, run_gui,
     run_startup_error_window,
 };
 use zeal_llm::{KeyringSecretStore, SecretStore, SecretString};
@@ -2169,6 +2169,7 @@ fn main() -> Result<()> {
                     &paths.state_dir,
                 )
             });
+            let reduced_motion = config.appearance.reduced_motion;
             let in_process_engine = if cli.no_daemon {
                 match build_engine(&paths, config) {
                     Ok(engine) => Some(engine),
@@ -2194,6 +2195,8 @@ fn main() -> Result<()> {
             };
             let recovery_paths = paths.clone();
             let opts = GuiLaunchOptions {
+                log_path: log_path.clone(),
+                reduced_motion,
                 paths,
                 exe_path,
                 no_daemon: cli.no_daemon,
@@ -2211,13 +2214,12 @@ fn main() -> Result<()> {
                 console::release();
             }
             if let Err(err) = run_gui(opts) {
-                let open_window = !matches!(err, GuiError::Window(_));
                 let report =
                     StartupErrorReport::from_gui_error(&err, Some(&recovery_paths), log_path);
                 return Err(report_gui_startup_error(
                     report,
                     Some(recovery_paths),
-                    open_window,
+                    false,
                 ));
             }
             return Ok(());

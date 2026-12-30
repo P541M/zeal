@@ -156,7 +156,21 @@ pub(crate) fn render_profile_section(
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("Loading profile statistics…"),
+                    .when(
+                        !settings.feedback_is_error && app.state.disconnected.is_none(),
+                        |el| {
+                            el.child(super::Loading::new(
+                                "Loading profile statistics…",
+                                32.,
+                                tokens,
+                                app.state.appearance.reduced_motion,
+                            ))
+                        },
+                    )
+                    .when(settings.feedback_is_error, |el| {
+                        el.text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("Couldn’t load activity. Try Refresh.")
+                    }),
             );
     };
 

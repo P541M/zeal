@@ -61,6 +61,14 @@ pub(crate) fn render_chat_canvas(
         .gap(px(if compact { 8.0 } else { 16.0 }))
         .py(px(if compact { 12.0 } else { 24.0 }));
 
+    if app.state.replaying && app.state.blocks.is_empty() && app.state.disconnected.is_none() {
+        column = column.child(super::Loading::new(
+            "Restoring session…",
+            32.,
+            tokens,
+            app.state.appearance.reduced_motion,
+        ));
+    }
     if let Some(banner) = app
         .state
         .trust_banner

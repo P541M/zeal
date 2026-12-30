@@ -227,6 +227,10 @@ pub struct ZealGuiApp {
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
     activity_anim: SmoothValue,
+    intro: onboarding::Intro,
+    setup_failed: bool,
+    checking_providers: bool,
+    setup_check_started: Instant,
     onboarding_anim: SmoothValue,
     onboarding_progress_val: f32,
     context_gauge_anim: SmoothValue,
@@ -394,6 +398,10 @@ impl ZealGuiApp {
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             activity_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            intro: Default::default(),
+            setup_failed: false,
+            checking_providers: false,
+            setup_check_started: Instant::now(),
             onboarding_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
             onboarding_progress_val: 0.0,
             context_gauge_anim: SmoothValue::new(gauge_init, CONTEXT_RING_DURATION),
@@ -498,7 +506,9 @@ impl ZealGuiApp {
                         Instant::now(),
                         app.state.appearance.reduced_motion,
                     );
-                    if next_caret != app.caret_visible {
+                    if next_caret != app.caret_visible
+                        && !(app.state.setup.open && app.state.setup.step == SetupStep::Welcome)
+                    {
                         app.caret_visible = next_caret;
                         cx.notify();
                     }
@@ -546,6 +556,18 @@ impl ZealGuiApp {
             }
         };
         self.flush_provider_login_effects(cx);
+        if self.state.disconnected.is_none()
+            && self.setup_check_started.elapsed() >= Duration::from_secs(10)
+        {
+            if self.state.setup.resolving && !self.setup_failed {
+                self.setup_failed = true;
+                changed = true;
+            }
+            if self.checking_providers {
+                self.provider_check_failed();
+                changed = true;
+            }
+        }
         if projects_listed {
             self.probe_projects(cx);
         }
@@ -609,6 +631,23 @@ impl ZealGuiApp {
         let is_session_list = matches!(envelope.event, ServerEvent::SessionList { .. });
         let previous_root = is_session_list.then(|| self.state.workspace_root.clone());
         let was_awaiting_initial = self.state.awaiting_initial_workspace;
+        if self.state.setup.resolving
+            && matches!(
+                envelope.event,
+                ServerEvent::CommandRejected { .. } | ServerEvent::Error { .. }
+            )
+        {
+            self.setup_failed = true;
+        }
+        if self.checking_providers {
+            match envelope.event {
+                ServerEvent::ProviderHealthUpdated { .. } => self.checking_providers = false,
+                ServerEvent::CommandRejected { .. } | ServerEvent::Error { .. } => {
+                    self.provider_check_failed();
+                }
+                _ => {}
+            }
+        }
         self.state.apply_event(envelope);
         for cmd in self.state.take_connection_commands() {
             if !self.send(cmd) {
@@ -639,7 +678,10 @@ impl ZealGuiApp {
                 });
             }
         }
-        if self.state.setup.session_confirmed && self.state.setup.awaiting_status_save.is_none() {
+        if self.state.setup.session_confirmed
+            && self.state.setup.status_save_error.is_none()
+            && self.state.setup.awaiting_status_save.is_none()
+        {
             if self.state.setup.manual_reopen {
                 self.state.setup.session_confirmed = false;
                 self.state.close_setup_preserving_session();
@@ -898,7 +940,11 @@ impl ZealGuiApp {
 
     /// Connects again without blocking the window. Starting a daemon takes seconds.
     pub(crate) fn reconnect_daemon(&mut self, cx: &mut Context<Self>) {
-        if self.no_daemon || self.state.reconnecting || self.state.disconnected.is_none() {
+        if self.no_daemon
+            || !self.state.can_reconnect
+            || self.state.reconnecting
+            || self.state.disconnected.is_none()
+        {
             return;
         }
         self.state.reconnecting = true;
@@ -925,6 +971,7 @@ impl ZealGuiApp {
                 let wake = new_bridge.wake_handle();
                 self.bridge = new_bridge;
                 self._poller = Self::spawn_event_loop(wake, cx);
+                self.setup_failed = false;
                 self.state.connection_restored();
                 self.state.right_pane.forget_terminals();
                 self.state.forget_browser();
@@ -932,11 +979,14 @@ impl ZealGuiApp {
                     diffs.mark_outdated();
                 }
                 self.send(ClientCommand::GetSettings);
-                self.send(ClientCommand::CheckProviderHealth);
+                self.check_agents();
                 self.send(ClientCommand::ListSessions);
                 if let Some(session_id) = self.state.active_session_id.clone() {
                     self.load_session(&session_id);
-                } else if self.state.has_workspace() {
+                } else if self.state.has_workspace()
+                    && !self.state.setup.open
+                    && !self.state.setup.resolving
+                {
                     // The draft belongs to the session that is created now.
                     let draft = self.state.take_composer_draft();
                     self.create_new_session(cx);
@@ -1831,11 +1881,39 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    fn provider_check_failed(&mut self) {
+        self.checking_providers = false;
+        self.state.setup.offline_notice =
+            Some("Couldn’t refresh agents. Check again to retry.".into());
+    }
+
+    fn check_agents(&mut self) {
+        self.setup_check_started = Instant::now();
+        self.state.setup.offline_notice = None;
+        self.checking_providers = self.send(ClientCommand::CheckProviderHealth);
+        if !self.checking_providers {
+            self.provider_check_failed();
+        }
+    }
+
+    fn retry_setup(&mut self, cx: &mut Context<Self>) {
+        self.setup_check_started = Instant::now();
+        self.setup_failed = !self.send(ClientCommand::GetSettings);
+        self.send(ClientCommand::ListSessions);
+        cx.notify();
+    }
+
     pub(crate) fn onboarding_continue(&mut self, cx: &mut Context<Self>) {
         match self.state.setup.step {
             SetupStep::Welcome => {
                 self.state.set_setup_step(SetupStep::Agent);
-                self.send(ClientCommand::CheckProviderHealth);
+                if self.state.setup.agent_mode == SetupAgentMode::ApiKey {
+                    self.state
+                        .settings
+                        .begin_api_key_entry(self.state.setup.selected_provider);
+                    self.state.setup.focus = SetupFocus::ApiKey;
+                }
+                self.check_agents();
             }
             SetupStep::Agent => {
                 if !self.state.setup_continue_enabled() {
@@ -1875,8 +1953,16 @@ impl ZealGuiApp {
         let key = ks.key.as_str();
         let primary_mod = ks.modifiers.control || ks.modifiers.platform;
 
+        if self.state.disconnected.is_some() {
+            if key == "enter" {
+                self.reconnect_daemon(cx);
+            }
+            return;
+        }
         if self.state.setup.resolving {
-            if key == "escape" {
+            if key == "enter" && self.setup_failed {
+                self.retry_setup(cx);
+            } else if key == "escape" {
                 self.skip_onboarding(cx);
             }
             return;
@@ -1886,11 +1972,43 @@ impl ZealGuiApp {
         }
         match self.state.setup.step {
             SetupStep::Welcome => {
-                if key == "escape" {
-                    self.skip_onboarding(cx);
-                } else if key == "enter" && !event.is_held {
-                    self.onboarding_continue(cx);
+                if event.is_held {
+                    return;
                 }
+                let playing = matches!(self.intro, onboarding::Intro::Playing(..));
+                self.intro = onboarding::Intro::Done;
+                match key {
+                    "escape" if !playing => self.skip_onboarding(cx),
+                    "enter" | "space" if self.state.setup.focus == SetupFocus::Skip => {
+                        self.skip_onboarding(cx)
+                    }
+                    "enter" | "space" => self.onboarding_continue(cx),
+                    "tab" | "up" | "down" => {
+                        let setup = &mut self.state.setup;
+                        let i = if setup.focus == SetupFocus::Skip {
+                            2
+                        } else {
+                            usize::from(setup.agent_mode == SetupAgentMode::ApiKey)
+                        };
+                        let next = (i + if key == "up" || ks.modifiers.shift {
+                            2
+                        } else {
+                            1
+                        }) % 3;
+                        setup.focus = if next == 2 {
+                            SetupFocus::Skip
+                        } else {
+                            SetupFocus::Primary
+                        };
+                        setup.agent_mode = if next == 1 {
+                            SetupAgentMode::ApiKey
+                        } else {
+                            SetupAgentMode::Cli
+                        };
+                    }
+                    _ => {}
+                }
+                cx.notify();
             }
             SetupStep::Agent => {
                 if key == "escape" {
@@ -3882,7 +4000,9 @@ impl ZealGuiApp {
             }
             return;
         }
-        if target == KeyTarget::Onboarding || self.state.setup.resolving {
+        if (target == KeyTarget::Onboarding || self.state.setup.resolving)
+            && self.state.pending_approvals.is_empty()
+        {
             self.handle_onboarding_key(event, cx);
             return;
         }
@@ -4866,7 +4986,23 @@ impl Render for ZealGuiApp {
         }
 
         let ui_font_family = self.state.appearance.ui_font_family();
-        if self.state.setup.open || self.state.setup.resolving {
+        if !self.state.setup.resolving {
+            let welcome = self.state.setup.open
+                && self.state.setup.step == SetupStep::Welcome
+                && self.state.pending_approvals.is_empty()
+                && !self.state.setup.manual_reopen
+                && self.state.disconnected.is_none();
+            if self
+                .intro
+                .frame(now, welcome, reduced_motion, vp_w, vp_h)
+                .is_some()
+            {
+                window.request_animation_frame();
+            }
+        }
+        if (self.state.setup.open || self.state.setup.resolving)
+            && self.state.pending_approvals.is_empty()
+        {
             return div()
                 .id("zeal-root")
                 .when_some(ui_font_family, |el, family| el.font_family(family))
@@ -4878,7 +5014,24 @@ impl Render for ZealGuiApp {
                 .child(onboarding::render_onboarding(self, &tokens, cx))
                 .into_any_element();
         }
-        let body = if self.state.is_launchpad() {
+        let body = if self.state.disconnected.is_none()
+            && self.state.active_session_id.is_none()
+            && self.state.awaiting_initial_workspace
+            && !self.state.has_workspace()
+        {
+            div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .child(Loading::new(
+                    "Loading workspace…",
+                    74.,
+                    &tokens,
+                    reduced_motion,
+                ))
+                .into_any_element()
+        } else if self.state.is_launchpad() {
             launchpad::render_launchpad(self, &tokens, cx).into_any_element()
         } else {
             chat::render_chat_canvas(self, conversation_w, &tokens, cx).into_any_element()
@@ -5094,21 +5247,25 @@ impl Render for ZealGuiApp {
                                         .text_color(ThemeTokens::color(tokens.danger))
                                         .child(sanitize_single_line(&reason).to_string()),
                                 )
-                                .when(can_reconnect, |row| {
+                                .when(reconnecting, |row| {
+                                    row.child(Loading::new(
+                                        "Reconnecting…",
+                                        18.,
+                                        &tokens,
+                                        reduced_motion,
+                                    ))
+                                })
+                                .when(can_reconnect && !reconnecting, |row| {
                                     row.child(
                                         div()
                                             .id("reconnect-btn")
-                                            .when(!reconnecting, |el| el.cursor_pointer())
+                                            .cursor_pointer()
                                             .px_2p5()
                                             .py_0p5()
                                             .rounded(px(radius::TRIGGER))
                                             .bg(ThemeTokens::color(tokens.accent))
                                             .text_color(ThemeTokens::color(tokens.surface_canvas))
-                                            .child(if reconnecting {
-                                                "Reconnecting…"
-                                            } else {
-                                                "Reconnect"
-                                            })
+                                            .child("Reconnect")
                                             .on_click(cx.listener(|app, _ev, _w, cx| {
                                                 app.reconnect_daemon(cx);
                                             })),
@@ -5503,6 +5660,65 @@ pub(crate) fn classify_model_selection(streaming: bool, reselect: bool) -> Model
         ModelSelectionOutcome::Switch
     }
 }
+#[derive(IntoElement)]
+pub(crate) struct Loading {
+    label: &'static str,
+    size: f32,
+    foreground: u32,
+    secondary: u32,
+    reduced: bool,
+    action: Option<gpui::AnyElement>,
+}
+
+impl Loading {
+    pub(crate) fn new(label: &'static str, size: f32, tokens: &ThemeTokens, reduced: bool) -> Self {
+        Self {
+            label,
+            size,
+            foreground: tokens.text_primary,
+            action: None,
+            secondary: tokens.text_secondary,
+            reduced,
+        }
+    }
+}
+
+impl RenderOnce for Loading {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        // GPUI drops this clock when the wait leaves the view.
+        let clock = window.use_keyed_state(self.label, cx, |_, cx| {
+            let delay = Duration::from_millis(180);
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = weak.update(cx, |start, cx| {
+                    *start = Some(Instant::now());
+                    cx.notify();
+                });
+            })
+            .detach();
+            None::<Instant>
+        });
+        let start = *clock.read(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(self.size > 24., |s| s.flex_col())
+            .text_size(px(crate::theme::font_size::TRIGGER))
+            .text_color(ThemeTokens::color(self.secondary))
+            .when_some(start, |el, start| {
+                el.child(
+                    crate::zeal_mark::ZealMark::breathe(start)
+                        .size_px(self.size)
+                        .color(self.foreground)
+                        .reduced_motion(self.reduced),
+                )
+                .child(self.label)
+                .children(self.action)
+            })
+    }
+}
+
 #[cfg(test)]
 mod model_picker_tests {
     use super::*;
