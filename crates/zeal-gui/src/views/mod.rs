@@ -189,6 +189,8 @@ pub struct ZealGuiApp {
     pub(crate) hovered_link: Option<(chat::LinkRef, gpui::Point<Pixels>)>,
     /// The chat link whose destination a right-click pinned open.
     pub(crate) pinned_link: Option<chat::LinkRef>,
+    /// Code block whose button says "Copied".
+    copied_code: Option<chat::LinkRef>,
     /// The Cancel button of the sign-out confirmation, focused when it opens.
     pub(crate) sign_out_cancel_focus: FocusHandle,
     reconnect_paths: ZealPaths,
@@ -369,6 +371,7 @@ impl ZealGuiApp {
             sign_out_cancel_focus,
             hovered_link: None,
             pinned_link: None,
+            copied_code: None,
             reconnect_paths: opts.paths.clone(),
             reconnect_exe_path: opts.exe_path.clone(),
             no_daemon: opts.no_daemon,
@@ -3374,6 +3377,25 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    /// Copies a code block's body and shows "Copied" on its button for a moment.
+    pub(crate) fn copy_code(&mut self, block: chat::LinkRef, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(block.url.clone()));
+        self.copied_code = Some(block.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.copied_code.as_ref() == Some(&block) {
+                    app.copied_code = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn select_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         let had_tab = self
             .state
@@ -4506,6 +4528,17 @@ impl ZealGuiApp {
                                     self.state.message_links(focused.block_idx).get(n)
                                 {
                                     self.copy_link(url.clone(), cx);
+                                }
+                            }
+                            crate::state::MessageActionKind::CopyCode(n) => {
+                                if let Some(code) = self
+                                    .state
+                                    .message_code_blocks(focused.block_idx)
+                                    .into_iter()
+                                    .nth(n)
+                                {
+                                    let block = chat::code_ref(focused.block_idx, n, code);
+                                    self.copy_code(block, cx);
                                 }
                             }
                             crate::state::MessageActionKind::Copy => {
