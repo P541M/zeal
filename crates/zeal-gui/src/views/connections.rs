@@ -448,8 +448,12 @@ fn render_list_view(
                 .gap_2()
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(lucide_icon(Icon::Activity, 16.0, tokens.text_secondary))
-                .child("Loading plugins and connections…"),
+                .child(super::Loading::new(
+                    "Loading plugins and connections…",
+                    32.,
+                    tokens,
+                    app.state.appearance.reduced_motion,
+                )),
         );
     } else if !has_any_entries {
         scroll = scroll.child(
