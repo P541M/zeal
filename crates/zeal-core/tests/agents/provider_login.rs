@@ -18,8 +18,8 @@ use zeal_agents::{
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_llm::InMemorySecretStore;
 use zeal_protocol::{
-    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, EventEnvelope, ProviderLoginFailure,
-    ProviderLoginMethod, ProviderLoginPhase, ServerEvent,
+    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, EventEnvelope, ModelCatalog,
+    ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase, ServerEvent,
 };
 
 struct FailingBackend {
@@ -804,6 +804,203 @@ async fn auth_failure_sets_expired_survives_probe_cleared_by_login_and_rate_limi
         Some(CliSignIn::SignedIn {
             method: CliAuthMethod::Subscription
         })
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_model_discovery_account_switch_and_settings_invalidation() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let codex_state = dir.path().join("codex.state");
+    let models_file = dir.path().join("models.json");
+    std::fs::write(&codex_state, "signed_in").unwrap();
+    std::fs::write(
+        &models_file,
+        serde_json::json!({
+            "account": { "type": "chatgpt", "email": FAKE_EMAIL },
+            "result": {
+                "data": [{
+                    "id": "preset-a",
+                    "model": "gpt-account-a",
+                    "displayName": "GPT Account A",
+                    "hidden": false,
+                    "isDefault": true,
+                    "supportedReasoningEfforts": [{ "reasoningEffort": "high", "description": "High" }],
+                    "defaultReasoningEffort": "high",
+                    "inputModalities": ["text"]
+                }],
+                "nextCursor": null
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let engine = build_test_engine(
+        &dir,
+        claude_program("claude_signed_out", &log, &[]),
+        codex_program(
+            "codex_ok",
+            &log,
+            &[
+                ("state", codex_state.display().to_string()),
+                ("models", models_file.display().to_string()),
+            ],
+        ),
+        BackendRegistry::new(),
+    );
+
+    let mut rx = engine.subscribe_broadcast();
+    let caller = engine.register_caller();
+    let mut broadcasts = Vec::new();
+
+    // 1) CheckProviderHealth -> Live catalog for account A.
+    let _ = engine
+        .handle_command_from_caller(ClientCommand::CheckProviderHealth, true, caller.id())
+        .await
+        .expect("check health");
+
+    let live_a = recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if providers.iter().any(|p| {
+                    p.backend == BackendKind::Codex
+                        && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "gpt-account-a"))
+                })
+        )
+    })
+    .await;
+    assert!(live_a.event.is_privileged());
+
+    // 2) Switch fake CLI to account B and log in -> first cleared (no Codex entry),
+    // then Live for B with none of A's models.
+    std::fs::write(
+        &models_file,
+        serde_json::json!({
+            "account": { "type": "chatgpt", "email": "other@example.test" },
+            "result": {
+                "data": [{
+                    "id": "preset-b",
+                    "model": "gpt-account-b",
+                    "displayName": "GPT Account B",
+                    "hidden": false,
+                    "isDefault": true,
+                    "supportedReasoningEfforts": [{ "reasoningEffort": "low", "description": "Low" }],
+                    "defaultReasoningEffort": "low",
+                    "inputModalities": ["text"]
+                }],
+                "nextCursor": null
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let _ = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Codex,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("start codex login");
+
+    // Must observe an event without Codex models before account B's live list arrives.
+    recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if !providers.iter().any(|p| p.backend == BackendKind::Codex)
+        )
+    })
+    .await;
+
+    let live_b = recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if providers.iter().any(|p| {
+                    p.backend == BackendKind::Codex
+                        && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "gpt-account-b"))
+                })
+        )
+    })
+    .await;
+    let ServerEvent::ProviderModelsUpdated { providers } = live_b.event else {
+        unreachable!();
+    };
+    let codex_b = providers
+        .iter()
+        .find(|p| p.backend == BackendKind::Codex)
+        .expect("codex entry");
+    let ModelCatalog::Live { models } = &codex_b.catalog else {
+        panic!("expected Live catalog, got {:?}", codex_b.catalog);
+    };
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "gpt-account-b");
+
+    // 3) Changing [codex] extra_args clears the list and triggers a fresh probe.
+    let CommandOutcome::Direct(ServerEvent::SettingsSnapshot { sha256, .. }) = engine
+        .handle_command_from_caller(ClientCommand::GetSettings, true, caller.id())
+        .await
+        .expect("get settings")
+    else {
+        panic!("expected SettingsSnapshot");
+    };
+    let updated_toml = "[codex]\nextra_args = [\"--profile\", \"alt\"]\n".to_string();
+    let _ = engine
+        .handle_command_from_caller(
+            ClientCommand::UpdateSettings {
+                raw_toml: updated_toml.into(),
+                expected_sha256: Some(sha256),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("update settings");
+
+    recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if !providers.iter().any(|p| p.backend == BackendKind::Codex)
+        )
+    })
+    .await;
+
+    recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if providers.iter().any(|p| {
+                    p.backend == BackendKind::Codex
+                        && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "gpt-account-b"))
+                })
+        )
+    })
+    .await;
+
+    let all_broadcasts = broadcasts.join("\n");
+    assert!(
+        !all_broadcasts.contains(FAKE_EMAIL),
+        "FAKE_EMAIL leaked into broadcast!"
+    );
+    assert!(
+        !all_broadcasts.contains("other@example.test"),
+        "account B email leaked into broadcast!"
     );
 
     engine.shutdown().await;

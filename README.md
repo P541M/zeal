@@ -308,7 +308,7 @@ zeal gui --no-daemon --backend native
 
 Agents can open, read and operate web pages in an installed Chrome, Edge, Brave or Chromium: the native agent has the `browser_*` tools, external agents get the same as `zeal_browser_*`. The browser uses its own profile for each workspace, never yours, opens no debugging port, and sends all traffic through Zeal's proxy. Every action goes through the permission broker, by origin: Zeal asks before it opens a public page, and running JavaScript asks in Auto-Workspace mode, on local pages too. Settings are under `[browser]` in your global `config.toml`.
 
-In the desktop app, the **Browser** tab of the Right Pane shows the page live, with its console and failed requests and a URL bar. **Take control** gives you the page, for example to sign in: your pointer and keys go to it, agents cannot act until you give it back, and pressing `Escape` twice gives it back. Reload works without control. Frames and typed text are never stored by Zeal.
+In the desktop app, the **Browser** tab of the Right Pane shows the page live, with its console and failed requests and a URL bar. The page fits the pane unless the viewport is set to Mobile. **Take control** gives you the page, for example to sign in: your pointer and keys go to it, agents cannot act until you give it back, and pressing `Escape` twice gives it back. Reload works without control. Frames and typed text are never stored by Zeal.
 
 Browsing preferences are under **Settings → Browser → Browsing**, in `[browser]`:
 
@@ -577,7 +577,7 @@ To inspect checks, job log excerpts, review discussion, send selected feedback t
 - **Explicit feedback disclosure:** Selecting review comments or log lines never submits them automatically. Before sending, Zeal previews the exact bounded, quoted excerpt, destination session, and backend—and explains that the sent text becomes normal conversation content that may reach that provider.
 - **Single-use confirmations & recovery:** Drafting a PR description works locally without write access and lists only safe session changes (omitting protected files and secrets; unverified tests are labeled explicitly). Each **Create PR**, **Update PR**, or **Merge PR** action requires a dedicated confirmation (60-second expiry, Cancel focused by default, consumed atomically before network dispatch). Ambiguous failures (timeouts or disconnects after dispatch) never auto-retry—Zeal shows **Outcome unknown** and provides **Reconcile** to verify remote state before preparing a new intent.
 
-**Side Chat.** `/side <question>` asks a quick question while a turn runs, without tools and without changing the main conversation. `/side add` passes the answer to your next message, `/side new` starts afresh, and `/side stop` cancels. It needs an API key; choose a model with `model` under `[side_chat]`.
+**Side Chat.** `/side <question>` asks a quick question while a turn runs, without tools and without changing the main conversation. `/side add` passes the answer to your next message, `/side new` starts afresh, and `/side stop` cancels. It needs an API key; choose a default model with `model` under `[side_chat]`. In the desktop app, each side chat tab picks its own API model and reasoning effort without changing the main chat or other tabs; in the terminal, each question shows which API model it asked.
 
 ## Development
 

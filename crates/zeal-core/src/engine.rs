@@ -3497,6 +3497,7 @@ impl CoreEngine {
                 if let Some(sign_in) = &self.sign_in {
                     sign_in.apply_cached_sign_in(&mut providers);
                     if allow_privileged {
+                        sign_in.announce_models();
                         sign_in.spawn_probes(self.settings_change());
                     }
                 }
@@ -3889,8 +3890,9 @@ impl CoreEngine {
                 fresh,
                 thread_id,
                 quote,
+                target,
             } => {
-                self.ask_side_question(session_id, content, fresh, thread_id, quote)
+                self.ask_side_question(session_id, content, fresh, thread_id, quote, target)
                     .await
             }
 
@@ -4451,6 +4453,7 @@ impl CoreEngine {
             | ClientCommand::BrowserUserInput { .. }
             | ClientCommand::BrowserTakeover { .. }
             | ClientCommand::WatchBrowser { .. }
+            | ClientCommand::ResizeBrowser { .. }
             | ClientCommand::CloseBrowser { .. }
             | ClientCommand::ClearBrowserProfile { .. }
             | ClientCommand::GetBrowserInfo { .. }) => self.handle_browser_command(command).await,

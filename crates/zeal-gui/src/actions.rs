@@ -967,13 +967,23 @@ pub fn apply_palette_action(
                     }
                 };
                 let groups = state.visible_model_groups();
-                let target_spec =
-                    crate::models::resolve_active_model(&groups, target_backend, None, None);
+                let catalog = crate::models::curated_catalog(
+                    &state.available_backends,
+                    &state.provider_models,
+                );
+                let target_spec = crate::models::resolve_active_model(
+                    &groups,
+                    target_backend,
+                    None,
+                    None,
+                    &catalog,
+                );
                 let target_reasoning_effort = crate::models::reasoning_for_selection(
                     &target_spec,
                     state.active_reasoning_level(),
                 )
                 .map(|lvl| lvl.as_wire_str().to_string());
+                state.pin_side_targets();
                 dispatch.commands.push(ClientCommand::SwitchBackend {
                     session_id,
                     target_backend,

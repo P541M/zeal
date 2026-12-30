@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +60,19 @@ impl std::fmt::Debug for Hello {
 pub enum HelloResponse {
     Accepted { daemon_pid: u32 },
     Rejected { reason: String },
+}
+
+/// Route of a side chat question, separate from the session's own selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideChatTarget {
+    pub backend: BackendKind,
+    /// `None`: the default model of that backend.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Autonomy policy controlling how much freedom an agent session has.
@@ -1882,6 +1895,49 @@ pub struct ProviderHealthEntry {
     pub last_checked_at: i64,
 }
 
+/// One model that a provider's CLI lists, with the provider's own strings unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvertisedModel {
+    /// The value to send to the provider.
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    /// The provider's recommended model. The user's CLI may be set to another one.
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+}
+
+/// What is known about the models of a provider's active account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModelCatalog {
+    Live {
+        models: Vec<AdvertisedModel>,
+    },
+    /// Listed earlier for this account. The last refresh failed or the sign-in expired.
+    Stale {
+        models: Vec<AdvertisedModel>,
+    },
+    Empty,
+    /// The CLI cannot list models.
+    Unsupported,
+    Failed,
+}
+
+/// Discovered model catalog for one provider backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModels {
+    pub backend: BackendKind,
+    pub catalog: ModelCatalog,
+}
+
 /// Availability of an external CLI or ACP backend detected on this machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendAvailability {
@@ -2384,11 +2440,15 @@ pub enum BrowserInput {
         x: i32,
         y: i32,
         click_count: u8,
+        /// Size of the frame that the point was taken from.
+        page: (u32, u32),
     },
     Wheel {
         x: i32,
         y: i32,
         dy: i32,
+        /// Size of the frame that the point was taken from.
+        page: (u32, u32),
     },
     Text {
         text: SecretText,
@@ -2777,6 +2837,8 @@ pub enum ClientCommand {
         thread_id: Option<String>,
         #[serde(default)]
         quote: Option<String>,
+        #[serde(default)]
+        target: Option<SideChatTarget>,
     },
     /// Promotes a side chat exchange into the next main turn as data.
     PromoteSideChatToMain {
@@ -3016,6 +3078,14 @@ pub enum ClientCommand {
         session_id: String,
         watch: bool,
     },
+    /// Fits `session_id`'s browser page to the pane that shows it. The size is in logical
+    /// pixels, and `scale_percent` is the display scale.
+    ResizeBrowser {
+        session_id: String,
+        width: u32,
+        height: u32,
+        scale_percent: u16,
+    },
     /// Closes `session_id`'s managed browser page (and browser process if it was the last page).
     CloseBrowser {
         session_id: String,
@@ -3140,6 +3210,7 @@ impl ClientCommand {
                 | Self::BrowserUserInput { .. }
                 | Self::BrowserTakeover { .. }
                 | Self::WatchBrowser { .. }
+                | Self::ResizeBrowser { .. }
                 | Self::CloseBrowser { .. }
                 | Self::ClearBrowserProfile { .. }
                 | Self::GetBrowserInfo { .. }
@@ -3554,6 +3625,8 @@ pub enum ServerEvent {
         thread_id: Option<String>,
         #[serde(default)]
         quote: Option<String>,
+        #[serde(default)]
+        target: Option<SideChatTarget>,
     },
     SideChatAnswer {
         question_seq: u64,
@@ -3782,6 +3855,11 @@ pub enum ServerEvent {
     ProviderLoginUpdated {
         status: ProviderLoginStatus,
     },
+    /// Complete replacement. A provider that is missing has not been checked, or is signed out.
+    /// Never stored.
+    ProviderModelsUpdated {
+        providers: Vec<ProviderModels>,
+    },
     /// Private sign-in URL and optional device code delivered only to the initiating client.
     ProviderLoginPrompt {
         login_id: String,
@@ -3833,7 +3911,8 @@ impl ServerEvent {
             | Self::ConnectionUpdated { .. }
             | Self::ConnectionActionFailed { .. }
             | Self::ProviderLoginUpdated { .. }
-            | Self::ProviderLoginPrompt { .. } => true,
+            | Self::ProviderLoginPrompt { .. }
+            | Self::ProviderModelsUpdated { .. } => true,
 
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }

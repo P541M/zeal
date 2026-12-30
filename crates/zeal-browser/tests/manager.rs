@@ -275,6 +275,182 @@ async fn zoom_applies_to_new_and_open_pages() {
     assert!(released < zoom, "{released} < {zoom}");
 }
 
+#[tokio::test]
+async fn the_page_fits_the_pane() {
+    let mut f = Fixture::new();
+    // Resize before opening: the first metrics call has the pane size.
+    f.manager.resize("s1", 500, 900, 150);
+    f.open("s1", PUBLIC).await;
+    let browser = f.browser();
+    let metrics = |browser: &FakeBrowser| {
+        browser
+            .calls()
+            .into_iter()
+            .filter(|call| call.method == METRICS)
+            .map(|call| call.params)
+            .collect::<Vec<_>>()
+    };
+    let first = &metrics(&browser)[0];
+    assert_eq!(first["width"], 500);
+    assert_eq!(first["height"], 900);
+    assert_eq!(first["deviceScaleFactor"], 1.5);
+
+    // Resize while watched: new metrics, then stop, then start with new limits, and no status.
+    f.manager.watch("s1", true).await;
+    browser.wait_count("Page.startScreencast", 1).await;
+    while f.events.try_recv().is_ok() {}
+    f.manager.resize("s1", 800, 600, 100);
+    browser.wait_count("Page.startScreencast", 2).await;
+    let second = &metrics(&browser)[1];
+    assert_eq!(second["width"], 800);
+    assert_eq!(second["height"], 600);
+    assert_eq!(second["deviceScaleFactor"], 1.0);
+    let calls = browser.calls();
+    let resized_at = calls
+        .iter()
+        .rposition(|call| call.method == METRICS)
+        .expect("metrics");
+    let stopped_at = calls
+        .iter()
+        .rposition(|call| call.method == "Page.stopScreencast")
+        .expect("stop");
+    let started_at = calls
+        .iter()
+        .rposition(|call| call.method == "Page.startScreencast")
+        .expect("start");
+    assert!(resized_at < stopped_at && stopped_at < started_at);
+    assert_eq!(calls[started_at].params["maxWidth"], 800);
+    assert_eq!(calls[started_at].params["maxHeight"], 600);
+    while let Ok(event) = f.events.try_recv() {
+        assert!(
+            !matches!(event, PageEvent::Status { .. }),
+            "resize must not emit status: {event:?}"
+        );
+    }
+
+    // The same size again sends nothing.
+    f.manager.resize("s1", 800, 600, 100);
+    tokio::task::yield_now().await;
+    assert_eq!(browser.count(METRICS), 2);
+    assert_eq!(browser.count("Page.startScreencast"), 2);
+
+    // Two quick resizes behind a held click give one metrics call with the last size, after release.
+    f.act(PUBLIC, PageAction::Snapshot).await.expect("snapshot");
+    browser.hold("DOM.getBoxModel");
+    let manager = f.manager.clone();
+    let click = tokio::spawn(async move {
+        manager
+            .act("s1", &origin(PUBLIC), PageAction::Click { r#ref: 7 })
+            .await
+    });
+    browser.wait_count("DOM.getBoxModel", 1).await;
+    f.manager.resize("s1", 700, 500, 100);
+    f.manager.resize("s1", 640, 480, 125);
+    browser.release("DOM.getBoxModel");
+    timeout(WAIT, click)
+        .await
+        .expect("click timeout")
+        .expect("join")
+        .expect("click");
+    browser.wait_count(METRICS, 3).await;
+    browser.wait_count("Page.startScreencast", 3).await;
+    assert_eq!(browser.count(METRICS), 3);
+    let last = &metrics(&browser)[2];
+    assert_eq!(last["width"], 640);
+    assert_eq!(last["height"], 480);
+    assert_eq!(last["deviceScaleFactor"], 1.25);
+    let calls = browser.calls();
+    let released = calls
+        .iter()
+        .position(|call| call.params["type"] == "mouseReleased")
+        .expect("released");
+    let resized = calls
+        .iter()
+        .rposition(|call| call.method == METRICS)
+        .expect("metrics");
+    assert!(released < resized, "{released} < {resized}");
+}
+
+#[tokio::test]
+async fn input_for_an_old_picture_is_dropped() {
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    let browser = f.browser();
+    f.manager.set_takeover("s1", true).await.expect("take");
+    f.manager.resize("s1", 600, 400, 100);
+    browser.wait_count(METRICS, 2).await;
+
+    let mouse_events = || {
+        browser
+            .calls()
+            .into_iter()
+            .filter(|call| call.method == "Input.dispatchMouseEvent")
+            .collect::<Vec<_>>()
+    };
+
+    // Stale Down, Move and Wheel are dropped.
+    for stale in [
+        BrowserInput::Mouse {
+            kind: BrowserMouseKind::Down,
+            x: 10,
+            y: 10,
+            click_count: 1,
+            page: (1280, 800),
+        },
+        BrowserInput::Mouse {
+            kind: BrowserMouseKind::Move,
+            x: 20,
+            y: 20,
+            click_count: 0,
+            page: (1280, 800),
+        },
+        BrowserInput::Wheel {
+            x: 10,
+            y: 10,
+            dy: 50,
+            page: (1280, 800),
+        },
+    ] {
+        f.manager.user_input("s1", stale).await.expect("input");
+    }
+    assert!(mouse_events().is_empty());
+
+    // Stale Up is always sent so a button cannot stay pressed.
+    f.manager
+        .user_input(
+            "s1",
+            BrowserInput::Mouse {
+                kind: BrowserMouseKind::Up,
+                x: 10,
+                y: 10,
+                click_count: 1,
+                page: (1280, 800),
+            },
+        )
+        .await
+        .expect("up");
+    assert_eq!(mouse_events().len(), 1);
+    assert_eq!(mouse_events()[0].params["type"], "mouseReleased");
+
+    // Current size and off-by-1 size are sent.
+    for page in [(600, 400), (599, 401)] {
+        f.manager
+            .user_input(
+                "s1",
+                BrowserInput::Mouse {
+                    kind: BrowserMouseKind::Down,
+                    x: 15,
+                    y: 25,
+                    click_count: 1,
+                    page,
+                },
+            )
+            .await
+            .expect("down");
+    }
+    assert_eq!(mouse_events().len(), 3);
+}
+
 async fn open_first(f: &Fixture, url: &str) -> bool {
     let (ws, target) = (f.ws(), page(url));
     let ticket = f.manager.ticket("s1");
@@ -914,14 +1090,19 @@ async fn frames_only_while_watched_and_not_faster_than_80_ms() {
 
 #[tokio::test(start_paused = true)]
 async fn a_large_frame_is_dropped_but_acknowledged() {
-    let mut f = Fixture::new();
-    f.open("s1", LOCAL).await;
-    let browser = f.browser();
-    browser.frame_bytes(600 * 1024);
-    f.manager.watch("s1", true).await;
-    browser.wait_count("Page.screencastFrameAck", 3).await;
-    while let Ok(event) = f.events.try_recv() {
-        assert!(!matches!(event, PageEvent::Frame { .. }), "{event:?}");
+    // A 2 megapixel picture full of text takes about 850 KiB.
+    for (kib, shown) in [(900, true), (1100, false)] {
+        let mut f = Fixture::new();
+        f.open("s1", LOCAL).await;
+        let browser = f.browser();
+        browser.frame_bytes(kib * 1024);
+        f.manager.watch("s1", true).await;
+        browser.wait_count("Page.screencastFrameAck", 3).await;
+        let mut frames = 0;
+        while let Ok(event) = f.events.try_recv() {
+            frames += usize::from(matches!(event, PageEvent::Frame { .. }));
+        }
+        assert_eq!(frames > 0, shown, "{kib} KiB");
     }
 }
 
@@ -1337,6 +1518,56 @@ async fn real_browser_smoke() {
             x: 853 - 12,
             y: 533 - 12,
             click_count: 1,
+            page: (853, 533),
+        };
+        timeout(WAIT, manager.user_input("s1", input))
+            .await
+            .expect("timeout")
+            .expect("input");
+    }
+    manager.set_takeover("s1", false).await.expect("give");
+    let script = PageAction::Eval {
+        expression: "document.title".into(),
+    };
+    let value = timeout(WAIT, manager.act("s1", &target.origin, script))
+        .await
+        .expect("timeout")
+        .expect("eval");
+    assert_eq!(value.text, "\"Hit\"");
+
+    // Pane resize: frames take the pane size, and clicking the corner button still hits.
+    manager.set_options(BrowserOptions {
+        zoom_percent: 100,
+        ..BrowserOptions::default()
+    });
+    manager.resize("s1", 420, 900, 150);
+    timeout(WAIT, async {
+        loop {
+            if let Some(PageEvent::Frame { width, height, .. }) = events.recv().await
+                && width.abs_diff(420) <= 1
+                && height.abs_diff(900) <= 1
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a resized frame");
+    let reset = PageAction::Eval {
+        expression: "document.title = 'Smoke'; 1".into(),
+    };
+    timeout(WAIT, manager.act("s1", &target.origin, reset))
+        .await
+        .expect("timeout")
+        .expect("reset title");
+    manager.set_takeover("s1", true).await.expect("take");
+    for kind in [BrowserMouseKind::Down, BrowserMouseKind::Up] {
+        let input = BrowserInput::Mouse {
+            kind,
+            x: 420 - 12,
+            y: 900 - 12,
+            click_count: 1,
+            page: (420, 900),
         };
         timeout(WAIT, manager.user_input("s1", input))
             .await

@@ -205,6 +205,7 @@ fn side_chat_during_a_rewind_goes_with_its_question() {
         fresh: false,
         thread_id: None,
         quote: None,
+        target: None,
     };
     let answer = |question_seq: u64, content: &str| ServerEvent::SideChatAnswer {
         question_seq,

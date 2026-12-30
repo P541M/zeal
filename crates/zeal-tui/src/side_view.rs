@@ -13,6 +13,7 @@ use std::cell::Cell;
 struct SideChatEntry {
     question_seq: u64,
     question: String,
+    route: Option<String>,
     answer: Option<Result<String, String>>,
     promoted: bool,
 }
@@ -61,13 +62,21 @@ impl SideChatView {
     }
 
     /// Records a side chat question. Opens the panel for a new one, not for one from the log.
-    pub fn push_question(&mut self, seq: u64, content: String, fresh: bool, replayed: bool) {
+    pub fn push_question(
+        &mut self,
+        seq: u64,
+        content: String,
+        fresh: bool,
+        replayed: bool,
+        route: Option<String>,
+    ) {
         if fresh {
             self.entries.clear();
         }
         self.entries.push(SideChatEntry {
             question_seq: seq,
             question: content,
+            route,
             answer: None,
             promoted: false,
         });
@@ -92,6 +101,7 @@ impl SideChatView {
             self.entries.push(SideChatEntry {
                 question_seq,
                 question: String::new(),
+                route: None,
                 answer: Some(result),
                 promoted: false,
             });
@@ -149,6 +159,14 @@ impl SideChatView {
                             lines.push(Line::from(Span::raw(format!("   {cleaned}"))));
                         }
                     }
+                }
+
+                if let Some(route) = entry.route.as_deref().filter(|r| !r.trim().is_empty()) {
+                    let cleaned = escape_untrusted(route.trim_end_matches('\r'));
+                    lines.push(Line::from(Span::styled(
+                        format!("   asked {cleaned} (API)"),
+                        theme.muted(),
+                    )));
                 }
 
                 match &entry.answer {

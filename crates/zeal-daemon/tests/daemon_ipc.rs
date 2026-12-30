@@ -835,6 +835,7 @@ async fn child_descendant_cannot_prompt_promote_or_restart() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
         ClientCommand::PromoteSideChatToMain {
             session_id: session_id.clone(),
@@ -2001,6 +2002,12 @@ async fn browser_commands_are_refused_for_child_processes() {
         ClientCommand::WatchBrowser {
             session_id: session_id(),
             watch: true,
+        },
+        ClientCommand::ResizeBrowser {
+            session_id: session_id(),
+            width: 800,
+            height: 600,
+            scale_percent: 150,
         },
         ClientCommand::CloseBrowser {
             session_id: session_id(),

@@ -3597,6 +3597,7 @@ fn insert_event(
             | ServerEvent::PullMutationCancelled { .. }
             | ServerEvent::PullMutationResult { .. }
             | ServerEvent::ToolCallOutputPage { .. }
+            | ServerEvent::ProviderModelsUpdated { .. }
             | ServerEvent::DaemonStopping { .. }
     ) {
         return Err(CoreError::InvalidData(format!(
@@ -4500,6 +4501,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::ProviderHealthUpdated { .. } => "provider_health_updated",
         ServerEvent::ProviderLoginUpdated { .. } => "provider_login_updated",
         ServerEvent::ProviderLoginPrompt { .. } => "provider_login_prompt",
+        ServerEvent::ProviderModelsUpdated { .. } => "provider_models_updated",
         ServerEvent::ContextCompacted { .. } => "context_compacted",
         ServerEvent::ContextCompactionFailed { .. } => "context_compaction_failed",
         ServerEvent::ContextTainted { .. } => "context_tainted",

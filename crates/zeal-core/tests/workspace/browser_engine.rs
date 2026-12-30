@@ -1083,6 +1083,35 @@ async fn the_zoom_applies_to_the_open_page_and_after_a_restart() {
 }
 
 #[tokio::test]
+async fn resize_browser_reaches_the_open_page() {
+    const METRICS: &str = "Emulation.setDeviceMetricsOverride";
+    let harness = Harness::new(BackendKind::Native, AutonomyMode::Yolo).await;
+    let mut pages = harness.engine.subscribe_browser_events();
+    harness.user_opens("http://a.test/", &mut pages).await;
+    let browser = harness.launcher.browser(0);
+    harness
+        .command(ClientCommand::ResizeBrowser {
+            session_id: harness.session_id.clone(),
+            width: 640,
+            height: 720,
+            scale_percent: 150,
+        })
+        .await;
+    tokio::time::timeout(WAIT, browser.wait_count(METRICS, 2))
+        .await
+        .expect("resized");
+    let last = browser
+        .calls()
+        .into_iter()
+        .rfind(|call| call.method == METRICS)
+        .expect("metrics")
+        .params;
+    assert_eq!(last["width"], 640);
+    assert_eq!(last["height"], 720);
+    assert_eq!(last["deviceScaleFactor"], 1.5);
+}
+
+#[tokio::test]
 async fn browser_events_are_not_stored() {
     let mut harness = Harness::new(BackendKind::Native, AutonomyMode::AutoWorkspace).await;
     let mut pages = harness.engine.subscribe_browser_events();

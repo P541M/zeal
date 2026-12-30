@@ -1484,6 +1484,18 @@ impl CoreEngine {
                 session_of(session_id.clone()).await?;
                 queued(session_id, UserCommand::Watch(watch))
             }
+            ClientCommand::ResizeBrowser {
+                session_id,
+                width,
+                height,
+                scale_percent,
+            } => {
+                session_of(session_id.clone()).await?;
+                service
+                    .manager
+                    .resize(&session_id, width, height, scale_percent);
+                accepted(Some(session_id))
+            }
             ClientCommand::CloseBrowser { session_id } => {
                 session_of(session_id.clone()).await?;
                 queued(session_id, UserCommand::Close)
