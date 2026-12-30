@@ -4,7 +4,7 @@ use super::{group_label, grouped_card, setting_row, toggle_switch};
 use crate::actions::sanitize_single_line;
 use crate::theme::ThemeTokens;
 use crate::views::ZealGuiApp;
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use gpui::{ClickEvent, Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_core::provider_rows;
 
 pub(super) fn render(
@@ -34,7 +34,11 @@ pub(super) fn render(
             .focus(move |style| style.border_color(ring))
             .when(locked, |el| el.opacity(0.5).cursor_default())
             .when(!locked, |el| {
-                el.on_click(cx.listener(move |app, _ev, _w, cx| {
+                el.on_click(cx.listener(move |app, ev: &ClickEvent, _w, cx| {
+                    let pressed_here = std::mem::take(&mut app.button_key_down);
+                    if matches!(ev, ClickEvent::Keyboard(_)) && !pressed_here {
+                        return;
+                    }
                     if let Some(command) = app.state.toggle_provider(&id) {
                         app.send(command);
                     }

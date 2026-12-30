@@ -2839,10 +2839,6 @@ impl GuiState {
 
     /// Turning a provider on saves at once. Turning it off asks first.
     pub fn toggle_provider(&mut self, provider: &ProviderId) -> Option<ClientCommand> {
-        // The key release that follows Enter on the dialog also reaches the focused switch.
-        if self.settings.saving_config {
-            return None;
-        }
         let config = &self.settings.parsed_config;
         if !config.providers.is_enabled(provider) {
             return self
