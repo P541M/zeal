@@ -28,9 +28,9 @@ use crate::theme::{
 };
 use crate::views::{MONO_FONT, ZealGuiApp, caret_bar, profile};
 use gpui::{
-    Animation, AnimationExt, BoxShadow, ClipboardItem, Context, FontWeight, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Styled, canvas, deferred, div,
-    point, prelude::*, px, relative, rgba,
+    Animation, AnimationExt, ClipboardItem, Context, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Styled, anchored, canvas, deferred, div, point,
+    prelude::*, px, relative,
 };
 use zeal_protocol::{
     ApiKeySource, BackendKind, ClientCommand, ExtensionScope, GitHubCredentialRole,
@@ -99,6 +99,7 @@ pub(crate) fn render_settings_workspace(
 
     let search_box = div()
         .id("settings-section-search")
+        .h(px(32.))
         .cursor_text()
         .mx_3()
         .mb_2()
@@ -106,10 +107,12 @@ pub(crate) fn render_settings_workspace(
         .px_2p5()
         .py_1p5()
         .rounded(px(radius::CONTROL))
-        .when(search_focused, |el| {
-            el.border_1()
-                .border_color(ThemeTokens::color(tokens.border_focus))
-        })
+        .border_1()
+        .border_color(ThemeTokens::color(if search_focused {
+            tokens.border_focus
+        } else {
+            tokens.border_hairline
+        }))
         .bg(ThemeTokens::color(tokens.surface_input_subtle))
         .flex()
         .items_center()
@@ -143,6 +146,19 @@ pub(crate) fn render_settings_workspace(
                 .when(search_focused && !search_query.is_empty(), |row| {
                     row.child(caret_bar(app.caret_visible, 13.0, tokens))
                 }),
+        )
+        .when(
+            !search_focused && search_query.is_empty() && width >= 1050.,
+            |row| {
+                row.child(keycap(
+                    if cfg!(target_os = "macos") {
+                        "⌘+F"
+                    } else {
+                        "Ctrl+F"
+                    },
+                    tokens,
+                ))
+            },
         )
         .when(!search_query.is_empty(), |row| {
             row.child(
@@ -212,7 +228,7 @@ pub(crate) fn render_settings_workspace(
                 .cursor_pointer()
                 .flex_shrink_0()
                 .px_2p5()
-                .py(px(if compact { 4. } else { 5. }))
+                .py(px(if compact { 3. } else { 4. }))
                 .rounded(px(radius::ROW))
                 .flex()
                 .items_center()
@@ -340,6 +356,7 @@ pub(crate) fn render_settings_workspace(
                     })),
             )
         })
+        .child(rail_list)
         .when(any_saving, |el| {
             el.child(
                 div()
@@ -349,7 +366,6 @@ pub(crate) fn render_settings_workspace(
                     .child("Saving…"),
             )
         })
-        .child(rail_list)
         .child(
             div().px_2().pt_3().child(
                 div()
@@ -432,7 +448,7 @@ pub(crate) fn render_settings_workspace(
                 general::render_general_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::Appearance => {
-                render_appearance_section(app, tokens, cx).into_any_element()
+                render_appearance_section(app, width, tokens, cx).into_any_element()
             }
             SettingsSection::Notifications => {
                 render_notifications_section(app, tokens, cx).into_any_element()
@@ -596,11 +612,12 @@ pub(crate) fn render_settings_workspace(
                         .min_h_0()
                         .overflow_y_scroll()
                         .px(px(if width < 900. { 16. } else { 36. }))
-                        .py(px(32.0))
+                        .pt(px(20.0))
+                        .pb(px(36.0))
                         .child(
                             div()
                                 .w_full()
-                                .max_w(px(660.0))
+                                .max_w(px(640.0))
                                 .mx_auto()
                                 .child(body_content),
                         ),
@@ -619,53 +636,88 @@ pub(super) fn section_heading(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     div()
+        .px(px(16.))
         .flex()
         .flex_col()
         .gap_1()
-        .pb_3()
+        .pb_1()
         .child(
             div()
                 .text_size(px(font_size::PAGE_TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ThemeTokens::color(tokens.text_primary))
-                .child(title.to_string()),
+                .child(title.to_owned()),
         )
-        .child(
-            div()
-                .text_size(px(font_size::BASE))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(subtitle.to_string()),
-        )
+        .when(!subtitle.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(font_size::BASE))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(subtitle.to_owned()),
+            )
+        })
 }
 
-/// Calm muted group label placed directly above a [`grouped_card`].
 pub(super) fn group_label(title: &str, tokens: &ThemeTokens) -> impl IntoElement {
     div()
-        .px_1()
-        .pt_2()
+        .px(px(16.))
+        .pt(px(18.))
         .text_size(px(font_size::SECTION_HEADER))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(ThemeTokens::color(tokens.text_muted))
-        .child(title.to_string())
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .child(title.to_owned())
 }
 
-/// Unified tonal rounded settings card holding generously spaced rows (zero ruled dividers).
 pub(super) fn grouped_card(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .w_full()
-        .p_1p5()
+        .p(px(4.))
         .rounded(px(radius::CARD))
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_hairline))
         .bg(ThemeTokens::color(tokens.surface_raised))
-        .overflow_hidden()
         .flex()
         .flex_col()
 }
 
-/// Subtle vertical breathing space between rows inside a [`grouped_card`] (no ruled lines).
-pub(super) fn row_divider(_tokens: &ThemeTokens) -> gpui::Div {
-    div().w_full().h(px(2.0))
+pub(super) fn row_divider(tokens: &ThemeTokens) -> gpui::Div {
+    div()
+        .h(px(1.))
+        .flex_shrink_0()
+        .bg(ThemeTokens::color(tokens.border_hairline))
+}
+
+fn keycap(label: &str, tokens: &ThemeTokens) -> gpui::Div {
+    let mut keys = div().flex().items_center().justify_end().gap_1();
+    for (index, chord) in label.split(" / ").enumerate() {
+        if index > 0 {
+            keys = keys.child(
+                div()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("/"),
+            );
+        }
+        for part in chord.split('+') {
+            keys = keys.child(
+                div()
+                    .whitespace_nowrap()
+                    .min_w(px(22.))
+                    .px_1p5()
+                    .py_0p5()
+                    .text_center()
+                    .text_size(px(font_size::TRIGGER))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .rounded(px(5.))
+                    .child(part.to_owned()),
+            );
+        }
+    }
+    keys
 }
 
 fn search_row(app: &ZealGuiApp, title: &str, tokens: &ThemeTokens) -> gpui::Div {
@@ -700,7 +752,7 @@ pub(super) fn setting_row(
     let row = search_row(app, &title, tokens);
     let mut left = div()
         .flex_1()
-        .min_w_0()
+        .min_w(px(174.))
         .flex()
         .flex_col()
         .gap(px(2.0))
@@ -720,15 +772,21 @@ pub(super) fn setting_row(
         );
     }
     row.w_full()
-        .px(px(14.0))
-        .py(px(12.0))
+        .px(px(11.0))
+        .min_h(px(50.))
+        .py(px(if app.state.appearance.density.is_compact() {
+            6.
+        } else {
+            10.
+        }))
         .rounded(px(radius::ROW))
         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
         .flex()
-        .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap_x_3()
+        .gap_y_2()
         .child(left)
         .child(div().flex_shrink_0().child(control))
 }
@@ -748,12 +806,11 @@ pub(super) fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
 
 pub(crate) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
     div()
-        .flex_shrink_0()
+        .max_w_full()
         .p(px(2.0))
         .rounded(px(radius::CONTROL))
         .bg(ThemeTokens::color(tokens.surface_subtle))
         .flex()
-        .flex_row()
         .items_center()
         .gap(px(2.0))
 }
@@ -766,11 +823,14 @@ pub(crate) fn segment_pill(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(super::provider_login::focus_style(tokens))
+        .active(|s| s.opacity(0.8))
         .cursor_pointer()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px_2p5()
-        .py_1()
+        .px_2()
+        .py(px(3.))
         .rounded(px(radius::TRIGGER))
         .text_size(px(font_size::TRIGGER))
         .font_weight(if active {
@@ -838,6 +898,9 @@ pub(super) fn icon_pill(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(super::provider_login::focus_style(tokens))
+        .active(|s| s.opacity(0.8))
         .cursor_pointer()
         .flex_shrink_0()
         .w(px(26.0))
@@ -857,6 +920,9 @@ pub(super) fn option_pill(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(super::provider_login::focus_style(tokens))
+        .active(|s| s.opacity(0.8))
         .cursor_pointer()
         .flex_shrink_0()
         .whitespace_nowrap()
@@ -883,11 +949,14 @@ pub(super) fn toggle_switch(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(super::provider_login::focus_style(tokens))
+        .active(|s| s.opacity(0.8))
         .cursor_pointer()
         .flex_shrink_0()
-        .w(px(36.0))
-        .h(px(20.0))
-        .p(px(2.0))
+        .w(px(40.0))
+        .h(px(23.0))
+        .p(px(2.5))
         .rounded_full()
         .bg(ThemeTokens::color(if checked {
             tokens.accent
@@ -903,7 +972,7 @@ pub(super) fn toggle_switch(
         .when(!checked, |el| el.justify_start())
         .child(
             div()
-                .size(px(16.0))
+                .size(px(18.0))
                 .rounded_full()
                 .bg(ThemeTokens::color(if checked {
                     0xF6F7F9FF
@@ -913,8 +982,220 @@ pub(super) fn toggle_switch(
         )
 }
 
+fn appearance_picker<T: Copy + Eq + 'static>(
+    app: &ZealGuiApp,
+    key: &'static str,
+    active: T,
+    choices: impl IntoIterator<Item = T>,
+    describe: impl Fn(
+        T,
+    ) -> (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<[u32; 3]>,
+    ),
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::Div {
+    let open = app.appearance_menu == Some(key);
+    let label = |value| {
+        let (_, name, font, swatches) = describe(value);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when_some(swatches, |row, colors| {
+                row.child(div().flex().gap_0p5().children(colors.map(|c| {
+                    div()
+                        .size(px(9.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .bg(ThemeTokens::color(c))
+                })))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(font_size::TRIGGER))
+                    .when_some(font, |el, font| el.font_family(font))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(name),
+            )
+    };
+    let trigger = div()
+        .id(key)
+        .tab_index(0)
+        .focus(super::provider_login::focus_style(tokens))
+        .w_full()
+        .h(px(30.))
+        .px_2p5()
+        .flex()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(ThemeTokens::color(if open {
+            tokens.border_focus
+        } else {
+            tokens.border_subtle
+        }))
+        .bg(ThemeTokens::color(tokens.surface_input_subtle))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+        .child(label(active))
+        .child(lucide_icon(
+            if open {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            },
+            13.,
+            tokens.text_secondary,
+        ))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            app.appearance_menu = (!open).then_some(key);
+            cx.notify();
+        }));
+    let wrap = div()
+        .relative()
+        .w(px(196.))
+        .flex()
+        .flex_col()
+        .child(trigger);
+    if !open {
+        return wrap;
+    }
+    let mut list = div()
+        .id("appearance-options")
+        .overflow_y_scroll()
+        .max_h(px(254.))
+        .w(px(196.))
+        .occlude()
+        .rounded(px(radius::POPOVER))
+        .p_1()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.popover_bg()))
+        .shadow_md();
+    for (idx, value) in choices.into_iter().enumerate() {
+        let literal = format!("\"{}\"", describe(value).0);
+        list = list.child(
+            div()
+                .id((key, idx))
+                .tab_index(0)
+                .focus(super::provider_login::focus_style(tokens))
+                .h(px(29.))
+                .px_2()
+                .rounded(px(radius::ROW))
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .child(label(value))
+                .when(value == active, |row| {
+                    row.child(lucide_icon(Icon::Check, 13., tokens.text_primary))
+                })
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    app.dismiss_settings_menus();
+                    app.focus_handle.focus(window);
+                    if value != active {
+                        app.set_config_value("appearance", key, &literal, cx);
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    wrap.child(
+        deferred(
+            anchored()
+                .offset(point(px(0.), px(34.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    list.with_animation(
+                        "appearance-menu",
+                        Animation::new(popup_duration(app.state.appearance.reduced_motion))
+                            .with_easing(ease_out_cubic),
+                        |el, t| el.opacity(t),
+                    ),
+                ),
+        )
+        .with_priority(2),
+    )
+}
+
+fn theme_sample(tokens: &ThemeTokens) -> gpui::Div {
+    let line = |width, color| {
+        div()
+            .w(px(width))
+            .h(px(3.))
+            .rounded_full()
+            .bg(ThemeTokens::color(color))
+    };
+    div()
+        .flex()
+        .w(px(108.))
+        .h(px(58.))
+        .rounded(px(8.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.surface_canvas))
+        .child(
+            div()
+                .w(px(29.))
+                .bg(ThemeTokens::color(tokens.surface_chrome))
+                .px_1()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(line(14., tokens.text_secondary))
+                .child(line(19., tokens.accent))
+                .child(line(12., tokens.text_muted)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .p_2()
+                .gap_1()
+                .child(line(45., tokens.text_primary))
+                .child(line(56., tokens.text_muted))
+                .child(line(30., tokens.text_muted))
+                .child(
+                    div()
+                        .mt_auto()
+                        .h(px(14.))
+                        .rounded(px(5.))
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .bg(ThemeTokens::color(tokens.surface_composer))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .child(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(ThemeTokens::color(tokens.accent)),
+                        ),
+                ),
+        )
+}
+
 fn render_appearance_section(
     app: &ZealGuiApp,
+    width: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -927,9 +1208,9 @@ fn render_appearance_section(
 
     let mut theme_row = segmented_group(tokens);
     for (idx, (label, val, is_active)) in [
-        ("Dark", "dark", pref == ThemePreference::Dark),
-        ("Light", "light", pref == ThemePreference::Light),
         ("System", "system", pref == ThemePreference::System),
+        ("Light", "light", pref == ThemePreference::Light),
+        ("Dark", "dark", pref == ThemePreference::Dark),
     ]
     .into_iter()
     .enumerate()
@@ -962,15 +1243,26 @@ fn render_appearance_section(
         );
     }
 
-    let mut accent_row = div().flex().items_center().gap_2();
-    for (idx, (_label, hex, swatch)) in ACCENT_PRESETS.iter().enumerate() {
+    let mut accent_row = div().flex().items_center().gap_1();
+    for (idx, (label, hex, swatch)) in ACCENT_PRESETS.iter().enumerate() {
         let active = appearance.accent_color.eq_ignore_ascii_case(hex);
         let lit = format!("\"{hex}\"");
         accent_row = accent_row.child(
             div()
                 .id(("app-accent", idx))
+                .tab_index(0)
+                .focus(super::provider_login::focus_style(tokens))
+                .tooltip(super::text_tooltip(
+                    if hex.is_empty() {
+                        "Use theme accent".to_owned()
+                    } else {
+                        format!("{label} · {hex}")
+                    },
+                    tokens,
+                ))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
                 .cursor_pointer()
-                .size(px(26.0))
+                .size(px(24.0))
                 .rounded_full()
                 .when(active, |el| {
                     el.border_2()
@@ -981,9 +1273,15 @@ fn render_appearance_section(
                 .justify_center()
                 .child(
                     div()
-                        .size(px(if active { 16.0 } else { 20.0 }))
+                        .size(px(if active { 14.0 } else { 16.0 }))
                         .rounded_full()
-                        .bg(ThemeTokens::color(*swatch)),
+                        .bg(ThemeTokens::color(if hex.is_empty() {
+                            appearance
+                                .theme_preset
+                                .preview_swatches(app.state.theme_mode)[2]
+                        } else {
+                            *swatch
+                        })),
                 )
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.settings.accent_input = (*hex).to_string();
@@ -998,208 +1296,52 @@ fn render_appearance_section(
     let reduced = appearance.reduced_motion;
     let active_preset = appearance.theme_preset;
     let theme_mode = app.state.theme_mode;
-    let preset_open = app.theme_preset_menu_open;
+
     let opacity = appearance.window_opacity.clamp(35, 100);
     let opacity_frac = (f32::from(opacity - 35) / 65.0).clamp(0.0, 1.0);
     let opacity_bounds_slot = app.opacity_slider_bounds.clone();
 
-    let active_swatches = active_preset.preview_swatches(theme_mode);
-    let dur = popup_duration(app.state.appearance.reduced_motion);
-    let preset_w = 196.0_f32;
-
-    let mut preset_list = div()
-        .id("theme-preset-list")
-        .w_full()
-        .max_h(px(268.0))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap(px(1.0));
-
-    for (idx, preset) in ThemePreset::ALL.into_iter().enumerate() {
-        let selected = preset == active_preset;
-        let swatches = preset.preview_swatches(theme_mode);
-        let lit = format!("\"{}\"", preset.as_config_str());
-        preset_list = preset_list.child(
-            div()
-                .id(("theme-preset-opt", idx))
-                .cursor_pointer()
-                .w_full()
-                .h(px(28.0))
-                .px_2()
-                .rounded(px(radius::ROW))
-                .when(selected, |el| {
-                    el.bg(ThemeTokens::color(tokens.surface_active_item))
-                })
-                .when(!selected, |el| {
-                    el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1p5()
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    cx.stop_propagation();
-                    app.state.appearance.theme_preset = preset;
-                    app.theme_preset_menu_open = false;
-                    app.set_config_value("appearance", "theme_preset", &lit, cx);
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .children(swatches.into_iter().map(|c| {
-                                    div()
-                                        .size(px(8.0))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .bg(ThemeTokens::color(c))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(font_size::TRIGGER))
-                                .font_weight(if selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(preset.display_name(theme_mode)),
-                        ),
-                )
-                .when(selected, |row| {
-                    row.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
-                }),
-        );
-    }
-
-    let preset_menu = div()
-        .id("theme-preset-popover")
-        .occlude()
-        .absolute()
-        .top_full()
-        .left_0()
-        .mt(px(4.0))
-        .w(px(preset_w))
-        .p_1()
-        .rounded(px(radius::POPOVER))
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border_subtle))
-        .bg(ThemeTokens::color(tokens.popover_bg()))
-        .shadow(vec![BoxShadow {
-            color: rgba(0x0000_0052).into(),
-            offset: point(px(0.0), px(8.0)),
-            blur_radius: px(20.0),
-            spread_radius: px(0.0),
-        }])
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
-                cx.stop_propagation();
-            }),
-        )
-        .child(preset_list);
-
-    let preset_trigger = div()
-        .relative()
-        .w(px(preset_w))
-        .flex_shrink_0()
-        .child(
-            div()
-                .id("theme-preset-dropdown-btn")
-                .cursor_pointer()
-                .w_full()
-                .h(px(30.0))
-                .px_2p5()
-                .rounded(px(radius::CONTROL))
-                .bg(ThemeTokens::color(if preset_open {
-                    tokens.surface_active_item
-                } else {
-                    tokens.surface_subtle
-                }))
-                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                    }),
-                )
-                .on_click(cx.listener(|app, _ev, _w, cx| {
-                    cx.stop_propagation();
-                    app.ui_font_menu_open = false;
-                    app.mono_font_menu_open = false;
-                    app.theme_preset_menu_open = !app.theme_preset_menu_open;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .children(active_swatches.into_iter().map(|c| {
-                                    div()
-                                        .size(px(8.5))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .bg(ThemeTokens::color(c))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(font_size::TRIGGER))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(active_preset.display_name(theme_mode)),
-                        ),
-                )
-                .child(lucide_icon(
-                    if preset_open {
-                        Icon::ChevronUp
-                    } else {
-                        Icon::ChevronDown
-                    },
-                    12.5,
-                    tokens.text_muted,
-                )),
-        )
-        .when(preset_open, |wrap| {
-            wrap.child(
-                deferred(preset_menu.with_animation(
-                    "theme-preset-enter",
-                    Animation::new(dur).with_easing(ease_out_cubic),
-                    |el, delta| el.opacity(delta).mt(px(delta * 4.0)),
-                ))
-                .with_priority(2),
+    let preset_trigger = appearance_picker(
+        app,
+        "theme_preset",
+        active_preset,
+        ThemePreset::ALL,
+        |p| {
+            (
+                p.as_config_str(),
+                p.display_name(theme_mode),
+                None,
+                Some(p.preview_swatches(theme_mode)),
             )
-        });
+        },
+        tokens,
+        cx,
+    );
+    let ui_font_trigger = appearance_picker(
+        app,
+        "ui_font",
+        appearance.ui_font,
+        UiFontPreset::ALL,
+        |p| (p.as_config_str(), p.display_name(), p.font_family(), None),
+        tokens,
+        cx,
+    );
+    let mono_font_trigger = appearance_picker(
+        app,
+        "mono_font",
+        appearance.mono_font,
+        MonoFontPreset::ALL,
+        |p| {
+            (
+                p.as_config_str(),
+                p.display_name(),
+                Some(p.font_family()),
+                None,
+            )
+        },
+        tokens,
+        cx,
+    );
 
     let opacity_control = div()
         .flex()
@@ -1269,78 +1411,95 @@ fn render_appearance_section(
                 .child(format!("{opacity}%")),
         );
 
+    let custom = div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .child(
+            div()
+                .id("accent-hex-input")
+                .overflow_hidden()
+                .cursor_text()
+                .w(px(108.0))
+                .h(px(30.0))
+                .px_2p5()
+                .rounded(px(radius::CONTROL))
+                .when(!accent_valid || accent_focused, |el| {
+                    el.border_1()
+                        .border_color(ThemeTokens::color(if !accent_valid {
+                            tokens.danger
+                        } else {
+                            tokens.border_focus
+                        }))
+                })
+                .bg(ThemeTokens::color(tokens.surface_canvas))
+                .flex()
+                .items_center()
+                .text_xs()
+                .font_family(MONO_FONT)
+                .text_color(ThemeTokens::color(if accent_input.is_empty() {
+                    tokens.text_muted
+                } else {
+                    tokens.text_primary
+                }))
+                .when(accent_focused && accent_input.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                })
+                .child(if accent_input.is_empty() {
+                    "#rrggbb".to_string()
+                } else {
+                    sanitize_single_line(accent_input)
+                })
+                .when(accent_focused && !accent_input.is_empty(), |row| {
+                    row.child(caret_bar(app.caret_visible, 13.0, tokens))
+                })
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.settings.focus = SettingsFocus::AccentHex;
+                    cx.notify();
+                })),
+        )
+        .child(
+            option_pill(("accent-apply", 0), "Apply", false, tokens)
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.apply_accent_input(cx);
+                })),
+        );
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(section_heading(
-            "Appearance",
-            "Live theme, presets, window surface, opacity, accent color, typography, and motion.",
-            tokens,
-        ))
-        .child(group_label("Theme & surface", tokens))
+        .gap_2()
+        .child(section_heading("Appearance", "", tokens))
         .child(
             grouped_card(tokens)
-                .child(setting_row(
-                    app,
-                    "Theme mode",
-                    Some("Follow your OS appearance or lock to dark or light."),
-                    theme_row,
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(setting_row(
-                    app,
-                    "Theme preset",
-                    Some("Built-in dark and light color palettes."),
-                    preset_trigger,
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(setting_row(
-                    app,
-                    "Window surface",
-                    Some("Choose solid opacity or native frosted glass blur."),
-                    surface_row,
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(setting_row(
-                    app,
-                    "Window opacity",
-                    Some("Fine-tune window translucency (35%–100%)."),
-                    opacity_control,
-                    tokens,
-                ))
-                .child(row_divider(tokens))
                 .child(
-                    search_row(app,"Accent color",tokens)
-                        .w_full()
-                        .px(px(14.0))
-                        .py(px(12.0))
-                        .rounded(px(radius::ROW))
+                    search_row(app, "Theme mode", tokens)
                         .flex()
-                        .flex_col()
+                        .flex_wrap()
                         .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .px(px(11.))
+                        .py_2()
                         .child(
                             div()
                                 .flex()
+                                .gap_3()
                                 .items_center()
-                                .justify_between()
-                                .gap_4()
+                                .child(theme_sample(tokens))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .gap_1()
                                         .child(
                                             div()
                                                 .text_size(px(font_size::BASE))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                                .child("Accent color"),
+                                                .child("Theme mode"),
                                         )
                                         .child(
                                             div()
@@ -1348,380 +1507,81 @@ fn render_appearance_section(
                                                 .text_color(ThemeTokens::color(
                                                     tokens.text_secondary,
                                                 ))
-                                                .child("Used for active switches, cursors, and badges."),
+                                                .child(active_preset.display_name(theme_mode)),
                                         ),
-                                )
-                                .child(div().flex_shrink_0().child(accent_row)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .id("accent-hex-input")
-                                        .cursor_text()
-                                        .w(px(108.0))
-                                        .h(px(30.0))
-                                        .px_2p5()
-                                        .rounded(px(radius::CONTROL))
-                                        .when(!accent_valid || accent_focused, |el| {
-                                            el.border_1().border_color(ThemeTokens::color(
-                                                if !accent_valid {
-                                                    tokens.danger
-                                                } else {
-                                                    tokens.border_focus
-                                                },
-                                            ))
-                                        })
-                                        .bg(ThemeTokens::color(tokens.surface_canvas))
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .font_family(MONO_FONT)
-                                        .text_color(ThemeTokens::color(
-                                            if accent_input.is_empty() {
-                                                tokens.text_muted
-                                            } else {
-                                                tokens.text_primary
-                                            },
-                                        ))
-                                        .when(accent_focused && accent_input.is_empty(), |row| {
-                                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                        })
-                                        .child(if accent_input.is_empty() {
-                                            "#rrggbb".to_string()
-                                        } else {
-                                            sanitize_single_line(accent_input)
-                                        })
-                                        .when(accent_focused && !accent_input.is_empty(), |row| {
-                                            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                        })
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.state.settings.focus = SettingsFocus::AccentHex;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    option_pill(("accent-apply", 0), "Apply", false, tokens)
-                                        .h(px(30.0))
-                                        .flex()
-                                        .items_center()
-                                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                                            app.apply_accent_input(cx);
-                                        })),
                                 ),
-                        ),
-                ),
+                        )
+                        .child(theme_row),
+                )
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    app,
+                    "Theme preset",
+                    None,
+                    preset_trigger,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    app,
+                    "Accent color",
+                    Some("Use the first swatch to restore the theme accent."),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(width < 840., |el| el.flex_col().items_end())
+                        .child(accent_row)
+                        .child(custom),
+                    tokens,
+                ))
+                .when(!accent_valid, |card| {
+                    card.child(
+                        div()
+                            .px_3()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child("Enter six hex digits after #, or clear the field to reset."),
+                    )
+                })
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    app,
+                    "Window surface",
+                    None,
+                    surface_row,
+                    tokens,
+                ))
+                .child(row_divider(tokens))
+                .child(setting_row(
+                    app,
+                    "Window opacity",
+                    None,
+                    opacity_control,
+                    tokens,
+                )),
         )
+        .child(group_label("Motion", tokens))
+        .child(grouped_card(tokens).child(setting_row(
+            app,
+            "Reduced motion",
+            Some("Skip sliding panels and animated transitions."),
+            toggle_switch(("reduced-motion", 0), reduced, tokens).on_click(cx.listener(
+                move |app, _ev, _w, cx| {
+                    let next = if reduced { "false" } else { "true" };
+                    app.set_config_value("appearance", "reduced_motion", next, cx);
+                },
+            )),
+            tokens,
+        )))
         .child(group_label("Typography & layout", tokens))
         .child({
-            let active_ui_font = appearance.ui_font;
-            let active_mono_font = appearance.mono_font;
-            let ui_font_open = app.ui_font_menu_open;
-            let mono_font_open = app.mono_font_menu_open;
-
-            let mut ui_font_list = div()
-                .id("ui-font-list")
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(1.0));
-            for (idx, preset) in UiFontPreset::ALL.into_iter().enumerate() {
-                let selected = preset == active_ui_font;
-                let lit = format!("\"{}\"", preset.as_config_str());
-                ui_font_list = ui_font_list.child(
-                    div()
-                        .id(("ui-font-opt", idx))
-                        .cursor_pointer()
-                        .w_full()
-                        .h(px(28.0))
-                        .px_2()
-                        .rounded(px(radius::ROW))
-                        .when(selected, |el| {
-                            el.bg(ThemeTokens::color(tokens.surface_active_item))
-                        })
-                        .when(!selected, |el| {
-                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1p5()
-                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                            cx.stop_propagation();
-                            app.state.appearance.ui_font = preset;
-                            app.ui_font_menu_open = false;
-                            app.set_config_value("appearance", "ui_font", &lit, cx);
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .when_some(preset.font_family(), |el, fam| el.font_family(fam))
-                                .text_size(px(font_size::TRIGGER))
-                                .font_weight(if selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(preset.display_name()),
-                        )
-                        .when(selected, |row| {
-                            row.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
-                        }),
-                );
-            }
-
-            let ui_font_menu = div()
-                .id("ui-font-popover")
-                .occlude()
-                .absolute()
-                .top_full()
-                .left_0()
-                .mt(px(4.0))
-                .w(px(preset_w))
-                .p_1()
-                .rounded(px(radius::POPOVER))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .bg(ThemeTokens::color(tokens.popover_bg()))
-                .shadow(vec![BoxShadow {
-                    color: rgba(0x0000_0052).into(),
-                    offset: point(px(0.0), px(8.0)),
-                    blur_radius: px(20.0),
-                    spread_radius: px(0.0),
-                }])
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(ui_font_list);
-
-            let ui_font_trigger = div()
-                .relative()
-                .w(px(preset_w))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .id("ui-font-dropdown-btn")
-                        .cursor_pointer()
-                        .w_full()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .rounded(px(radius::CONTROL))
-                        .bg(ThemeTokens::color(if ui_font_open {
-                            tokens.surface_active_item
-                        } else {
-                            tokens.surface_subtle
-                        }))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            cx.stop_propagation();
-                            app.theme_preset_menu_open = false;
-                            app.mono_font_menu_open = false;
-                            app.ui_font_menu_open = !app.ui_font_menu_open;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .when_some(active_ui_font.font_family(), |el, fam| {
-                                    el.font_family(fam)
-                                })
-                                .text_size(px(font_size::TRIGGER))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(active_ui_font.display_name()),
-                        )
-                        .child(lucide_icon(
-                            if ui_font_open {
-                                Icon::ChevronUp
-                            } else {
-                                Icon::ChevronDown
-                            },
-                            12.5,
-                            tokens.text_muted,
-                        )),
-                )
-                .when(ui_font_open, |wrap| {
-                    wrap.child(
-                        deferred(ui_font_menu.with_animation(
-                            "ui-font-enter",
-                            Animation::new(dur).with_easing(ease_out_cubic),
-                            |el, delta| el.opacity(delta).mt(px(delta * 4.0)),
-                        ))
-                        .with_priority(2),
-                    )
-                });
-
-            let mut mono_font_list = div()
-                .id("mono-font-list")
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(1.0));
-            for (idx, preset) in MonoFontPreset::ALL.into_iter().enumerate() {
-                let selected = preset == active_mono_font;
-                let lit = format!("\"{}\"", preset.as_config_str());
-                mono_font_list = mono_font_list.child(
-                    div()
-                        .id(("mono-font-opt", idx))
-                        .cursor_pointer()
-                        .w_full()
-                        .h(px(28.0))
-                        .px_2()
-                        .rounded(px(radius::ROW))
-                        .when(selected, |el| {
-                            el.bg(ThemeTokens::color(tokens.surface_active_item))
-                        })
-                        .when(!selected, |el| {
-                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1p5()
-                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                            cx.stop_propagation();
-                            app.state.appearance.mono_font = preset;
-                            app.mono_font_menu_open = false;
-                            app.set_config_value("appearance", "mono_font", &lit, cx);
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(preset.font_family())
-                                .text_size(px(font_size::TRIGGER))
-                                .font_weight(if selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(preset.display_name()),
-                        )
-                        .when(selected, |row| {
-                            row.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
-                        }),
-                );
-            }
-
-            let mono_font_menu = div()
-                .id("mono-font-popover")
-                .occlude()
-                .absolute()
-                .top_full()
-                .left_0()
-                .mt(px(4.0))
-                .w(px(preset_w))
-                .p_1()
-                .rounded(px(radius::POPOVER))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .bg(ThemeTokens::color(tokens.popover_bg()))
-                .shadow(vec![BoxShadow {
-                    color: rgba(0x0000_0052).into(),
-                    offset: point(px(0.0), px(8.0)),
-                    blur_radius: px(20.0),
-                    spread_radius: px(0.0),
-                }])
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(mono_font_list);
-
-            let mono_font_trigger = div()
-                .relative()
-                .w(px(preset_w))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .id("mono-font-dropdown-btn")
-                        .cursor_pointer()
-                        .w_full()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .rounded(px(radius::CONTROL))
-                        .bg(ThemeTokens::color(if mono_font_open {
-                            tokens.surface_active_item
-                        } else {
-                            tokens.surface_subtle
-                        }))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            cx.stop_propagation();
-                            app.theme_preset_menu_open = false;
-                            app.ui_font_menu_open = false;
-                            app.mono_font_menu_open = !app.mono_font_menu_open;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(active_mono_font.font_family())
-                                .text_size(px(font_size::TRIGGER))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(active_mono_font.display_name()),
-                        )
-                        .child(lucide_icon(
-                            if mono_font_open {
-                                Icon::ChevronUp
-                            } else {
-                                Icon::ChevronDown
-                            },
-                            12.5,
-                            tokens.text_muted,
-                        )),
-                )
-                .when(mono_font_open, |wrap| {
-                    wrap.child(
-                        deferred(mono_font_menu.with_animation(
-                            "mono-font-enter",
-                            Animation::new(dur).with_easing(ease_out_cubic),
-                            |el, delta| el.opacity(delta).mt(px(delta * 4.0)),
-                        ))
-                        .with_priority(2),
-                    )
-                });
-
             grouped_card(tokens)
                 .child(setting_row(
                     app,
                     "Interface font",
-                    Some("Bundled sans-serif typeface for the UI."),
+                    Some("Menus and conversations."),
                     ui_font_trigger,
                     tokens,
                 ))
@@ -1729,7 +1589,7 @@ fn render_appearance_section(
                 .child(setting_row(
                     app,
                     "Code & terminal font",
-                    Some("Monospace typeface for code, diffs, and terminal."),
+                    Some("Code, diffs and terminal output."),
                     mono_font_trigger,
                     tokens,
                 ))
@@ -1737,7 +1597,7 @@ fn render_appearance_section(
                 .child(setting_row(
                     app,
                     "Interface font size",
-                    Some("Menus, controls, and conversations."),
+                    None,
                     stepper_pill(
                         format!("{ui_sz} px"),
                         icon_pill(("ui-fs", 0), Icon::Minus, tokens).on_click(cx.listener(
@@ -1774,7 +1634,7 @@ fn render_appearance_section(
                 .child(setting_row(
                     app,
                     "Monospace font size",
-                    Some("Code blocks, diffs, and integrated terminal."),
+                    None,
                     stepper_pill(
                         format!("{mono_sz} px"),
                         icon_pill(("mono-fs", 0), Icon::Minus, tokens).on_click(cx.listener(
@@ -1852,19 +1712,6 @@ fn render_appearance_section(
                     tokens,
                 ))
         })
-        .child(group_label("Motion", tokens))
-        .child(grouped_card(tokens).child(setting_row(
-                    app,
-            "Reduced motion",
-            Some("Disable panel slides, popup entrances, and slider animations."),
-            toggle_switch(("reduced-motion", 0), reduced, tokens).on_click(cx.listener(
-                move |app, _ev, _w, cx| {
-                    let next = if reduced { "false" } else { "true" };
-                    app.set_config_value("appearance", "reduced_motion", next, cx);
-                },
-            )),
-            tokens,
-        )))
 }
 
 fn render_notifications_section(
@@ -1898,29 +1745,33 @@ fn render_notifications_section(
     div()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .child(section_heading(
             "Notifications",
-            "Control OS desktop notifications for background tasks and approvals.",
+            "Choose when Zeal sends a desktop alert.",
             tokens,
         ))
-        .child(group_label("Desktop alerts", tokens))
+        .child(group_label("Delivery", tokens))
+        .child(grouped_card(tokens).child(toggle_row(
+            ("notif-master", 0),
+            "Desktop notifications",
+            if master {
+                "Your system notification settings also apply."
+            } else {
+                "Delivery is off. Your choices below are kept for later."
+            },
+            "queue",
+            "notifications_enabled",
+            master,
+            cx,
+        )))
+        .child(group_label("Notify me when", tokens))
         .child(
             grouped_card(tokens)
                 .child(toggle_row(
-                    ("notif-master", 0),
-                    "Desktop notifications",
-                    "Master switch for all OS toast notifications.",
-                    "queue",
-                    "notifications_enabled",
-                    master,
-                    cx,
-                ))
-                .child(row_divider(tokens))
-                .child(toggle_row(
                     ("notif-done", 1),
                     "Background task completed",
-                    "Notify when a queued agent task finishes.",
+                    "A queued task finishes successfully.",
                     "notifications",
                     "task_completed",
                     n.task_completed,
@@ -1930,7 +1781,7 @@ fn render_notifications_section(
                 .child(toggle_row(
                     ("notif-fail", 2),
                     "Background task failed",
-                    "Notify when a background task exits with an error.",
+                    "A task stops with an error.",
                     "notifications",
                     "task_failed",
                     n.task_failed,
@@ -1940,7 +1791,7 @@ fn render_notifications_section(
                 .child(toggle_row(
                     ("notif-perm", 3),
                     "Permission approval required",
-                    "Alert when an agent waits for your approval.",
+                    "An agent needs your decision to continue.",
                     "notifications",
                     "approval_required",
                     n.approval_required,
