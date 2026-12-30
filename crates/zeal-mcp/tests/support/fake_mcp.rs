@@ -777,7 +777,7 @@ fn write_json(stdout: &mut io::Stdout, value: &Value) {
 
 fn append_log(path: &str, value: &Value) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{value}");
+        let _ = file.write_all(format!("{value}\n").as_bytes());
         let _ = file.flush();
     }
 }
