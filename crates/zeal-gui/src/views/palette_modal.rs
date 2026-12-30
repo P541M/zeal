@@ -65,6 +65,10 @@ pub(crate) fn render_palette_modal(
         })
         .collect();
     let selected = palette.selected_index();
+    let selected_full_label = filtered
+        .get(selected)
+        .map(|(_, label, _)| label.clone())
+        .filter(|label| label.chars().count() > 60);
     let row_count = display_rows.len();
     let tokens_copy = *tokens;
 
@@ -138,6 +142,9 @@ pub(crate) fn render_palette_modal(
                                     row.hover(|s| {
                                         s.bg(ThemeTokens::color(tokens_copy.surface_subtle))
                                     })
+                                })
+                                .when(!label.is_empty(), |row| {
+                                    row.tooltip(text_tooltip(label.clone(), &tokens_copy))
                                 })
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                     app.confirm_palette_index(idx, cx);
@@ -263,6 +270,19 @@ pub(crate) fn render_palette_modal(
                         ),
                 )
                 .child(list_el)
+                .when_some(selected_full_label, |dialog, full_label| {
+                    dialog.child(
+                        div()
+                            .id("palette-selected-full-title")
+                            .px_3()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_hairline))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(full_label),
+                    )
+                })
                 .with_animation(
                     "palette-dialog-enter",
                     Animation::new(dur).with_easing(ease_out_cubic),

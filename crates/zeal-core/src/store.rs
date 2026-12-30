@@ -2,6 +2,7 @@ use crate::CoreError;
 use crate::acl::restrict_path_to_owner;
 use crate::handoff::HandoffRecord;
 use crate::permissions::redact_secrets;
+use crate::titles::{DEFAULT_SESSION_TITLE, derive_session_title};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -26,7 +27,9 @@ use zeal_protocol::{
 /// Version 13 adds session pull request links and discovery consent.
 /// Version 14 adds tool_call_details for bounded tool output paging.
 /// Version 15 adds delegated subagent prompt, progress, outcome, and completion metadata.
-const SCHEMA_VERSION: i64 = 16;
+/// Version 16 adds session checkout baselines / pull discovery updates.
+/// Version 17 adds `sessions.title_custom` to preserve manual session names during auto-titling.
+const SCHEMA_VERSION: i64 = 17;
 
 /// Persisted metadata for a Zeal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +38,7 @@ pub struct SessionRecord {
     pub workspace_id: String,
     pub workspace_root: String,
     pub title: String,
+    pub title_custom: bool,
     pub autonomy_mode: AutonomyMode,
     pub active_backend: BackendKind,
     pub model: Option<String>,
@@ -705,6 +709,12 @@ impl EventStore {
         ensure_column(&tx, "sessions", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "sessions", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "sessions", "deleted_at", "INTEGER")?;
+        ensure_column(
+            &tx,
+            "sessions",
+            "title_custom",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         ensure_column(&tx, "agents", "model", "TEXT")?;
         ensure_column(&tx, "agents", "acp_agent", "TEXT")?;
         ensure_column(&tx, "agents", "prompt", "TEXT NOT NULL DEFAULT ''")?;
@@ -746,6 +756,12 @@ impl EventStore {
         )?;
         if found_version < 6 {
             backfill_session_messages_fts(&tx)?;
+        }
+        if found_version < 17 {
+            tx.execute(
+                "UPDATE sessions SET title_custom = 1 WHERE title != ?1",
+                params![DEFAULT_SESSION_TITLE],
+            )?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -846,18 +862,21 @@ impl EventStore {
             }
         };
 
+        let custom_title = title.filter(|s| !s.trim().is_empty());
+        let title_custom = custom_title.is_some();
         let session_id = Uuid::new_v4().to_string();
-        let resolved_title = title.unwrap_or("Untitled session").to_string();
+        let resolved_title = custom_title.unwrap_or(DEFAULT_SESSION_TITLE).to_string();
 
         tx.execute(
             "INSERT INTO sessions (
-                id, workspace_id, title, autonomy_mode, active_backend, model, acp_agent,
-                reasoning_effort, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                id, workspace_id, title, title_custom, autonomy_mode, active_backend, model,
+                acp_agent, reasoning_effort, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 session_id,
                 workspace_id,
                 resolved_title,
+                i64::from(title_custom),
                 autonomy_mode_to_str(autonomy_mode),
                 active_backend.as_str(),
                 model,
@@ -879,6 +898,7 @@ impl EventStore {
             workspace_id,
             workspace_root: workspace_root.to_string(),
             title: resolved_title,
+            title_custom,
             autonomy_mode,
             active_backend,
             model: model.map(str::to_string),
@@ -894,14 +914,111 @@ impl EventStore {
         })
     }
 
+    /// Creates a new session, or reuses an existing untouched blank session in the same
+    /// workspace when no custom `title` was supplied and session options match.
+    ///
+    /// Returns `(record, reused)`. Never reuses a session that has a custom name, is pinned
+    /// or archived, or holds any conversation/tool/checkpoint/worktree/agent/task/PR/audit data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_or_reuse_blank_session(
+        &self,
+        workspace_root: &str,
+        title: Option<&str>,
+        active_backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+        reasoning_effort: Option<&str>,
+        autonomy_mode: AutonomyMode,
+    ) -> Result<(SessionRecord, bool), CoreError> {
+        let custom_title = title.filter(|s| !s.trim().is_empty());
+        if custom_title.is_none() {
+            let canonical_key = crate::trust::workspace_key(Path::new(workspace_root)).ok();
+            let conn = self.lock_conn()?;
+            let existing = conn
+                .query_row(
+                    "SELECT s.id, s.workspace_id, w.root_path, s.title, s.title_custom,
+                            s.autonomy_mode, s.active_backend, s.model, s.acp_agent,
+                            s.reasoning_effort, s.external_session_id,
+                            s.created_at, s.rewind_seed_pending, s.handoff_seed_md, s.pinned,
+                            s.archived,
+                            COALESCE(
+                                (SELECT MAX(e.created_at) FROM events e
+                                 WHERE e.session_id = s.id AND e.superseded_by_checkpoint_id IS NULL),
+                                s.created_at
+                            )
+                     FROM sessions s
+                     JOIN workspaces w ON w.id = s.workspace_id
+                     WHERE (w.root_path = ?1 OR (?2 IS NOT NULL AND w.canonical_key = ?2))
+                       AND s.deleted_at IS NULL
+                       AND s.title_custom = 0
+                       AND s.title = ?3
+                       AND s.pinned = 0
+                       AND s.archived = 0
+                       AND s.autonomy_mode = ?4
+                       AND s.active_backend = ?5
+                       AND s.model IS ?6
+                       AND s.acp_agent IS ?7
+                       AND s.reasoning_effort IS ?8
+                       AND s.external_session_id IS NULL
+                       AND s.handoff_seed_md IS NULL
+                       AND s.pinned_context_json IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM events e
+                           WHERE e.session_id = s.id AND e.event_type = 'session_created'
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM events e
+                           WHERE e.session_id = s.id
+                             AND e.event_type NOT IN ('session_created', 'session_updated')
+                       )
+                       AND NOT EXISTS (SELECT 1 FROM checkpoints c WHERE c.session_id = s.id)
+                       AND NOT EXISTS (SELECT 1 FROM worktrees wt WHERE wt.session_id = s.id)
+                       AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.session_id = s.id)
+                       AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id = s.id)
+                       AND NOT EXISTS (SELECT 1 FROM cross_reviews cr WHERE cr.session_id = s.id)
+                       AND NOT EXISTS (SELECT 1 FROM session_pull_links pl WHERE pl.session_id = s.id)
+                       AND NOT EXISTS (SELECT 1 FROM permission_audit pa WHERE pa.session_id = s.id)
+                       AND NOT EXISTS (SELECT 1 FROM usage_ledger ul WHERE ul.session_id = s.id)
+                       AND NOT EXISTS (SELECT 1 FROM activity_events ae WHERE ae.session_id = s.id)
+                     ORDER BY s.created_at DESC, s.id DESC
+                     LIMIT 1",
+                    params![
+                        workspace_root,
+                        canonical_key,
+                        DEFAULT_SESSION_TITLE,
+                        autonomy_mode_to_str(autonomy_mode),
+                        active_backend.as_str(),
+                        model,
+                        acp_agent,
+                        reasoning_effort,
+                    ],
+                    read_session_row,
+                )
+                .optional()?;
+            if let Some(parsed) = existing {
+                return Ok((session_record_from_row(parsed)?, true));
+            }
+        }
+        let created = self.create_session_full(
+            workspace_root,
+            custom_title,
+            active_backend,
+            model,
+            acp_agent,
+            reasoning_effort,
+            autonomy_mode,
+        )?;
+        Ok((created, false))
+    }
+
     /// Loads a single session record by `session_id`.
     pub fn get_session(&self, session_id: &str) -> Result<SessionRecord, CoreError> {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
-                "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
-                        s.active_backend, s.model, s.acp_agent, s.reasoning_effort,
-                        s.external_session_id,
+                "SELECT s.id, s.workspace_id, w.root_path, s.title, s.title_custom,
+                        s.autonomy_mode, s.active_backend, s.model, s.acp_agent,
+                        s.reasoning_effort, s.external_session_id,
                         s.created_at, s.rewind_seed_pending, s.handoff_seed_md, s.pinned,
                         s.archived,
                         COALESCE(
@@ -923,7 +1040,8 @@ impl EventStore {
         }
     }
 
-    /// Updates a session's display title and refreshes its FTS5 title entry.
+    /// Updates a session's display title, marks it as user-customized, and refreshes its
+    /// FTS5 title entry.
     pub fn rename_session(
         &self,
         session_id: &str,
@@ -945,7 +1063,8 @@ impl EventStore {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = tx.execute(
-            "UPDATE sessions SET title = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            "UPDATE sessions SET title = ?1, title_custom = 1
+             WHERE id = ?2 AND deleted_at IS NULL",
             params![trimmed, session_id],
         )?;
         if updated == 0 {
@@ -963,6 +1082,55 @@ impl EventStore {
         tx.commit()?;
         drop(conn);
         self.get_session(session_id)
+    }
+
+    /// Derives and persists a local title from `prompt` when `session_id` still holds the
+    /// default untitled name and has never been manually named.
+    ///
+    /// Returns `Ok(Some(new_title))` when the title changed, or `Ok(None)` when the session
+    /// already has a custom or derived title, or `prompt` yielded no safe title.
+    pub fn maybe_auto_title_session(
+        &self,
+        session_id: &str,
+        prompt: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT title, title_custom FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((current_title, title_custom)) = current else {
+            return Ok(None);
+        };
+        if title_custom || current_title != DEFAULT_SESSION_TITLE {
+            return Ok(None);
+        }
+        let Some(derived) = derive_session_title(prompt) else {
+            return Ok(None);
+        };
+        let updated = tx.execute(
+            "UPDATE sessions SET title = ?1
+             WHERE id = ?2 AND deleted_at IS NULL AND title_custom = 0 AND title = ?3",
+            params![derived, session_id, DEFAULT_SESSION_TITLE],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM session_messages_fts WHERE session_id = ?1 AND seq = 0",
+            params![session_id],
+        )?;
+        tx.execute(
+            "INSERT INTO session_messages_fts (session_id, seq, title, body)
+             VALUES (?1, 0, ?2, '')",
+            params![session_id, redact_secrets(&derived)],
+        )?;
+        tx.commit()?;
+        Ok(Some(derived))
     }
 
     /// Updates whether a session is pinned in the sidebar.
@@ -1265,7 +1433,7 @@ impl EventStore {
     pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT s.id, s.workspace_id, w.root_path, s.title, s.autonomy_mode,
+            "SELECT s.id, s.workspace_id, w.root_path, s.title, s.title_custom, s.autonomy_mode,
                     s.active_backend, s.model, s.acp_agent, s.reasoning_effort,
                     s.external_session_id,
                     s.created_at, s.rewind_seed_pending, s.handoff_seed_md, s.pinned,
@@ -3703,87 +3871,72 @@ fn seq_to_i64(value: u64) -> Result<i64, CoreError> {
         .map_err(|_| CoreError::InvalidData(format!("event sequence out of range: {value}")))
 }
 
-type RawSessionRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    i64,
-    bool,
-    Option<String>,
-    bool,
-    bool,
-    i64,
-);
+struct RawSessionRow {
+    id: String,
+    workspace_id: String,
+    workspace_root: String,
+    title: String,
+    title_custom: bool,
+    mode_str: String,
+    backend_str: Option<String>,
+    model: Option<String>,
+    acp_agent: Option<String>,
+    reasoning_effort: Option<String>,
+    external_session_id: Option<String>,
+    created_at: i64,
+    rewind_seed_pending: bool,
+    handoff_seed_md: Option<String>,
+    pinned: bool,
+    archived: bool,
+    last_message_at: i64,
+}
 
 fn read_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
-        row.get(11)?,
-        row.get(12)?,
-        row.get(13)?,
-        row.get(14)?,
-        row.get(15)?,
-    ))
+    Ok(RawSessionRow {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        workspace_root: row.get(2)?,
+        title: row.get(3)?,
+        title_custom: row.get(4)?,
+        mode_str: row.get(5)?,
+        backend_str: row.get(6)?,
+        model: row.get(7)?,
+        acp_agent: row.get(8)?,
+        reasoning_effort: row.get(9)?,
+        external_session_id: row.get(10)?,
+        created_at: row.get(11)?,
+        rewind_seed_pending: row.get(12)?,
+        handoff_seed_md: row.get(13)?,
+        pinned: row.get(14)?,
+        archived: row.get(15)?,
+        last_message_at: row.get(16)?,
+    })
 }
 
 fn session_record_from_row(row: RawSessionRow) -> Result<SessionRecord, CoreError> {
-    let (
-        id,
-        workspace_id,
-        workspace_root,
-        title,
-        mode_str,
-        backend_str,
-        model,
-        acp_agent,
-        reasoning_effort,
-        external_session_id,
-        created_at,
-        rewind_seed_pending,
-        handoff_seed_md,
-        pinned,
-        archived,
-        last_message_at,
-    ) = row;
-    let autonomy_mode = autonomy_mode_from_str(&mode_str)?;
-    let active_backend = match backend_str.as_deref() {
+    let autonomy_mode = autonomy_mode_from_str(&row.mode_str)?;
+    let active_backend = match row.backend_str.as_deref() {
         Some(s) => backend_kind_from_str(s)?,
         None => BackendKind::Echo,
     };
     Ok(SessionRecord {
-        id,
-        workspace_id,
-        workspace_root,
-        title,
+        id: row.id,
+        workspace_id: row.workspace_id,
+        workspace_root: row.workspace_root,
+        title: row.title,
+        title_custom: row.title_custom,
         autonomy_mode,
         active_backend,
-        model,
-        acp_agent,
-        reasoning_effort,
-        external_session_id,
-        rewind_seed_pending,
-        handoff_seed_md,
-        pinned,
-        archived,
-        last_message_at,
-        created_at,
+        model: row.model,
+        acp_agent: row.acp_agent,
+        reasoning_effort: row.reasoning_effort,
+        external_session_id: row.external_session_id,
+        rewind_seed_pending: row.rewind_seed_pending,
+        handoff_seed_md: row.handoff_seed_md,
+        pinned: row.pinned,
+        archived: row.archived,
+        last_message_at: row.last_message_at,
+        created_at: row.created_at,
     })
 }
 

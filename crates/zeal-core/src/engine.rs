@@ -2258,6 +2258,27 @@ impl CoreEngine {
                     },
                 )
                 .await?;
+                let store = Arc::clone(&self.store);
+                let sid = session_id.clone();
+                let title_source = content.clone();
+                let updated_summaries = blocking(move || {
+                    if store
+                        .maybe_auto_title_session(&sid, &title_source)?
+                        .is_some()
+                    {
+                        Ok(Some(store.list_session_summaries()?))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await?;
+                if let Some(sessions) = updated_summaries {
+                    let _ = self.tx.send(EventEnvelope {
+                        session_id: String::new(),
+                        seq: 0,
+                        event: ServerEvent::SessionList { sessions },
+                    });
+                }
                 (content, user_event.seq)
             }
             TurnPrompt::Retry(turn_seq) => {
@@ -2378,7 +2399,7 @@ impl CoreEngine {
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let (session_id, envelope) = tokio::task::spawn_blocking(move || {
-                    let session = store.create_session_full(
+                    let (session, reused) = store.create_or_reuse_blank_session(
                         &workspace_root,
                         title.as_deref(),
                         resolved_backend,
@@ -2387,6 +2408,9 @@ impl CoreEngine {
                         reasoning_effort.as_deref(),
                         resolved_mode,
                     )?;
+                    if reused {
+                        return Ok::<_, CoreError>((session.id, None));
+                    }
                     let env = store.append_event(
                         &session.id,
                         None,
@@ -2395,12 +2419,14 @@ impl CoreEngine {
                             title: session.title,
                         },
                     )?;
-                    Ok::<_, CoreError>((session.id, env))
+                    Ok::<_, CoreError>((session.id, Some(env)))
                 })
                 .await
                 .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
 
-                let _ = self.tx.send(envelope);
+                if let Some(envelope) = envelope {
+                    let _ = self.tx.send(envelope);
+                }
                 Ok(CommandOutcome::Accepted {
                     session_id: Some(session_id),
                 })

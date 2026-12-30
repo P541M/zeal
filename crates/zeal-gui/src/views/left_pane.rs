@@ -159,6 +159,7 @@ pub(crate) fn render_left_pane(
             }))
             .child(
                 div()
+                    .id(("thread-title", uid))
                     .flex_1()
                     .min_w_0()
                     .text_size(px(if nested {
@@ -176,6 +177,9 @@ pub(crate) fn render_left_pane(
                     } else {
                         tokens.text_secondary
                     }))
+                    .when(!title.is_empty(), |el| {
+                        el.tooltip(text_tooltip(title.clone(), tokens))
+                    })
                     .truncate()
                     .child(title),
             )

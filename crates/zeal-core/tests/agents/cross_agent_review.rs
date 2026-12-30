@@ -668,31 +668,36 @@ async fn pre_merge_review_gate_rejects_stale_review_and_mismatched_session() {
         BackendKind::Claude,
     );
 
-    let make_session = || async {
-        let CommandOutcome::Accepted {
-            session_id: Some(sid),
-        } = engine
-            .handle_command(
-                ClientCommand::CreateSession {
-                    workspace_root: repo.to_string_lossy().into_owned(),
-                    title: None,
-                    backend: Some(BackendKind::Claude),
-                    model: None,
-                    autonomy_mode: Some(AutonomyMode::AutoWorkspace),
-                    acp_agent: None,
-                    reasoning_effort: None,
-                },
-                true,
-            )
-            .await
-            .expect("create")
-        else {
-            panic!("expected session");
-        };
-        sid
+    let make_session = |title: &str| {
+        let title = title.to_string();
+        let engine = &engine;
+        let repo = &repo;
+        async move {
+            let CommandOutcome::Accepted {
+                session_id: Some(sid),
+            } = engine
+                .handle_command(
+                    ClientCommand::CreateSession {
+                        workspace_root: repo.to_string_lossy().into_owned(),
+                        title: Some(title),
+                        backend: Some(BackendKind::Claude),
+                        model: None,
+                        autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+                        acp_agent: None,
+                        reasoning_effort: None,
+                    },
+                    true,
+                )
+                .await
+                .expect("create")
+            else {
+                panic!("expected session");
+            };
+            sid
+        }
     };
-    let sid1 = make_session().await;
-    let sid2 = make_session().await;
+    let sid1 = make_session("review-owner").await;
+    let sid2 = make_session("review-other").await;
 
     let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) = engine
         .handle_command(

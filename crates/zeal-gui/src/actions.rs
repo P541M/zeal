@@ -865,6 +865,10 @@ pub fn apply_palette_action(
             if !state.has_workspace() {
                 return dispatch;
             }
+            if state.can_reuse_active_blank_session(&state.workspace_root) {
+                state.focus_composer();
+                return dispatch;
+            }
             let backend = Some(state.active_backend);
             let model = state.model.clone();
             let autonomy_mode = Some(state.autonomy_mode);

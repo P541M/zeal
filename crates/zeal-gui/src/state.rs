@@ -2570,6 +2570,37 @@ impl GuiState {
         })
     }
 
+    /// Returns `true` when the active session is already an untouched blank chat in
+    /// `workspace_root` that "New chat" should reuse in place instead of spawning another.
+    #[must_use]
+    pub fn can_reuse_active_blank_session(&self, workspace_root: &str) -> bool {
+        let Some(active_id) = self.active_session_id.as_deref() else {
+            return false;
+        };
+        if self.awaiting_session_create
+            || self.replaying
+            || self.streaming
+            || !same_workspace(&self.workspace_root, workspace_root)
+            || self.has_user_message()
+            || !self.blocks.is_empty()
+            || !self.pending_approvals.is_empty()
+            || self.active_worktree_id.is_some()
+            || self.worktree_pending
+            || !self.session_subagents.is_empty()
+        {
+            return false;
+        }
+        let is_default_title = self.session_title == zeal_core::DEFAULT_SESSION_TITLE
+            || self.session_title == "New chat";
+        if !is_default_title {
+            return false;
+        }
+        self.sessions
+            .iter()
+            .find(|s| s.session_id == active_id)
+            .is_none_or(|s| !s.pinned && !s.archived && s.title == zeal_core::DEFAULT_SESSION_TITLE)
+    }
+
     /// Prepares UI state for a newly requested session (`+` button).
     pub fn begin_new_session(&mut self) {
         self.save_active_composer_draft();
@@ -7765,10 +7796,24 @@ impl GuiState {
                         self.right_pane.clear_all_side_entries();
                     } else {
                         self.right_pane.reset_session_views();
+                        if self.composer_text.is_empty()
+                            && self.attached_files.is_empty()
+                            && let Some(active_id) = self.active_session_id.clone()
+                            && self.session_drafts.contains_key(&active_id)
+                        {
+                            self.load_session_composer_draft(&active_id);
+                        }
                     }
                     self.last_seq = envelope.seq;
                     self.last_checkpoint_failure = None;
-                    if !title.is_empty() {
+                    if let Some(summary) = self
+                        .active_session_id
+                        .as_deref()
+                        .and_then(|sid| self.sessions.iter().find(|s| s.session_id == sid))
+                        && !summary.title.is_empty()
+                    {
+                        self.session_title = summary.title.clone();
+                    } else if !title.is_empty() {
                         self.session_title = title;
                     }
                 }
@@ -7820,6 +7865,9 @@ impl GuiState {
                     self.sync_context_window_for_active_model();
                 }
                 self.sessions = sessions;
+                if self.palette.is_open() {
+                    self.palette.set_sessions(&self.sessions);
+                }
                 if self.awaiting_initial_workspace && !self.setup.open && !self.setup.resolving {
                     self.awaiting_initial_workspace = false;
                     if self.active_session_id.is_none() {
