@@ -14,6 +14,7 @@ use crate::state::{
 };
 use crate::theme::{ThemeTokens, font_size, radius, space};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
+use crate::zeal_mark::ZealMark;
 use gpui::{
     ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
     ParentElement, ScrollHandle, Styled, StyledText, canvas, div, prelude::*, px,
@@ -88,6 +89,7 @@ pub(crate) fn render_chat_canvas(
 
     let now = Instant::now();
     let conversation_focused = app.state.key_target() == KeyTarget::Conversation;
+    let live_thinking = app.state.live_thinking_block();
     for (idx, block) in app.state.blocks.iter().enumerate() {
         let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
         let menu_open = app
@@ -229,7 +231,7 @@ pub(crate) fn render_chat_canvas(
                         thinking,
                         *thinking_expanded,
                         markdown,
-                        *streaming,
+                        live_thinking == Some(idx),
                         app.state.thinking_started_at,
                         &app.state.appearance,
                         tokens,
@@ -1427,25 +1429,50 @@ fn format_thinking_detail(thinking: &str) -> String {
     sanitize_untrusted_text(thinking)
 }
 
+pub(crate) fn parse_sanitized_markdown(input: &str) -> Vec<MarkdownBlock> {
+    parse_streaming_markdown(&sanitize_untrusted_text(input))
+}
+
+pub(crate) fn render_sanitized_markdown_content(
+    markdown: &str,
+    appearance: &crate::theme::GuiAppearance,
+    tokens: &ThemeTokens,
+    id_prefix: (&'static str, u64),
+) -> impl IntoElement {
+    let mono_px = appearance.mono_px();
+    let mono_family = appearance.mono_font_family();
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
+    for (block_idx, block) in parse_sanitized_markdown(markdown).iter().enumerate() {
+        container = container.child(render_markdown_block(
+            block,
+            mono_px,
+            mono_family,
+            tokens,
+            id_prefix,
+            block_idx,
+        ));
+    }
+    container
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_block(
     block_idx: usize,
     thinking: &str,
     thinking_expanded: bool,
     markdown: &str,
-    streaming: bool,
+    thinking_live: bool,
     thinking_started_at: Option<Instant>,
     appearance: &crate::theme::GuiAppearance,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let mono_px = appearance.mono_px();
     let mono_family = appearance.mono_font_family();
     let reduced_motion = appearance.reduced_motion;
     let elapsed_secs = thinking_started_at.map(|t| t.elapsed().as_secs());
     let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
     if let Some(pres) =
-        build_thinking_row_presentation(thinking, streaming, elapsed_secs, reduced_motion)
+        build_thinking_row_presentation(thinking, thinking_live, elapsed_secs, reduced_motion)
     {
         let show_detail = thinking_expanded && pres.has_detail;
         let chevron = if show_detail {
@@ -1453,7 +1480,7 @@ fn render_assistant_block(
         } else {
             Icon::ChevronRight
         };
-        let border_color = if streaming {
+        let border_color = if thinking_live {
             tokens.accent
         } else {
             tokens.border_subtle
@@ -1493,6 +1520,12 @@ fn render_assistant_block(
                             cx.notify();
                         }))
                         .child(lucide_icon(chevron, 12.0, tokens.text_secondary))
+                        // Finished rows keep the static mark, so nothing shifts.
+                        .child(
+                            ZealMark::relay_when(thinking_live, thinking_started_at)
+                                .foreground(tokens)
+                                .reduced_motion(reduced_motion),
+                        )
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -1543,10 +1576,12 @@ fn render_assistant_block(
         );
     }
 
-    for block in parse_streaming_markdown(markdown) {
-        container = container.child(render_markdown_block(&block, mono_px, mono_family, tokens));
-    }
-    container
+    container.child(render_sanitized_markdown_content(
+        markdown,
+        appearance,
+        tokens,
+        ("chat-md-code", block_idx as u64),
+    ))
 }
 
 fn render_markdown_block(
@@ -1554,10 +1589,14 @@ fn render_markdown_block(
     mono_px: f32,
     mono_family: &'static str,
     tokens: &ThemeTokens,
+    id_prefix: (&'static str, u64),
+    block_idx: usize,
 ) -> impl IntoElement {
     match block {
         MarkdownBlock::Heading { level, spans } => {
             let el = div()
+                .w_full()
+                .min_w_0()
                 .font_weight(FontWeight::BOLD)
                 .text_color(ThemeTokens::color(tokens.text_primary))
                 .child(styled_inline_text(spans, tokens));
@@ -1568,11 +1607,15 @@ fn render_markdown_block(
             }
         }
         MarkdownBlock::Paragraph(spans) => div()
+            .w_full()
+            .min_w_0()
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child(styled_inline_text(spans, tokens))
             .into_any_element(),
         MarkdownBlock::BulletItem(spans) => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .gap_2()
             .pl_2()
@@ -1587,6 +1630,8 @@ fn render_markdown_block(
             )
             .into_any_element(),
         MarkdownBlock::NumberedItem { number, spans } => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .gap_2()
             .pl_2()
@@ -1601,6 +1646,8 @@ fn render_markdown_block(
             )
             .into_any_element(),
         MarkdownBlock::Blockquote(spans) => div()
+            .w_full()
+            .min_w_0()
             .pl_3()
             .py_1()
             .border_l_2()
@@ -1611,6 +1658,8 @@ fn render_markdown_block(
             .into_any_element(),
         MarkdownBlock::HorizontalRule => div().w_full().h(px(12.0)).into_any_element(),
         MarkdownBlock::CodeBlock { lang, code, closed } => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .rounded_md()
@@ -1634,6 +1683,16 @@ fn render_markdown_block(
             )
             .child(
                 div()
+                    .id((
+                        id_prefix.0,
+                        id_prefix
+                            .1
+                            .saturating_mul(1_000)
+                            .saturating_add(block_idx as u64),
+                    ))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
                     .p_3()
                     .font_family(mono_family)
                     .text_size(px(mono_px))
@@ -1967,10 +2026,22 @@ fn render_tool_call_row(
 }
 
 fn format_turn_usage_segments(
+    models: &[String],
     elapsed_ms: Option<u64>,
     usage: &zeal_protocol::TurnUsageSummary,
 ) -> Vec<String> {
     let mut parts = Vec::new();
+    if !models.is_empty() {
+        let joined = models
+            .iter()
+            .map(|m| sanitize_single_line(m))
+            .filter(|m| !m.is_empty())
+            .collect::<Vec<_>>()
+            .join(" → ");
+        if !joined.is_empty() {
+            parts.push(joined);
+        }
+    }
     if let Some(ms) = elapsed_ms {
         parts.push(crate::state::format_duration_ms(ms));
     }
@@ -2266,7 +2337,8 @@ fn render_turn_summary(
     };
 
     let summary = &block.summary;
-    let meta_parts = format_turn_usage_segments(summary.elapsed_ms, &summary.usage);
+    let meta_parts =
+        format_turn_usage_segments(&summary.models, summary.elapsed_ms, &summary.usage);
     let meta_text = meta_parts.join(" · ");
 
     // Tier 1: Ordinary completed chat reply — quiet borderless single-line muted footer.

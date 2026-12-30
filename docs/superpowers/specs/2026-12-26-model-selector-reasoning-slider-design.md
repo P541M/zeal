@@ -177,10 +177,12 @@ Create a pure, headless-testable module `crates/zeal-gui/src/models.rs`:
     - `openai/o4-mini` — `"o4-mini"` — `[Low, Medium, High]`, default `Medium`, 200k
     - `openai/gpt-4o` — `"GPT-4o"` — `[]`, default `None`, 128k
   - **Claude Code (CLI — `BackendKind::Claude`):**
+    - `""` — `"Claude (default)"` — provider default row (always first; `default_reasoning: None`, `unset_display_reasoning: None`, `context_window_tokens: 0`; `supported_reasoning` is the intersection of curated Claude stops)
     - `claude-opus-4-6` — `"Claude Opus 4.6"` — `[Low, Medium, High, XHigh]`, default `Medium`, 200k
     - `claude-sonnet-4-6` — `"Claude Sonnet 4.6"` — `[Low, Medium, High]`, default `Medium`, 200k
     - `claude-haiku-4-5` — `"Claude Haiku 4.5"` — `[Off, Low, Medium]`, default `Off`, 200k
   - **Codex (CLI — `BackendKind::Codex`):**
+    - `""` — `"Codex (default)"` — provider default row (always first; `default_reasoning: None`, `unset_display_reasoning: None`, `context_window_tokens: 0`; `supported_reasoning` is the intersection of curated Codex stops)
     - `gpt-5.3-codex` — `"GPT-5.3 Codex"` — `[Low, Medium, High, XHigh]`, default `Medium`, 200k
     - `gpt-5.4` — `"GPT-5.4"` — `[Low, Medium, High, XHigh]`, default `Medium`, 200k
     - `o4-mini` — `"o4-mini"` — `[Low, Medium, High]`, default `Medium`, 200k
@@ -190,8 +192,8 @@ Create a pure, headless-testable module `crates/zeal-gui/src/models.rs`:
 - **Filtering & Fallback Rules:**
   - Direct API groups (`Anthropic`, `Gemini`, `OpenAi`) are included iff `provider_keys` has `source != ApiKeySource::None` for that `LlmProviderKind`.
   - CLI/ACP groups are included iff `available_backends` reports `available == true`.
-  - **Active-session fallback:** If the session's current `(active_backend, model, acp_agent)` does not match any visible connected entry (for example, a fresh workspace before any API keys or CLIs are set, or a custom model ID from `config.toml`), resolve its `ProviderBrand` (using `infer_provider_from_model` for `Native`, or backend kind for CLI/ACP), synthesize a visible entry marked active, and infer conservative reasoning stops if the model ID matches a known prefix.
-  - **Adaptive clamping & explicit wire emission (`clamp_reasoning_level`):** When the user switches from model A to model B in the popup, compute the target level as follows: if B has no `supported_reasoning`, send `None`; otherwise if the active level is in B's `supported_reasoning`, preserve it; otherwise clamp to the nearest supported stop in B (preferring clamping downward when B's max is lower, e.g., `XHigh` → `High`, or using `B.default_reasoning` if switching from a non-reasoning model). `zeal-gui` always emits an explicit `Some(level.as_wire_str())` when selecting any reasoning-capable model (and `None` for non-reasoning models), so newly picked models are never ambiguous on the wire.
+  - **Active-session fallback:** If the session's current `(active_backend, model, acp_agent)` does not match any visible connected entry (for example, a fresh workspace before any API keys or CLIs are set, or a custom model ID from `config.toml`), resolve its `ProviderBrand` (using `infer_provider_from_model` for `Native`, or backend kind for CLI/ACP) and synthesize a visible entry marked active (`context_window_tokens: 0`). **No fallback may ever come from list order**: an unset model (`None`) always resolves to the provider default row (`id: ""`), never the first catalog entry.
+  - **Adaptive clamping & wire emission (`reasoning_for_selection` / `clamp_reasoning_for_switch`):** When selecting a provider default row (`id.is_empty()`), `zeal-gui` always emits `None` so it never fabricates an explicit effort level for an unknown default model. Otherwise, when the user switches from model A to model B in the popup: if B has no `supported_reasoning`, send `None`; else if the active level is in B's `supported_reasoning`, preserve it; else clamp to the nearest supported stop in B (preferring clamping downward when B's max is lower, e.g., `XHigh` → `High`, or using `B.default_reasoning` if switching from a non-reasoning model).
   - **Active streaming lock (design call):** While `state.streaming` is `true`, the model selector popup can still be inspected, or the pill/popup controls render in a subtly disabled state with a quiet `"Wait for current turn to finish"` footer hint — preventing model switches or reasoning changes from splitting an in-flight streamed turn.
   - **Context window sync:** When a model is selected, also update `ContextGauge.window_tokens` from `ModelSpec.context_window_tokens` so the circular context ring accurately reflects 128k / 200k / 1M windows.
 

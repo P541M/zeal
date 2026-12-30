@@ -1089,7 +1089,9 @@ pub fn set_default_backend_toml(
     default_acp_agent: Option<&str>,
 ) -> Result<String, String> {
     let mut updated = upsert_toml_string_key(raw, "routing", "default_backend", backend.as_str())?;
-    if let Some(model) = default_model.map(str::trim).filter(|s| !s.is_empty()) {
+    if backend == BackendKind::Native
+        && let Some(model) = default_model.map(str::trim).filter(|s| !s.is_empty())
+    {
         updated = upsert_toml_string_key(&updated, "llm", "default_model", model)?;
     }
     if let Some(agent) = default_acp_agent.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1598,6 +1600,18 @@ mod tests {
         let parsed = ZealConfig::parse(Path::new("config.toml"), &updated).expect("reparse");
         assert_eq!(parsed.routing.default_backend, Some(BackendKind::Native));
         assert_eq!(parsed.llm.default_model, "openai/gpt-5.4");
+
+        // Switching to a CLI backend with a model must leave [llm] default_model untouched.
+        let claude_updated =
+            set_default_backend_toml(&updated, BackendKind::Claude, Some("claude-opus-4-6"), None)
+                .expect("update claude");
+        let claude_parsed =
+            ZealConfig::parse(Path::new("config.toml"), &claude_updated).expect("reparse claude");
+        assert_eq!(
+            claude_parsed.routing.default_backend,
+            Some(BackendKind::Claude)
+        );
+        assert_eq!(claude_parsed.llm.default_model, "openai/gpt-5.4");
     }
 
     #[test]

@@ -300,6 +300,8 @@ pub enum BackendEvent {
         output_tokens: Option<u64>,
         cost_micros: Option<u64>,
     },
+    /// Raw model identifier reported by the backend during a turn.
+    ModelReported(String),
     RateLimitHit {
         reset_at_unix: Option<i64>,
         message: String,

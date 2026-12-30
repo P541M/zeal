@@ -69,6 +69,7 @@ impl LlmProvider for GeminiProvider {
             let mut usage: Option<TokenUsage> = None;
             let mut saw_any_event = false;
             let mut saw_finish_reason = false;
+            let mut model_reported = false;
 
             while let Some(ev) = next_sse_event(&mut sse_stream, &cancel).await? {
                 let data = ev.data.trim();
@@ -79,6 +80,23 @@ impl LlmProvider for GeminiProvider {
                     LlmError::StreamParse(format!("invalid Gemini SSE JSON: {err}"))
                 })?;
                 saw_any_event = true;
+
+                if !model_reported
+                    && let Some(model) = val
+                        .get("modelVersion")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    if tx
+                        .send(LlmStreamEvent::ModelReported(model.to_string()))
+                        .await
+                        .is_err()
+                    {
+                        return Err(LlmError::Cancelled);
+                    }
+                    model_reported = true;
+                }
 
                 if let Some(meta) = val.get("usageMetadata") {
                     let input_tokens = meta.get("promptTokenCount").and_then(Value::as_u64);

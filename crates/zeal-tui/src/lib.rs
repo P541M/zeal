@@ -971,9 +971,10 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 set_default,
                             } => {
                                 app.take_input();
+                                let model = app.model_kept_by(backend, acp_agent.as_deref());
                                 if let Some(cmd) = app.switch_backend_command(
                                     backend,
-                                    None,
+                                    model,
                                     acp_agent,
                                     set_default,
                                 ) {
@@ -1204,6 +1205,7 @@ where
             last_seen_seq: 0,
         })
         .await?;
+        conn.send_command(ClientCommand::ListSessions).await?;
         subscribed_session = Some(sid);
     } else {
         conn.send_command(create_session_command(&opts)).await?;
@@ -1331,6 +1333,7 @@ where
                 }
                 app.connection_restored();
                 subscribed_session = app.session_id().map(str::to_string);
+                let resuming = subscribed_session.is_some();
                 let open_session = match subscribed_session.clone() {
                     // The new connection has received nothing, so the history comes again.
                     Some(session_id) => ClientCommand::SubscribeSession {
@@ -1339,11 +1342,15 @@ where
                     },
                     None => create_session_command(&opts),
                 };
-                for command in [
+                let mut commands = vec![
                     open_session,
                     ClientCommand::CheckProviderHealth,
                     ClientCommand::GetSettings,
-                ] {
+                ];
+                if resuming {
+                    commands.insert(1, ClientCommand::ListSessions);
+                }
+                for command in commands {
                     if !app.is_disconnected() {
                         send_or_disconnect(conn, &mut app, command).await?;
                     }
@@ -3314,6 +3321,34 @@ mod tests {
         assert!(matches!(app.active_modal(), ActiveModal::ModelMode { .. }));
         app.dismiss_model_mode_modal();
 
+        // Naming the active backend keeps its custom model, with or without `--default`.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 1,
+            event: ServerEvent::SessionUpdated {
+                session_id: "s1".to_string(),
+                autonomy_mode: AutonomyMode::Supervised,
+                active_backend: BackendKind::Codex,
+                model: Some("my-custom-codex".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+        });
+        for line in ["/backend codex", "/backend codex --default"] {
+            assert_eq!(
+                type_and_enter(&mut app, line),
+                UiAction::SendCommand(ClientCommand::SetSessionBackend {
+                    session_id: "s1".to_string(),
+                    backend: BackendKind::Codex,
+                    model: Some("my-custom-codex".to_string()),
+                    acp_agent: None,
+                    reasoning_effort: None,
+                }),
+                "{line}"
+            );
+        }
+        app.take_commands();
+
         // Unknown backend shows usage and keeps input.
         assert_eq!(type_and_enter(&mut app, "/backend nope"), UiAction::None);
         assert_eq!(app.input(), "/backend nope");
@@ -3622,8 +3657,8 @@ mod tests {
             move || (None, input_rx),
         );
         let drive = async {
-            // Subscribe, health and settings of the first connection.
-            for _ in 0..3 {
+            // Subscribe, list sessions, health and settings of the first connection.
+            for _ in 0..4 {
                 sent_rx.recv().await.expect("startup command");
             }
             // The loop reads the closed connection before the key, or connects on a later one.

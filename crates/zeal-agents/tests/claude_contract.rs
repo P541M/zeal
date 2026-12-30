@@ -66,11 +66,19 @@ async fn parses_recorded_streaming_turn_and_ignores_unknown_events() {
     );
     assert_eq!(
         events[1],
+        BackendEvent::ModelReported("claude-sonnet-4-6".to_string())
+    );
+    assert_eq!(
+        events[2],
         BackendEvent::ThinkingDelta("Inspecting repo".to_string())
     );
-    assert_eq!(events[2], BackendEvent::TokenDelta("Hello ".to_string()));
+    assert_eq!(events[3], BackendEvent::TokenDelta("Hello ".to_string()));
+    assert_eq!(
+        events[4],
+        BackendEvent::ModelReported("claude-sonnet-4-6".to_string())
+    );
     assert!(matches!(
-        &events[3],
+        &events[5],
         BackendEvent::ToolCallStarted {
             call_id,
             tool_name,
@@ -83,7 +91,7 @@ async fn parses_recorded_streaming_turn_and_ignores_unknown_events() {
             && target.as_deref().is_some_and(|t| t.contains("cargo test"))
     ));
     assert!(matches!(
-        &events[4],
+        &events[6],
         BackendEvent::ToolCallCompleted {
             call_id,
             is_error: false,
@@ -92,9 +100,9 @@ async fn parses_recorded_streaming_turn_and_ignores_unknown_events() {
             ..
         } if call_id == "toolu_1"
     ));
-    assert_eq!(events[5], BackendEvent::TokenDelta("world!".to_string()));
+    assert_eq!(events[7], BackendEvent::TokenDelta("world!".to_string()));
     assert_eq!(
-        events[6],
+        events[8],
         BackendEvent::UsageUpdated {
             input_tokens: Some(120),
             cached_tokens: Some(20),
@@ -102,8 +110,8 @@ async fn parses_recorded_streaming_turn_and_ignores_unknown_events() {
             cost_micros: Some(12_300),
         }
     );
-    assert_eq!(events[7], BackendEvent::TurnCompleted);
-    assert_eq!(events.len(), 8);
+    assert_eq!(events[9], BackendEvent::TurnCompleted);
+    assert_eq!(events.len(), 10);
 }
 
 #[tokio::test(start_paused = true)]
@@ -953,4 +961,59 @@ fn claude_todowrite_emits_structured_plan_updated() {
     assert_eq!(entries[1].status, PlanEntryStatus::InProgress);
     assert_eq!(entries[1].active_form.as_deref(), Some("Wiring UI"));
     assert_eq!(entries[2].status, PlanEntryStatus::Pending);
+}
+
+#[test]
+fn claude_reports_only_the_model_of_the_main_conversation() {
+    use zeal_agents::claude::{ParsedClaudeLine, parse_stream_line};
+
+    let cases: &[(&str, &str, Option<&str>)] = &[
+        (
+            "system init must never report a model",
+            r#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-opus-4-6"}"#,
+            None,
+        ),
+        (
+            "subagent via parent_tool_use_id is skipped",
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_sub","message":{"model":"claude-haiku-4-5","content":[{"type":"text","text":"sub"}]}}"#,
+            None,
+        ),
+        (
+            "subagent via agent_id is skipped",
+            r#"{"type":"stream_event","agent_id":"agent_1","event":{"type":"message_start","message":{"model":"claude-haiku-4-5"}}}"#,
+            None,
+        ),
+        (
+            "synthetic CLI error model is skipped",
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"err"}]}}"#,
+            None,
+        ),
+        (
+            "missing model is ignored on text-only assistant",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+            None,
+        ),
+        (
+            "main conversation message_start reports model",
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"model":"claude-opus-4-6"}}}"#,
+            Some("claude-opus-4-6"),
+        ),
+        (
+            "mid-turn change in assistant reports new model",
+            r#"{"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"fallback"}]}}"#,
+            Some("claude-sonnet-4-6"),
+        ),
+    ];
+
+    for (label, line, expected_model) in cases {
+        let parsed = parse_stream_line(line).expect(label).expect(label);
+        let reported = match parsed {
+            ParsedClaudeLine::Events(evs) => evs.into_iter().find_map(|ev| match ev {
+                BackendEvent::ModelReported(m) => Some(m),
+                _ => None,
+            }),
+            _ => None,
+        };
+        assert_eq!(reported.as_deref(), *expected_model, "case: {label}");
+    }
 }
