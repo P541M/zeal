@@ -1064,7 +1064,8 @@ pub fn term_color_packed(color: TermColor, is_fg: bool, tokens: &ThemeTokens) ->
             if is_fg {
                 tokens.terminal_fg
             } else {
-                tokens.surface_canvas
+                // The pane's own background, so the terminal is not a box inside it.
+                tokens.surface_chrome
             }
         }
         TermColor::Rgb(r, g, b) => pack_rgb(r, g, b),

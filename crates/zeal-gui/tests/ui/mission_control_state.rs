@@ -720,6 +720,24 @@ fn terminal_screens_show_every_output_once_and_ignore_earlier_terminals() {
         screen.visible_lines()[0].clone()
     };
 
+    // The tab is named after the shell; the whole title stays available.
+    state.right_pane.open_tab(RightPaneTab::Terminal);
+    let entry = state.right_pane.tab_entries[0];
+    let titles = |state: &GuiState| state.right_pane.tab_titles(Some("s1"), entry);
+    assert_eq!(titles(&state).0, "Terminal");
+    state
+        .right_pane
+        .terminal_for_session_mut("s1")
+        .expect("terminal")
+        .process_bytes(b"\x1b]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07");
+    assert_eq!(
+        titles(&state),
+        (
+            "pwsh".to_string(),
+            "C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_string()
+        )
+    );
+
     // Output 2 was still on its way when the terminal was opened again.
     state.apply_event(started(5, 2, "ab"));
     state.apply_event(output(5, 2, "b"));
