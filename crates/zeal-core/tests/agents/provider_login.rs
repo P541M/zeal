@@ -1,5 +1,5 @@
 use crate::fake_login::{
-    FAKE_CLAUDE_AUTH_URL, FAKE_CODEX_AUTH_URL, FAKE_CODEX_DEVICE_URL, FAKE_CODEX_USER_CODE,
+    self, FAKE_CLAUDE_AUTH_URL, FAKE_CODEX_AUTH_URL, FAKE_CODEX_DEVICE_URL, FAKE_CODEX_USER_CODE,
     FAKE_EMAIL, claude_program, codex_program,
 };
 use std::future::Future;
@@ -16,12 +16,14 @@ use zeal_agents::{
     AgentBackend, AgentError, BackendEvent, BackendTurnRequest, ChildPidCallback,
     PermissionCallback,
 };
+use zeal_core::engine::CallerId;
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_llm::{InMemorySecretStore, SecretStore as _, SecretString};
 use zeal_protocol::{
-    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, EventEnvelope, LlmProviderKind,
-    ModelCatalog, ProviderHealthEntry, ProviderHealthStatus, ProviderLoginFailure,
-    ProviderLoginMethod, ProviderLoginPhase, ServerEvent,
+    AutonomyMode, BackendKind, CliAuthMethod, CliInstallState, CliSignIn, ClientCommand,
+    EventEnvelope, LlmProviderKind, ModelCatalog, ProviderHealthEntry, ProviderHealthStatus,
+    ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase,
+    ServerEvent, TaskIsolation,
 };
 
 struct FailingBackend {
@@ -1554,6 +1556,434 @@ async fn removing_a_key_during_its_model_check_still_ends_the_check() {
     recv_until(&mut rx, |env| {
         matches!(&env.event, ServerEvent::ProviderHealthUpdated { providers }
             if providers.iter().all(|p| !p.sign_in_checking))
+    })
+    .await;
+    engine.shutdown().await;
+}
+
+/// The command proposed for a missing Claude Code when the package manager is found.
+const INSTALL_CLAUDE: &str = if cfg!(windows) {
+    "winget install --id Anthropic.ClaudeCode --exact --source winget"
+} else if cfg!(target_os = "macos") {
+    "brew install --cask claude-code"
+} else {
+    "npm install -g @anthropic-ai/claude-code@latest"
+};
+
+/// Holds its turn until released.
+struct GateBackend {
+    started: mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl AgentBackend for GateBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Claude
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        _req: BackendTurnRequest,
+        _event_tx: mpsc::Sender<BackendEvent>,
+        _on_permission: PermissionCallback,
+        _on_spawn: Option<ChildPidCallback>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let _ = self.started.send(());
+        Box::pin(async {
+            self.release.notified().await;
+            Ok(())
+        })
+    }
+}
+
+/// An engine whose Claude Code is not installed yet, in a folder with spaces.
+/// `installer` is the fake scenario that stands in for the package manager.
+fn setup_engine(
+    dir: &TempDir,
+    installer: &str,
+    gate: Option<&std::path::Path>,
+    registry: BackendRegistry,
+    registry_url: Option<String>,
+) -> CoreEngine {
+    let log = dir.path().join("fake.jsonl");
+    let name = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    let target = dir.path().join("cli folder with spaces").join(name);
+    let mut claude = claude_program("claude_ok", &log, &[]);
+    claude.binary = target.clone();
+    let mut extra = vec![("target", target.display().to_string())];
+    if let Some(gate) = gate {
+        extra.push(("gate", gate.display().to_string()));
+    }
+    let installer = claude_program(installer, &log, &extra);
+    build_test_engine(dir, claude, codex_program("codex_ok", &log, &[]), registry)
+        .with_cli_setup_hooks(Some(installer), registry_url)
+}
+
+fn entry(env: &EventEnvelope, backend: BackendKind) -> Option<&ProviderHealthEntry> {
+    let ServerEvent::ProviderHealthUpdated { providers } = &env.event else {
+        return None;
+    };
+    providers
+        .iter()
+        .find(|p| p.backend == backend && p.llm_provider.is_none())
+}
+
+/// Waits for the check of Claude Code to propose the install.
+async fn await_install_plan(engine: &CoreEngine, rx: &mut broadcast::Receiver<EventEnvelope>) {
+    engine
+        .handle_command(ClientCommand::CheckProviderHealth, true)
+        .await
+        .expect("check health");
+    recv_until(rx, |env| {
+        entry(env, BackendKind::Claude).is_some_and(|claude| {
+            !claude.sign_in_checking
+                && claude.setup.as_ref().is_some_and(|setup| {
+                    setup.state == CliInstallState::Missing
+                        && setup.command.as_deref() == Some(INSTALL_CLAUDE)
+                })
+        })
+    })
+    .await;
+}
+
+async fn start_install(engine: &CoreEngine, command: &str, caller: CallerId) -> CommandOutcome {
+    engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderSetup {
+                backend: BackendKind::Claude,
+                command: command.to_string(),
+            },
+            true,
+            caller,
+        )
+        .await
+        .expect("setup command")
+}
+
+fn rejection(outcome: CommandOutcome) -> String {
+    let CommandOutcome::Rejected { reason } = outcome else {
+        panic!("expected a rejection, got {outcome:?}");
+    };
+    reason
+}
+
+async fn setup_end(
+    rx: &mut broadcast::Receiver<EventEnvelope>,
+    seen: &mut Vec<String>,
+) -> ProviderLoginPhase {
+    let env = recv_until(rx, |env| {
+        seen.push(serde_json::to_string(env).unwrap());
+        matches!(&env.event, ServerEvent::ProviderLoginUpdated { status }
+            if status.action == ProviderLoginAction::Install
+                && !matches!(status.phase, ProviderLoginPhase::Starting | ProviderLoginPhase::Checking))
+    })
+    .await;
+    let ServerEvent::ProviderLoginUpdated { status } = env.event else {
+        unreachable!();
+    };
+    status.phase
+}
+
+fn installer_runs(dir: &TempDir) -> usize {
+    fake_login::read_log(&dir.path().join("fake.jsonl"))
+        .iter()
+        .filter(|line| line["event"] == "installer")
+        .count()
+}
+
+#[tokio::test]
+async fn an_install_is_found_without_a_restart_and_survives_its_window() {
+    let dir = TempDir::new().unwrap();
+    let gate = dir.path().join("gate");
+    let engine = setup_engine(
+        &dir,
+        "installer_ok",
+        Some(&gate),
+        BackendRegistry::new(),
+        None,
+    );
+    let mut rx = engine.subscribe_broadcast();
+    await_install_plan(&engine, &mut rx).await;
+
+    let caller = engine.register_caller();
+    // Text that is not the proposed action starts nothing.
+    let changed = rejection(start_install(&engine, "echo owned", caller.id()).await);
+    assert!(changed.contains("changed"), "{changed}");
+    assert_eq!(installer_runs(&dir), 0);
+
+    let outcome = start_install(&engine, INSTALL_CLAUDE, caller.id()).await;
+    assert!(
+        matches!(&outcome, CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status })
+            if status.action == ProviderLoginAction::Install),
+        "{outcome:?}"
+    );
+    // Closing the window neither stops it nor frees the slot for a sign-in.
+    drop(caller);
+    let other = engine.register_caller();
+    let busy = rejection(
+        engine
+            .handle_command_from_caller(
+                ClientCommand::StartProviderLogin {
+                    backend: BackendKind::Claude,
+                    method: ProviderLoginMethod::Browser,
+                    session_id: None,
+                },
+                true,
+                other.id(),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(busy.contains("installed or updated"), "{busy}");
+    assert_eq!(engine.activity().await.tasks, 1);
+
+    std::fs::write(&gate, "go").unwrap();
+    let phase = setup_end(&mut rx, &mut Vec::new()).await;
+    assert_eq!(phase, ProviderLoginPhase::Succeeded);
+    recv_until(&mut rx, |env| {
+        entry(env, BackendKind::Claude).is_some_and(|claude| {
+            claude.cli_version.as_deref() == Some("2.1.358")
+                && claude.setup.as_ref().is_some_and(|setup| {
+                    // Zeal does not know who owns this copy, so it proposes nothing.
+                    setup.state == CliInstallState::Unknown && !setup.runnable
+                })
+        })
+    })
+    .await;
+    assert_eq!(installer_runs(&dir), 1);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_or_empty_install_keeps_the_command_and_none_of_its_output() {
+    for (scenario, expected) in [
+        (
+            "installer_fail",
+            ProviderLoginPhase::Failed {
+                reason: ProviderLoginFailure::CliFailed,
+            },
+        ),
+        ("installer_no_cli", ProviderLoginPhase::Unconfirmed),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let engine = setup_engine(&dir, scenario, None, BackendRegistry::new(), None);
+        let mut rx = engine.subscribe_broadcast();
+        await_install_plan(&engine, &mut rx).await;
+        let caller = engine.register_caller();
+        let outcome = start_install(&engine, INSTALL_CLAUDE, caller.id()).await;
+        assert!(matches!(outcome, CommandOutcome::Direct(_)), "{outcome:?}");
+        let mut seen = Vec::new();
+        assert_eq!(setup_end(&mut rx, &mut seen).await, expected, "{scenario}");
+        recv_until(&mut rx, |env| {
+            seen.push(serde_json::to_string(env).unwrap());
+            entry(env, BackendKind::Claude).is_some_and(|claude| {
+                claude.setup.as_ref().is_some_and(|setup| {
+                    setup.state == CliInstallState::Missing
+                        && setup.command.as_deref() == Some(INSTALL_CLAUDE)
+                })
+            })
+        })
+        .await;
+        engine.shutdown().await;
+        assert!(!seen.join("\n").contains("installer-secret-output"));
+        for name in ["events.db", "events.db-wal"] {
+            let bytes = std::fs::read(dir.path().join(name)).unwrap_or_default();
+            assert!(!String::from_utf8_lossy(&bytes).contains("installer-secret-output"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cli_is_never_replaced_during_a_turn() {
+    let dir = TempDir::new().unwrap();
+    let gate = dir.path().join("gate");
+    let (started, mut turns) = mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(GateBackend {
+        started,
+        release: Arc::clone(&release),
+    }));
+    let engine = setup_engine(&dir, "installer_no_cli", Some(&gate), registry, None);
+    let mut rx = engine.subscribe_broadcast();
+    await_install_plan(&engine, &mut rx).await;
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let CommandOutcome::Accepted {
+        session_id: Some(sid),
+    } = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.display().to_string(),
+                title: None,
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected session created");
+    };
+    let prompt = || ClientCommand::SendPrompt {
+        session_id: sid.clone(),
+        content: "hi".to_string(),
+    };
+    let caller = engine.register_caller();
+
+    engine.handle_command(prompt(), true).await.unwrap();
+    turns.recv().await.expect("turn started");
+    let busy = rejection(start_install(&engine, INSTALL_CLAUDE, caller.id()).await);
+    assert!(busy.contains("working in Zeal"), "{busy}");
+    release.notify_one();
+    recv_until(&mut rx, |env| env.event == ServerEvent::TurnCompleted).await;
+
+    // A turn or queued task that starts during an install waits for it, and
+    // Stop still works.
+    start_install(&engine, INSTALL_CLAUDE, caller.id()).await;
+    let task = ClientCommand::EnqueueTask {
+        workspace_root: ws.display().to_string(),
+        prompt: "later".to_string(),
+        backend: Some(BackendKind::Claude),
+        model: None,
+        acp_agent: None,
+        isolation: TaskIsolation::Local,
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        verification_gate: None,
+    };
+    engine.handle_command(task, true).await.unwrap();
+    engine.handle_command(prompt(), true).await.unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(500), turns.recv()).await;
+    assert!(early.is_err(), "the CLI ran during an install");
+    engine
+        .handle_command(
+            ClientCommand::CancelTurn {
+                session_id: sid.clone(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    recv_until(&mut rx, |env| {
+        matches!(env.event, ServerEvent::TurnInterrupted { .. })
+    })
+    .await;
+
+    std::fs::write(&gate, "go").unwrap();
+    turns.recv().await.expect("the task runs after the install");
+    release.notify_one();
+    engine.shutdown().await;
+}
+
+/// Serves the recorded dist-tags and counts the requests.
+async fn fake_registry() -> (String, mpsc::UnboundedReceiver<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut request).await.expect("read header") == 0 {
+                    break;
+                }
+            }
+            let path = request.split_whitespace().nth(1).unwrap_or_default();
+            let body = if path.contains("claude-code") {
+                include_str!("../../../zeal-agents/tests/fixtures/npm_dist_tags_claude.json")
+            } else {
+                include_str!("../../../zeal-agents/tests/fixtures/npm_dist_tags_codex.json")
+            };
+            let _ = tx.send(path.to_string());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    (url, rx)
+}
+
+#[tokio::test]
+async fn the_registry_is_asked_only_on_request_and_a_failed_check_keeps_the_answer() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let (url, mut requests) = fake_registry().await;
+    let engine = build_test_engine(
+        &dir,
+        claude_program("claude_ok", &log, &[]),
+        codex_program("codex_ok", &log, &[]),
+        BackendRegistry::new(),
+    )
+    .with_cli_setup_hooks(None, Some(url));
+    let mut rx = engine.subscribe_broadcast();
+    let versioned = |env: &EventEnvelope, state, failed| {
+        entry(env, BackendKind::Claude).is_some_and(|claude| {
+            !claude.sign_in_checking
+                && claude.cli_version.is_some()
+                && claude.setup.as_ref().is_some_and(|setup| {
+                    setup.state == state
+                        && setup.check_failed == failed
+                        && (state != CliInstallState::UpdateAvailable
+                            || setup.latest_version.as_deref() == Some("2.1.360"))
+                })
+        })
+    };
+    engine
+        .handle_command(ClientCommand::CheckProviderHealth, true)
+        .await
+        .expect("check health");
+    recv_until(&mut rx, |env| {
+        versioned(env, CliInstallState::Unknown, false)
+    })
+    .await;
+    assert!(
+        requests.try_recv().is_err(),
+        "a health check asked the registry"
+    );
+
+    engine
+        .handle_command(ClientCommand::CheckCliUpdates, true)
+        .await
+        .expect("check updates");
+    recv_until(&mut rx, |env| {
+        versioned(env, CliInstallState::UpdateAvailable, false)
+    })
+    .await;
+    // Claude's answer can be broadcast before Codex has been asked.
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        let path = tokio::time::timeout(std::time::Duration::from_secs(10), requests.recv()).await;
+        asked.push(path.expect("request in time").expect("request"));
+    }
+    assert_eq!(
+        asked,
+        [
+            "/-/package/@anthropic-ai/claude-code/dist-tags",
+            "/-/package/@openai/codex/dist-tags"
+        ]
+    );
+
+    let engine = engine.with_cli_setup_hooks(None, Some("http://127.0.0.1:1".to_string()));
+    engine
+        .handle_command(ClientCommand::CheckCliUpdates, true)
+        .await
+        .expect("check updates again");
+    recv_until(&mut rx, |env| {
+        versioned(env, CliInstallState::UpdateAvailable, true)
     })
     .await;
     engine.shutdown().await;

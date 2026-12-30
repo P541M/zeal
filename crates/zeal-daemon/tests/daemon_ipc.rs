@@ -466,6 +466,11 @@ async fn rejects_privileged_command_from_registered_child_descendant() {
         ClientCommand::GetProviderLoginPrompt {
             login_id: "login-1".to_string(),
         },
+        ClientCommand::CheckCliUpdates,
+        ClientCommand::StartProviderSetup {
+            backend: zeal_protocol::BackendKind::Claude,
+            command: "npm install -g @anthropic-ai/claude-code@latest".to_string(),
+        },
     ] {
         client.send_command(cmd).await.expect("send login cmd");
         assert!(matches!(

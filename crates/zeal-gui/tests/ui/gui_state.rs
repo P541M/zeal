@@ -1138,6 +1138,7 @@ fn setup_health_is_evidence_based() {
         sign_in: None,
         cli_version: None,
         sign_in_checking: false,
+        setup: None,
         last_checked_at: 1,
     };
     let label = setup_provider_status_label(&cli_entry.status, true);
@@ -1161,6 +1162,7 @@ fn setup_health_is_evidence_based() {
             sign_in: None,
             cli_version: None,
             sign_in_checking: false,
+            setup: None,
             last_checked_at: 1,
         },
     ];
@@ -3704,6 +3706,7 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
         sign_in,
         cli_version: None,
         sign_in_checking: false,
+        setup: None,
         last_checked_at: 1,
     };
     assert_eq!(
@@ -4333,6 +4336,7 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
         sign_in: Some(CliSignIn::SignedOut),
         cli_version: None,
         sign_in_checking: false,
+        setup: None,
         last_checked_at: 0,
     }];
     assert_eq!(
@@ -4621,6 +4625,45 @@ fn streaming_reply_reveals_bursts_and_flushes_when_it_ends() {
     state.apply_event(env("s1", 2, token(&burst)));
     assert!(frame(&mut state));
     assert!(shown(&state).len() > burst.len() && shown(&state).len() < 2 * burst.len());
+}
+
+#[test]
+fn an_install_sends_the_shown_command_once_and_never_offers_sign_in_controls() {
+    use zeal_gui::provider_login::{ProviderLoginState, phase_summary_text};
+    use zeal_protocol::{
+        BackendKind, ProviderLoginAction, ProviderLoginMethod, ProviderLoginPhase,
+        ProviderLoginStatus,
+    };
+
+    let mut state = ProviderLoginState::default();
+    let command = "npm install -g @openai/codex@latest".to_string();
+    state.start_setup(BackendKind::Codex, command.clone());
+    assert_eq!(
+        state.take_commands(),
+        [ClientCommand::StartProviderSetup {
+            backend: BackendKind::Codex,
+            command: command.clone(),
+        }]
+    );
+
+    let mut status = ProviderLoginStatus {
+        login_id: "setup-1".to_string(),
+        backend: BackendKind::Codex,
+        action: ProviderLoginAction::Install,
+        method: ProviderLoginMethod::Browser,
+        phase: ProviderLoginPhase::Starting,
+        terminal_command: command.clone(),
+    };
+    state.apply_status(status.clone());
+    assert!(state.codex.setup_status().is_some());
+    assert_eq!(phase_summary_text(&status), "Installing…");
+    // A second click while it runs sends nothing, and nothing asks for a prompt.
+    state.start_setup(BackendKind::Codex, command);
+    assert!(state.take_commands().is_empty());
+    status.phase = ProviderLoginPhase::Succeeded;
+    state.apply_status(status.clone());
+    assert_eq!(phase_summary_text(&status), "Installed. No restart needed.");
+    assert!(!state.codex.is_active());
 }
 
 #[test]

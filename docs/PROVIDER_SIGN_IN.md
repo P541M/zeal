@@ -37,9 +37,38 @@ Credentials remain owned and stored exclusively by each provider's CLI.
 - `ProviderModelsUpdated` also carries the model lists of the direct API connections (`backend: native` with `llm_provider`). They come from the API key and base URL alone and never from a CLI account, sign-in state or file, and `zeal auth set-key` is noticed at the next check or settings change.
 - Environment note: the daemon inherits `PATH`, `CODEX_HOME`, and `CLAUDE_CONFIG_DIR` from the environment that started it. If you change those in a new shell, restart the daemon to pick them up.
 
+## Install and Update
+
+Desktop onboarding and **Settings → Providers** show a panel for Claude Code and Codex when the CLI is missing, incompatible or older than the registry's release. The terminal UI and `zeal health` show the state and the command to copy, and never run it.
+
+States (`ProviderHealthEntry::setup`):
+
+- **Missing:** the executable does not resolve. Zeal searches the daemon's `PATH`, then the current user and machine `Path` from the registry and `~\.local\bin` (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` on Unix).
+- **Incompatible:** the CLI reports a version but `codex app-server` exits before `initialize` and its help does not know `app-server`, or `claude auth status --json` fails with an unknown option or command. Timeouts stay unknown.
+- **Update available / Up to date:** compared with the npm `dist-tags` (`latest`, or `stable` for the Homebrew cask `claude-code`). Zeal asks the registry only after **Check for updates**.
+- **Not checked:** no readable version or no answer yet.
+
+Actions:
+
+| Case | Zeal runs | Otherwise shown to copy |
+| --- | --- | --- |
+| Missing Claude Code | `winget install` (Windows), `brew install --cask` (macOS), else `npm install -g` | the official install script |
+| Missing Codex | `brew install --cask` (macOS), else `npm install -g` | the official install script |
+| Native Claude Code, standalone Codex 0.126.0 or later | `<cli> update` | the install script for older Codex |
+| npm copy | `npm install -g --prefix <owning prefix> <package>@latest` | |
+| Homebrew cask | `brew upgrade --cask <cask>` | |
+| WinGet | `winget upgrade` for Claude Code | the Codex command, which may ask for elevation |
+| Anything else (pnpm, bun, Volta, Scoop, apt, unknown) | nothing | no command; the official instructions |
+
+A missing custom `[codex] binary` gets no install action. ACP agents get instructions only.
+
+A click sends the shown command back. Core rebuilds the plan and runs its own fixed argument list only if the text matches; client text is never executed. An install or update takes the CLI's sign-in slot and an exclusive per-CLI lock. Turns, side questions, compaction, reviews and status checks hold that lock shared, so a CLI is not replaced while Zeal uses it, and a turn that starts meanwhile waits (Stop still works). Closing the window does not stop an installer, and `CancelProviderLogin` refuses it. It ends after 10 minutes or at engine shutdown. Its output is discarded. Success needs the CLI to resolve and report a version, and an update needs a changed version.
+
+Child processes keep the daemon's `PATH` (installers and updaters without relative entries and folders inside a known workspace), so an npm shim cannot find a Node.js that was installed after Zeal started.
+
 ## Security Invariants
 
-- **D18 (Privileged Control Plane):** `StartProviderLogin`, `GetProviderLoginPrompt`, `CancelProviderLogin`, and `SignOutProvider` are privileged commands rejected from any descendant of a daemon-spawned child process.
+- **D18 (Privileged Control Plane):** `StartProviderLogin`, `GetProviderLoginPrompt`, `CancelProviderLogin`, `SignOutProvider`, `CheckCliUpdates`, and `StartProviderSetup` are privileged commands rejected from any descendant of a daemon-spawned child process.
 - **Owner-only prompt delivery:** `ProviderLoginUpdated` broadcasts carry no URL or device code. `ProviderLoginPrompt` (carrying `SecretText` URL and optional device code) is delivered only as a direct reply to the connection that started the login.
 - **Trusted executable:** Binaries come only from global config (`claude` or `[codex] binary`) and are resolved outside every workspace and worktree that Zeal knows (`resolve_outside_workspaces`), running with `config_dir` as working directory and `ZEAL_*` scrubbed.
 - **No persistence or log leaks:** Login events are never written to SQLite, raw CLI output and RPC errors are never captured into protocol errors or logs, and `SecretText` redacts `Debug` output.

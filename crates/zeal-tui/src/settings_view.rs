@@ -21,10 +21,10 @@ use zeal_core::config::{
 use zeal_core::{ProviderId, ProviderRow, disable_notes, provider_rows, set_provider_enabled_toml};
 use zeal_protocol::BackendAvailability;
 use zeal_protocol::{
-    ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
-    NamedCount, ProfileStats, ProviderHealthEntry, ProviderKeyStatus, PullDiscoveryPolicy,
-    RepoPullDiscovery, SandboxMode, SandboxSupport, SecretText, SkillInfo, SkillState, UsageRow,
-    WorktreeLocation, redact_secrets,
+    ApiKeySource, BackendKind, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree,
+    LlmProviderKind, NamedCount, ProfileStats, ProviderHealthEntry, ProviderKeyStatus,
+    PullDiscoveryPolicy, RepoPullDiscovery, SandboxMode, SandboxSupport, SecretText, SkillInfo,
+    SkillState, UsageRow, WorktreeLocation, redact_secrets,
 };
 
 /// Heatmap glyphs from no activity to the most.
@@ -1217,6 +1217,7 @@ impl SettingsModalState {
             if selected && let Some(line) = lines.last_mut() {
                 *line = line.clone().patch_style(theme.selected());
             }
+            lines.extend(setup_lines(&row.id, health, theme));
         }
         if let Some(Confirm::DisableProvider(provider)) = &self.confirm {
             lines.push(Line::styled(
@@ -1280,6 +1281,36 @@ impl SettingsModalState {
         }
         lines
     }
+}
+
+/// The install state of a CLI and the command to copy. Nothing here runs it.
+fn setup_lines(
+    provider: &ProviderId,
+    health: &[ProviderHealthEntry],
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let backend = match provider {
+        ProviderId::Claude => BackendKind::Claude,
+        ProviderId::Codex => BackendKind::Codex,
+        _ => return Vec::new(),
+    };
+    let Some(setup) = health
+        .iter()
+        .find(|entry| entry.backend == backend)
+        .and_then(|entry| entry.setup.as_ref())
+        .filter(|setup| setup.state.needs_action())
+    else {
+        return Vec::new();
+    };
+    let mut lines = vec![Line::styled(
+        format!("       {}", setup.state.label()),
+        theme.warning(),
+    )];
+    lines.push(Line::from(match &setup.command {
+        Some(command) => format!("       {}", escape_untrusted(command)),
+        None => format!("       See {}", escape_untrusted(&setup.docs_url)),
+    }));
+    lines
 }
 
 /// Read-only. The folder is changed on the Config tab.
@@ -2362,6 +2393,7 @@ mod tests {
             sign_in: Some(zeal_protocol::CliSignIn::SignedOut),
             cli_version: None,
             sign_in_checking: false,
+            setup: None,
             last_checked_at: 1,
         }];
         if let Some(config) = state.config.as_mut() {

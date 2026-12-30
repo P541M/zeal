@@ -128,10 +128,19 @@ fn serve() {
         if args.iter().any(|a| a == "version=fail") {
             std::process::exit(1);
         }
-        println!("\n2.1.358 (Claude Code)");
+        if scenario.starts_with("codex_old") {
+            println!("codex-cli 0.40.0");
+        } else if scenario == "codex_bad_config" {
+            println!("codex-cli 0.180.0");
+        } else {
+            println!("\n2.1.358 (Claude Code)");
+        }
         std::process::exit(0);
     }
     let log_path = log_path.unwrap_or_default();
+    if scenario.starts_with("installer_") {
+        run_fake_installer(&scenario, &log_path, gate_path.as_deref(), &args);
+    }
     // With one test thread (as in CI) libtest prints `test <name> ... ` without
     // a newline, which would otherwise prefix the first reply.
     println!();
@@ -166,6 +175,29 @@ fn serve() {
         );
     }
 
+    // Releases from before these commands existed.
+    if scenario == "codex_old" {
+        eprintln!("error: unrecognized subcommand 'app-server'");
+        std::process::exit(2);
+    }
+    // Takes `app-server` as a prompt: general help, and no JSON-RPC answer.
+    if scenario == "codex_old_prompt" {
+        println!("Usage: codex [OPTIONS] [PROMPT]");
+        std::process::exit(0);
+    }
+    if scenario == "codex_bad_config" {
+        if args.iter().any(|a| a == "--help") {
+            println!("Usage: codex app-server [OPTIONS] [COMMAND]");
+            std::process::exit(0);
+        }
+        eprintln!("Error loading config.toml");
+        std::process::exit(1);
+    }
+    if scenario == "claude_no_auth" {
+        eprintln!("error: unknown command 'auth'");
+        std::process::exit(1);
+    }
+
     if is_codex {
         run_fake_codex(
             &scenario,
@@ -195,6 +227,44 @@ fn serve() {
     } else {
         std::process::exit(2);
     }
+}
+
+/// Stands in for winget, npm and brew. `installer_ok` "installs" by linking
+/// this test executable to `target=`.
+fn run_fake_installer(
+    scenario: &str,
+    log_path: &str,
+    gate_path: Option<&str>,
+    args: &[String],
+) -> ! {
+    // Text that must never reach an event or the database.
+    println!("installer-secret-output");
+    eprintln!("installer-secret-output");
+    append_log(
+        log_path,
+        &json!({
+            "event": "installer",
+            "args": args.iter().skip_while(|a| *a != "--").skip(1).collect::<Vec<_>>(),
+        }),
+    );
+    if let Some(gate) = gate_path {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) && !Path::new(gate).exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if scenario == "installer_ok" {
+        let target = args
+            .iter()
+            .find_map(|a| a.strip_prefix("target="))
+            .expect("target path");
+        let exe = std::env::current_exe().expect("current test executable");
+        std::fs::create_dir_all(Path::new(target).parent().expect("parent")).expect("dirs");
+        if std::fs::hard_link(&exe, target).is_err() {
+            std::fs::copy(&exe, target).expect("copy");
+        }
+    }
+    std::process::exit(i32::from(scenario == "installer_fail"));
 }
 
 fn read_state(state_path: Option<&str>, default: &str) -> String {

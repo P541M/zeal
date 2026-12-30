@@ -351,7 +351,16 @@ async fn answer_side_question(
         question: content,
         attachments,
     };
-    let reply = backend.answer(question, cancel.clone()).await;
+    let reply = async {
+        let _cli = shared
+            .queue
+            .deps
+            .backends
+            .use_cli(backend.kind(), &cancel)
+            .await?;
+        backend.answer(question, cancel.clone()).await
+    }
+    .await;
 
     let mut usage = TurnUsage::default();
     let (text, ledger) = match reply {

@@ -1,6 +1,7 @@
 //! Reusable GPUI component for guided Codex and Claude Code sign-in / sign-out,
 //! shared by Onboarding and Settings -> Agents.
 
+use crate::actions::sanitize_single_line;
 use crate::provider_login::{
     is_active_phase, phase_summary_text, provider_display_name, sign_out_confirmation_text,
 };
@@ -10,8 +11,8 @@ use gpui::{
     ClipboardItem, Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px,
 };
 use zeal_protocol::{
-    BackendKind, CliAuthMethod, CliSignIn, ClientCommand, ProviderLoginAction, ProviderLoginMethod,
-    ProviderLoginPhase,
+    BackendKind, CliAuthMethod, CliInstallState, CliSignIn, ClientCommand, ProviderHealthEntry,
+    ProviderLoginAction, ProviderLoginMethod, ProviderLoginPhase,
 };
 
 /// Marks the button that Tab has reached.
@@ -75,6 +76,10 @@ pub(crate) fn render_provider_login_panel(
     let Some(slot) = app.state.provider_login.slot(backend) else {
         return div().into_any_element();
     };
+    // The install panel shows a running install or update.
+    if slot.is_active() && slot.setup_status().is_some() {
+        return div().into_any_element();
+    }
     let mono_family = app.state.appearance.mono_font_family();
     let is_codex = backend == BackendKind::Codex;
 
@@ -137,9 +142,10 @@ pub(crate) fn render_provider_login_panel(
     // 2) Active or recently completed login status.
     // A success message that the current sign-in state contradicts is stale.
     let status = slot.status.as_ref().filter(|s| {
-        !(s.phase == ProviderLoginPhase::Succeeded
-            && s.action == ProviderLoginAction::SignIn
-            && matches!(sign_in, Some(CliSignIn::SignedOut | CliSignIn::Expired)))
+        !s.action.is_setup()
+            && !(s.phase == ProviderLoginPhase::Succeeded
+                && s.action == ProviderLoginAction::SignIn
+                && matches!(sign_in, Some(CliSignIn::SignedOut | CliSignIn::Expired)))
     });
     if let Some(status) = status {
         let phase = status.phase;
@@ -527,4 +533,190 @@ pub(crate) fn render_provider_login_panel(
     }
 
     container.child(idle_actions).into_any_element()
+}
+
+/// A button of the install panel. While `enabled` is false it is muted and
+/// Tab skips it.
+fn setup_button(
+    id: (&'static str, usize),
+    label: &'static str,
+    primary: bool,
+    enabled: bool,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    if enabled {
+        return action_button(id, label, primary, tokens);
+    }
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .text_size(px(font_size::TRIGGER))
+        .text_color(ThemeTokens::color(tokens.text_muted))
+        .child(label)
+}
+
+/// The install state of a Claude Code or Codex entry and the action Zeal
+/// proposes, shared by onboarding and Settings -> Providers. `None` while there
+/// is nothing to act on or report.
+pub(crate) fn render_cli_setup_panel(
+    app: &ZealGuiApp,
+    entry: &ProviderHealthEntry,
+    show_path: bool,
+    id_salt: usize,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> Option<gpui::AnyElement> {
+    let backend = entry.backend;
+    let setup = entry.setup.as_ref()?;
+    let slot = app.state.provider_login.slot(backend)?;
+    let status = slot.setup_status();
+    if !setup.state.needs_action() && status.is_none() {
+        return None;
+    }
+    let busy = slot.is_active() || entry.sign_in_checking;
+    let line = |text: String, color: u32| {
+        div()
+            .text_size(px(font_size::TRIGGER))
+            .text_color(ThemeTokens::color(color))
+            .child(text)
+    };
+
+    let mut versions = Vec::new();
+    if let Some(version) = &entry.cli_version {
+        versions.push(format!("Installed {}", sanitize_single_line(version)));
+    }
+    if let Some(latest) = &setup.latest_version {
+        versions.push(format!("Latest {}", sanitize_single_line(latest)));
+    }
+    let mut panel = div()
+        .mt_2()
+        .p_3()
+        .rounded(px(radius::ROW))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_hairline))
+        .bg(ThemeTokens::color(tokens.surface_subtle))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            line(
+                format!(
+                    "{}: {}",
+                    provider_display_name(backend),
+                    setup.state.label()
+                ),
+                if setup.state.needs_action() {
+                    tokens.warning
+                } else {
+                    tokens.text_primary
+                },
+            )
+            .font_weight(FontWeight::MEDIUM),
+        );
+    if !versions.is_empty() {
+        panel = panel.child(line(versions.join(" · "), tokens.text_secondary));
+    }
+    if show_path
+        && setup.state != CliInstallState::Missing
+        && let Some(path) = &entry.detail
+    {
+        panel = panel.child(line(
+            app.state.shown(&sanitize_single_line(path)),
+            tokens.text_secondary,
+        ));
+    }
+    if setup.check_failed {
+        panel = panel.child(line(
+            "The last update check failed.".to_string(),
+            tokens.warning,
+        ));
+    }
+    if let Some(status) = status {
+        let color = match status.phase {
+            ProviderLoginPhase::Succeeded => tokens.status_ready_text,
+            ProviderLoginPhase::Failed { .. } => tokens.danger,
+            ProviderLoginPhase::Unconfirmed => tokens.warning,
+            _ => tokens.text_primary,
+        };
+        panel = panel.child(line(phase_summary_text(status).to_string(), color));
+    }
+    if !setup.state.needs_action() {
+        return Some(panel.into_any_element());
+    }
+    match &setup.command {
+        Some(command) => {
+            panel = panel.child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.bg_surface))
+                    .font_family(app.state.appearance.mono_font_family())
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(app.state.shown(command)),
+            );
+        }
+        None => {
+            // Only a custom `[codex] binary` is missing without a proposal.
+            let hint = if setup.state == CliInstallState::Missing {
+                "The program set as [codex] binary was not found. Correct or clear that setting."
+            } else {
+                "Update it with the tool that installed it."
+            };
+            panel = panel.child(line(hint.to_string(), tokens.text_secondary));
+        }
+    }
+    if setup.runnable {
+        panel = panel.child(line(
+            "Runs with your user permissions, outside Zeal's sandbox.".to_string(),
+            tokens.text_secondary,
+        ));
+    }
+
+    let mut actions = div().flex().flex_wrap().items_center().gap_2();
+    if let Some(command) = &setup.command {
+        if setup.runnable {
+            let label = if setup.state == CliInstallState::Missing {
+                "Install"
+            } else {
+                "Update"
+            };
+            let proposed = command.clone();
+            let mut button = setup_button(("cli-setup-run", id_salt), label, true, !busy, tokens);
+            if !busy {
+                button = button.on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state
+                        .provider_login
+                        .start_setup(backend, proposed.clone());
+                    app.flush_provider_login_commands();
+                    cx.notify();
+                }));
+            }
+            actions = actions.child(button);
+        }
+        let copy = command.clone();
+        actions = actions.child(
+            action_button(("cli-setup-copy", id_salt), "Copy command", false, tokens).on_click(
+                cx.listener(move |_app, _ev, _w, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                }),
+            ),
+        );
+    }
+    let docs = setup.docs_url.clone();
+    actions = actions.child(
+        action_button(
+            ("cli-setup-docs", id_salt),
+            "Open instructions",
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(move |_app, _ev, _w, cx| cx.open_url(&docs))),
+    );
+    Some(panel.child(actions).into_any_element())
 }

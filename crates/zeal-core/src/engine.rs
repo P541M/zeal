@@ -71,7 +71,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
@@ -120,6 +120,41 @@ pub struct BackendRegistry {
     backends: HashMap<BackendKind, Arc<dyn AgentBackend>>,
     symbol_indexes: Arc<SymbolIndexes>,
     plugin_skills: PluginSkillDirs,
+    cli_locks: Arc<CliLocks>,
+}
+
+/// One lock per CLI: turns and probes read, an install or update writes.
+#[derive(Default)]
+pub(crate) struct CliLocks {
+    claude: Arc<RwLock<()>>,
+    codex: Arc<RwLock<()>>,
+}
+
+impl CliLocks {
+    fn get(&self, backend: BackendKind) -> Option<&Arc<RwLock<()>>> {
+        match backend {
+            BackendKind::Claude => Some(&self.claude),
+            BackendKind::Codex => Some(&self.codex),
+            _ => None,
+        }
+    }
+
+    /// Holds the CLI of `backend` unchanged until the guard is dropped. Waits
+    /// for a running install or update, unless `cancel` fires first.
+    async fn acquire(
+        &self,
+        backend: BackendKind,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OwnedRwLockReadGuard<()>>, zeal_agents::AgentError> {
+        let Some(lock) = self.get(backend) else {
+            return Ok(None);
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(zeal_agents::AgentError::Cancelled),
+            guard = Arc::clone(lock).read_owned() => Ok(Some(guard)),
+        }
+    }
 }
 
 /// Runs each turn with the current `[codex]` settings.
@@ -156,6 +191,16 @@ impl AgentBackend for ConfiguredCodex {
 }
 
 impl BackendRegistry {
+    /// Every run of a CLI backend holds this, so no install or update can change
+    /// the CLI under it.
+    pub(crate) async fn use_cli(
+        &self,
+        backend: BackendKind,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OwnedRwLockReadGuard<()>>, zeal_agents::AgentError> {
+        self.cli_locks.acquire(backend, cancel).await
+    }
+
     /// Creates an empty [`BackendRegistry`].
     #[must_use]
     pub fn new() -> Self {
@@ -163,6 +208,7 @@ impl BackendRegistry {
             backends: HashMap::new(),
             symbol_indexes: Arc::new(SymbolIndexes::default()),
             plugin_skills: PluginSkillDirs::default(),
+            cli_locks: Arc::default(),
         }
     }
 
@@ -1763,9 +1809,13 @@ impl CoreEngine {
             .filter(|state| Arc::strong_count(&state.busy) > 1)
             .count();
         let side_questions = self.side_chats.lock().map_or(0, |running| running.len());
+        let setups = self
+            .sign_in
+            .as_ref()
+            .map_or(0, |service| service.running_setups());
         EngineActivity {
             turns: busy_sessions + side_questions,
-            tasks: self.queue.running_count().await + self.orchestrator.running_count(),
+            tasks: self.queue.running_count().await + self.orchestrator.running_count() + setups,
             terminals: self.terminals.running_count(),
         }
     }
@@ -3544,13 +3594,27 @@ impl CoreEngine {
                         if let Some(change) = self.settings_change() {
                             let sign_in = Arc::clone(sign_in);
                             blocking(move || {
+                                // CLIs count as checking before an API listing can report.
+                                let probes = [BackendKind::Claude, BackendKind::Codex]
+                                    .map(|backend| (backend, sign_in.claim_probe(backend)));
                                 sign_in.refresh_api_models(&change, true);
+                                sign_in.announce_models();
+                                for (backend, generation) in probes {
+                                    if let Some(generation) = generation {
+                                        sign_in.run_probe(
+                                            backend,
+                                            generation,
+                                            Some(change.clone()),
+                                        );
+                                    }
+                                }
                                 Ok(())
                             })
                             .await?;
+                        } else {
+                            sign_in.announce_models();
+                            sign_in.spawn_probes(None);
                         }
-                        sign_in.announce_models();
-                        sign_in.spawn_probes(self.settings_change());
                     }
                     sign_in.apply_cached_sign_in(&mut providers);
                 }
@@ -4430,6 +4494,33 @@ impl CoreEngine {
                     caller_id,
                     self.settings_change(),
                 ) {
+                    Ok(status) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
+                        status,
+                    })),
+                    Err(reason) => Ok(CommandOutcome::Rejected { reason }),
+                }
+            }
+
+            ClientCommand::CheckCliUpdates => {
+                let Some(sign_in) = &self.sign_in else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "this program cannot check for CLI updates".to_string(),
+                    });
+                };
+                sign_in.check_updates(self.settings_change());
+                Ok(CommandOutcome::Accepted { session_id: None })
+            }
+
+            ClientCommand::StartProviderSetup { backend, command } => {
+                let Some(sign_in) = &self.sign_in else {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: "Installing provider CLIs is not enabled.".to_string(),
+                    });
+                };
+                match sign_in
+                    .start_setup(backend, &command, caller_id, self.settings_change())
+                    .await
+                {
                     Ok(status) => Ok(CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated {
                         status,
                     })),
@@ -5454,7 +5545,16 @@ async fn run_compaction(
         bridge_endpoint: None,
     };
 
-    let result = backend.compact(request, ev_tx, cancel.clone()).await;
+    let result = async {
+        let _cli = shared
+            .queue
+            .deps
+            .backends
+            .use_cli(backend.kind(), &cancel)
+            .await?;
+        backend.compact(request, ev_tx, cancel.clone()).await
+    }
+    .await;
     let (usage, reported, failed_emitted) = forward_task
         .await
         .unwrap_or_else(|_| (TurnUsage::default(), false, false));
@@ -6532,6 +6632,13 @@ async fn run_backend(
     request: BackendTurnRequest,
     on_permission: PermissionCallback,
 ) -> Result<(), AgentError> {
+    // Held for the whole turn, so that its CLI is not replaced under it.
+    let _cli = shared
+        .queue
+        .deps
+        .backends
+        .use_cli(backend.kind(), &scope.cancel)
+        .await?;
     let (ev_tx, ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
     let mut ev_rx = RedactedEvents::new(ev_rx);
     let forward = shared.clone();

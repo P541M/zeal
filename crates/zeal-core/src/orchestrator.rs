@@ -916,15 +916,24 @@ impl Orchestrator {
             (text, plan, steps)
         });
 
-        let run_res = backend
-            .run_turn(
-                turn_req,
-                ev_tx,
-                on_permission,
-                on_spawn,
-                child_cancel.clone(),
-            )
-            .await;
+        let run_res = match self.backends.use_cli(backend_kind, &child_cancel).await {
+            Ok(_cli) => {
+                backend
+                    .run_turn(
+                        turn_req,
+                        ev_tx,
+                        on_permission,
+                        on_spawn,
+                        child_cancel.clone(),
+                    )
+                    .await
+            }
+            Err(error) => {
+                // Ends the collector, which reads until the sender is gone.
+                drop(ev_tx);
+                Err(error)
+            }
+        };
         if let Some(exit_slot) = self.child_pid_exit_hook.as_ref()
             && let Some(exit_cb) = exit_slot.lock().ok().and_then(|s| s.clone())
             && let Ok(pids) = spawned_pids.lock()

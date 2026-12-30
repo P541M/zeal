@@ -199,6 +199,9 @@ fn render_cli_provider_card(
     };
 
     let (badge_label, badge_fg, badge_bg, detail) = cli_status_display(row, health, tokens);
+    // The row usually names the executable already.
+    let show_path =
+        health.is_some_and(|entry| detail != entry.detail.as_deref().map(sanitize_single_line));
     let detail = detail.map(|detail| app.state.shown(&detail));
     let login_backend = match row.id {
         ProviderId::Claude => Some(BackendKind::Claude),
@@ -212,7 +215,19 @@ fn render_cli_provider_card(
     let is_expanded = can_manage_login
         && login_backend
             .and_then(|b| app.state.provider_login.slot(b))
-            .is_some_and(|s| s.expanded || s.is_active() || s.confirm_sign_out);
+            .is_some_and(|s| {
+                s.expanded || (s.is_active() && s.setup_status().is_none()) || s.confirm_sign_out
+            });
+    let setup_panel = health.and_then(|entry| {
+        crate::views::provider_login::render_cli_setup_panel(
+            app,
+            entry,
+            show_path,
+            200 + idx,
+            tokens,
+            cx,
+        )
+    });
 
     let manage_label = if is_expanded {
         "Hide"
@@ -345,6 +360,7 @@ fn render_cli_provider_card(
                             el.child(div().flex_shrink_0().child(button))
                         }),
                 )
+                .when_some(setup_panel, |col, panel| col.child(panel))
                 .when(is_expanded, |col| {
                     if let Some(backend) = login_backend {
                         col.child(crate::views::provider_login::render_provider_login_panel(
@@ -360,6 +376,36 @@ fn render_cli_provider_card(
                     }
                 }),
         )
+}
+
+fn header_button(
+    id: (&'static str, usize),
+    label: &'static str,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .focus(super::super::provider_login::focus_style(tokens))
+        .active(|s| s.opacity(0.8))
+        .cursor_pointer()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px_2p5()
+        .py_1()
+        .rounded(px(radius::CONTROL))
+        .bg(ThemeTokens::color(tokens.surface_button_secondary))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(px(font_size::BUTTON))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ThemeTokens::color(tokens.text_primary))
+        .when(label == "Refresh", |button| {
+            button.child(lucide_icon(Icon::RotateCcw, 12.0, tokens.text_secondary))
+        })
+        .child(label)
 }
 
 pub(super) fn render_providers_section(
@@ -389,33 +435,27 @@ pub(super) fn render_providers_section(
             tokens,
         )))
         .child(
-            div().pt_1().px(px(16.0)).child(
-                div()
-                    .id(("providers-refresh", 0usize))
-                    .tab_index(0)
-                    .focus(super::super::provider_login::focus_style(tokens))
-                    .active(|s| s.opacity(0.8))
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .px_2p5()
-                    .py_1()
-                    .rounded(px(radius::CONTROL))
-                    .bg(ThemeTokens::color(tokens.surface_button_secondary))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(font_size::BUTTON))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(lucide_icon(Icon::RotateCcw, 12.0, tokens.text_secondary))
-                    .child("Refresh")
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.send(ClientCommand::CheckProviderHealth);
-                        cx.notify();
-                    })),
-            ),
+            div()
+                .pt_1()
+                .px(px(16.0))
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    header_button(("providers-check-updates", 0), "Check for updates", tokens)
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.send(ClientCommand::CheckCliUpdates);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    header_button(("providers-refresh", 0), "Refresh", tokens).on_click(
+                        cx.listener(|app, _ev, _w, cx| {
+                            app.send(ClientCommand::CheckProviderHealth);
+                            cx.notify();
+                        }),
+                    ),
+                ),
         );
 
     let mut cli_cards = div().flex().flex_col().gap_3();

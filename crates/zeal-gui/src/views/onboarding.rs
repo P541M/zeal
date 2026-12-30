@@ -47,20 +47,8 @@ fn cli_display_name(backend: BackendKind, acp_agent: Option<&str>) -> String {
     }
 }
 
-fn cli_install_hint(backend: BackendKind) -> &'static str {
-    match backend {
-        BackendKind::Claude => {
-            "Install Claude Code CLI and run `claude auth login`, or sign in here after installing, then click Check again."
-        }
-        BackendKind::Codex => {
-            "Install Codex CLI and sign in here after installing, then click Check again."
-        }
-        BackendKind::Acp => {
-            "Install the configured ACP executable or update its path in config.toml, then click Check again."
-        }
-        BackendKind::Native | BackendKind::Echo => "",
-    }
-}
+/// Claude Code and Codex have an install panel; an ACP agent only gets this.
+const ACP_INSTALL_HINT: &str = "Install the configured ACP executable or update its path in config.toml, then click Check again.";
 
 fn selected_summary(state: &GuiState) -> String {
     match state.setup.agent_mode {
@@ -838,7 +826,19 @@ fn render_cli_choices(
         .as_deref()
         .unwrap_or("Your CLI manages sign-in and billing.")
         .to_owned();
-    let install_hint = (!selected_launchable).then(|| cli_install_hint(selected_backend));
+    let install_hint =
+        (!selected_launchable && selected_backend == BackendKind::Acp).then_some(ACP_INSTALL_HINT);
+    let health = app
+        .state
+        .setup
+        .cli_health(selected_backend, selected_acp.as_deref());
+    let docs_url = install_hint
+        .and_then(|_| health?.setup.as_ref())
+        .map(|setup| setup.docs_url.clone());
+    let setup_panel = health.and_then(|entry| {
+        let salt = 100 + usize::from(selected_backend == BackendKind::Codex);
+        provider_login::render_cli_setup_panel(app, entry, true, salt, tokens, cx)
+    });
 
     div()
         .flex()
@@ -960,9 +960,25 @@ fn render_cli_choices(
                     .bg(ThemeTokens::color(tokens.surface_subtle))
                     .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(hint),
+                    .child(hint)
+                    .when_some(docs_url, |hint, url| {
+                        hint.child(
+                            div()
+                                .id("onboarding-agent-docs")
+                                .tab_index(0)
+                                .focus(provider_login::focus_style(tokens))
+                                .mt_1()
+                                .cursor_pointer()
+                                .text_color(ThemeTokens::color(tokens.accent_text))
+                                .child("Open instructions")
+                                .on_click(
+                                    cx.listener(move |_app, _ev, _w, cx| cx.open_url(&url)),
+                                ),
+                        )
+                    }),
             )
         })
+        .when_some(setup_panel, |col, panel| col.child(panel))
         .when(
             selected_launchable
                 && selected_acp.is_none()

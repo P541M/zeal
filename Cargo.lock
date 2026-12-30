@@ -8081,6 +8081,7 @@ name = "zeal-agents"
 version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

@@ -60,6 +60,14 @@ pub struct BackendLoginState {
 }
 
 impl BackendLoginState {
+    /// The running or last finished install or update.
+    #[must_use]
+    pub fn setup_status(&self) -> Option<&ProviderLoginStatus> {
+        self.status
+            .as_ref()
+            .filter(|status| status.action.is_setup())
+    }
+
     /// Returns `true` if a login or sign-out is currently in progress.
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -140,6 +148,15 @@ impl ProviderLoginState {
                 method,
                 session_id,
             });
+    }
+
+    /// Asks core to install or update `backend`. `command` is the proposed
+    /// action the user saw, which core compares with its own.
+    pub fn start_setup(&mut self, backend: BackendKind, command: String) {
+        if self.slot(backend).is_some_and(|slot| !slot.is_active()) {
+            self.pending_commands
+                .push(ClientCommand::StartProviderSetup { backend, command });
+        }
     }
 
     /// Opens the inline sign-out confirmation for `backend`.
@@ -423,6 +440,9 @@ pub fn sign_out_confirmation_text(backend: BackendKind) -> String {
 /// Status summary line for an active or recently finished login.
 #[must_use]
 pub fn phase_summary_text(status: &ProviderLoginStatus) -> &'static str {
+    if status.action.is_setup() {
+        return setup_summary_text(status.action, status.phase);
+    }
     let is_sign_out = status.action == ProviderLoginAction::SignOut;
     match status.phase {
         ProviderLoginPhase::Starting => {
@@ -449,6 +469,31 @@ pub fn phase_summary_text(status: &ProviderLoginStatus) -> &'static str {
         }
         ProviderLoginPhase::Cancelled => "Sign-in cancelled.",
         ProviderLoginPhase::Failed { reason } => failure_sentence(reason, status.backend),
+    }
+}
+
+/// Status line for an install or update.
+fn setup_summary_text(action: ProviderLoginAction, phase: ProviderLoginPhase) -> &'static str {
+    let install = action == ProviderLoginAction::Install;
+    match phase {
+        ProviderLoginPhase::Succeeded if install => "Installed. No restart needed.",
+        ProviderLoginPhase::Succeeded => "Updated. No restart needed.",
+        ProviderLoginPhase::Checking => "Checking the installed version…",
+        ProviderLoginPhase::Unconfirmed if install => {
+            "The command finished, but Zeal cannot find the CLI yet."
+        }
+        ProviderLoginPhase::Unconfirmed => {
+            "The version did not change. Another copy may come first on PATH, or the package manager may be behind."
+        }
+        ProviderLoginPhase::Cancelled => "Stopped before it finished.",
+        ProviderLoginPhase::Failed {
+            reason: ProviderLoginFailure::TimedOut,
+        } => "It took too long and was stopped. Run the command in a terminal.",
+        ProviderLoginPhase::Failed { .. } => {
+            "It did not finish. Run the command in a terminal to see why."
+        }
+        _ if install => "Installing…",
+        _ => "Updating…",
     }
 }
 

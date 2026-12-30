@@ -383,10 +383,18 @@ impl CoreEngine {
             out
         });
 
-        let run_res = tokio::time::timeout(
-            CROSS_REVIEW_TIMEOUT,
-            backend.run_turn(turn_req, ev_tx, on_permission, Some(on_spawn), cancel),
-        )
+        let run_res = tokio::time::timeout(CROSS_REVIEW_TIMEOUT, async {
+            let _cli = self.backends.use_cli(chosen_kind, &cancel).await?;
+            backend
+                .run_turn(
+                    turn_req,
+                    ev_tx,
+                    on_permission,
+                    Some(on_spawn),
+                    cancel.clone(),
+                )
+                .await
+        })
         .await;
         self.unregister_pids(&spawned_pids);
         let _ = completed_tx.send(matches!(run_res, Ok(Ok(()))));
