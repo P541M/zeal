@@ -1152,3 +1152,64 @@ async fn subagent_persists_progress_supports_targeted_cancel_and_recovers_on_res
     assert!(stuck.finished_at.is_some());
     reopened.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_turned_off_provider_gets_no_new_child_but_an_existing_one_still_answers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, session_id, repo) = setup_store(&tmp);
+    let orchestrator = |config: ZealConfig| {
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(RecordingChildBackend::new(
+            BackendKind::Codex,
+            None,
+        )));
+        Orchestrator::new(
+            Arc::clone(&store),
+            Arc::new(backends),
+            Arc::new(CapabilityRegistry::new()),
+            tmp.path().join("state"),
+            config.sandbox.clone(),
+            config.checkpoints.git_binary.clone(),
+            tokio::sync::broadcast::channel::<EventEnvelope>(64).0,
+        )
+        .with_live_config(zeal_core::LiveConfig::new(config))
+    };
+    let mut off = ZealConfig::default();
+    off.providers.disabled = vec![zeal_core::ProviderId::Codex];
+    let parent_cap = AgentCapability {
+        agent_id: "parent-root".to_string(),
+        session_id: session_id.clone(),
+        workspace_root: repo.clone(),
+        worktree_path: None,
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        depth: 0,
+        max_depth: 3,
+        enabled_plugins: HashSet::new(),
+    };
+    let request = DelegationRequest {
+        parent_session_id: session_id.clone(),
+        parent_agent_id: Some("parent-root".to_string()),
+        prompt: "step".to_string(),
+        backend: BackendKind::Codex,
+        model: None,
+        acp_agent: None,
+        read_only: false,
+    };
+    let cancel = CancellationToken::new();
+
+    let refused = orchestrator(off.clone())
+        .spawn_child(request.clone(), &parent_cap, None, &cancel)
+        .await
+        .expect_err("new child");
+    assert!(refused.to_string().contains("turned off"), "{refused}");
+    assert!(!repo.join(".zeal").join("worktrees").exists());
+
+    let child = orchestrator(ZealConfig::default())
+        .spawn_child(request, &parent_cap, None, &cancel)
+        .await
+        .expect("spawn while on");
+    orchestrator(off)
+        .message_child(&child.agent_id, "more", &parent_cap, None, &cancel)
+        .await
+        .expect("an existing child keeps working");
+}

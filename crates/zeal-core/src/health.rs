@@ -428,8 +428,7 @@ pub fn evaluate_health_report(
             "default provider {} is turned off for new chats",
             off.label()
         ));
-        recommendations
-            .push("turn it on in Settings or choose another default".to_string());
+        recommendations.push("turn it on in Settings or choose another default".to_string());
     }
 
     let default_entry = providers.iter().find(|entry| match default_backend {

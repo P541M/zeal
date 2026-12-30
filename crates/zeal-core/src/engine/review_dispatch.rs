@@ -218,8 +218,7 @@ impl CoreEngine {
 
         let available = self.backends.kinds();
         let configured = reviewer_backend.or(config.review.default_reviewer);
-        let off =
-            |kind| config.off_provider(kind, reviewer_model.as_deref(), None);
+        let off = |kind| config.off_provider(kind, reviewer_model.as_deref(), None);
         if let Some(off) = configured.and_then(off) {
             return Ok(CommandOutcome::Rejected {
                 reason: off.off_reason(),

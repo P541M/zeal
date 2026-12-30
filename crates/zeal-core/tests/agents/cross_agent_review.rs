@@ -962,3 +962,78 @@ async fn address_review_findings_executes_author_turn_inside_active_worktree() {
     assert_eq!(roots[0], Path::new(&worktree.path));
     assert_ne!(roots[0], repo);
 }
+
+#[tokio::test]
+async fn a_turned_off_reviewer_is_never_replaced_silently() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+    let mut reg = BackendRegistry::new();
+    for kind in [BackendKind::Claude, BackendKind::Echo] {
+        reg.register(Arc::new(AuthorBackend {
+            kind,
+            seen_prompts: Arc::new(Mutex::new(Vec::new())),
+        }));
+    }
+    reg.register(Arc::new(StrictReviewerBackend {
+        kind: BackendKind::Codex,
+        write_denied: Arc::new(Mutex::new(false)),
+        seen_prompt: Arc::new(Mutex::new(String::new())),
+        response: "[]".to_string(),
+    }));
+    let mut config = ZealConfig::default();
+    config.providers.disabled = vec![zeal_core::ProviderId::Codex];
+    let engine = CoreEngine::with_shared_store(
+        Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db")),
+        config,
+        tmp.path().join("state"),
+        reg,
+        BackendKind::Claude,
+    );
+    let send = |command| engine.handle_command(command, true);
+    let CommandOutcome::Accepted {
+        session_id: Some(session_id),
+    } = send(ClientCommand::CreateSession {
+        workspace_root: repo.to_string_lossy().into_owned(),
+        title: None,
+        backend: Some(BackendKind::Claude),
+        model: None,
+        autonomy_mode: Some(AutonomyMode::AutoWorkspace),
+        acp_agent: None,
+        reasoning_effort: None,
+    })
+    .await
+    .expect("create session")
+    else {
+        panic!("expected Accepted");
+    };
+    let CommandOutcome::Direct(ServerEvent::WorktreeStatusChanged { worktree }) =
+        send(ClientCommand::CreateWorktree {
+            session_id: session_id.clone(),
+            label: None,
+        })
+        .await
+        .expect("create worktree")
+    else {
+        panic!("expected a worktree");
+    };
+
+    for (reviewer_backend, wanted) in [
+        (Some(BackendKind::Codex), "turned off"),
+        (None, "no enabled reviewer"),
+    ] {
+        let outcome = send(ClientCommand::RequestCrossReview {
+            session_id: session_id.clone(),
+            worktree_id: worktree.id.clone(),
+            reviewer_backend,
+            reviewer_model: None,
+        })
+        .await
+        .expect("request");
+        let CommandOutcome::Rejected { reason } = outcome else {
+            panic!("expected Rejected, got {outcome:?}");
+        };
+        assert!(reason.contains(wanted), "{reason}");
+    }
+}

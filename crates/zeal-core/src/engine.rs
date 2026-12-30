@@ -4436,7 +4436,12 @@ impl CoreEngine {
         }
 
         if let Some(reason) = self
-            .refuse_switch(&session_id, to_backend, model.as_deref(), acp_agent.as_deref())
+            .refuse_switch(
+                &session_id,
+                to_backend,
+                model.as_deref(),
+                acp_agent.as_deref(),
+            )
             .await?
         {
             return rejected(reason);

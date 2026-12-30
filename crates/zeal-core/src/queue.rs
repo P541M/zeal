@@ -449,9 +449,8 @@ impl TaskQueueScheduler {
             if task.status != TaskStatus::Queued {
                 continue;
             }
-            let enabled = |kind| {
-                config.route_enabled(kind, task.model.as_deref(), task.acp_agent.as_deref())
-            };
+            let enabled =
+                |kind| config.route_enabled(kind, task.model.as_deref(), task.acp_agent.as_deref());
             let chosen_backend = match task.backend {
                 // A task that needs a turned-off provider waits until it is on again.
                 Some(b) if !enabled(b) => continue,

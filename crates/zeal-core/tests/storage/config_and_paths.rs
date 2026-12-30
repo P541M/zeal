@@ -795,7 +795,10 @@ fn provider_switches_keep_the_rest_of_the_file() {
     let raw = "# mine\r\n[logging]\r\nlevel = \"debug\"\r\nfuture_key = 1\r\n";
     let off = set_provider_enabled_toml(raw, &ProviderId::Codex, false).expect("disable");
     assert!(off.starts_with(raw), "{off}");
-    assert!(off.contains("[providers]\r\ndisabled = [\"codex\"]\r\n"), "{off}");
+    assert!(
+        off.contains("[providers]\r\ndisabled = [\"codex\"]\r\n"),
+        "{off}"
+    );
     assert_eq!(
         set_provider_enabled_toml(&off, &ProviderId::Codex, false).expect("no-op"),
         off

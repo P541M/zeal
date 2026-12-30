@@ -2032,6 +2032,7 @@ fn gated_codex() -> (
         let mut registry = BackendRegistry::new();
         registry.register(codex);
         registry.register(claude);
+        registry.register(Gated::new(BackendKind::Native).0);
         registry
     };
     (registry, started, gate)
@@ -2085,14 +2086,48 @@ async fn a_turned_off_provider_takes_no_new_chat_but_keeps_existing_ones() {
     assert!(hub.reject(message(&fresh)).await.contains("turned off"));
     assert!(!hub.store.has_user_message(&fresh).expect("events"));
     // Changing effort on the current provider is allowed, moving to it is not.
-    hub.accept(on(&fresh, BackendKind::Codex, Some("high"))).await;
+    hub.accept(on(&fresh, BackendKind::Codex, Some("high")))
+        .await;
     hub.accept(on(&fresh, BackendKind::Claude, None)).await;
     assert!(
         hub.reject(on(&fresh, BackendKind::Codex, None))
             .await
             .contains("turned off")
     );
-    hub.accept(on(&existing, BackendKind::Codex, Some("low"))).await;
+    hub.accept(on(&existing, BackendKind::Codex, Some("low")))
+        .await;
+
+    hub.update(
+        "[providers]\ndisabled = [\"codex\", \"acp/first\", \"native/anthropic\"]\n\
+         [acp.agents.first]\ncommand = \"zeal-missing\"\n\
+         [acp.agents.second]\ncommand = \"zeal-missing\"\n",
+    )
+    .await;
+    let acp = hub.session(&workspace, AutonomyMode::Supervised).await;
+    let agent = |name: &str| ClientCommand::SetSessionBackend {
+        session_id: acp.clone(),
+        backend: BackendKind::Acp,
+        model: None,
+        acp_agent: Some(name.to_string()),
+        reasoning_effort: None,
+    };
+    assert!(hub.reject(agent("first")).await.contains("turned off"));
+    hub.accept(agent("second")).await;
+    let side = ClientCommand::SendSideChatMessage {
+        session_id: fresh.clone(),
+        content: "why?".to_string(),
+        fresh: true,
+        thread_id: None,
+        quote: None,
+    };
+    assert!(hub.reject(side).await.contains("Anthropic API"));
+    let stored = hub.store.events_since(&fresh, 0).expect("events");
+    assert!(
+        !stored
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::SideChatQuestion { .. }))
+    );
+    hub.update(CODEX_OFF).await;
 
     let (registry, mut restarted, gate) = gated_codex();
     gate.send(true).expect("open the gate");
