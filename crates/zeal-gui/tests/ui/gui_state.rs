@@ -4448,7 +4448,7 @@ fn about_titles_each_update_state() {
         (UpdateState::Offline, "Release server unreachable"),
         (UpdateState::Unsupported, "Updates not supported"),
         (UpdateState::Failed, "Update check failed"),
-        (UpdateState::Available, "Zeal 9.9.9 is available"),
+        (UpdateState::Available, "Update available"),
     ] {
         state.apply_event(env(
             "",

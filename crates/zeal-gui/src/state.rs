@@ -1,7 +1,6 @@
 //! Headless-testable UI state reducer for `zeal-gui`.
 
 use crate::about::BuildInfo;
-use crate::actions::sanitize_single_line;
 use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_untrusted_text};
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
@@ -3908,23 +3907,20 @@ impl GuiState {
 
     /// The one line that says where updates stand.
     #[must_use]
-    pub fn update_title(&self) -> String {
+    pub fn update_title(&self) -> &'static str {
         if self.update_check_pending {
-            return "Checking…".to_string();
+            return "Checking…";
         }
-        let title = match self.update_state {
+        match self.update_state {
             None => "No check result yet",
             Some(UpdateState::Current) => "No newer stable release",
-            Some(UpdateState::Available) => {
-                let version = self.update_latest.as_deref().unwrap_or("A newer version");
-                return format!("Zeal {} is available", sanitize_single_line(version));
-            }
+            // The message below names the version and how to install it.
+            Some(UpdateState::Available) => "Update available",
             Some(UpdateState::NoRelease) => "No release published yet",
             Some(UpdateState::Offline) => "Release server unreachable",
             Some(UpdateState::Unsupported) => "Updates not supported",
             Some(UpdateState::Failed) => "Update check failed",
-        };
-        title.to_string()
+        }
     }
 
     pub fn dismiss_update(&mut self) {
