@@ -1,10 +1,13 @@
 //! Pure headless-testable state models for the Left and Right Mission Control panes.
 
-use crate::actions::{reveal_hidden_characters, sanitize_single_line, wrap_columns};
+use crate::actions::{
+    reveal_hidden_characters, reveal_with_tabs, sanitize_single_line, wrap_columns,
+};
 use crate::browser_model::BrowserView;
 use crate::terminal_model::TerminalScreen;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use zeal_core::config::FilesConfig;
 use zeal_protocol::{
     BranchComparison, ChangeAttribution, ChangeFileKind, CheckoutMode, CheckpointSummary,
     ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus,
@@ -462,7 +465,7 @@ pub enum DiffRow {
 }
 
 /// Rows of the last width, until what they show changes.
-type CachedRows<T> = Option<(usize, Arc<Vec<T>>)>;
+type CachedRows<K, T> = Option<(K, Arc<Vec<T>>)>;
 
 /// View state for a session's read-only checkout change summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -502,6 +505,8 @@ pub enum FileDetail {
 pub struct ChangesList {
     pub state: Option<ChangesViewState>,
     pub expanded: BTreeMap<String, FileDetail>,
+    /// Files the list has shown, so that opening them by preference happens once.
+    seen: HashSet<String>,
     /// Selected diff lines: path, anchor row and end row.
     selected: Option<(String, usize, usize)>,
 }
@@ -516,6 +521,7 @@ impl ChangesList {
     /// Collapses every expanded file.
     pub fn collapse_all(&mut self) {
         self.expanded.clear();
+        self.seen.clear();
         self.selected = None;
     }
 
@@ -540,6 +546,25 @@ impl ChangesList {
     #[must_use]
     pub fn is_expanded(&self, path: &str) -> bool {
         self.expanded.contains_key(path)
+    }
+
+    /// Opens files that are listed for the first time, up to
+    /// [`MAX_AUTO_EXPANDED_FILES`] open ones. A file the user closed stays closed.
+    pub fn open_new_files(&mut self, open: bool) {
+        let Some(ChangesViewState::Summary { files, .. }) = &self.state else {
+            return;
+        };
+        for file in files {
+            if self.seen.insert(file.path.clone())
+                && open
+                && has_inline_diff(file)
+                && self.expanded.len() < MAX_AUTO_EXPANDED_FILES
+            {
+                self.expanded
+                    .entry(file.path.clone())
+                    .or_insert(FileDetail::Loading);
+            }
+        }
     }
 
     /// The loaded diff of an expanded file.
@@ -657,6 +682,8 @@ pub fn has_inline_diff(file: &SessionChangeEntry) -> bool {
 /// Diff lines that all open files of a Review list show together.
 // shortcut: open diffs are laid out whole on each frame, virtualize them when 1000 lines are too few.
 pub const MAX_INLINE_DIFF_LINES: usize = 1000;
+/// Files that the preference opens by itself. Each one runs a Git diff.
+pub const MAX_AUTO_EXPANDED_FILES: usize = 10;
 const MAX_INLINE_LINE_CHARS: usize = 500;
 
 /// Takes the lines of `file` from `budget`. Returns how many it shows and how many it hides.
@@ -669,11 +696,11 @@ pub fn take_inline_lines(file: &FileDiff, budget: &mut usize) -> (usize, usize) 
 
 /// One diff line as shown: hidden characters written out, and a very long line cut.
 #[must_use]
-pub fn inline_diff_text(content: &str) -> String {
+pub fn inline_diff_text(content: &str, tab_width: u8) -> String {
     let line = content.trim_end_matches(['\r', '\n']);
     match line.char_indices().nth(MAX_INLINE_LINE_CHARS) {
-        Some((end, _)) => format!("{}…", reveal_hidden_characters(&line[..end])),
-        None => reveal_hidden_characters(line),
+        Some((end, _)) => format!("{}…", reveal_with_tabs(&line[..end], tab_width)),
+        None => reveal_with_tabs(line, tab_width),
     }
 }
 
@@ -747,6 +774,18 @@ impl BranchReview {
         self.awaiting_summary == Some(generation) || self.awaiting_detail.contains_key(&generation)
     }
 
+    /// The next open file without a diff, once no other diff request is waiting.
+    pub(crate) fn next_unrequested_detail(&self) -> Option<String> {
+        if !self.awaiting_detail.is_empty() {
+            return None;
+        }
+        self.list
+            .expanded
+            .iter()
+            .find(|(_, detail)| matches!(detail, FileDetail::Loading))
+            .map(|(path, _)| path.clone())
+    }
+
     /// Picks Branch or Working tree mode for this tab.
     pub fn choose_mode(&mut self, branch: bool) {
         self.active = branch;
@@ -797,7 +836,8 @@ impl BranchReview {
                 SessionChangesStatus::Unavailable { reason } => {
                     self.list.fail(&path, reason);
                 }
-                _ => {}
+                // Left loading, the file would be asked for again and again.
+                _ => self.list.fail(&path, "No diff was returned.".to_string()),
             }
             return true;
         }
@@ -838,7 +878,7 @@ pub struct DiffPanelState {
     merged_hunks: HashMap<String, HashSet<String>>,
     /// The connection ended, so the diff can be out of date and no requested one arrives.
     outdated: bool,
-    rows: CachedRows<DiffRow>,
+    rows: CachedRows<(usize, FilesConfig), DiffRow>,
 }
 
 impl DiffPanelState {
@@ -1025,18 +1065,19 @@ impl DiffPanelState {
     }
 
     /// The diff with its review findings, in rows of at most `cols` columns.
-    pub fn rows(&mut self, cols: usize) -> Arc<Vec<DiffRow>> {
+    pub fn rows(&mut self, cols: usize, view: &FilesConfig) -> Arc<Vec<DiffRow>> {
         if let Some((shown, rows)) = &self.rows
-            && *shown == cols
+            && shown.0 == cols
+            && shown.1 == *view
         {
             return Arc::clone(rows);
         }
-        let rows = Arc::new(self.build_rows(cols));
-        self.rows = Some((cols, Arc::clone(&rows)));
+        let rows = Arc::new(self.build_rows(cols, view));
+        self.rows = Some(((cols, view.clone()), Arc::clone(&rows)));
         rows
     }
 
-    fn build_rows(&self, cols: usize) -> Vec<DiffRow> {
+    fn build_rows(&self, cols: usize, view: &FilesConfig) -> Vec<DiffRow> {
         fn push_finding(
             rows: &mut Vec<DiffRow>,
             finding: &ReviewFinding,
@@ -1092,19 +1133,35 @@ impl DiffPanelState {
                 });
                 let findings = self.findings_for_hunk(&file.path, hunk);
                 let mut new_line_no = hunk.new_start;
-                for line in &hunk.lines {
+                for (old, new, line) in numbered_lines(hunk) {
+                    let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
+                    let gutter = if view.line_numbers {
+                        format!("{:>5} {:>5} ", number(old), number(new))
+                    } else {
+                        String::new()
+                    };
                     let sign = match line.kind {
                         DiffLineKind::Context => ' ',
                         DiffLineKind::Add => '+',
                         DiffLineKind::Remove => '-',
                     };
-                    let text = reveal_hidden_characters(&line.content);
-                    let parts = wrap_columns(&text, cols.saturating_sub(1));
+                    let text = reveal_with_tabs(&line.content, view.tab_width);
+                    let room = if view.word_wrap {
+                        cols.saturating_sub(1 + gutter.len())
+                    } else {
+                        usize::MAX
+                    };
+                    let parts = wrap_columns(&text, room);
                     rows.extend(parts.into_iter().enumerate().map(|(idx, part)| {
                         let sign = if idx == 0 { sign } else { '…' };
+                        let gutter = if idx == 0 {
+                            gutter.clone()
+                        } else {
+                            " ".repeat(gutter.len())
+                        };
                         DiffRow::Line {
                             kind: line.kind,
-                            text: format!("{sign}{part}"),
+                            text: format!("{gutter}{sign}{part}"),
                         }
                     }));
                     if line.kind != DiffLineKind::Remove {
@@ -1336,8 +1393,8 @@ pub struct FileViewerState {
     pub explorer_open: bool,
     /// In compact mode (`< 488 px`), whether code view is shown instead of the tree.
     pub compact_show_code: bool,
-    /// Optional line wrapping toggle (false = fixed gutter + horizontal scroll).
-    pub wrap_lines: bool,
+    /// The tab's own wrap choice, with the preference it was made against.
+    wrap_override: Option<(bool, bool)>,
     /// Preserved tree scroll offset across compact tree/code toggles.
     pub tree_scroll_offset: u32,
     pub open_path: Option<String>,
@@ -1349,7 +1406,7 @@ pub struct FileViewerState {
     pub selected_lines: Option<(usize, usize)>,
     /// Monotonic generation bumped on `reset()` to discard stale async replies.
     pub generation: u64,
-    rows: CachedRows<FileRow>,
+    rows: CachedRows<(usize, u8), FileRow>,
 }
 
 impl Default for FileViewerState {
@@ -1363,7 +1420,7 @@ impl Default for FileViewerState {
             pending_dirs: HashSet::new(),
             explorer_open: true,
             compact_show_code: false,
-            wrap_lines: false,
+            wrap_override: None,
             tree_scroll_offset: 0,
             open_path: None,
             requested_file: None,
@@ -1443,44 +1500,38 @@ impl FileViewerState {
         self.entries.len() >= MAX_LISTED_ENTRIES
     }
 
-    /// Returns rows for the viewer, preserving exact source line numbers.
-    /// Uses `wrap_columns` when `wrap_lines` is enabled; otherwise emits one
-    /// unwrapped row per source line for horizontal scrolling.
-    pub fn display_rows(&mut self, cols: usize) -> Arc<Vec<FileRow>> {
-        if self.wrap_lines {
-            return self.rows(cols);
-        }
-        let start = self.start_line.max(1);
-        let rows: Vec<FileRow> = self
-            .content
-            .lines()
-            .enumerate()
-            .map(|(idx, line)| FileRow {
-                line: start + idx,
-                continued: false,
-                text: reveal_hidden_characters(line),
-            })
-            .collect();
-        Arc::new(rows)
+    /// Rows for the viewer, keeping source line numbers: wrapped at `cols`, or one
+    /// per source line for horizontal scrolling.
+    pub fn display_rows(&mut self, cols: usize, view: &FilesConfig) -> Arc<Vec<FileRow>> {
+        let cols = if self.wraps(view) { cols } else { usize::MAX };
+        self.rows(cols, view.tab_width)
     }
 
-    /// Toggles line wrapping and invalidates cached rows.
-    pub fn toggle_wrap(&mut self) {
-        self.wrap_lines = !self.wrap_lines;
-        self.rows = None;
+    /// Whether this tab wraps long lines.
+    #[must_use]
+    pub fn wraps(&self, view: &FilesConfig) -> bool {
+        match self.wrap_override {
+            Some((wrap, preference)) if preference == view.word_wrap => wrap,
+            _ => view.word_wrap,
+        }
+    }
+
+    /// Flips wrapping for this tab, until the preference changes.
+    pub fn toggle_wrap(&mut self, view: &FilesConfig) {
+        self.wrap_override = Some((!self.wraps(view), view.word_wrap));
     }
 
     /// The shown lines, in rows of at most `cols` columns.
-    pub fn rows(&mut self, cols: usize) -> Arc<Vec<FileRow>> {
+    pub fn rows(&mut self, cols: usize, tab_width: u8) -> Arc<Vec<FileRow>> {
         if let Some((shown, rows)) = &self.rows
-            && *shown == cols
+            && *shown == (cols, tab_width)
         {
             return Arc::clone(rows);
         }
         let start = self.start_line.max(1);
         let mut rows = Vec::new();
         for (idx, line) in self.content.lines().enumerate() {
-            let parts = wrap_columns(&reveal_hidden_characters(line), cols);
+            let parts = wrap_columns(&reveal_with_tabs(line, tab_width), cols);
             rows.extend(parts.into_iter().enumerate().map(|(part, text)| FileRow {
                 line: start + idx,
                 continued: part > 0,
@@ -1488,7 +1539,7 @@ impl FileViewerState {
             }));
         }
         let rows = Arc::new(rows);
-        self.rows = Some((cols, Arc::clone(&rows)));
+        self.rows = Some(((cols, tab_width), Arc::clone(&rows)));
         rows
     }
 

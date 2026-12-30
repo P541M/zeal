@@ -1,3 +1,4 @@
+use zeal_core::config::FilesConfig;
 use zeal_gui::actions::{
     InputFocus, KeyTarget, PendingConfirmation, apply_palette_action, commands_for_right_tab,
     commands_for_session, compute_pane_widths, compute_terminal_grid, sanitize_single_line,
@@ -5,18 +6,18 @@ use zeal_gui::actions::{
 };
 use zeal_gui::palette::PaletteAction;
 use zeal_gui::right_pane::{
-    DiffPanelState, DiffRow, FILE_PAGE_LINES, RightPaneTab, build_terminal_input_command,
-    inline_diff_text, numbered_lines, take_inline_lines,
+    DiffPanelState, DiffRow, FILE_PAGE_LINES, MAX_AUTO_EXPANDED_FILES, RightPaneTab,
+    build_terminal_input_command, inline_diff_text, numbered_lines, take_inline_lines,
 };
 use zeal_gui::state::{AttachedFile, ChatBlock, GuiState, PendingWorktreePrompt};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, ChangeAttribution, ChangeFileKind, CheckoutMode, CheckpointKind,
-    CheckpointSummary, ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind,
-    EventEnvelope, FileDiff, FileDiffStatus, MentionSuggestion, MentionSuggestionKind,
-    ProviderHealthEntry, ProviderHealthStatus, ReviewFinding, ReviewSeverity, ServerEvent,
-    SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity, SessionSummary,
-    SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, WorkspaceFileEntry, WorktreeStatus,
-    WorktreeSummary,
+    AutonomyMode, BackendKind, ChangeAttribution, ChangeFileKind, ChangeUnavailableReason,
+    CheckoutMode, CheckpointKind, CheckpointSummary, ClientCommand, CrossReviewSummary, DiffHunk,
+    DiffLine, DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus, MentionSuggestion,
+    MentionSuggestionKind, ProviderHealthEntry, ProviderHealthStatus, ReviewFinding,
+    ReviewSeverity, ServerEvent, SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity,
+    SessionSummary, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, WorkspaceFileEntry,
+    WorktreeStatus, WorktreeSummary,
 };
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
@@ -1338,7 +1339,12 @@ fn a_diff_shows_hidden_characters_and_whole_lines() {
         files,
     }));
 
-    let rows = state.right_pane.active_diffs_mut().rows(30);
+    let plain = FilesConfig {
+        line_numbers: false,
+        word_wrap: true,
+        ..FilesConfig::default()
+    };
+    let rows = state.right_pane.active_diffs_mut().rows(30, &plain);
     let mut added = String::new();
     for row in &rows[rows.len() - 4..] {
         let DiffRow::Line { kind, text } = row else {
@@ -1353,8 +1359,35 @@ fn a_diff_shows_hidden_characters_and_whole_lines() {
 
     // A selection changes no row, so the list keeps its place.
     state.right_pane.active_diffs_mut().toggle_hunk("h1");
-    assert_eq!(state.right_pane.active_diffs_mut().rows(30), rows);
-    assert!(state.right_pane.active_diffs_mut().rows(200).len() < rows.len());
+    assert_eq!(state.right_pane.active_diffs_mut().rows(30, &plain), rows);
+    assert!(state.right_pane.active_diffs_mut().rows(200, &plain).len() < rows.len());
+
+    // Without wrap, one row per source line. Line numbers go in front of the sign.
+    let numbered = state
+        .right_pane
+        .active_diffs_mut()
+        .rows(30, &FilesConfig::default());
+    let added: Vec<&str> = numbered
+        .iter()
+        .filter_map(|row| match row {
+            DiffRow::Line {
+                kind: DiffLineKind::Add,
+                text,
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let last = added.last().expect("added lines");
+    assert!(last.ends_with("<U+202E>end"), "{last}");
+    assert!(
+        last.split('+')
+            .next()
+            .expect("gutter")
+            .trim()
+            .parse::<u32>()
+            .is_ok(),
+        "{last}"
+    );
 }
 
 #[test]
@@ -1503,7 +1536,7 @@ fn file_viewer_pages_through_long_files() {
         show(2 * page + 1),
         (Some((2 * page + 1, total)), Some(page + 1), None)
     );
-    assert_eq!(files.rows(40).last().map(|row| row.line), Some(total));
+    assert_eq!(files.rows(40, 4).last().map(|row| row.line), Some(total));
 }
 
 #[test]
@@ -3196,7 +3229,7 @@ fn files_follow_cell_width() {
         files.format_line_range_mention().as_deref(),
         Some("@Cargo.toml:2-3")
     );
-    let rows = files.display_rows(20);
+    let rows = files.display_rows(20, &FilesConfig::default());
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].line, 1);
     assert_eq!(rows[1].line, 2);
@@ -4943,6 +4976,54 @@ fn branch_review_keeps_its_own_results() {
             .list
             .is_expanded("committed.rs")
     );
+    let cmp_b = state
+        .right_pane
+        .diffs(tab_id)
+        .and_then(|diffs| diffs.branch.comparison.clone())
+        .expect("comparison");
+
+    // With the preference on, a new list opens its files and asks for one diff at a time.
+    state.settings.parsed_config.files.expand_diffs = true;
+    state
+        .right_pane
+        .diffs_mut(tab_id)
+        .expect("diffs")
+        .branch
+        .select_base(None);
+    let ClientCommand::GetBranchChanges { generation, .. } = state
+        .request_branch_changes(tab_id, None)
+        .expect("branch request")
+    else {
+        panic!("expected GetBranchChanges");
+    };
+    let entry = |path: &str| SessionChangeEntry {
+        path: path.to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: false,
+        added_lines: Some(1),
+        removed_lines: Some(0),
+        unavailable: None,
+        attribution: ChangeAttribution::OriginUnknown,
+    };
+    state.apply_event(global_env(ServerEvent::BranchChanges {
+        session_id: "s1".to_string(),
+        generation,
+        comparison: cmp_b,
+        status: SessionChangesStatus::Summary {
+            files: vec![entry("one.rs"), entry("two.rs")],
+            partial: false,
+        },
+    }));
+    assert!(matches!(
+        state.take_branch_detail(),
+        Some(ClientCommand::GetBranchChanges { file: Some(file), .. }) if file.path == "one.rs"
+    ));
+    assert!(
+        state.take_branch_detail().is_none(),
+        "one request at a time"
+    );
 }
 
 #[test]
@@ -5241,8 +5322,8 @@ fn review_files_expand_independently_and_refresh_open_diffs() {
     let mut budget = total + 1;
     assert_eq!(take_inline_lines(file, &mut budget), (total, 0));
     assert_eq!(take_inline_lines(file, &mut budget), (1, total - 1));
-    assert_eq!(inline_diff_text("\tok\r\n"), "    ok");
-    assert_eq!(inline_diff_text(&"é".repeat(9000)).chars().count(), 501);
+    assert_eq!(inline_diff_text("\tok\r\n", 4), "    ok");
+    assert_eq!(inline_diff_text(&"é".repeat(9000), 4).chars().count(), 501);
 
     // Gutter numbers follow each side of the hunk.
     let hunk = &sample_diff_files("h1", "h2")[0].hunks[0];
@@ -5340,4 +5421,95 @@ fn branch_picker_filters_explains_and_refreshes_after_a_switch() {
             .iter()
             .any(|c| matches!(c, ClientCommand::GetSessionChanges { .. }))
     );
+}
+
+#[test]
+fn file_viewer_follows_display_preferences_without_changing_the_file() {
+    let source = "\tfn a() {\n  \tmixed\nab\tc\n";
+    let mut right = zeal_gui::right_pane::RightPaneState::default();
+    let id = right.open_new_tab(RightPaneTab::Files);
+    let files = right.files_mut(id).expect("files tab");
+    files.apply_file_content("a.rs".to_string(), 1, 3, false, source.to_string());
+
+    let mut prefs = FilesConfig::default();
+    let texts = |files: &mut zeal_gui::right_pane::FileViewerState, prefs: &FilesConfig| {
+        files
+            .display_rows(6, prefs)
+            .iter()
+            .map(|row| row.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // Tabs advance to the next tab stop.
+    assert_eq!(texts(files, &prefs), ["    fn a() {", "    mixed", "ab  c"]);
+    prefs.tab_width = 2;
+    assert_eq!(texts(files, &prefs), ["  fn a() {", "    mixed", "ab  c"]);
+
+    // The preference wraps; the tab's own button overrides it until it changes.
+    prefs.word_wrap = true;
+    assert!(texts(files, &prefs).len() > 3);
+    files.toggle_wrap(&prefs);
+    assert_eq!(texts(files, &prefs).len(), 3);
+    prefs.word_wrap = false;
+    assert!(!files.wraps(&prefs));
+    assert_eq!(files.content, source);
+}
+
+#[test]
+fn review_opens_files_once_when_asked_to() {
+    let entry = |path: &str, unavailable| SessionChangeEntry {
+        path: path.to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: false,
+        added_lines: Some(1),
+        removed_lines: Some(1),
+        unavailable,
+        attribution: ChangeAttribution::OriginUnknown,
+    };
+    let mut files = vec![entry("0.bin", Some(ChangeUnavailableReason::Binary))];
+    files.extend((10..25).map(|n| entry(&format!("{n}.rs"), None)));
+    let reply = |generation: u64| {
+        global_env(ServerEvent::SessionChanges {
+            session_id: "s1".to_string(),
+            generation,
+            checkout: SessionCheckoutIdentity {
+                mode: CheckoutMode::Local,
+                worktree_id: None,
+                path: None,
+                branch: Some("main".to_string()),
+                base_oid: None,
+                unborn: false,
+                baseline_known: true,
+            },
+            status: SessionChangesStatus::Summary {
+                files: files.clone(),
+                partial: false,
+            },
+        })
+    };
+    let mut state = session_state();
+    state.settings.parsed_config.files.expand_diffs = true;
+    state.right_pane.open_tab(RightPaneTab::Diffs);
+    let ClientCommand::GetSessionChanges { generation, .. } = state.request_changes(None) else {
+        panic!("summary request");
+    };
+    state.apply_event(reply(generation));
+
+    let open = &state.right_pane.active_diffs().changes.expanded;
+    assert_eq!(open.len(), MAX_AUTO_EXPANDED_FILES);
+    assert!(!open.contains_key("0.bin"));
+    assert!(state.take_detail_refresh().is_some(), "diffs are asked for");
+
+    // A file the user closed stays closed when the list is read again.
+    state
+        .right_pane
+        .active_diffs_mut()
+        .changes
+        .toggle_expand("10.rs");
+    let ClientCommand::GetSessionChanges { generation, .. } = state.request_changes(None) else {
+        panic!("summary request");
+    };
+    state.apply_event(reply(generation));
+    assert!(!state.right_pane.active_diffs().changes.is_expanded("10.rs"));
 }
