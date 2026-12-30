@@ -4333,7 +4333,7 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
     );
     // Without a list, "Signed out" replaces the "Not checked yet" notice.
     state.provider_models.clear();
-    let suggested = "Some API models are suggestions. Search provider/model to enter another ID.";
+    let suggested = "Suggested API models. Search provider/model for others.";
     assert_eq!(state.catalog_notices(), [suggested]);
     assert!(state.api_models_unchecked());
 

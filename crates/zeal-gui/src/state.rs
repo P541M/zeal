@@ -3262,14 +3262,13 @@ impl GuiState {
                 _ => suggested = true,
             }
         }
-        if listed {
-            notices.push("Listed API models aren't checked for access.");
-        }
-        if suggested {
-            notices.push(
-                "Some API models are suggestions. Search provider/model to enter another ID.",
-            );
-        }
+        // One line, so that the notices do not crowd out the model list.
+        notices.extend(match (listed, suggested) {
+            (true, false) => Some("Listed API models aren't checked for access."),
+            (false, true) => Some("Suggested API models. Search provider/model for others."),
+            (true, true) => Some("API access isn't checked. Search provider/model for others."),
+            (false, false) => None,
+        });
         notices
     }
 
