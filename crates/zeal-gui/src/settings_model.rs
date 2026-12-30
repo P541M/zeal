@@ -9,11 +9,11 @@ use std::fmt;
 use zeal_core::config::{ReviewComparison, ReviewDefaults};
 use zeal_core::{DEFAULT_NEW_TAB_URL, ProviderId, ZealConfig, set_provider_enabled_toml};
 use zeal_protocol::{
-    ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DetectedBrowser,
-    DiskUsageReport, ExtensionScope, GitHubAccountSummary, KeptWorktree, LlmProviderKind,
-    McpServerInfo, MemoryEntry, PluginInfo, ProfileStats, ProviderKeyStatus, PullDiscoveryPolicy,
-    RepoPullDiscovery, SandboxSupport, SecretText, SkillInfo, SkillState, UsageRow,
-    WorktreeLocation, redact_secrets,
+    ApiKeySource, AuditLogEntry, BrowserHistoryEntry, ClientCommand, DailyActivityBucket,
+    DetectedBrowser, DiskUsageReport, ExtensionScope, GitHubAccountSummary, KeptWorktree,
+    LlmProviderKind, McpServerInfo, MemoryEntry, PluginInfo, ProfileStats, ProviderKeyStatus,
+    PullDiscoveryPolicy, RepoPullDiscovery, SandboxSupport, SecretText, SkillInfo, SkillState,
+    UsageRow, WorktreeLocation, redact_secrets,
 };
 
 /// Longest time that the daemon reports usage for.
@@ -213,7 +213,7 @@ impl SettingsSection {
         match self {
             Self::FilesDiffs => "viewer review wrap line numbers tab width expand diffs preview",
             Self::Terminal => "shell cursor scrollback font",
-            Self::History => "cookies profile clear site data history retention",
+            Self::History => "cookies profile clear site data history retention delete sign-ins",
             Self::GitHub => "github account review token repositories",
             Self::Privacy => "local storage screen sharing notification previews",
             Self::About => "about build version updates update channel release notes check",
@@ -359,6 +359,9 @@ impl SettingsSection {
                     "Workspace browser profile",
                     "Clear browser profile",
                     "Browsing history",
+                    "Save local browsing history",
+                    "Retention",
+                    "Clear history",
                 ],
                 Self::Privacy => &[
                     "Local data storage",
@@ -485,6 +488,7 @@ pub enum SettingsFocus {
     DefaultModel,
     AllowlistHost,
     MemoryFilter,
+    HistorySearch,
     AuditFilter,
     AllowedOrigin,
     BlockedOrigin,
@@ -495,6 +499,18 @@ pub enum SettingsFocus {
     PluginsSearch,
     McpSearch,
     HooksSearch,
+}
+
+/// The history retention choices, in days.
+pub const RETENTION_CHOICES: [u16; 4] = [7, 30, 90, 365];
+
+/// A deletion of history that needs a second click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryDeletion {
+    Entry(i64),
+    All,
+    /// A shorter retention, which deletes the older entries.
+    Retention(u16),
 }
 
 /// The zoom steps of the browser's pages, in percent.
@@ -1691,6 +1707,11 @@ pub struct SettingsViewState {
     new_tab_custom: bool,
     /// The workspace whose profile the next click on "Clear profile" deletes.
     clear_profile_armed: Option<String>,
+    /// Workspace of the listed history and its entries; `None` until the reply.
+    pub browser_history: Option<(String, Vec<BrowserHistoryEntry>)>,
+    /// What the history search field holds.
+    pub history_query: String,
+    history_armed: Option<(String, HistoryDeletion)>,
 
     // Data & Storage
     pub disk_usage: Option<DiskUsageReport>,
@@ -1796,6 +1817,9 @@ impl Default for SettingsViewState {
             new_tab_sent: None,
             new_tab_custom: false,
             clear_profile_armed: None,
+            browser_history: None,
+            history_query: String::new(),
+            history_armed: None,
             disk_usage: None,
             last_cleanup: None,
             saving_config: false,
@@ -1913,7 +1937,7 @@ impl SettingsViewState {
         self.new_tab_custom = false;
         self.host_input.clear();
         self.host_sent = None;
-        self.clear_profile_armed = None;
+        self.disarm_deletions();
         self.github_read_token_draft.as_mut_string().clear();
         self.github_write_token_draft.as_mut_string().clear();
         self.github_repo_draft.clear();
@@ -1933,7 +1957,9 @@ impl SettingsViewState {
         self.plugins.clear();
         self.mcp_servers.clear();
         self.memories.clear();
-        self.clear_profile_armed = None;
+        self.browser_history = None;
+        self.history_query.clear();
+        self.disarm_deletions();
         if workspace_changed {
             self.browser_info = None;
             self.stale_storage += self.pending_storage;
@@ -1979,7 +2005,7 @@ impl SettingsViewState {
         // Unsaved text of the raw editor stays until it is opened again.
         self.raw_editor_open = false;
         self.focus = SettingsFocus::None;
-        self.clear_profile_armed = None;
+        self.disarm_deletions();
         // The size may have changed since the section was shown.
         self.browser_info = None;
         self.refresh_commands(session_id, workspace_root)
@@ -2055,6 +2081,9 @@ impl SettingsViewState {
                 }
             }
             SettingsSection::History | SettingsSection::BrowserPreview => {
+                if self.section == SettingsSection::History && !workspace_root.is_empty() {
+                    cmds.push(self.build_history_command(workspace_root));
+                }
                 cmds.push(ClientCommand::GetSettings);
                 cmds.push(ClientCommand::GetBrowserInfo {
                     workspace_root: (!workspace_root.is_empty())
@@ -2347,7 +2376,7 @@ impl SettingsViewState {
         key: &str,
         value_literal: &str,
     ) -> Option<ClientCommand> {
-        self.clear_profile_armed = None;
+        self.disarm_deletions();
         if !self.can_save_config() {
             return None;
         }
@@ -2427,7 +2456,7 @@ impl SettingsViewState {
         table: &str,
         key: &str,
     ) -> Option<ClientCommand> {
-        self.clear_profile_armed = None;
+        self.disarm_deletions();
         if !self.can_save_config() {
             return None;
         }
@@ -2586,7 +2615,7 @@ impl SettingsViewState {
 
     /// Saves the typed entry of `list`. The text stays until the daemon has saved it.
     pub fn add_origin(&mut self, list: OriginList) -> Option<ClientCommand> {
-        self.clear_profile_armed = None;
+        self.disarm_deletions();
         let typed = self.origin_input(list).clone();
         let entry = typed.trim().to_string();
         let problem = check_origin_entry(&entry).err().or_else(|| {
@@ -2614,6 +2643,88 @@ impl SettingsViewState {
         self.save_origins(list, entries)
     }
 
+    /// Forgets every first click of a deletion.
+    fn disarm_deletions(&mut self) {
+        self.clear_profile_armed = None;
+        self.history_armed = None;
+    }
+
+    /// Asks for the history of `workspace_root` that matches the search field.
+    #[must_use]
+    pub fn build_history_command(&self, workspace_root: &str) -> ClientCommand {
+        ClientCommand::GetBrowserHistory {
+            workspace_root: workspace_root.to_string(),
+            query: self.history_query.trim().into(),
+        }
+    }
+
+    /// Stores a `browser_history` reply.
+    pub fn apply_browser_history(&mut self, workspace_root: &str, entries: &[BrowserHistoryEntry]) {
+        self.browser_history = Some((workspace_root.to_string(), entries.to_vec()));
+    }
+
+    /// Whether the next click runs `deletion` for `workspace_root`.
+    #[must_use]
+    pub fn history_armed(&self, workspace_root: &str, deletion: HistoryDeletion) -> bool {
+        self.history_armed
+            .as_ref()
+            .is_some_and(|(root, armed)| root == workspace_root && *armed == deletion)
+    }
+
+    fn confirm_history(&mut self, workspace_root: &str, deletion: HistoryDeletion) -> bool {
+        let confirmed = self.history_armed(workspace_root, deletion);
+        self.disarm_deletions();
+        if !confirmed {
+            self.history_armed = Some((workspace_root.to_string(), deletion));
+        }
+        confirmed
+    }
+
+    /// The first click arms, the second deletes and asks for the new list.
+    pub fn click_delete_history(
+        &mut self,
+        workspace_root: &str,
+        deletion: HistoryDeletion,
+    ) -> Vec<ClientCommand> {
+        if workspace_root.is_empty() {
+            return Vec::new();
+        }
+        let workspace_root_owned = workspace_root.to_string();
+        let command = match deletion {
+            HistoryDeletion::Entry(entry_id) => ClientCommand::DeleteBrowserHistoryEntry {
+                workspace_root: workspace_root_owned,
+                entry_id,
+            },
+            HistoryDeletion::All => ClientCommand::ClearBrowserHistory {
+                workspace_root: workspace_root_owned,
+            },
+            HistoryDeletion::Retention(days) => return self.select_retention(workspace_root, days),
+        };
+        if !self.confirm_history(workspace_root, deletion) {
+            return Vec::new();
+        }
+        self.feedback_message = None;
+        self.feedback_is_error = false;
+        vec![command, self.build_history_command(workspace_root)]
+    }
+
+    /// Saves how long history is kept. A shorter time deletes entries, so it needs a
+    /// second click.
+    pub fn select_retention(&mut self, workspace_root: &str, days: u16) -> Vec<ClientCommand> {
+        let shorter = days < self.parsed_config.browser.history_retention_days;
+        if shorter && !self.confirm_history(workspace_root, HistoryDeletion::Retention(days)) {
+            return Vec::new();
+        }
+        let mut commands: Vec<ClientCommand> = self
+            .build_set_config_value_command("browser", "history_retention_days", &days.to_string())
+            .into_iter()
+            .collect();
+        if !commands.is_empty() && !workspace_root.is_empty() {
+            commands.push(self.build_history_command(workspace_root));
+        }
+        commands
+    }
+
     /// Whether the next click deletes the profile of `workspace_root`.
     #[must_use]
     pub fn clear_profile_armed(&self, workspace_root: &str) -> bool {
@@ -2626,10 +2737,11 @@ impl SettingsViewState {
             return Vec::new();
         }
         if !self.clear_profile_armed(workspace_root) {
+            self.history_armed = None;
             self.clear_profile_armed = Some(workspace_root.to_string());
             return Vec::new();
         }
-        self.clear_profile_armed = None;
+        self.disarm_deletions();
         self.feedback_message = None;
         self.feedback_is_error = false;
         vec![
@@ -3004,7 +3116,7 @@ impl SettingsViewState {
         self.cleaning_worktrees = false;
         self.origin_sent = None;
         self.new_tab_sent = None;
-        self.clear_profile_armed = None;
+        self.disarm_deletions();
         self.feedback_message = Some(format!("Refused: {}", sanitize_single_line(reason)));
         self.feedback_is_error = true;
     }
@@ -3028,7 +3140,7 @@ impl SettingsViewState {
         self.expected_skill_name = None;
         self.origin_sent = None;
         self.new_tab_sent = None;
-        self.clear_profile_armed = None;
+        self.disarm_deletions();
         // No reply comes any more.
         self.forget_requests();
         self.saving_skill = false;

@@ -8,14 +8,63 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
 use uuid::Uuid;
+use zeal_browser::url_policy::parse_page_url;
 use zeal_protocol::{
-    ActivityKind, AuditLogEntry, AutonomyMode, BackendKind, CheckpointKind, CheckpointSummary,
-    CrossReviewSummary, EventEnvelope, PermissionDecision, PlanEntry, PullDiscoveryPolicy,
-    RepoPullDiscovery, ReviewFinding, ServerEvent, SessionSearchMatch, SessionSummary,
-    SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary,
-    WorktreeStatus, WorktreeSummary,
+    ActivityKind, AuditLogEntry, AutonomyMode, BackendKind, BrowserHistoryEntry, CheckpointKind,
+    CheckpointSummary, CrossReviewSummary, EventEnvelope, PermissionDecision, PlanEntry,
+    PullDiscoveryPolicy, RepoPullDiscovery, ReviewFinding, ServerEvent, SessionSearchMatch,
+    SessionSummary, SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation,
+    TaskStatus, TaskSummary, WorktreeStatus, WorktreeSummary,
 };
+
+/// Most history entries kept per workspace.
+const MAX_HISTORY_ENTRIES: i64 = 5000;
+/// Most history entries sent to a client at once.
+const SHOWN_HISTORY_ENTRIES: usize = 100;
+/// Longest title in the history.
+const MAX_HISTORY_TITLE_CHARS: usize = 200;
+
+/// The title as the history keeps it. A browser names a page without a title after its
+/// address, and an image after its file name, which would bring the path and query back,
+/// so such a title is dropped.
+fn history_title(title: &str, page: &Url) -> String {
+    let lower = title.to_lowercase();
+    let host = page.host_str().unwrap_or_default();
+    let is_address = lower.contains("://")
+        || (!host.is_empty()
+            && ['/', '?', '#', ':']
+                .iter()
+                .any(|end| lower.contains(&format!("{host}{end}"))))
+        // Also an international host, which the title shows decoded.
+        || Url::parse(&format!("http://{title}")).is_ok_and(|url| url.host_str() == Some(host));
+    // An image is titled "name.png (800×600)".
+    let name = title.rsplit_once(" (").map_or(title, |(name, _)| name);
+    let is_file_name =
+        !name.is_empty() && page.join(name).is_ok_and(|url| url.path() == page.path());
+    if is_address || is_file_name {
+        return String::new();
+    }
+    redact_secrets(title)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_HISTORY_TITLE_CHARS)
+        .collect()
+}
+
+fn expire_browser_history(
+    conn: &Connection,
+    retention_days: u16,
+    now: i64,
+) -> Result<(), CoreError> {
+    let oldest = now.saturating_sub(i64::from(retention_days) * 86_400);
+    conn.execute(
+        "DELETE FROM browser_history WHERE visited_at < ?1",
+        params![oldest],
+    )?;
+    Ok(())
+}
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
 /// Databases written before Phase 2A report version 0; Phase 2A reports version 1;
@@ -381,6 +430,7 @@ impl EventStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
 
@@ -679,6 +729,17 @@ impl EventStore {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (owner_lower, repo_lower)
             );
+
+            CREATE TABLE IF NOT EXISTS browser_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                host TEXT NOT NULL,
+                title TEXT NOT NULL,
+                visited_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_browser_history_workspace
+                ON browser_history(workspace, visited_at);
 
             CREATE TABLE IF NOT EXISTS tool_call_details (
                 session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -3562,6 +3623,117 @@ impl EventStore {
         }))
     }
 
+    /// Adds a visit of the managed browser to the history of `workspace`. Only the origin
+    /// of `url` is kept, and addresses other than http and https are not recorded. A visit
+    /// of the origin that was visited last replaces that entry.
+    pub fn record_browser_visit(
+        &self,
+        workspace: &str,
+        url: &str,
+        title: &str,
+        retention_days: u16,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let Ok(page) = parse_page_url(url) else {
+            return Ok(());
+        };
+        let Some(host) = page.url.host_str() else {
+            return Ok(());
+        };
+        let host = match page.url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        let title = history_title(title, &page.url);
+        let origin = page.origin.as_str();
+        let conn = self.lock_conn()?;
+        expire_browser_history(&conn, retention_days, now)?;
+        conn.execute(
+            "DELETE FROM browser_history WHERE id = (
+                 SELECT id FROM browser_history WHERE workspace = ?1
+                 ORDER BY id DESC LIMIT 1
+             ) AND origin = ?2 AND title = ?3",
+            params![workspace, origin, title],
+        )?;
+        conn.execute(
+            "INSERT INTO browser_history (workspace, origin, host, title, visited_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![workspace, origin, host, title, now],
+        )?;
+        conn.execute(
+            "DELETE FROM browser_history WHERE workspace = ?1 AND id NOT IN (
+                 SELECT id FROM browser_history WHERE workspace = ?1
+                 ORDER BY id DESC LIMIT ?2
+             )",
+            params![workspace, MAX_HISTORY_ENTRIES],
+        )?;
+        Ok(())
+    }
+
+    /// The newest entries of `workspace` whose title or host contains `query`, after the
+    /// expired ones are deleted.
+    pub fn browser_history(
+        &self,
+        workspace: &str,
+        query: &str,
+        retention_days: u16,
+        now: i64,
+    ) -> Result<Vec<BrowserHistoryEntry>, CoreError> {
+        let conn = self.lock_conn()?;
+        expire_browser_history(&conn, retention_days, now)?;
+        let mut statement = conn.prepare(
+            "SELECT id, origin, host, title, visited_at FROM browser_history
+             WHERE workspace = ?1 ORDER BY visited_at DESC, id DESC",
+        )?;
+        let rows = statement.query_map(params![workspace], |row| {
+            Ok((
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                BrowserHistoryEntry {
+                    id: row.get(0)?,
+                    origin: row.get::<_, String>(1)?.into(),
+                    title: row.get::<_, String>(3)?.into(),
+                    visited_at: row.get(4)?,
+                },
+            ))
+        })?;
+        let query = query.trim().to_lowercase();
+        let mut entries = Vec::new();
+        for row in rows {
+            let (host, title, entry) = row?;
+            if host.to_lowercase().contains(&query) || title.to_lowercase().contains(&query) {
+                entries.push(entry);
+                if entries.len() == SHOWN_HISTORY_ENTRIES {
+                    break;
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Deletes every entry that is older than `retention_days`.
+    pub fn expire_browser_history(&self, retention_days: u16, now: i64) -> Result<(), CoreError> {
+        expire_browser_history(&*self.lock_conn()?, retention_days, now)
+    }
+
+    /// Deletes one entry of `workspace`; `false` if it has no such entry.
+    pub fn delete_browser_visit(&self, workspace: &str, id: i64) -> Result<bool, CoreError> {
+        let deleted = self.lock_conn()?.execute(
+            "DELETE FROM browser_history WHERE workspace = ?1 AND id = ?2",
+            params![workspace, id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Deletes the whole history of `workspace`.
+    pub fn clear_browser_history(&self, workspace: &str) -> Result<(), CoreError> {
+        self.lock_conn()?.execute(
+            "DELETE FROM browser_history WHERE workspace = ?1",
+            params![workspace],
+        )?;
+        Ok(())
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, CoreError> {
         self.conn
             .lock()
@@ -3582,6 +3754,7 @@ fn insert_event(
             | ServerEvent::BrowserFrame { .. }
             | ServerEvent::BrowserConsoleEvent { .. }
             | ServerEvent::BrowserInfo { .. }
+            | ServerEvent::BrowserHistory { .. }
             | ServerEvent::UpdateStatus { .. }
             | ServerEvent::SessionChanges { .. }
             | ServerEvent::BranchChanges { .. }
@@ -4555,6 +4728,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::BrowserFrame { .. } => "browser_frame",
         ServerEvent::BrowserConsoleEvent { .. } => "browser_console_event",
         ServerEvent::BrowserInfo { .. } => "browser_info",
+        ServerEvent::BrowserHistory { .. } => "browser_history",
         ServerEvent::UpdateStatus { .. } => "update_status",
         ServerEvent::DaemonStopping { .. } => "daemon_stopping",
     }

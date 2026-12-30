@@ -185,6 +185,13 @@ pub enum PageEvent {
         session_id: String,
         entry: BrowserLogEntry,
     },
+    /// A page finished loading in a browser that keeps its profile. It comes before the
+    /// status of that page. `url` is the whole address: keep only what is safe to store.
+    Visit {
+        workspace: PathBuf,
+        url: String,
+        title: String,
+    },
 }
 
 impl fmt::Debug for PageEvent {
@@ -212,6 +219,8 @@ impl fmt::Debug for PageEvent {
                 .field("frame_seq", frame_seq)
                 .field("bytes", &jpeg_base64.len())
                 .finish_non_exhaustive(),
+            // The address can hold a token.
+            Self::Visit { .. } => f.debug_struct("Visit").finish_non_exhaustive(),
             Self::Log { session_id, entry } => f
                 .debug_struct("Log")
                 .field("session_id", session_id)
@@ -1836,6 +1845,7 @@ impl BrowserManager {
         let manager = self.weak.clone();
         let client = browser.client.clone();
         let page = Arc::clone(page);
+        let address = page.state().url.clone();
         tokio::spawn(async move {
             let params = json!({ "targetId": page.target });
             if let Ok(info) = client.call(None, "Target.getTargetInfo", params).await
@@ -1844,9 +1854,42 @@ impl BrowserManager {
                 page.update(|state| state.title = title.to_string());
             }
             if let Some(manager) = manager.upgrade() {
+                manager.visited(&page, &address);
                 manager.status(&page.session, BrowserPhase::Ready, None);
             }
         });
+    }
+
+    /// Reports a loaded page for the history. A temporary profile leaves no trace.
+    fn visited(&self, page: &Page, address: &str) {
+        let (url, title) = {
+            let state = page.state();
+            (state.url.clone(), state.title.clone())
+        };
+        if url != address {
+            return; // another page by now; its own load reports it
+        }
+        let workspace = lock(&self.workspaces).iter().find_map(|(key, workspace)| {
+            let browser = lock(&workspace.running).clone()?;
+            let holds = lock(&browser.pages)
+                .get(&page.cdp_session)
+                .is_some_and(|own| std::ptr::eq(Arc::as_ptr(own), page));
+            (holds && browser.ephemeral.is_none()).then(|| key.clone())
+        });
+        if let Some(workspace) = workspace {
+            self.emit(PageEvent::Visit {
+                workspace,
+                url,
+                title,
+            });
+        }
+    }
+
+    /// The name under which `workspace` is kept apart from others, as [`PageEvent::Visit`]
+    /// reports it.
+    #[must_use]
+    pub fn workspace_key(workspace: &Path) -> PathBuf {
+        canonical(workspace)
     }
 
     fn frame(&self, page: &Page, params: &Value) {

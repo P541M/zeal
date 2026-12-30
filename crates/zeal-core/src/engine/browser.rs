@@ -15,7 +15,7 @@ use crate::permissions::{
     bridge_browser_tool, redact_secrets, storable_args,
 };
 use crate::questions;
-use crate::store::{PermissionAuditRecord, now_unix_secs};
+use crate::store::{EventStore, PermissionAuditRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -77,6 +77,7 @@ pub(super) enum UserCommand {
 /// The browsers of one engine.
 pub(crate) struct BrowserService {
     manager: Arc<BrowserManager>,
+    store: Arc<EventStore>,
     config: LiveConfig,
     bridge_port: OnceLock<u16>,
     events: broadcast::Sender<EventEnvelope>,
@@ -98,12 +99,22 @@ impl BrowserService {
         config: LiveConfig,
         launcher: Arc<dyn Launcher>,
         events: broadcast::Sender<EventEnvelope>,
+        store: Arc<EventStore>,
     ) -> Self {
         let (page_events, incoming) = mpsc::channel(EVENT_CAPACITY);
         let browsers = state_dir.join("browser");
         std::thread::spawn(move || remove_dead_profiles(&browsers));
+        // History that expired while Zeal did not run goes now, also when recording is off.
+        let expiring = Arc::clone(&store);
+        let days = config.current().browser.history_retention_days;
+        std::thread::spawn(move || {
+            if let Err(err) = expiring.expire_browser_history(days, now_unix_secs()) {
+                tracing::warn!(error = %err, "old browsing history was not deleted");
+            }
+        });
         let service = Self {
             manager: BrowserManager::new(state_dir, launcher, page_events),
+            store,
             config,
             bridge_port: OnceLock::new(),
             events,
@@ -172,10 +183,23 @@ impl BrowserService {
         };
         let events = self.events.clone();
         let statuses = Arc::clone(&self.statuses);
+        let store = Arc::clone(&self.store);
+        let config = self.config.clone();
         runtime.spawn(async move {
             while let Some(event) = incoming.recv().await {
+                if let PageEvent::Visit {
+                    workspace,
+                    url,
+                    title,
+                } = event
+                {
+                    record_visit(&store, &config, workspace, url, title).await;
+                    continue;
+                }
                 let is_status = matches!(event, PageEvent::Status { .. });
-                let envelope = envelope(event);
+                let Some(envelope) = envelope(event) else {
+                    continue;
+                };
                 if is_status {
                     lock(&statuses).insert(envelope.session_id.clone(), envelope.clone());
                 }
@@ -372,7 +396,35 @@ async fn run_user_command(
     }
 }
 
-fn envelope(event: PageEvent) -> EventEnvelope {
+/// Adds a visit to the history, if the user turned it on.
+async fn record_visit(
+    store: &Arc<EventStore>,
+    config: &LiveConfig,
+    workspace: PathBuf,
+    url: String,
+    title: String,
+) {
+    let browser = config.current().browser.clone();
+    if !browser.save_history {
+        return;
+    }
+    let store = Arc::clone(store);
+    let recorded = blocking(move || {
+        store.record_browser_visit(
+            &workspace.to_string_lossy(),
+            &url,
+            &title,
+            browser.history_retention_days,
+            now_unix_secs(),
+        )
+    })
+    .await;
+    if let Err(err) = recorded {
+        tracing::warn!(error = %redact_secrets(&err.to_string()), "a visit was not recorded");
+    }
+}
+
+fn envelope(event: PageEvent) -> Option<EventEnvelope> {
     let (session_id, event) = match event {
         PageEvent::Status {
             session_id,
@@ -414,12 +466,13 @@ fn envelope(event: PageEvent) -> EventEnvelope {
             session_id.clone(),
             ServerEvent::BrowserConsoleEvent { session_id, entry },
         ),
+        PageEvent::Visit { .. } => return None,
     };
-    EventEnvelope {
+    Some(EventEnvelope {
         session_id,
         seq: 0,
         event,
-    }
+    })
 }
 
 fn unavailable(config: &ZealConfig) -> Option<&'static str> {
@@ -1396,6 +1449,38 @@ impl CoreEngine {
         &self,
         command: ClientCommand,
     ) -> Result<CommandOutcome, CoreError> {
+        // The history is stored data: it can be read and deleted without a browser.
+        match &command {
+            ClientCommand::GetBrowserHistory {
+                workspace_root,
+                query,
+            } => {
+                return self.browser_history(workspace_root, query.expose()).await;
+            }
+            ClientCommand::DeleteBrowserHistoryEntry {
+                workspace_root,
+                entry_id,
+            } => {
+                let (store, id) = (Arc::clone(&self.store), *entry_id);
+                let key = history_key(workspace_root);
+                let deleted = blocking(move || store.delete_browser_visit(&key, id)).await;
+                return Ok(match deleted {
+                    Ok(true) => CommandOutcome::Accepted { session_id: None },
+                    Ok(false) => rejected("that history entry is already gone"),
+                    Err(err) => not_deleted(&err),
+                });
+            }
+            ClientCommand::ClearBrowserHistory { workspace_root } => {
+                let store = Arc::clone(&self.store);
+                let key = history_key(workspace_root);
+                let cleared = blocking(move || store.clear_browser_history(&key)).await;
+                return Ok(match cleared {
+                    Ok(()) => CommandOutcome::Accepted { session_id: None },
+                    Err(err) => not_deleted(&err),
+                });
+            }
+            _ => {}
+        }
         let Some(service) = self.browser.clone() else {
             return Ok(rejected("the browser is not available"));
         };
@@ -1542,6 +1627,38 @@ async fn cleared_within(
     }
 }
 
+/// The workspace as the history names it, the same way the browser does.
+fn history_key(workspace_root: &str) -> String {
+    BrowserManager::workspace_key(Path::new(workspace_root))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn not_deleted(err: &CoreError) -> CommandOutcome {
+    rejected(&format!(
+        "the history was not deleted: {}",
+        redact_secrets(&err.to_string())
+    ))
+}
+
+impl CoreEngine {
+    async fn browser_history(
+        &self,
+        workspace_root: &str,
+        query: &str,
+    ) -> Result<CommandOutcome, CoreError> {
+        let store = Arc::clone(&self.store);
+        let (key, query) = (history_key(workspace_root), query.to_string());
+        let days = self.config.current().browser.history_retention_days;
+        let entries =
+            blocking(move || store.browser_history(&key, &query, days, now_unix_secs())).await?;
+        Ok(CommandOutcome::Direct(ServerEvent::BrowserHistory {
+            workspace_root: workspace_root.to_string(),
+            entries,
+        }))
+    }
+}
+
 fn rejected(reason: &str) -> CommandOutcome {
     CommandOutcome::Rejected {
         reason: reason.to_string(),
@@ -1665,6 +1782,7 @@ mod tests {
             LiveConfig::new(ZealConfig::default()),
             Arc::new(NoBrowser),
             broadcast::channel(EVENT_CAPACITY).0,
+            Arc::new(EventStore::open(&dir.path().join("zeal.db")).expect("db")),
         );
         for command in [UserCommand::Watch(true), UserCommand::Close] {
             assert!(service.queue("s1", command));
