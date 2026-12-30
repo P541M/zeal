@@ -2596,7 +2596,7 @@ fn render_review_menu(
         .diffs(tab_id)
         .and_then(|d| d.visible_branch())
         .map(sanitize_single_line);
-    let branch = head.as_deref().map(|b| middle_elide(b, 28));
+    let branch = head.as_deref().map(|b| middle_elide(b, 20));
     let compared = app
         .state
         .right_pane
@@ -3428,123 +3428,145 @@ fn render_diffs_tab(
                             .child(format!("{index_only_count} index only")),
                     )
                 })
-                .child(div().flex_1())
-                .when_some(pull_badge, |bar, badge| {
-                    let color = match badge.checks {
-                        PullChecksState::Passed => tokens.success,
-                        PullChecksState::Failed => tokens.danger,
-                        PullChecksState::Pending => tokens.warning,
-                        PullChecksState::Unavailable => tokens.text_secondary,
-                    };
-                    let key = badge.key;
-                    bar.child(
-                        div()
-                            .id("review-pull-badge")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .h(px(26.0))
-                            .px_1p5()
-                            .rounded(px(radius::TRIGGER))
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                            .tab_index(0)
-                            .focus(super::provider_login::focus_style(tokens))
-                            .flex()
-                            .items_center()
-                            .text_size(px(font_size::CAPTION))
-                            .text_color(ThemeTokens::color(color))
-                            .tooltip(text_tooltip(
-                                format!(
-                                    "Open checks and discussion of {}/{} #{}",
-                                    sanitize_single_line(&key.owner),
-                                    sanitize_single_line(&key.repo),
-                                    key.number
-                                ),
-                                tokens,
-                            ))
-                            .child(badge.label)
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                app.open_pull_review(key.clone(), cx);
-                            })),
-                    )
-                })
-                .when(any_expanded, |bar| {
-                    bar.child(
-                        header_icon_button("diff-collapse-all", Icon::ChevronsDownUp, tokens)
-                            .tooltip(text_tooltip("Collapse all files", tokens))
-                            .on_click(cx.listener(move |app, _ev, window, cx| {
-                                if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
-                                    if branch_mode {
-                                        diffs.branch.list.collapse_all();
-                                    } else {
-                                        diffs.changes.collapse_all();
-                                    }
-                                }
-                                // The button is gone now, so keys go back to the window.
-                                app.focus_handle.focus(window);
-                                cx.notify();
-                            })),
-                    )
-                })
                 .child(
                     div()
-                        .id("diff-refresh")
-                        .cursor_pointer()
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .rounded(px(radius::TRIGGER))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex_1()
+                        .justify_end()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .tooltip(text_tooltip("Refresh diffs", tokens))
-                        .tab_index(0)
-                        .focus(super::provider_login::focus_style(tokens))
-                        .child(lucide_icon(Icon::RotateCcw, 13.5, tokens.text_secondary))
-                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                            if branch_mode {
-                                if let Some(cmd) = app.state.request_branch_changes(tab_id, None) {
-                                    app.send(cmd);
-                                }
-                            } else {
-                                let cmd = app.state.request_changes(None);
-                                app.send(cmd);
-                                if let Some(wt) = app.state.active_worktree_id.clone() {
-                                    if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
-                                        diffs.expect_worktree(Some(wt.clone()));
+                        .gap_1p5()
+                        .when_some(pull_badge, |bar, badge| {
+                            let color = match badge.checks {
+                                PullChecksState::Passed => tokens.success,
+                                PullChecksState::Failed => tokens.danger,
+                                PullChecksState::Pending => tokens.warning,
+                                PullChecksState::Unavailable => tokens.text_secondary,
+                            };
+                            let key = badge.key;
+                            bar.child(
+                                div()
+                                    .id("review-pull-badge")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .h(px(26.0))
+                                    .px_1p5()
+                                    .rounded(px(radius::TRIGGER))
+                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                    .tab_index(0)
+                                    .focus(super::provider_login::focus_style(tokens))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(color))
+                                    .tooltip(text_tooltip(
+                                        format!(
+                                            "Open checks and discussion of {}/{} #{}",
+                                            sanitize_single_line(&key.owner),
+                                            sanitize_single_line(&key.repo),
+                                            key.number
+                                        ),
+                                        tokens,
+                                    ))
+                                    .child(badge.label)
+                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                        app.open_pull_review(key.clone(), cx);
+                                    })),
+                            )
+                        })
+                        .when(any_expanded, |bar| {
+                            bar.child(
+                                header_icon_button(
+                                    "diff-collapse-all",
+                                    Icon::ChevronsDownUp,
+                                    tokens,
+                                )
+                                .tooltip(text_tooltip("Collapse all files", tokens))
+                                .on_click(cx.listener(
+                                    move |app, _ev, window, cx| {
+                                        if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id)
+                                        {
+                                            if branch_mode {
+                                                diffs.branch.list.collapse_all();
+                                            } else {
+                                                diffs.changes.collapse_all();
+                                            }
+                                        }
+                                        // The button is gone now, so keys go back to the window.
+                                        app.focus_handle.focus(window);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("diff-refresh")
+                                .cursor_pointer()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(radius::TRIGGER))
+                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(text_tooltip("Refresh diffs", tokens))
+                                .tab_index(0)
+                                .focus(super::provider_login::focus_style(tokens))
+                                .child(lucide_icon(Icon::RotateCcw, 13.5, tokens.text_secondary))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if branch_mode {
+                                        if let Some(cmd) =
+                                            app.state.request_branch_changes(tab_id, None)
+                                        {
+                                            app.send(cmd);
+                                        }
+                                    } else {
+                                        let cmd = app.state.request_changes(None);
+                                        app.send(cmd);
+                                        if let Some(wt) = app.state.active_worktree_id.clone() {
+                                            if let Some(diffs) =
+                                                app.state.right_pane.diffs_mut(tab_id)
+                                            {
+                                                diffs.expect_worktree(Some(wt.clone()));
+                                            }
+                                            app.send(ClientCommand::GetWorktreeDiff {
+                                                worktree_id: wt,
+                                            });
+                                        }
                                     }
-                                    app.send(ClientCommand::GetWorktreeDiff { worktree_id: wt });
-                                }
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    header_icon_button("diff-more", Icon::Ellipsis, tokens)
-                        .tooltip(text_tooltip("Pull request and checkout details", tokens))
-                        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                            if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
-                                diffs.header_menu = !diffs.header_menu;
-                                diffs.branch.menu = None;
-                            }
-                            cx.notify();
-                        })),
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            header_icon_button("diff-more", Icon::Ellipsis, tokens)
+                                .tooltip(text_tooltip("Pull request and checkout details", tokens))
+                                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+                                        diffs.header_menu = !diffs.header_menu;
+                                        diffs.branch.menu = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .children(header_menu),
         )
         .children(link_form)
+        .when_some(checkout_header, |el, header| el.child(header))
+        .when_some(branch_header, |el, header| el.child(header))
         .when_some(pull_notice, |el, msg| {
             el.child(
                 div()
                     .px_2p5()
-                    .pb_1p5()
+                    .pt_1p5()
                     .text_size(px(font_size::CAPTION))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(msg),
             )
         })
-        .when_some(checkout_header, |el, header| el.child(header))
-        .when_some(branch_header, |el, header| el.child(header))
         .when(!branch_mode && has_wt, |el| {
             let bar = div()
                 .flex()

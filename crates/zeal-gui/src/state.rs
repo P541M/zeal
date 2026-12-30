@@ -4288,12 +4288,9 @@ impl GuiState {
         let meta = record.metadata.as_ref();
         // Never show a passing state when CI is unknown.
         let checks = meta.map_or(PullChecksState::Unavailable, |m| m.checks);
-        let stale = if meta.is_some_and(|m| m.stale) {
-            " · Stale"
-        } else {
-            ""
-        };
+        // Old checks say nothing about the head, and the header has little room.
         let checks_label = match checks {
+            _ if meta.is_some_and(|m| m.stale) => "Stale",
             PullChecksState::Passed => "CI passed",
             PullChecksState::Failed => "CI failed",
             PullChecksState::Pending => "CI pending",
@@ -4302,7 +4299,7 @@ impl GuiState {
         Some(ReviewPullBadge {
             key: record.link.key.clone(),
             checks,
-            label: format!("#{} · {checks_label}{stale}", record.link.key.number),
+            label: format!("#{} · {checks_label}", record.link.key.number),
         })
     }
 

@@ -2109,7 +2109,7 @@ fn one_card_per_pull() {
     assert_eq!(state.pulls[0].outcome, Some(PullLookupOutcome::Offline));
     assert!(state.pulls[0].metadata.as_ref().is_some_and(|m| m.stale));
     let badge = state.review_pull_badge(None).expect("badge");
-    assert_eq!(badge.label, "#42 · Checks unavailable · Stale");
+    assert_eq!(badge.label, "#42 · Stale");
 
     // Switch chats (s1 -> s2 -> s1) and inject stale gen_a1 reply: must be dropped!
     state.select_session("s2".to_string());
