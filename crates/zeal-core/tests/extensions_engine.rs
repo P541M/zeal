@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use zeal_agents::EchoBackend;
 use zeal_core::{
     BackendRegistry, CommandOutcome, CoreEngine, EventStore, LlmConfig, NativeAgentBackend,
-    PluginSettings, RepoMapConfig, ZealConfig,
+    PluginSettings, ProviderId, RepoMapConfig, ZealConfig,
 };
 use zeal_llm::{
     ContentBlock, InMemorySecretStore, LlmError, LlmProvider, LlmRequest, LlmStreamEvent,
@@ -34,7 +34,8 @@ use zeal_protocol::{
     AttachedItem, AutonomyMode, BackendKind, ClientCommand, ConnectionAccessHint, ConnectionAction,
     ConnectionHealth, ConnectionKey, ConnectionMembership, ConnectionMutation,
     ConnectionRequirementStatus, ConnectionSourceKind, EventEnvelope, LlmProviderKind,
-    McpServerState, PermissionScope, ServerEvent, WorkspaceRef, WorkspaceTrustState,
+    McpServerState, PermissionScope, ServerEvent, SideChatTarget, WorkspaceRef,
+    WorkspaceTrustState,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -397,6 +398,7 @@ impl Harness {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         }
     }
 
@@ -1142,6 +1144,7 @@ async fn second_side_question_is_refused() {
         fresh: false,
         thread_id: Some("thread-a".to_string()),
         quote: None,
+        target: None,
     })
     .await;
     h.request_arrives().await;
@@ -2231,4 +2234,237 @@ async fn hub_disconnect_reload() {
     let keep_reopened = entries.iter().find(|e| e.key.id == "keep").expect("keep");
     assert_eq!(keep_reopened.membership, ConnectionMembership::Connected);
     reopened.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_side_thread_reaches_its_own_model() {
+    let gate = Arc::new(Semaphore::new(0));
+    let main_gate = Arc::clone(&gate);
+    let mut main_calls = 0usize;
+    let mut h = Setup::new()
+        .start(BackendKind::Native, AutonomyMode::Yolo, move |req| {
+            if is_side_question(req) {
+                if req.model == "gpt-5.4" {
+                    say("answer from B")
+                } else {
+                    say("answer from C")
+                }
+            } else {
+                main_calls += 1;
+                if main_calls == 1 {
+                    let mut step = say("main first done");
+                    step.gate = Some(Arc::clone(&main_gate));
+                    step
+                } else {
+                    say("main second done")
+                }
+            }
+        })
+        .await;
+
+    h.accept(ClientCommand::SetSessionBackend {
+        session_id: h.session_id.clone(),
+        backend: BackendKind::Native,
+        model: Some("anthropic/claude-sonnet-4-5".to_string()),
+        acp_agent: None,
+        reasoning_effort: Some("low".to_string()),
+    })
+    .await;
+
+    // Start a gated main turn on model A with effort low.
+    h.accept(ClientCommand::SendPrompt {
+        session_id: h.session_id.clone(),
+        content: "main task".to_string(),
+    })
+    .await;
+    h.request_arrives().await;
+
+    // While main turn is in flight, ask thread 1 on model B (high) and thread 2 on model C (none).
+    let target_b = SideChatTarget {
+        backend: BackendKind::Native,
+        model: Some("openai/gpt-5.4".to_string()),
+        acp_agent: None,
+        reasoning_effort: Some("high".to_string()),
+    };
+    h.accept(ClientCommand::SendSideChatMessage {
+        session_id: h.session_id.clone(),
+        content: "question for B".to_string(),
+        fresh: false,
+        thread_id: Some("thread-1".to_string()),
+        quote: None,
+        target: Some(target_b.clone()),
+    })
+    .await;
+    assert_eq!(h.answer().await, ("answer from B".to_string(), None));
+
+    let target_c = SideChatTarget {
+        backend: BackendKind::Native,
+        model: Some("gemini/gemini-2.5-pro".to_string()),
+        acp_agent: None,
+        reasoning_effort: None,
+    };
+    h.accept(ClientCommand::SendSideChatMessage {
+        session_id: h.session_id.clone(),
+        content: "question for C".to_string(),
+        fresh: false,
+        thread_id: Some("thread-2".to_string()),
+        quote: None,
+        target: Some(target_c.clone()),
+    })
+    .await;
+    assert_eq!(h.answer().await, ("answer from C".to_string(), None));
+
+    {
+        let reqs = h.requests.lock().expect("requests");
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].model, "claude-sonnet-4-5");
+        assert_eq!(reqs[0].reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(reqs[1].model, "gpt-5.4");
+        assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(reqs[2].model, "gemini-2.5-pro");
+        assert_eq!(reqs[2].reasoning_effort, None);
+    }
+
+    // Release the main turn gate and wait for it to finish.
+    gate.add_permits(1);
+    h.idle().await;
+
+    // Promote thread 1's reply by sequence and send another main prompt.
+    let stored_before_promote = h.store.events_since(&h.session_id, 0).expect("events");
+    let t1_seq = stored_before_promote
+        .iter()
+        .find_map(|env| match &env.event {
+            ServerEvent::SideChatQuestion {
+                thread_id: Some(t), ..
+            } if t == "thread-1" => Some(env.seq),
+            _ => None,
+        })
+        .expect("thread-1 question seq");
+    h.accept(ClientCommand::PromoteSideChatToMain {
+        session_id: h.session_id.clone(),
+        question_seq: Some(t1_seq),
+    })
+    .await;
+    h.prompt("follow up").await;
+
+    {
+        let reqs = h.requests.lock().expect("requests");
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[3].model, "claude-sonnet-4-5");
+        assert_eq!(reqs[3].reasoning_effort.as_deref(), Some("low"));
+        assert!(text_of(&reqs[3]).contains("answer from B"));
+    }
+
+    let session = h.store.get_session(&h.session_id).expect("session");
+    assert_eq!(session.active_backend, BackendKind::Native);
+    assert_eq!(
+        session.model.as_deref(),
+        Some("anthropic/claude-sonnet-4-5")
+    );
+    assert_eq!(session.reasoning_effort.as_deref(), Some("low"));
+
+    let stored = h.stored();
+    let session_updates = stored
+        .iter()
+        .filter(|ev| matches!(ev, ServerEvent::SessionUpdated { .. }))
+        .count();
+    assert_eq!(session_updates, 1);
+
+    let side_targets: Vec<(Option<&str>, Option<&SideChatTarget>)> = stored
+        .iter()
+        .filter_map(|ev| match ev {
+            ServerEvent::SideChatQuestion {
+                thread_id, target, ..
+            } => Some((thread_id.as_deref(), target.as_ref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        side_targets,
+        vec![
+            (Some("thread-1"), Some(&target_b)),
+            (Some("thread-2"), Some(&target_c)),
+        ]
+    );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_side_route_is_used_or_refused() {
+    let mut setup = Setup::new();
+    setup.config.side_chat.model = Some("anthropic/claude-haiku-4-5".to_string());
+    setup.config.providers.disabled = vec![ProviderId::Native(LlmProviderKind::OpenAi)];
+    let mut h = setup
+        .start(BackendKind::Native, AutonomyMode::Yolo, |_| say("ok"))
+        .await;
+
+    // Non-native target is rejected with an explanation, no request and no stored event.
+    let claude_reason = h
+        .rejection(ClientCommand::SendSideChatMessage {
+            session_id: h.session_id.clone(),
+            content: "ask claude cli".to_string(),
+            fresh: false,
+            thread_id: Some("t-cli".to_string()),
+            quote: None,
+            target: Some(SideChatTarget {
+                backend: BackendKind::Claude,
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            }),
+        })
+        .await;
+    assert!(claude_reason.contains("Claude Code"), "{claude_reason}");
+    assert!(h.requests.lock().expect("requests").is_empty());
+    assert!(
+        !h.stored()
+            .iter()
+            .any(|ev| matches!(ev, ServerEvent::SideChatQuestion { .. }))
+    );
+
+    // Disabled provider target is rejected even though [side_chat] model is allowed.
+    let off_reason = h
+        .rejection(ClientCommand::SendSideChatMessage {
+            session_id: h.session_id.clone(),
+            content: "ask disabled openai".to_string(),
+            fresh: false,
+            thread_id: Some("t-off".to_string()),
+            quote: None,
+            target: Some(SideChatTarget {
+                backend: BackendKind::Native,
+                model: Some("openai/gpt-5.4".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            }),
+        })
+        .await;
+    assert!(off_reason.contains("turned off"), "{off_reason}");
+    assert!(h.requests.lock().expect("requests").is_empty());
+    assert!(
+        !h.stored()
+            .iter()
+            .any(|ev| matches!(ev, ServerEvent::SideChatQuestion { .. }))
+    );
+
+    // Absent target preserves the legacy [side_chat] model rule and records it in the event.
+    assert_eq!(h.ask("legacy client").await, ("ok".to_string(), None));
+    assert_eq!(h.last_request().model, "claude-haiku-4-5");
+    let recorded = h
+        .stored()
+        .into_iter()
+        .find_map(|ev| match ev {
+            ServerEvent::SideChatQuestion { target, .. } => target,
+            _ => None,
+        })
+        .expect("recorded target");
+    assert_eq!(
+        recorded,
+        SideChatTarget {
+            backend: BackendKind::Native,
+            model: Some("anthropic/claude-haiku-4-5".to_string()),
+            acp_agent: None,
+            reasoning_effort: None,
+        }
+    );
+    h.stop().await;
 }

@@ -33,6 +33,7 @@ fn side_q(question_seq: u64, question: &str, attachments: Vec<String>) -> SideQu
         session_id: SID.to_string(),
         question_seq,
         model: Some("anthropic/claude-sonnet-4-5".to_string()),
+        reasoning_effort: None,
         question: question.to_string(),
         attachments,
     }
@@ -172,6 +173,7 @@ fn request_has_the_conversation_as_data_and_no_tools() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -189,6 +191,7 @@ fn request_has_the_conversation_as_data_and_no_tools() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
     ];
@@ -204,7 +207,20 @@ fn request_has_the_conversation_as_data_and_no_tools() {
     assert_eq!(req.model, "claude-sonnet-4-5");
     assert!(req.tools.is_empty());
     assert_eq!(req.max_tokens, 2_048);
+    assert_eq!(req.reasoning_effort, None);
     assert!(!req.prompt_caching);
+
+    let mut q_high = q.clone();
+    q_high.reasoning_effort = Some("high".to_string());
+    let req_high = side_request(&events, &q_high, "claude-sonnet-4-5").expect("live request");
+    assert_eq!(req_high.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(req_high.max_tokens, 8_192);
+
+    let mut q_off = q;
+    q_off.reasoning_effort = Some("off".to_string());
+    let req_off = side_request(&events, &q_off, "claude-sonnet-4-5").expect("live request");
+    assert_eq!(req_off.reasoning_effort.as_deref(), Some("off"));
+    assert_eq!(req_off.max_tokens, 2_048);
 
     let system = req.system.as_deref().expect("system prompt");
     assert!(system.contains(FRAME_RULES));
@@ -247,6 +263,7 @@ fn long_conversation_keeps_its_end() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
     ];
@@ -276,6 +293,7 @@ fn fresh_forgets_earlier_questions() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -293,6 +311,7 @@ fn fresh_forgets_earlier_questions() {
                 fresh: true,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -310,6 +329,7 @@ fn fresh_forgets_earlier_questions() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
     ];
@@ -357,6 +377,7 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ));
         seq += 1;
@@ -378,6 +399,7 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     ));
 
@@ -406,6 +428,7 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ));
         bseq += 1;
@@ -426,6 +449,7 @@ fn earlier_side_exchanges_bounded_to_10_and_12000_chars() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     ));
     let bq = side_q(bseq, "Final", Vec::new());
@@ -489,6 +513,7 @@ fn side_events_never_reach_the_main_context() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     ));
     with_side.push(env(
@@ -545,6 +570,7 @@ fn promoted_answer_belongs_to_the_next_message_only() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -624,6 +650,7 @@ fn unknown_unanswered_and_failed_questions_cannot_be_promoted() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     )];
     assert!(promotable(&unanswered, None).is_err());
@@ -639,6 +666,7 @@ fn unknown_unanswered_and_failed_questions_cannot_be_promoted() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -662,6 +690,7 @@ fn unknown_unanswered_and_failed_questions_cannot_be_promoted() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -697,6 +726,7 @@ async fn answer_is_redacted() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         }],
     );
 
@@ -704,6 +734,7 @@ async fn answer_is_redacted() {
         session_id: h.session_id,
         question_seq: h.seqs[0],
         model: Some("anthropic/claude-sonnet-4-5".to_string()),
+        reasoning_effort: None,
         question: "Show key".to_string(),
         attachments: Vec::new(),
     };
@@ -749,12 +780,14 @@ async fn tool_call_or_empty_answer_is_an_error() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         }],
     );
     let q1 = SideQuestion {
         session_id: h1.session_id,
         question_seq: h1.seqs[0],
         model: None,
+        reasoning_effort: None,
         question: "Read Cargo.toml".to_string(),
         attachments: Vec::new(),
     };
@@ -778,12 +811,14 @@ async fn tool_call_or_empty_answer_is_an_error() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         }],
     );
     let q2 = SideQuestion {
         session_id: h2.session_id,
         question_seq: h2.seqs[0],
         model: None,
+        reasoning_effort: None,
         question: "Say nothing".to_string(),
         attachments: Vec::new(),
     };
@@ -815,6 +850,7 @@ async fn provider_error_preserves_usage_and_redacts_secret() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         }],
     );
 
@@ -822,6 +858,7 @@ async fn provider_error_preserves_usage_and_redacts_secret() {
         session_id: h.session_id,
         question_seq: h.seqs[0],
         model: None,
+        reasoning_effort: None,
         question: "Ping".to_string(),
         attachments: Vec::new(),
     };
@@ -853,12 +890,14 @@ async fn answer_is_bounded_to_16000_chars() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         }],
     );
     let q = SideQuestion {
         session_id: h.session_id,
         question_seq: h.seqs[0],
         model: None,
+        reasoning_effort: None,
         question: "Write a lot".to_string(),
         attachments: Vec::new(),
     };
@@ -883,6 +922,7 @@ async fn cancel_ends_the_request() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         }],
     );
 
@@ -897,6 +937,7 @@ async fn cancel_ends_the_request() {
         session_id: h.session_id,
         question_seq: h.seqs[0],
         model: None,
+        reasoning_effort: None,
         question: "Slow question".to_string(),
         attachments: Vec::new(),
     };
@@ -923,6 +964,7 @@ fn side_threads_are_isolated() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -940,6 +982,7 @@ fn side_threads_are_isolated() {
                 fresh: false,
                 thread_id: Some("thread-a".to_string()),
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -957,6 +1000,7 @@ fn side_threads_are_isolated() {
                 fresh: false,
                 thread_id: Some("thread-b".to_string()),
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -975,6 +1019,7 @@ fn side_threads_are_isolated() {
                 fresh: true,
                 thread_id: Some("thread-a".to_string()),
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -992,6 +1037,7 @@ fn side_threads_are_isolated() {
                 fresh: false,
                 thread_id: Some("thread-b".to_string()),
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -1001,6 +1047,7 @@ fn side_threads_are_isolated() {
                 fresh: false,
                 thread_id: Some("thread-a".to_string()),
                 quote: None,
+                target: None,
             },
         ),
         env(
@@ -1010,6 +1057,7 @@ fn side_threads_are_isolated() {
                 fresh: false,
                 thread_id: None,
                 quote: None,
+                target: None,
             },
         ),
     ];
@@ -1089,6 +1137,7 @@ fn quote_is_data() {
                 fresh: true,
                 thread_id: Some("thread-q".to_string()),
                 quote: Some(quoted_with_mention.clone()),
+                target: None,
             },
         ),
     ];

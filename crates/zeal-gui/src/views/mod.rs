@@ -213,7 +213,8 @@ pub struct ZealGuiApp {
     pub(crate) theme_preset_menu_open: bool,
     pub(crate) ui_font_menu_open: bool,
     pub(crate) mono_font_menu_open: bool,
-    pub(crate) side_model_menu_open: bool,
+    /// Side chat tab whose inline model picker popover is open, if any.
+    pub(crate) side_model_menu_tab: Option<u64>,
     pub(crate) model_picker_selected: usize,
     pub(crate) model_picker_origin: ModelPickerOrigin,
     pub(crate) model_picker_notice: Option<String>,
@@ -384,7 +385,7 @@ impl ZealGuiApp {
             theme_preset_menu_open: false,
             ui_font_menu_open: false,
             mono_font_menu_open: false,
-            side_model_menu_open: false,
+            side_model_menu_tab: None,
             model_picker_selected: 0,
             model_picker_origin: ModelPickerOrigin::Main,
             model_picker_notice: None,
@@ -876,7 +877,6 @@ impl ZealGuiApp {
         self.model_picker_selected = 0;
         self.model_picker_notice = None;
         self.state.model_search_query.clear();
-        self.model_selected_provider = Some(self.state.active_model_spec().provider);
         self.state.autonomy_menu_open = false;
         self.state.slash_open = false;
         self.state.mention_suggestions.clear();
@@ -887,26 +887,65 @@ impl ZealGuiApp {
         match origin {
             ModelPickerOrigin::Main => {
                 self.state.model_menu_open = true;
-                self.side_model_menu_open = false;
+                self.side_model_menu_tab = None;
             }
-            ModelPickerOrigin::Side => {
+            ModelPickerOrigin::Side(tab_id) => {
                 self.state.model_menu_open = false;
-                self.side_model_menu_open = true;
+                self.side_model_menu_tab = Some(tab_id);
+                self.state.right_pane.activate_tab_id(tab_id);
             }
         }
+        self.model_selected_provider = Some(self.picker_spec().provider);
         self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+        let codex_available = self
+            .state
+            .available_backends
+            .iter()
+            .any(|b| b.backend == BackendKind::Codex && b.available);
+        let codex_checked = self
+            .state
+            .provider_models
+            .iter()
+            .any(|p| p.backend == BackendKind::Codex);
+        if codex_available && !codex_checked && !self.checking_providers {
+            self.check_agents();
+        }
+    }
+
+    pub(crate) fn picker_groups(&self) -> Vec<crate::models::ProviderGroup> {
+        match self.side_model_menu_tab {
+            Some(tab_id) => self.state.side_model_groups(tab_id),
+            None => self.state.visible_model_groups(),
+        }
+    }
+
+    pub(crate) fn picker_spec(&self) -> ModelSpec {
+        match self.side_model_menu_tab {
+            Some(tab_id) => self.state.side_model_spec(tab_id),
+            None => self.state.active_model_spec(),
+        }
+    }
+
+    pub(crate) fn picker_reasoning(&self) -> Option<ReasoningLevel> {
+        match self.side_model_menu_tab {
+            Some(tab_id) => self.state.side_reasoning_level(tab_id),
+            None => self.state.active_reasoning_level(),
+        }
+    }
+
+    pub(crate) fn picker_locked(&self) -> bool {
+        self.side_model_menu_tab.is_none() && self.state.streaming
     }
 
     /// Dismisses whichever model picker is open, clears transient picker state, and
     /// optionally restores keyboard focus to the originating composer.
     pub(crate) fn dismiss_model_picker(&mut self, restore_focus: bool) {
-        let effective_origin = if self.side_model_menu_open {
-            ModelPickerOrigin::Side
-        } else {
-            self.model_picker_origin
+        let effective_origin = match self.side_model_menu_tab {
+            Some(tab_id) => ModelPickerOrigin::Side(tab_id),
+            None => self.model_picker_origin,
         };
         self.state.model_menu_open = false;
-        self.side_model_menu_open = false;
+        self.side_model_menu_tab = None;
         self.state.model_search_query.clear();
         self.model_picker_selected = 0;
         self.model_picker_notice = None;
@@ -917,7 +956,7 @@ impl ZealGuiApp {
         self.reasoning_hover_stop = None;
         if restore_focus {
             match effective_origin {
-                ModelPickerOrigin::Side
+                ModelPickerOrigin::Side(_)
                     if self.state.right_pane_open
                         && self.state.right_pane.is_showing_tab(RightPaneTab::SideChat) =>
                 {
@@ -931,7 +970,7 @@ impl ZealGuiApp {
     }
 
     fn visible_model_rows(&self) -> Vec<VisibleModelRow> {
-        let all_groups = self.state.visible_model_groups();
+        let all_groups = self.picker_groups();
         let search_query = self.state.model_search_query.trim();
         let visible_groups = if search_query.is_empty() {
             all_groups
@@ -1385,6 +1424,14 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn select_model_spec(&mut self, spec: &ModelSpec, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self.side_model_menu_tab {
+            match self.state.select_side_model(tab_id, spec) {
+                Ok(()) => self.dismiss_model_picker(true),
+                Err(reason) => self.model_picker_notice = Some(reason),
+            }
+            cx.notify();
+            return;
+        }
         let reselect = crate::models::is_current_selection(
             spec,
             self.state.active_backend,
@@ -1455,6 +1502,11 @@ impl ZealGuiApp {
         level: Option<ReasoningLevel>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(tab_id) = self.side_model_menu_tab {
+            self.state.set_side_reasoning(tab_id, level);
+            cx.notify();
+            return;
+        }
         if self.state.streaming {
             return;
         }
@@ -1588,13 +1640,13 @@ impl ZealGuiApp {
     }
 
     pub(crate) fn update_reasoning_drag(&mut self, pointer_x: Pixels, cx: &mut Context<Self>) {
-        if self.state.streaming {
+        if self.picker_locked() {
             self.reasoning_dragging = false;
             self.reasoning_drag_fraction = None;
             self.reasoning_drag_preview_level = None;
             return;
         }
-        let spec = self.state.active_model_spec();
+        let spec = self.picker_spec();
         if spec.supported_reasoning.len() < 2 {
             return;
         }
@@ -3652,6 +3704,7 @@ impl ZealGuiApp {
         let Some(sid) = self.state.active_session_id.clone() else {
             return;
         };
+        self.state.pin_side_targets();
         let Some(cmd) = self
             .state
             .right_pane
@@ -3663,9 +3716,7 @@ impl ZealGuiApp {
         if self.send(cmd)
             && let Some(side) = self.state.right_pane.side_mut(tab_id)
         {
-            side.pending_send = true;
-            side.draft.clear();
-            side.attachments.clear();
+            side.mark_sent();
         }
         cx.notify();
     }
@@ -3974,14 +4025,14 @@ impl ZealGuiApp {
         let mut target = self.state.key_target();
         let menu_was_open = self.state.autonomy_menu_open
             || self.state.model_menu_open
-            || self.side_model_menu_open;
+            || self.side_model_menu_tab.is_some();
         self.last_caret_activity = Instant::now();
         self.caret_visible = true;
         if self.state.autonomy_menu_open {
             self.state.autonomy_menu_open = false;
             cx.notify();
         }
-        if self.state.model_menu_open || self.side_model_menu_open {
+        if self.state.model_menu_open || self.side_model_menu_tab.is_some() {
             match key {
                 "escape" => {
                     self.dismiss_model_picker(true);
@@ -4011,7 +4062,9 @@ impl ZealGuiApp {
                     // Always consume Enter while a model picker is open so it cannot submit a draft.
                     return;
                 }
-                "backspace" if self.side_model_menu_open && !self.state.model_menu_open => {
+                "backspace"
+                    if self.side_model_menu_tab.is_some() && !self.state.model_menu_open =>
+                {
                     self.state.model_search_query.pop();
                     self.model_picker_selected = 0;
                     self.model_picker_notice = None;
@@ -4020,7 +4073,9 @@ impl ZealGuiApp {
                     return;
                 }
                 "space"
-                    if self.side_model_menu_open && !self.state.model_menu_open && !primary_mod =>
+                    if self.side_model_menu_tab.is_some()
+                        && !self.state.model_menu_open
+                        && !primary_mod =>
                 {
                     self.state.model_search_query.push(' ');
                     self.model_picker_selected = 0;
@@ -4029,7 +4084,10 @@ impl ZealGuiApp {
                     cx.notify();
                     return;
                 }
-                _ if self.side_model_menu_open && !self.state.model_menu_open && !primary_mod => {
+                _ if self.side_model_menu_tab.is_some()
+                    && !self.state.model_menu_open
+                    && !primary_mod =>
+                {
                     if let Some(text) = ks.key_char.as_deref()
                         && !text.is_empty()
                         && !text.chars().all(char::is_control)
@@ -4379,6 +4437,16 @@ impl ZealGuiApp {
         }
 
         if target == KeyTarget::Composer && primary_mod {
+            if !self.state.is_launchpad() && matches!(key, "home" | "end") {
+                let movement = if key == "home" {
+                    Movement::First
+                } else {
+                    Movement::Last
+                };
+                self.scroll_chat_by(movement);
+                cx.notify();
+                return;
+            }
             if key.eq_ignore_ascii_case("a") {
                 let len = self.state.composer_text.len();
                 self.state.composer_selection = (len > 0).then_some((0, len));
@@ -4516,18 +4584,7 @@ impl ZealGuiApp {
             _ => None,
         });
         if let Some(movement) = movement {
-            self.state.highlighted_source_seq = None;
-            self.state.highlighted_source_at = None;
-            scroll_by(&self.chat_scroll, movement);
-            let off = self.chat_scroll.offset();
-            let max = self.chat_scroll.max_offset();
-            if matches!(movement, Movement::Last) {
-                self.state.chat_scroll_state.pin_to_bottom();
-            } else {
-                self.state
-                    .chat_scroll_state
-                    .update_from_scroll(f32::from(off.y), f32::from(max.height));
-            }
+            self.scroll_chat_by(movement);
         } else if key == "t" && plain {
             self.state.toggle_latest_thinking();
         } else if key == "space" && plain {
@@ -4729,6 +4786,12 @@ impl ZealGuiApp {
             }
             (KeyTarget::Composer, "home") => self.move_composer_caret(CursorStep::LineStart, shift),
             (KeyTarget::Composer, "end") => self.move_composer_caret(CursorStep::LineEnd, shift),
+            (KeyTarget::Composer, "pageup") if !shift && !self.state.is_launchpad() => {
+                self.scroll_chat_by(Movement::PageUp);
+            }
+            (KeyTarget::Composer, "pagedown") if !shift && !self.state.is_launchpad() => {
+                self.scroll_chat_by(Movement::PageDown);
+            }
             (KeyTarget::Composer, "down" | "up" | "tab" | "enter")
                 if !self.state.mention_suggestions.is_empty() =>
             {
@@ -4751,6 +4814,30 @@ impl ZealGuiApp {
         }
         cx.notify();
         true
+    }
+
+    fn scroll_chat_by(&mut self, movement: Movement) {
+        self.state.highlighted_source_seq = None;
+        self.state.highlighted_source_at = None;
+        let to_end = matches!(movement, Movement::Last);
+        let upward = matches!(movement, Movement::Up | Movement::PageUp | Movement::First);
+        if to_end {
+            self.state.chat_scroll_state.pin_to_bottom();
+            self.chat_scroll.scroll_to_bottom();
+        } else {
+            scroll_by(&self.chat_scroll, movement);
+            let off = self.chat_scroll.offset();
+            let max = self.chat_scroll.max_offset();
+            self.state.chat_scroll_state.apply_keyboard_scroll(
+                f32::from(off.y),
+                f32::from(max.height),
+                upward,
+                false,
+            );
+            if self.state.chat_scroll_state.pinned_to_bottom {
+                self.chat_scroll.scroll_to_bottom();
+            }
+        }
     }
 }
 
@@ -4819,8 +4906,8 @@ impl Render for ZealGuiApp {
         let right_progress = self.right_pane_anim.value_at(now);
         self.context_ring_fill = self.context_gauge_anim.value_at(now);
 
-        let active_spec = self.state.active_model_spec();
-        let active_reasoning = self.state.active_reasoning_level();
+        let active_spec = self.picker_spec();
+        let active_reasoning = self.picker_reasoning();
         let target_thumb_frac = if let (Some(lvl), stops) =
             (active_reasoning, &active_spec.supported_reasoning)
             && stops.len() >= 2
@@ -4840,7 +4927,7 @@ impl Render for ZealGuiApp {
             self.reasoning_thumb_fraction = self.reasoning_thumb_anim.value_at(now);
         }
 
-        let any_model_menu_open = self.state.model_menu_open || self.side_model_menu_open;
+        let any_model_menu_open = self.state.model_menu_open || self.side_model_menu_tab.is_some();
         if !any_model_menu_open {
             self.state.model_search_query.clear();
             self.model_picker_selected = 0;
@@ -5109,7 +5196,7 @@ impl Render for ZealGuiApp {
                         app.state.autonomy_menu_open = false;
                         changed = true;
                     }
-                    if app.state.model_menu_open || app.side_model_menu_open {
+                    if app.state.model_menu_open || app.side_model_menu_tab.is_some() {
                         app.dismiss_model_picker(false);
                         changed = true;
                     }
@@ -5659,7 +5746,7 @@ pub(crate) const STREAMING_MODEL_SWITCH_NOTICE: &str =
 pub(crate) enum ModelPickerOrigin {
     #[default]
     Main,
-    Side,
+    Side(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

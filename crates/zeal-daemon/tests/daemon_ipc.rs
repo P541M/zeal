@@ -835,6 +835,7 @@ async fn child_descendant_cannot_prompt_promote_or_restart() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
         ClientCommand::PromoteSideChatToMain {
             session_id: session_id.clone(),

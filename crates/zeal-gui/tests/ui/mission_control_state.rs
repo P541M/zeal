@@ -474,6 +474,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     ));
     assert!(state.right_pane.active_side().is_streaming());
@@ -818,6 +819,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
@@ -840,6 +842,7 @@ fn other_session_events_and_session_switch_never_leak_stale_pane_data() {
             fresh: false,
             thread_id: None,
             quote: None,
+            target: None,
         },
     ));
     state.apply_event(global_env(ServerEvent::WorkspaceFileList {
@@ -2435,6 +2438,7 @@ fn drafts_follow_tab_ids() {
             fresh: false,
             thread_id: Some(thread_a.clone()),
             quote: None,
+            target: None,
         },
     ));
     assert!(state.right_pane.is_any_side_chat_busy());
@@ -2479,6 +2483,7 @@ fn drafts_follow_tab_ids() {
             fresh: false,
             thread_id: Some(thread_a),
             quote: None,
+            target: None,
         },
     ));
     assert_eq!(
@@ -3700,9 +3705,11 @@ fn composer_separates_default_requested_and_reported_model() {
     // Provider report must never overwrite state.model.
     assert_eq!(state.model, None);
     // Side chat shows selection only, never the main-session report.
-    let side = state.side_chat_model_trigger();
+    let side_tab = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    let side = state.side_chat_model_trigger(side_tab);
     assert_eq!(side.name, "Claude (default)");
     assert_eq!(side.note, None);
+    assert!(side.tooltip.contains("API models only"));
 
     // 3. Requested (user switches to an explicit model before any report for it)
     state.apply_event(global_env(ServerEvent::SessionUpdated {
@@ -4026,4 +4033,179 @@ fn activity_distinguishes_interrupted_turn_from_cancellation() {
         state.activity_status(),
         (ActivityStatusKind::Cancelled, "Cancelled".to_string())
     );
+}
+
+#[test]
+fn side_model_choices_stay_in_their_thread() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    state.active_backend = BackendKind::Native;
+    state.model = Some("anthropic/claude-sonnet-4-5".to_string());
+    state.reasoning_effort = Some("low".to_string());
+    state.streaming = true;
+
+    let tab1 = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    let tab2 = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+
+    let catalog = zeal_gui::models::curated_catalog(&state.available_backends, &[]);
+    let model_b = catalog
+        .iter()
+        .find(|s| s.backend == BackendKind::Native && s.id.contains("gpt-5"))
+        .expect("native openai model in catalog")
+        .clone();
+
+    state.select_side_model(tab1, &model_b).expect("select B");
+    state.set_side_reasoning(tab1, Some(zeal_gui::models::ReasoningLevel::High));
+
+    // Main session and streaming state are untouched; tab 2 still follows main A.
+    assert_eq!(state.active_backend, BackendKind::Native);
+    assert_eq!(state.model.as_deref(), Some("anthropic/claude-sonnet-4-5"));
+    assert_eq!(state.reasoning_effort.as_deref(), Some("low"));
+    assert!(state.streaming);
+    assert_eq!(
+        state.side_target(tab1).model.as_deref(),
+        Some(model_b.id.as_str())
+    );
+    assert_eq!(
+        state.side_target(tab1).reasoning_effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        state.side_target(tab2).model.as_deref(),
+        Some("anthropic/claude-sonnet-4-5")
+    );
+
+    // Changing main (snapshot_backend pins open tabs first) keeps tab 1 on B and tab 2 on A.
+    state.snapshot_backend();
+    state.model = Some("gemini/gemini-2.5-pro".to_string());
+    state.reasoning_effort = None;
+    let tab3 = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+
+    assert_eq!(
+        state.side_target(tab1).model.as_deref(),
+        Some(model_b.id.as_str())
+    );
+    assert_eq!(
+        state.side_target(tab2).model.as_deref(),
+        Some("anthropic/claude-sonnet-4-5")
+    );
+    assert_eq!(
+        state.side_target(tab3).model.as_deref(),
+        Some("gemini/gemini-2.5-pro")
+    );
+
+    // Switching tabs and replaying the same session preserves tab 1's target and send command.
+    state.right_pane.activate_tab_id(tab2);
+    state.right_pane.activate_tab_id(tab1);
+    state.apply_event(global_env(ServerEvent::SessionCreated {
+        session_id: "s1".to_string(),
+        title: "s1".to_string(),
+    }));
+    assert_eq!(
+        state.side_target(tab1).model.as_deref(),
+        Some(model_b.id.as_str())
+    );
+    let cmd = state
+        .right_pane
+        .side(tab1)
+        .expect("tab1")
+        .build_send_command("s1", "hello".to_string(), false);
+    assert!(matches!(
+        cmd,
+        ClientCommand::SendSideChatMessage {
+            target: Some(ref t),
+            ..
+        } if t.backend == BackendKind::Native
+            && t.model.as_deref() == Some(model_b.id.as_str())
+            && t.reasoning_effort.as_deref() == Some("high")
+    ));
+
+    // A handoff from the palette pins open tabs too, before the daemon reports the new backend.
+    let _ = apply_palette_action(&mut state, PaletteAction::SwitchBackendHandoff, 24, 80);
+    state.active_backend = BackendKind::Claude;
+    state.model = None;
+    assert_eq!(
+        state.side_target(tab3).model.as_deref(),
+        Some("gemini/gemini-2.5-pro")
+    );
+
+    // Picking the inherited model is a choice, so a later main change does not move it.
+    state.active_backend = BackendKind::Native;
+    state.model = Some(model_b.id.clone());
+    let tab4 = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    state.select_side_model(tab4, &model_b).expect("keep B");
+    state.model = Some("gemini/gemini-2.5-pro".to_string());
+    assert_eq!(
+        state.side_target(tab4).model.as_deref(),
+        Some(model_b.id.as_str())
+    );
+
+    // Selecting a CLI backend for a side chat is rejected and changes nothing.
+    let claude_spec = zeal_gui::models::provider_default_spec(BackendKind::Claude, &catalog);
+    let err = state
+        .select_side_model(tab1, &claude_spec)
+        .expect_err("CLI route must be rejected");
+    assert!(err.contains("API models only"), "{err}");
+    assert_eq!(
+        state.side_target(tab1).model.as_deref(),
+        Some(model_b.id.as_str())
+    );
+
+    // Switching to another session resets side chat targets.
+    state.select_session("s2".to_string());
+    assert!(state.right_pane.side(tab1).expect("tab1").target.is_none());
+}
+
+#[test]
+fn a_refused_side_question_gives_the_draft_back() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+    state.select_session("s1".to_string());
+    let tab = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    let thread_id = state.right_pane.side(tab).expect("tab").thread_id.clone();
+
+    {
+        let side = state.right_pane.side_mut(tab).expect("tab");
+        side.draft = "why did this fail?".to_string();
+        side.attach_files(vec![std::path::PathBuf::from("src/lib.rs")]);
+        side.mark_sent();
+    }
+    assert!(state.right_pane.is_any_side_chat_busy());
+    assert!(state.right_pane.side(tab).expect("tab").draft.is_empty());
+
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "side chat cannot use Claude Code".to_string(),
+    }));
+    assert!(!state.right_pane.is_any_side_chat_busy());
+    let side = state.right_pane.side(tab).expect("tab");
+    assert_eq!(side.draft, "why did this fail?");
+    assert_eq!(side.attachments.len(), 1);
+
+    // A replay after a lost connection gives an unconfirmed question back too.
+    state.right_pane.side_mut(tab).expect("tab").mark_sent();
+    state.apply_event(global_env(ServerEvent::SessionCreated {
+        session_id: "s1".to_string(),
+        title: "s1".to_string(),
+    }));
+    assert!(!state.right_pane.is_any_side_chat_busy());
+    let side = state.right_pane.side(tab).expect("tab");
+    assert_eq!(side.draft, "why did this fail?");
+    assert_eq!(side.attachments.len(), 1);
+
+    // When the question event does arrive, the draft stays empty.
+    state.right_pane.side_mut(tab).expect("tab").mark_sent();
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::SideChatQuestion {
+            content: "why did this fail?".to_string(),
+            fresh: false,
+            thread_id,
+            quote: None,
+            target: None,
+        },
+    ));
+    let side = state.right_pane.side(tab).expect("tab");
+    assert!(side.draft.is_empty());
+    assert!(side.attachments.is_empty());
+    assert!(!side.pending_send);
 }
