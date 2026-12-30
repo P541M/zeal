@@ -9,8 +9,8 @@ use zeal_protocol::{
     BranchComparison, ChangeAttribution, ChangeFileKind, CheckoutMode, CheckpointSummary,
     ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus,
     ProviderHealthEntry, ReviewFinding, ReviewSeverity, SessionChangeEntry, SessionChangesStatus,
-    SessionCheckoutIdentity, SessionSummary, SideChatTarget, SubagentSummary, TaskStatus,
-    TaskSummary, WorkspaceFileEntry,
+    SessionCheckoutIdentity, SessionSummary, SideChatTarget, SubagentStatus, SubagentSummary,
+    TaskStatus, TaskSummary, WorkspaceFileEntry,
 };
 
 /// Lines of a file that are requested at once.
@@ -1738,12 +1738,31 @@ impl CheckpointsPanelState {
     }
 }
 
+/// Default number of background tasks or delegated subagents shown in the sidebar
+/// before the user reveals additional entries.
+pub const DEFAULT_SIDEBAR_TASK_ROWS: usize = 50;
+
+/// Summary counts for the sidebar Tasks & Subagents header.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarWorkCounts {
+    pub attention: usize,
+    pub running: usize,
+    pub tasks: usize,
+    pub subagents: usize,
+}
+
 /// Pure state for the collapsible Left Pane (workspaces, tasks, subagents, provider health).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LeftPaneState {
     pub tasks: Vec<TaskSummary>,
     pub subagents: Vec<SubagentSummary>,
     pub providers: Vec<ProviderHealthEntry>,
+    /// Whether the collapsible Tasks & Subagents section in the left pane is collapsed.
+    pub tasks_section_collapsed: bool,
+    /// Number of task rows currently revealed (`0` means [`DEFAULT_SIDEBAR_TASK_ROWS`]).
+    pub tasks_display_limit: usize,
+    /// Number of subagent rows currently revealed (`0` means [`DEFAULT_SIDEBAR_TASK_ROWS`]).
+    pub subagents_display_limit: usize,
     /// Shows only threads whose title or workspace contains this text.
     pub thread_filter: String,
     /// Session whose 3-dots overflow menu is currently open.
@@ -1777,28 +1796,108 @@ pub struct LeftPaneState {
 }
 
 impl LeftPaneState {
-    /// Tasks that still need attention first, and then the newest.
+    /// Tasks needing user attention first, then active, failed, queued, and settled newest-first.
     #[must_use]
     pub fn ordered_tasks(&self) -> Vec<&TaskSummary> {
         let mut tasks: Vec<&TaskSummary> = self.tasks.iter().collect();
         tasks.sort_by_key(|task| {
             let rank = match task.status {
-                TaskStatus::Running => 0,
-                TaskStatus::Parked => 1,
-                TaskStatus::Queued => 2,
-                TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled => 3,
+                TaskStatus::Parked => 0,
+                TaskStatus::Running => 1,
+                TaskStatus::Failed => 2,
+                TaskStatus::Queued => 3,
+                TaskStatus::Done | TaskStatus::Cancelled => 4,
             };
             (rank, std::cmp::Reverse(task.created_at))
         });
         tasks
     }
 
-    /// Running subagents first, and then the latest.
+    /// Running subagents first, then failed, then settled in reverse-insertion order.
     #[must_use]
     pub fn ordered_subagents(&self) -> Vec<&SubagentSummary> {
         let mut agents: Vec<&SubagentSummary> = self.subagents.iter().rev().collect();
-        agents.sort_by_key(|agent| !is_running(agent));
+        agents.sort_by_key(|agent| match agent.status {
+            SubagentStatus::Running => 0,
+            SubagentStatus::Failed => 1,
+            SubagentStatus::Completed | SubagentStatus::Cancelled => 2,
+        });
         agents
+    }
+
+    /// Returns `true` when at least one background task or delegated subagent exists.
+    #[must_use]
+    pub fn has_tasks_or_subagents(&self) -> bool {
+        !self.tasks.is_empty() || !self.subagents.is_empty()
+    }
+
+    /// Computes summary counts across all background tasks and delegated subagents.
+    #[must_use]
+    pub fn task_status_counts(&self) -> SidebarWorkCounts {
+        let mut counts = SidebarWorkCounts {
+            tasks: self.tasks.len(),
+            subagents: self.subagents.len(),
+            ..SidebarWorkCounts::default()
+        };
+        for task in &self.tasks {
+            match task.status {
+                TaskStatus::Parked | TaskStatus::Failed => counts.attention += 1,
+                TaskStatus::Running => counts.running += 1,
+                TaskStatus::Queued | TaskStatus::Done | TaskStatus::Cancelled => {}
+            }
+        }
+        for agent in &self.subagents {
+            match agent.status {
+                SubagentStatus::Running => counts.running += 1,
+                SubagentStatus::Failed => counts.attention += 1,
+                SubagentStatus::Completed | SubagentStatus::Cancelled => {}
+            }
+        }
+        counts
+    }
+
+    /// Effective number of task rows to render in the sidebar before revealing more.
+    #[must_use]
+    pub fn visible_task_limit(&self) -> usize {
+        if self.tasks_display_limit > 0 {
+            self.tasks_display_limit
+        } else {
+            DEFAULT_SIDEBAR_TASK_ROWS
+        }
+    }
+
+    /// Effective number of subagent rows to render in the sidebar before revealing more.
+    #[must_use]
+    pub fn visible_subagent_limit(&self) -> usize {
+        if self.subagents_display_limit > 0 {
+            self.subagents_display_limit
+        } else {
+            DEFAULT_SIDEBAR_TASK_ROWS
+        }
+    }
+
+    /// Reveals another batch of background tasks without dropping underlying data.
+    pub fn reveal_more_tasks(&mut self) {
+        self.tasks_display_limit = self
+            .visible_task_limit()
+            .saturating_add(DEFAULT_SIDEBAR_TASK_ROWS);
+    }
+
+    /// Resets the visible task limit back to [`DEFAULT_SIDEBAR_TASK_ROWS`].
+    pub fn reset_task_limit(&mut self) {
+        self.tasks_display_limit = 0;
+    }
+
+    /// Reveals another batch of delegated subagents without dropping underlying data.
+    pub fn reveal_more_subagents(&mut self) {
+        self.subagents_display_limit = self
+            .visible_subagent_limit()
+            .saturating_add(DEFAULT_SIDEBAR_TASK_ROWS);
+    }
+
+    /// Resets the visible subagent limit back to [`DEFAULT_SIDEBAR_TASK_ROWS`].
+    pub fn reset_subagent_limit(&mut self) {
+        self.subagents_display_limit = 0;
     }
 
     /// Replaces the background task queue list.
