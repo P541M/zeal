@@ -11,6 +11,7 @@ use crate::models::{
     visible_provider_groups,
 };
 use crate::palette::CommandPaletteState;
+use crate::projects::ProjectsPage;
 use crate::provider_login::{ProviderLoginState, cli_sign_in_label};
 use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts};
 use crate::settings_model::{SettingsFocus, SettingsSection, SettingsViewState};
@@ -571,6 +572,29 @@ impl RecoveryBlock {
     #[must_use]
     pub const fn can_continue(&self) -> bool {
         self.has_partial_output || self.had_side_effects
+    }
+}
+
+/// In-memory unsent composer state scoped to a single session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComposerDraft {
+    pub text: String,
+    /// `(anchor, head)` in the [`crate::text_cursor`] model; `None` puts the caret at the end.
+    pub selection: Option<(usize, usize)>,
+    pub attached_files: Vec<AttachedFile>,
+    pub mention_suggestions: Vec<MentionSuggestion>,
+    pub mention_selected: usize,
+    pub slash_open: bool,
+}
+
+impl ComposerDraft {
+    /// Returns `true` when the draft holds no unsent text, attachments, mentions, or slash menu.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+            && self.attached_files.is_empty()
+            && self.mention_suggestions.is_empty()
+            && !self.slash_open
     }
 }
 
@@ -2020,11 +2044,18 @@ pub struct GuiState {
     pub trust_banner: Option<WorkspaceTrustBanner>,
     pub context_gauge: ContextGauge,
     pub composer_text: String,
+    /// Composer caret and selection as `(anchor, head)`; see [`crate::text_cursor`].
+    pub composer_selection: Option<(usize, usize)>,
     pub attached_files: Vec<AttachedFile>,
     pub mention_suggestions: Vec<MentionSuggestion>,
     pub mention_selected: usize,
     pub mention_query_in_flight: Option<String>,
+    mention_query_session_id: Option<String>,
+    pending_mention_queries: std::collections::VecDeque<(String, String)>,
     pub slash_open: bool,
+    session_drafts: HashMap<String, ComposerDraft>,
+    unassigned_draft: Option<ComposerDraft>,
+    unassigned_adopted_by: Option<String>,
     pub autonomy_menu_open: bool,
     pub model_menu_open: bool,
     pub model_search_query: String,
@@ -2038,6 +2069,7 @@ pub struct GuiState {
     pub search_selected: usize,
     pub palette: CommandPaletteState,
     pub left_pane: LeftPaneState,
+    pub projects_page: ProjectsPage,
     pub right_pane: RightPaneState,
     /// The session whose page the daemon was asked to send pictures of.
     browser_watching: Option<String>,
@@ -2069,6 +2101,8 @@ pub struct GuiState {
     pub shortcuts: Shortcuts,
     pub last_seq: u64,
     pub replaying: bool,
+    /// True when the latest session switch or creation failed before confirming a destination.
+    pub session_switch_failed: bool,
     pub disconnected: Option<String>,
     /// Whether to offer the user to connect again.
     pub can_reconnect: bool,
@@ -2192,11 +2226,17 @@ impl GuiState {
             trust_banner: None,
             context_gauge: ContextGauge::default(),
             composer_text: String::new(),
+            composer_selection: None,
             attached_files: Vec::new(),
             mention_suggestions: Vec::new(),
             mention_selected: 0,
             mention_query_in_flight: None,
+            mention_query_session_id: None,
+            pending_mention_queries: std::collections::VecDeque::new(),
             slash_open: false,
+            session_drafts: HashMap::new(),
+            unassigned_draft: None,
+            unassigned_adopted_by: None,
             autonomy_menu_open: false,
             model_menu_open: false,
             model_search_query: String::new(),
@@ -2208,6 +2248,7 @@ impl GuiState {
             search_selected: 0,
             palette: CommandPaletteState::default(),
             left_pane: LeftPaneState::default(),
+            projects_page: ProjectsPage::default(),
             right_pane: RightPaneState::default(),
             browser_watching: None,
             left_pane_open: false,
@@ -2241,6 +2282,7 @@ impl GuiState {
             shortcuts: Shortcuts::default(),
             last_seq: 0,
             replaying: false,
+            session_switch_failed: false,
             disconnected: None,
             can_reconnect: true,
             reconnecting: false,
@@ -2513,12 +2555,15 @@ impl GuiState {
 
     /// Prepares UI state for a newly requested session (`+` button).
     pub fn begin_new_session(&mut self) {
+        self.save_active_composer_draft();
         if let Some(current) = self.active_session_id.take() {
             self.back_stack.push(current);
         }
         self.forward_stack.clear();
+        self.unassigned_adopted_by = None;
         self.leave_session();
         self.awaiting_session_create = true;
+        self.session_switch_failed = false;
         self.session_title = "New chat".to_string();
         self.blocks.clear();
         self.block_seqs.clear();
@@ -2542,13 +2587,8 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.context_gauge = ContextGauge::default();
         self.sync_context_window_for_active_model();
-        self.composer_text.clear();
-        self.attached_files.clear();
+        self.load_unassigned_composer_draft();
         self.pending_file_requests.clear();
-        self.mention_suggestions.clear();
-        self.mention_selected = 0;
-        self.mention_query_in_flight = None;
-        self.slash_open = false;
         self.autonomy_menu_open = false;
         self.model_menu_open = false;
         self.model_search_query.clear();
@@ -2573,7 +2613,7 @@ impl GuiState {
         if self.active_session_id.as_deref() == Some(session_id.as_str()) {
             return;
         }
-        if let Some(current) = self.active_session_id.take() {
+        if let Some(current) = self.active_session_id.clone() {
             self.back_stack.push(current);
         }
         self.forward_stack.clear();
@@ -2583,7 +2623,7 @@ impl GuiState {
     /// Navigates to the previous session in `back_stack`, returning its ID.
     pub fn navigate_back(&mut self) -> Option<String> {
         let prev = self.back_stack.pop()?;
-        if let Some(current) = self.active_session_id.take() {
+        if let Some(current) = self.active_session_id.clone() {
             self.forward_stack.push(current);
         }
         self.reset_for_session(prev.clone());
@@ -2593,7 +2633,7 @@ impl GuiState {
     /// Navigates to the next session in `forward_stack`, returning its ID.
     pub fn navigate_forward(&mut self) -> Option<String> {
         let next = self.forward_stack.pop()?;
-        if let Some(current) = self.active_session_id.take() {
+        if let Some(current) = self.active_session_id.clone() {
             self.back_stack.push(current);
         }
         self.reset_for_session(next.clone());
@@ -3216,6 +3256,7 @@ impl GuiState {
     pub fn apply_starter_prompt_suggestion(&mut self) -> bool {
         if self.composer_text.trim().is_empty() {
             self.composer_text = ONBOARDING_STARTER_PROMPT.to_string();
+            self.composer_selection = None;
             self.setup.show_starter_suggestion = false;
             self.input_focus = InputFocus::Composer;
             true
@@ -3360,6 +3401,7 @@ impl GuiState {
         } else if !pending.raw_input.is_empty() {
             self.composer_text = format!("{}\n\n{}", pending.raw_input, self.composer_text);
         }
+        self.composer_selection = None;
         for file in &pending.attached_files {
             if !self.attached_files.contains(file) {
                 self.attached_files.push(file.clone());
@@ -3381,6 +3423,7 @@ impl GuiState {
             && self.attached_files == pending.attached_files
         {
             self.composer_text.clear();
+            self.composer_selection = None;
             self.attached_files.clear();
         }
     }
@@ -3473,6 +3516,8 @@ impl GuiState {
         self.reconnecting = false;
         self.can_reconnect = true;
         self.daemon_stopping = None;
+        // Queries sent on the old connection will never be answered.
+        self.pending_mention_queries.clear();
         self.replaying = self.active_session_id.is_some();
         self.status_message = Some("Reconnected to the Zeal daemon".to_string());
     }
@@ -3508,6 +3553,8 @@ impl GuiState {
             self.pending_worktree_prompt = None;
         }
         self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
+        self.pending_mention_queries.clear();
         self.update_check_pending = false;
         self.invalidate_changes();
         self.invalidate_pulls_generation();
@@ -5228,6 +5275,7 @@ impl GuiState {
     }
 
     fn reset_for_session(&mut self, session_id: String) {
+        self.save_active_composer_draft();
         self.leave_session();
         let prev_workspace = self.workspace_root.clone();
         if let Some(summary) = self
@@ -5252,9 +5300,11 @@ impl GuiState {
             self.workspace_info = None;
             self.trust_banner = None;
         }
+        self.load_session_composer_draft(&session_id);
         self.active_session_id = Some(session_id);
         self.model_report = None;
         self.awaiting_session_create = false;
+        self.session_switch_failed = false;
         self.awaiting_initial_workspace = false;
         self.checkout_mode = CheckoutMode::Local;
         self.active_worktree_id = None;
@@ -5296,6 +5346,42 @@ impl GuiState {
         self.chat_scroll_state.pin_to_bottom();
         self.invalidate_changes();
         self.invalidate_pulls();
+    }
+
+    /// Index of the block whose reasoning is arriving now. Answering, a permission
+    /// prompt, a stop request and the end of the turn all leave no live block.
+    #[must_use]
+    pub fn live_thinking_block(&self) -> Option<usize> {
+        self.thinking_started_at?;
+        if !self.streaming || self.cancelling || !self.pending_approvals.is_empty() {
+            return None;
+        }
+        self.blocks.iter().rposition(|block| {
+            matches!(
+                block,
+                ChatBlock::Assistant {
+                    streaming: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Start of the wait for a side chat answer, while that answer can still arrive.
+    #[must_use]
+    pub fn side_thinking_since(
+        &self,
+        side: &crate::right_pane::SideChatPanelState,
+        question_seq: u64,
+    ) -> Option<Instant> {
+        let latest = side.entries.last()?;
+        if self.disconnected.is_some()
+            || latest.question_seq != question_seq
+            || latest.answer.is_some()
+        {
+            return None;
+        }
+        side.asked_at
     }
 
     /// Returns the recorded elapsed seconds for the active streaming turn.
@@ -6139,12 +6225,18 @@ impl GuiState {
                 }
                 return cmds;
             }
+            PendingConfirmation::RelocateProject { from, to, .. } => {
+                self.left_pane.move_project(from, to);
+            }
             PendingConfirmation::DeleteProject {
                 workspace_root,
                 session_ids,
                 ..
             } => {
                 self.left_pane.forget_project(workspace_root);
+                for session_id in session_ids {
+                    self.discard_session_draft(session_id);
+                }
                 if let Some(active_id) = self.active_session_id.as_deref()
                     && session_ids.iter().any(|id| id == active_id)
                 {
@@ -6371,6 +6463,207 @@ impl GuiState {
             if !self.attached_files.iter().any(|f| f.path == path) {
                 self.attached_files.push(AttachedFile::from_path(path));
             }
+        }
+    }
+
+    /// Appends local file paths to the draft owned by `target_session_id`, even if the
+    /// user switched sessions or `SessionCreated` arrived while the file picker was open.
+    pub fn attach_files_for_session(
+        &mut self,
+        target_session_id: Option<&str>,
+        paths: Vec<std::path::PathBuf>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let resolved_target = match target_session_id {
+            Some(sid) => Some(sid.to_string()),
+            None => {
+                if self.active_session_id.is_none() {
+                    self.attach_files(paths);
+                    return;
+                }
+                self.unassigned_adopted_by.clone()
+            }
+        };
+        if let Some(sid) = resolved_target {
+            if self.active_session_id.as_deref() == Some(sid.as_str()) {
+                self.attach_files(paths);
+            } else {
+                let draft = self.session_drafts.entry(sid).or_default();
+                for path in paths {
+                    if !draft.attached_files.iter().any(|f| f.path == path) {
+                        draft.attached_files.push(AttachedFile::from_path(path));
+                    }
+                }
+            }
+        } else {
+            let draft = self
+                .unassigned_draft
+                .get_or_insert_with(ComposerDraft::default);
+            for path in paths {
+                if !draft.attached_files.iter().any(|f| f.path == path) {
+                    draft.attached_files.push(AttachedFile::from_path(path));
+                }
+            }
+        }
+    }
+
+    /// Clears the active composer text, selection, attachments, mentions, and slash state.
+    pub fn clear_composer(&mut self) {
+        self.composer_text.clear();
+        self.composer_selection = None;
+        self.attached_files.clear();
+        self.mention_suggestions.clear();
+        self.mention_selected = 0;
+        self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
+        self.slash_open = false;
+    }
+
+    /// Takes the active composer draft out of the composer, leaving it empty.
+    #[must_use]
+    pub fn take_composer_draft(&mut self) -> ComposerDraft {
+        let draft = self.snapshot_composer_draft();
+        self.clear_composer();
+        draft
+    }
+
+    /// Restores a previously taken [`ComposerDraft`] into the active composer.
+    pub fn restore_composer_draft(&mut self, draft: ComposerDraft) {
+        self.apply_composer_draft(draft);
+    }
+
+    /// Drops any saved in-memory draft for `session_id` (and clears the active composer if it matches).
+    pub fn discard_session_draft(&mut self, session_id: &str) {
+        self.session_drafts.remove(session_id);
+        if self.unassigned_adopted_by.as_deref() == Some(session_id) {
+            self.unassigned_adopted_by = None;
+        }
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.clear_composer();
+        }
+    }
+
+    /// Records an outgoing mention query so late replies from another session are ignored.
+    pub fn mark_mention_query_in_flight(&mut self, session_id: &str, query: &str) {
+        self.mention_query_session_id = Some(session_id.to_string());
+        self.mention_query_in_flight = Some(query.to_string());
+        self.note_mention_query_sent(session_id, query);
+    }
+
+    /// Records a sent `ResolveMentionQuery`. Replies carry no session ID and arrive in
+    /// send order, so this order identifies which session each reply belongs to.
+    pub fn note_mention_query_sent(&mut self, session_id: &str, query: &str) {
+        if self.pending_mention_queries.len() >= 32 {
+            self.pending_mention_queries.pop_front();
+        }
+        self.pending_mention_queries
+            .push_back((session_id.to_string(), query.to_string()));
+    }
+
+    /// Clears any tracked in-flight mention query.
+    pub fn clear_mention_query_in_flight(&mut self) {
+        self.mention_query_session_id = None;
+        self.mention_query_in_flight = None;
+    }
+
+    /// Marks the pending session switch as failed so sends stay blocked until a valid switch succeeds.
+    pub fn mark_session_switch_failed(&mut self) {
+        self.replaying = false;
+        self.session_switch_failed = true;
+    }
+
+    /// Returns `true` when the active composer has content and a confirmed destination session.
+    #[must_use]
+    pub fn can_submit_composer(&self) -> bool {
+        self.has_workspace()
+            && self.active_session_id.is_some()
+            && !self.awaiting_session_create
+            && !self.replaying
+            && !self.session_switch_failed
+            && (!self.composer_text.trim().is_empty() || !self.attached_files.is_empty())
+    }
+
+    /// Builds `ClientCommand::SendPrompt` for the active session when submission is allowed.
+    #[must_use]
+    pub fn composer_send_command(&self) -> Option<ClientCommand> {
+        if !self.can_submit_composer() {
+            return None;
+        }
+        let session_id = self.active_session_id.clone()?;
+        let raw_content = self.composer_text.trim();
+        let content =
+            format_prompt_with_attachments(raw_content, &self.attached_files, &self.workspace_root);
+        Some(ClientCommand::SendPrompt {
+            session_id,
+            content,
+        })
+    }
+
+    fn snapshot_composer_draft(&self) -> ComposerDraft {
+        let mention_selected = if self.mention_suggestions.is_empty() {
+            0
+        } else {
+            self.mention_selected
+                .min(self.mention_suggestions.len() - 1)
+        };
+        ComposerDraft {
+            text: self.composer_text.clone(),
+            selection: self.composer_selection,
+            attached_files: self.attached_files.clone(),
+            mention_suggestions: self.mention_suggestions.clone(),
+            mention_selected,
+            slash_open: self.slash_open,
+        }
+    }
+
+    fn apply_composer_draft(&mut self, draft: ComposerDraft) {
+        let mention_selected = if draft.mention_suggestions.is_empty() {
+            0
+        } else {
+            draft
+                .mention_selected
+                .min(draft.mention_suggestions.len() - 1)
+        };
+        self.composer_text = draft.text;
+        self.composer_selection = draft.selection;
+        self.attached_files = draft.attached_files;
+        self.mention_suggestions = draft.mention_suggestions;
+        self.mention_selected = mention_selected;
+        self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
+        self.slash_open = draft.slash_open;
+    }
+
+    fn save_active_composer_draft(&mut self) {
+        let draft = self.snapshot_composer_draft();
+        if let Some(sid) = self.active_session_id.clone() {
+            if draft.is_empty() {
+                self.session_drafts.remove(&sid);
+            } else {
+                self.session_drafts.insert(sid, draft);
+            }
+        } else if draft.is_empty() {
+            self.unassigned_draft = None;
+        } else {
+            self.unassigned_draft = Some(draft);
+        }
+    }
+
+    fn load_session_composer_draft(&mut self, session_id: &str) {
+        if let Some(draft) = self.session_drafts.remove(session_id) {
+            self.apply_composer_draft(draft);
+        } else {
+            self.clear_composer();
+        }
+    }
+
+    fn load_unassigned_composer_draft(&mut self) {
+        if let Some(draft) = self.unassigned_draft.take() {
+            self.apply_composer_draft(draft);
+        } else {
+            self.clear_composer();
         }
     }
 
@@ -7031,8 +7324,12 @@ impl GuiState {
         pending: PendingWorktreePrompt,
         notice: String,
     ) {
-        if self.composer_text.is_empty() && self.attached_files.is_empty() {
+        if self.active_session_id.as_deref() == Some(pending.session_id.as_str())
+            && self.composer_text.is_empty()
+            && self.attached_files.is_empty()
+        {
             self.composer_text = pending.raw_input;
+            self.composer_selection = None;
             self.attached_files = pending.attached_files;
         }
         self.blocks.push(ChatBlock::SystemNotice(notice));
@@ -7057,9 +7354,11 @@ impl GuiState {
         updated.push_str(insert_text);
         updated.push(' ');
         self.composer_text = updated;
+        self.composer_selection = None;
         self.mention_suggestions.clear();
         self.mention_selected = 0;
         self.mention_query_in_flight = None;
+        self.mention_query_session_id = None;
         true
     }
 
@@ -7164,11 +7463,16 @@ impl GuiState {
                     self.setup.created_project_dir = None;
                 }
                 let matches_active = self.active_session_id.as_deref() == Some(session_id.as_str());
-                let should_adopt = self.awaiting_session_create || self.active_session_id.is_none();
+                let was_unassigned = self.active_session_id.is_none();
+                let should_adopt = self.awaiting_session_create || was_unassigned;
                 if matches_active || should_adopt {
+                    if was_unassigned {
+                        self.unassigned_adopted_by = Some(session_id.clone());
+                    }
                     self.active_session_id = Some(session_id);
                     self.model_report = None;
                     self.awaiting_session_create = false;
+                    self.session_switch_failed = false;
                     self.blocks.clear();
                     self.focused_message_action = None;
                     self.copied_message = None;
@@ -7220,6 +7524,17 @@ impl GuiState {
                 self.finish_streaming_assistant();
             }
             ServerEvent::SessionList { sessions } => {
+                let removed_ids: Vec<String> = self
+                    .sessions
+                    .iter()
+                    .filter(|old| !sessions.iter().any(|s| s.session_id == old.session_id))
+                    .map(|old| old.session_id.clone())
+                    .collect();
+                for removed_id in removed_ids {
+                    self.discard_session_draft(&removed_id);
+                }
+                self.session_drafts
+                    .retain(|sid, _| sessions.iter().any(|s| s.session_id == *sid));
                 if let Some(active) = self.active_session_id.as_deref()
                     && let Some(s) = sessions.iter().find(|s| s.session_id == active)
                 {
@@ -7246,6 +7561,7 @@ impl GuiState {
             }
             ServerEvent::ReplayComplete { last_seq, .. } => {
                 self.replaying = false;
+                self.session_switch_failed = false;
                 if last_seq > self.last_seq {
                     self.last_seq = last_seq;
                 }
@@ -7717,6 +8033,11 @@ impl GuiState {
                 self.in_flight = None;
                 self.cancelling = false;
                 self.recovery_sent = false;
+                if self.replaying || self.awaiting_session_create {
+                    self.replaying = false;
+                    self.awaiting_session_create = false;
+                    self.session_switch_failed = true;
+                }
                 self.restore_submission();
                 if let Some(before) = self.backend_before_change.take() {
                     self.active_backend = before.backend;
@@ -7775,6 +8096,10 @@ impl GuiState {
                 files,
                 notices,
             } => {
+                // Only a reply to a query is current. A replayed event is history.
+                if event_seq == 0 {
+                    self.projects_page.note_trust(&workspace_root, state);
+                }
                 if same_workspace(&workspace_root, &self.workspace_root) {
                     self.trust_banner = Some(WorkspaceTrustBanner {
                         workspace_root,
@@ -7877,7 +8202,9 @@ impl GuiState {
                 }
             }
             ServerEvent::MentionSuggestions { query, items } => {
-                if self.palette.is_open() && self.palette.query() == query {
+                let session_matches = envelope.session_id.is_empty()
+                    || self.active_session_id.as_deref() == Some(envelope.session_id.as_str());
+                if session_matches && self.palette.is_open() && self.palette.query() == query {
                     self.palette.set_files(
                         items
                             .iter()
@@ -7885,10 +8212,38 @@ impl GuiState {
                             .map(|item| item.label.clone()),
                     );
                 }
-                if self.active_mention_prefix() == Some(query.as_str()) {
+                let queued_owner = if envelope.session_id.is_empty() {
+                    self.pending_mention_queries
+                        .iter()
+                        .position(|(_, q)| q == &query)
+                        .and_then(|pos| self.pending_mention_queries.remove(pos))
+                        .map(|(sid, _)| sid)
+                } else {
+                    None
+                };
+                let queued_owner_matches = queued_owner
+                    .as_deref()
+                    .is_none_or(|sid| self.active_session_id.as_deref() == Some(sid));
+                let query_matches_in_flight = match (
+                    self.mention_query_session_id.as_deref(),
+                    self.mention_query_in_flight.as_deref(),
+                ) {
+                    (Some(sid), Some(in_flight)) => {
+                        self.active_session_id.as_deref() == Some(sid)
+                            && in_flight == query.as_str()
+                    }
+                    (None, Some(in_flight)) => in_flight == query.as_str(),
+                    _ => false,
+                };
+                if session_matches
+                    && queued_owner_matches
+                    && !self.replaying
+                    && !self.session_switch_failed
+                    && query_matches_in_flight
+                    && self.active_mention_prefix() == Some(query.as_str())
+                {
                     self.mention_suggestions = items;
                     self.mention_selected = 0;
-                    self.mention_query_in_flight = None;
                 }
             }
             ServerEvent::WorkspaceInfo {

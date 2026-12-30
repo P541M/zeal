@@ -94,6 +94,7 @@ pub(crate) fn render_composer(
     };
     let ring_fill = app.context_ring_fill;
     let has_content = !state.composer_text.trim().is_empty() || !state.attached_files.is_empty();
+    let can_send = state.can_submit_composer();
 
     let running = state.streaming;
     let waiting = state.queued_messages.len();
@@ -254,7 +255,7 @@ pub(crate) fn render_composer(
                         let layout = styled.layout().clone();
                         *app.composer_layout.borrow_mut() = Some(layout.clone());
                         let show_caret = focused && selection.is_none() && app.caret_visible;
-                        let caret_idx = caret_index(&state.composer_text, app.composer_selection);
+                        let caret_idx = caret_index(&state.composer_text, state.composer_selection);
                         let caret_color = ThemeTokens::color(tokens.accent);
                         div()
                             .relative()
@@ -303,20 +304,20 @@ pub(crate) fn render_composer(
                                 app.caret_visible = true;
                                 let len = app.state.composer_text.len();
                                 if len == 0 {
-                                    app.composer_selection = None;
+                                    app.state.composer_selection = None;
                                     app.composer_selecting = false;
                                 } else if ev.click_count >= 3 {
-                                    app.composer_selection = Some((0, len));
+                                    app.state.composer_selection = Some((0, len));
                                     app.composer_selecting = false;
                                 } else {
                                     let idx = app.composer_index_for_position(ev.position);
                                     if ev.click_count == 2 {
                                         let (start, end) =
                                             word_bounds_at(&app.state.composer_text, idx);
-                                        app.composer_selection = Some((start, end));
+                                        app.state.composer_selection = Some((start, end));
                                         app.composer_selecting = false;
                                     } else {
-                                        app.composer_selection = Some((idx, idx));
+                                        app.state.composer_selection = Some((idx, idx));
                                         app.composer_selecting = true;
                                     }
                                 }
@@ -382,11 +383,11 @@ pub(crate) fn render_composer(
                                     row.child(
                                         div()
                                             .id("send-btn")
-                                            .when(has_content, |el| el.cursor_pointer())
+                                            .when(can_send, |el| el.cursor_pointer())
                                             .flex_shrink_0()
                                             .size(px(28.0))
                                             .rounded_full()
-                                            .bg(ThemeTokens::color(if has_content {
+                                            .bg(ThemeTokens::color(if can_send {
                                                 tokens.accent
                                             } else {
                                                 tokens.send_disabled_bg
@@ -397,7 +398,7 @@ pub(crate) fn render_composer(
                                             .child(lucide_icon(
                                                 Icon::ArrowUp,
                                                 14.0,
-                                                if has_content {
+                                                if can_send {
                                                     tokens.surface_canvas
                                                 } else {
                                                     tokens.send_disabled_fg
@@ -1880,7 +1881,7 @@ fn render_slash_popover(
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.state.composer_text = format!("{cmd_owned} ");
-                    app.composer_selection = None;
+                    app.state.composer_selection = None;
                     app.state.slash_open = false;
                     cx.notify();
                 }))
