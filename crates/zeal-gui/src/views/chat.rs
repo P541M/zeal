@@ -16,8 +16,10 @@ use crate::theme::{ThemeTokens, font_size, radius, space};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
 use crate::zeal_mark::ZealMark;
 use gpui::{
-    ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
-    ParentElement, ScrollHandle, Styled, StyledText, canvas, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, Entity, FontStyle, FontWeight, HighlightStyle,
+    InteractiveText, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    ScrollHandle, SharedString, Styled, StyledText, UnderlineStyle, Window, anchored, canvas,
+    deferred, div, point, prelude::*, px,
 };
 use std::ops::Range;
 use std::time::Instant;
@@ -243,6 +245,7 @@ pub(crate) fn render_chat_canvas(
                         app.state.thinking_started_at,
                         &app.state.appearance,
                         tokens,
+                        LinkUi::new(app, focused_action, cx),
                         cx,
                     ))
                     .when(!*streaming && !markdown.trim().is_empty(), |el| {
@@ -1451,11 +1454,45 @@ pub(crate) fn parse_sanitized_markdown(input: &str) -> Vec<MarkdownBlock> {
     parse_streaming_markdown(&sanitize_untrusted_text(input))
 }
 
+/// One link of one rendered message. The URL keeps a stale hover or pin from matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkRef {
+    message: (&'static str, u64),
+    ordinal: usize,
+    url: String,
+}
+
+/// What the links of one rendered message need to show state and act.
+pub(crate) struct LinkUi {
+    app: Entity<ZealGuiApp>,
+    hovered: Option<(LinkRef, Point<Pixels>)>,
+    pinned: Option<LinkRef>,
+    focused: Option<MessageActionKind>,
+    next_ordinal: usize,
+}
+
+impl LinkUi {
+    pub(crate) fn new(
+        app: &ZealGuiApp,
+        focused: Option<MessageActionKind>,
+        cx: &mut Context<ZealGuiApp>,
+    ) -> Self {
+        Self {
+            app: cx.entity(),
+            hovered: app.hovered_link.clone(),
+            pinned: app.pinned_link.clone(),
+            focused,
+            next_ordinal: 0,
+        }
+    }
+}
+
 pub(crate) fn render_sanitized_markdown_content(
     markdown: &str,
     appearance: &crate::theme::GuiAppearance,
     tokens: &ThemeTokens,
     id_prefix: (&'static str, u64),
+    mut links: LinkUi,
 ) -> impl IntoElement {
     let mono_px = appearance.mono_px();
     let mono_family = appearance.mono_font_family();
@@ -1468,6 +1505,7 @@ pub(crate) fn render_sanitized_markdown_content(
             tokens,
             id_prefix,
             block_idx,
+            &mut links,
         ));
     }
     container
@@ -1483,6 +1521,7 @@ fn render_assistant_block(
     thinking_started_at: Option<Instant>,
     appearance: &crate::theme::GuiAppearance,
     tokens: &ThemeTokens,
+    links: LinkUi,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let mono_family = appearance.mono_font_family();
@@ -1599,6 +1638,7 @@ fn render_assistant_block(
         appearance,
         tokens,
         ("chat-md-code", block_idx as u64),
+        links,
     ))
 }
 
@@ -1609,7 +1649,9 @@ fn render_markdown_block(
     tokens: &ThemeTokens,
     id_prefix: (&'static str, u64),
     block_idx: usize,
+    links: &mut LinkUi,
 ) -> impl IntoElement {
+    let mut inline = |spans| inline_content(spans, tokens, id_prefix, links);
     match block {
         MarkdownBlock::Heading { level, spans } => {
             let el = div()
@@ -1617,7 +1659,7 @@ fn render_markdown_block(
                 .min_w_0()
                 .font_weight(FontWeight::BOLD)
                 .text_color(ThemeTokens::color(tokens.text_primary))
-                .child(styled_inline_text(spans, tokens));
+                .child(inline(spans));
             if *level <= 1 {
                 el.text_lg().into_any_element()
             } else {
@@ -1629,7 +1671,7 @@ fn render_markdown_block(
             .min_w_0()
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_primary))
-            .child(styled_inline_text(spans, tokens))
+            .child(inline(spans))
             .into_any_element(),
         MarkdownBlock::BulletItem(spans) => div()
             .w_full()
@@ -1640,12 +1682,7 @@ fn render_markdown_block(
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child("•")
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(styled_inline_text(spans, tokens)),
-            )
+            .child(div().flex_1().min_w_0().child(inline(spans)))
             .into_any_element(),
         MarkdownBlock::NumberedItem { number, spans } => div()
             .w_full()
@@ -1656,12 +1693,7 @@ fn render_markdown_block(
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child(format!("{number}."))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(styled_inline_text(spans, tokens)),
-            )
+            .child(div().flex_1().min_w_0().child(inline(spans)))
             .into_any_element(),
         MarkdownBlock::Blockquote(spans) => div()
             .w_full()
@@ -1672,7 +1704,7 @@ fn render_markdown_block(
             .border_color(ThemeTokens::color(tokens.border_hairline))
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_secondary))
-            .child(styled_inline_text(spans, tokens))
+            .child(inline(spans))
             .into_any_element(),
         MarkdownBlock::HorizontalRule => div().w_full().h(px(12.0)).into_any_element(),
         MarkdownBlock::CodeBlock { lang, code, closed } => div()
@@ -1721,7 +1753,230 @@ fn render_markdown_block(
     }
 }
 
-fn styled_inline_text(spans: &[InlineSpan], tokens: &ThemeTokens) -> StyledText {
+/// Inline text of one block. Blocks with links add hover, click and the destination.
+fn inline_content(
+    spans: &[InlineSpan],
+    tokens: &ThemeTokens,
+    message: (&'static str, u64),
+    ui: &mut LinkUi,
+) -> AnyElement {
+    let mut links: Vec<(Range<usize>, LinkRef)> = Vec::new();
+    let mut offset = 0;
+    for span in spans {
+        let len = match span {
+            InlineSpan::Text(s)
+            | InlineSpan::Bold(s)
+            | InlineSpan::Italic(s)
+            | InlineSpan::Code(s) => s.len(),
+            InlineSpan::Link { label, url } => {
+                let link = LinkRef {
+                    message,
+                    ordinal: ui.next_ordinal,
+                    url: url.clone(),
+                };
+                ui.next_ordinal += 1;
+                links.push((offset..offset + label.len(), link));
+                label.len()
+            }
+        };
+        offset += len;
+    }
+    let hovered = ui
+        .hovered
+        .as_ref()
+        .filter(|(hovered, _)| links.iter().any(|(_, link)| link == hovered));
+    let is_focused = |link: &LinkRef| {
+        matches!(ui.focused, Some(MessageActionKind::Link(n) | MessageActionKind::CopyLink(n))
+            if n == link.ordinal)
+    };
+    let lit = |link: &LinkRef| is_focused(link) || hovered.is_some_and(|(h, _)| h == link);
+    let text = styled_inline_text(spans, tokens, &|ordinal| {
+        links.get(ordinal).is_some_and(|(_, link)| lit(link))
+    });
+    if links.is_empty() {
+        return text.into_any_element();
+    }
+
+    let layout = text.layout().clone();
+    let element_id = |kind| {
+        SharedString::from(format!(
+            "{kind}-{}-{}-{}",
+            message.0, message.1, links[0].1.ordinal
+        ))
+    };
+    let ranges: Vec<Range<usize>> = links.iter().map(|(range, _)| range.clone()).collect();
+    let interactive = InteractiveText::new(element_id("md-link-text"), text)
+        .on_click(ranges, {
+            let app = ui.app.clone();
+            let links = links.clone();
+            move |ix, _w, cx| {
+                if let Some((_, link)) = links.get(ix) {
+                    app.update(cx, |app, cx| app.open_web_link(&link.url, cx));
+                }
+            }
+        })
+        .on_hover({
+            let app = ui.app.clone();
+            let links = links.clone();
+            move |index, event, _w, cx| {
+                let over = index.and_then(|index| {
+                    let (_, link) = links.iter().find(|(range, _)| range.contains(&index))?;
+                    Some((link.clone(), event.position))
+                });
+                app.update(cx, |app, _| app.hovered_link = over);
+            }
+        });
+
+    // Keyboard focus and right-click list the destination with its actions.
+    let shown = links
+        .iter()
+        .find(|(_, link)| is_focused(link) || ui.pinned.as_ref() == Some(link));
+    let panel = shown.map(|(_, link)| {
+        let button = |kind: &'static str, label: &'static str, focused: bool| {
+            div()
+                .id(element_id(kind))
+                .cursor_pointer()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(radius::TRIGGER))
+                .border_1()
+                .border_color(if focused {
+                    ThemeTokens::color(tokens.border_focus)
+                } else {
+                    gpui::rgba(0x0000_0000)
+                })
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .child(label)
+        };
+        let (open_app, open_url) = (ui.app.clone(), link.url.clone());
+        let (copy_app, copy_url) = (ui.app.clone(), link.url.clone());
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pl_2()
+            .border_l_2()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .text_xs()
+            .text_color(ThemeTokens::color(tokens.text_secondary))
+            .child(div().w_full().min_w_0().child(link.url.clone()))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(
+                        button(
+                            "md-link-open",
+                            "Open link",
+                            matches!(ui.focused, Some(MessageActionKind::Link(_))),
+                        )
+                        .on_click(move |_ev, _w, cx| {
+                            open_app.update(cx, |app, cx| {
+                                app.pinned_link = None;
+                                app.open_web_link(&open_url, cx);
+                            });
+                        }),
+                    )
+                    .child(
+                        button(
+                            "md-link-copy",
+                            "Copy link",
+                            matches!(ui.focused, Some(MessageActionKind::CopyLink(_))),
+                        )
+                        .on_click(move |_ev, _w, cx| {
+                            copy_app.update(cx, |app, cx| {
+                                app.pinned_link = None;
+                                app.copy_link(copy_url.clone(), cx);
+                            });
+                        }),
+                    ),
+            )
+    });
+
+    // Destination beside the pointer. Nothing is fetched to show it.
+    let preview = hovered.map(|(link, position)| {
+        deferred(
+            anchored()
+                .position(point(position.x, position.y + px(18.0)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(
+                    div()
+                        .max_w(px(420.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(radius::TRIGGER))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .bg(ThemeTokens::color(tokens.popover_bg()))
+                        .shadow_md()
+                        .text_xs()
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(link.url.clone())
+                        .child(
+                            div()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child("Right-click to copy"),
+                        ),
+                ),
+        )
+    });
+
+    let right_click = {
+        let app = ui.app.clone();
+        let links = links.clone();
+        move |event: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+            let Ok(index) = layout.index_for_position(event.position) else {
+                return;
+            };
+            if let Some((_, link)) = links.iter().find(|(range, _)| range.contains(&index)) {
+                cx.stop_propagation();
+                app.update(cx, |app, cx| {
+                    app.hovered_link = None;
+                    app.pinned_link =
+                        (app.pinned_link.as_ref() != Some(link)).then(|| link.clone());
+                    cx.notify();
+                });
+            }
+        }
+    };
+    let leave_app = ui.app.clone();
+    div()
+        .id(element_id("md-links"))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .on_hover(move |inside, _w, cx| {
+            if !inside {
+                leave_app.update(cx, |app, cx| {
+                    if app.hovered_link.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .on_mouse_down(MouseButton::Right, right_click)
+                .child(interactive),
+        )
+        .children(panel)
+        .children(preview)
+        .into_any_element()
+}
+
+fn styled_inline_text(
+    spans: &[InlineSpan],
+    tokens: &ThemeTokens,
+    link_is_lit: &dyn Fn(usize) -> bool,
+) -> StyledText {
+    let mut link_ordinal = 0;
     let mut text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let code_bg = ThemeTokens::color(tokens.bg_code);
@@ -1732,6 +1987,23 @@ fn styled_inline_text(spans: &[InlineSpan], tokens: &ThemeTokens) -> StyledText 
         match span {
             InlineSpan::Text(s) => {
                 text.push_str(s);
+            }
+            InlineSpan::Link { label, .. } => {
+                text.push_str(label);
+                highlights.push((
+                    start..text.len(),
+                    HighlightStyle {
+                        color: Some(accent.into()),
+                        background_color: link_is_lit(link_ordinal)
+                            .then(|| ThemeTokens::color(tokens.accent_soft).into()),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ));
+                link_ordinal += 1;
             }
             InlineSpan::Bold(s) => {
                 text.push_str(s);

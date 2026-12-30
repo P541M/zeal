@@ -185,6 +185,10 @@ pub struct ZealGuiApp {
     pub(crate) bridge: GuiBridge,
     pub(crate) state: GuiState,
     pub(crate) focus_handle: FocusHandle,
+    /// The chat link under the pointer and where the pointer is.
+    pub(crate) hovered_link: Option<(chat::LinkRef, gpui::Point<Pixels>)>,
+    /// The chat link whose destination a right-click pinned open.
+    pub(crate) pinned_link: Option<chat::LinkRef>,
     /// The Cancel button of the sign-out confirmation, focused when it opens.
     pub(crate) sign_out_cancel_focus: FocusHandle,
     reconnect_paths: ZealPaths,
@@ -363,6 +367,8 @@ impl ZealGuiApp {
             state,
             focus_handle,
             sign_out_cancel_focus,
+            hovered_link: None,
+            pinned_link: None,
             reconnect_paths: opts.paths.clone(),
             reconnect_exe_path: opts.exe_path.clone(),
             no_daemon: opts.no_daemon,
@@ -3362,6 +3368,12 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn copy_link(&mut self, url: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.state.status_message = Some("Copied link".to_string());
+        cx.notify();
+    }
+
     pub(crate) fn select_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         let had_tab = self
             .state
@@ -4482,6 +4494,20 @@ impl ZealGuiApp {
                     }
                     "enter" | "space" if !event.is_held && !primary_mod && !ks.modifiers.alt => {
                         match focused.action {
+                            crate::state::MessageActionKind::Link(n) => {
+                                if let Some(url) =
+                                    self.state.message_links(focused.block_idx).get(n)
+                                {
+                                    self.open_web_link(url, cx);
+                                }
+                            }
+                            crate::state::MessageActionKind::CopyLink(n) => {
+                                if let Some(url) =
+                                    self.state.message_links(focused.block_idx).get(n)
+                                {
+                                    self.copy_link(url.clone(), cx);
+                                }
+                            }
                             crate::state::MessageActionKind::Copy => {
                                 self.copy_message_at(focused.block_idx, cx);
                             }
