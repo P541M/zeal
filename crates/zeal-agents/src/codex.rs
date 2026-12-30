@@ -225,6 +225,8 @@ where
     let mut stage = ProtocolStage::AwaitingInit;
     let mut active_thread_id: Option<String> = None;
     let mut active_turn_id: Option<String> = None;
+    let mut effective_model: Option<String> = None;
+    let mut announced_model: Option<String> = None;
     let mut file_change_paths: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     let mut saw_completed = false;
@@ -294,6 +296,12 @@ where
                         })?
                         .to_string();
                     active_thread_id = Some(tid.clone());
+                    effective_model = result
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
                     if event_tx
                         .send(BackendEvent::ExternalSessionId(tid.clone()))
                         .await
@@ -438,6 +446,16 @@ where
         // Handle notifications (has `method`, no `id`).
         if let Some(m) = method {
             let params = msg.get("params").unwrap_or(&Value::Null);
+            if m == "model/rerouted"
+                && params.get("threadId").and_then(Value::as_str) == active_thread_id.as_deref()
+                && let Some(to_model) = params
+                    .get("toModel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                effective_model = Some(to_model.to_string());
+            }
             if m == "item/started"
                 && let Some(item) = params.get("item")
                 && item.get("type").and_then(Value::as_str) == Some("fileChange")
@@ -463,6 +481,26 @@ where
                 return Err(AgentError::Protocol(format!("Codex turn failed: {detail}")));
             }
             for ev in map_notification(m, params) {
+                let proves_output = matches!(
+                    ev,
+                    BackendEvent::TokenDelta(_)
+                        | BackendEvent::ThinkingDelta(_)
+                        | BackendEvent::ToolCallStarted { .. }
+                        | BackendEvent::UsageUpdated { .. }
+                );
+                if proves_output
+                    && let Some(model) = effective_model.as_deref()
+                    && announced_model.as_deref() != Some(model)
+                {
+                    if event_tx
+                        .send(BackendEvent::ModelReported(model.to_string()))
+                        .await
+                        .is_err()
+                    {
+                        return Err(AgentError::Cancelled);
+                    }
+                    announced_model = Some(model.to_string());
+                }
                 if ev == BackendEvent::TurnCompleted {
                     saw_completed = true;
                 }

@@ -4168,6 +4168,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::PermissionRequested { .. } => "permission_requested",
         ServerEvent::PermissionResolved { .. } => "permission_resolved",
         ServerEvent::UsageUpdated { .. } => "usage_updated",
+        ServerEvent::ModelReported { .. } => "model_reported",
         ServerEvent::RateLimitHit { .. } => "rate_limit_hit",
         ServerEvent::TurnCompleted => "turn_completed",
         ServerEvent::TurnSummary { .. } => "turn_summary",

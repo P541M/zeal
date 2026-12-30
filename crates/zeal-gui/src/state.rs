@@ -4,7 +4,7 @@ use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
-use crate::browser_model::{complete_url, key_to_input};
+use crate::browser_model::{DEFAULT_BROWSER_HOME_URL, complete_url, key_to_input};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
@@ -21,18 +21,21 @@ use crate::theme::{
 };
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zeal_core::AppearanceConfig;
 use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
-    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, CheckoutMode,
-    CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage, LlmProviderKind,
-    MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision, ProjectConfigFile,
-    ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch, SessionSummary,
-    SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserPhase,
+    CheckoutMode, CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage,
+    LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
+    ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch,
+    SessionSummary, SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
 };
+
+/// Duration of the brief subtle highlight on a revealed main-transcript message.
+pub const SOURCE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1600);
 
 /// Default context window budget assumed by the composer gauge ring before
 /// per-model metadata arrives from the daemon.
@@ -606,6 +609,7 @@ pub enum ChatBlock {
     User(String),
     Assistant {
         thinking: String,
+        thinking_expanded: bool,
         markdown: String,
         streaming: bool,
     },
@@ -788,6 +792,14 @@ impl WorkspaceInfoState {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.workspace_root.clone())
     }
+}
+
+/// Pure display model for the composer model trigger button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelTrigger {
+    pub name: String,
+    pub note: Option<String>,
+    pub tooltip: String,
 }
 
 /// Compact token usage state powering the composer `◔` context window gauge.
@@ -1203,6 +1215,27 @@ impl SetupState {
     }
 }
 
+/// Strips Windows verbatim (`\\?\`) prefixes, converting `\\?\UNC\server\share\...`
+/// back to `\\server\share\...`.
+#[must_use]
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn clamp_char_boundary(s: &str, pos: usize) -> usize {
+    let mut idx = pos.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// State for the centered New Project / Add Project modal popup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewProjectModalState {
@@ -1211,6 +1244,10 @@ pub struct NewProjectModalState {
     pub focus: NewProjectField,
     pub name: String,
     pub folder: String,
+    /// Caret byte offset within `name`; `None` means end of string.
+    pub name_cursor: Option<usize>,
+    /// Caret byte offset within `folder`; `None` means end of string.
+    pub folder_cursor: Option<usize>,
     pub init_git: bool,
     pub error: Option<String>,
 }
@@ -1230,6 +1267,8 @@ impl NewProjectModalState {
             NewProjectMode::CreateNew => NewProjectField::Name,
         };
         self.name.clear();
+        self.name_cursor = None;
+        self.folder_cursor = None;
         self.init_git = true;
         self.error = None;
         if current_workspace.trim().is_empty() {
@@ -1254,11 +1293,13 @@ impl NewProjectModalState {
     /// Updates the folder field after choosing a directory in the native picker.
     pub fn set_picked_folder(&mut self, path: &std::path::Path) {
         self.folder = path.to_string_lossy().into_owned();
+        self.folder_cursor = None;
         if self.mode == NewProjectMode::OpenExisting
             && self.name.trim().is_empty()
             && let Some(basename) = path.file_name().map(|n| n.to_string_lossy().into_owned())
         {
             self.name = basename;
+            self.name_cursor = None;
         }
         self.error = None;
     }
@@ -1280,6 +1321,119 @@ impl NewProjectModalState {
                     Some(std::path::PathBuf::from(folder).join(name))
                 }
             }
+        }
+    }
+
+    /// Returns the clamped UTF-8 byte offset of the caret for `field`.
+    #[must_use]
+    pub fn cursor_byte_offset(&self, field: NewProjectField) -> usize {
+        let (text, cursor) = match field {
+            NewProjectField::Name => (&self.name, self.name_cursor),
+            NewProjectField::Folder => (&self.folder, self.folder_cursor),
+        };
+        match cursor {
+            Some(pos) => clamp_char_boundary(text, pos),
+            None => text.len(),
+        }
+    }
+
+    /// Updates focus and clamps the newly focused field's cursor to a valid UTF-8 boundary.
+    pub fn set_focus(&mut self, field: NewProjectField) {
+        self.focus = field;
+        match field {
+            NewProjectField::Name => {
+                if let Some(pos) = self.name_cursor {
+                    let clamped = clamp_char_boundary(&self.name, pos);
+                    self.name_cursor = (clamped < self.name.len()).then_some(clamped);
+                }
+            }
+            NewProjectField::Folder => {
+                if let Some(pos) = self.folder_cursor {
+                    let clamped = clamp_char_boundary(&self.folder, pos);
+                    self.folder_cursor = (clamped < self.folder.len()).then_some(clamped);
+                }
+            }
+        }
+    }
+
+    /// Inserts `text` at the active field's caret position and advances the caret.
+    pub fn insert_str(&mut self, text: &str) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        field.insert_str(pos, text);
+        let new_pos = pos + text.len();
+        *cursor = (new_pos < field.len()).then_some(new_pos);
+        self.error = None;
+    }
+
+    /// Deletes the character immediately before the active field's caret.
+    pub fn backspace(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        if pos > 0 {
+            let prev = field[..pos]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            field.drain(prev..pos);
+            *cursor = (prev < field.len()).then_some(prev);
+        }
+        self.error = None;
+    }
+
+    /// Deletes the character immediately after the active field's caret.
+    pub fn delete(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        if pos < field.len() {
+            let next = field[pos..]
+                .chars()
+                .next()
+                .map_or(pos, |c| pos + c.len_utf8());
+            field.drain(pos..next);
+            *cursor = (pos < field.len()).then_some(pos);
+        }
+        self.error = None;
+    }
+
+    /// Moves the active field's caret one Unicode scalar value to the left.
+    pub fn move_left(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        let prev = field[..pos]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        *cursor = (prev < field.len()).then_some(prev);
+    }
+
+    /// Moves the active field's caret one Unicode scalar value to the right.
+    pub fn move_right(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        let pos = cursor.map_or(field.len(), |p| clamp_char_boundary(field, p));
+        let next = field[pos..]
+            .chars()
+            .next()
+            .map_or(pos, |c| pos + c.len_utf8());
+        *cursor = (next < field.len()).then_some(next);
+    }
+
+    /// Moves the active field's caret to the start of the string.
+    pub fn move_home(&mut self) {
+        let (field, cursor) = self.active_field_and_cursor_mut();
+        *cursor = (!field.is_empty()).then_some(0);
+    }
+
+    /// Moves the active field's caret to the end of the string.
+    pub fn move_end(&mut self) {
+        let (_field, cursor) = self.active_field_and_cursor_mut();
+        *cursor = None;
+    }
+
+    fn active_field_and_cursor_mut(&mut self) -> (&mut String, &mut Option<usize>) {
+        match self.focus {
+            NewProjectField::Name => (&mut self.name, &mut self.name_cursor),
+            NewProjectField::Folder => (&mut self.folder, &mut self.folder_cursor),
         }
     }
 
@@ -1411,8 +1565,9 @@ impl ActivityState {
 pub enum ActivityStatusKind {
     WaitingApproval,
     Failed,
-    Cancelled,
     Working,
+    Interrupted,
+    Cancelled,
     Idle,
 }
 
@@ -1423,8 +1578,9 @@ impl ActivityStatusKind {
         match self {
             Self::WaitingApproval => "Waiting for approval",
             Self::Failed => "Failed",
-            Self::Cancelled => "Cancelled",
             Self::Working => "Working",
+            Self::Interrupted => "Interrupted",
+            Self::Cancelled => "Cancelled",
             Self::Idle => "Idle",
         }
     }
@@ -1822,6 +1978,8 @@ pub struct GuiState {
     pub forward_stack: Vec<String>,
     pub active_backend: BackendKind,
     pub model: Option<String>,
+    /// Most recent provider-reported model for this session (kept separate from `model`).
+    pub model_report: Option<zeal_protocol::ModelReport>,
     pub acp_agent: Option<String>,
     pub reasoning_effort: Option<String>,
     pub available_backends: Vec<BackendAvailability>,
@@ -1834,6 +1992,14 @@ pub struct GuiState {
     pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
     pub chat_scroll_state: ChatScrollState,
+    /// Sequence of the keyboard-focused / revealed message target in the main transcript.
+    pub focused_message_seq: Option<u64>,
+    /// Sequence awaiting scroll reveal into the main transcript viewport.
+    pub pending_source_reveal_seq: Option<u64>,
+    /// Sequence currently displaying the brief subtle post-reveal highlight.
+    pub highlighted_source_seq: Option<u64>,
+    /// Timestamp when `highlighted_source_seq` started (used for ease-out fade).
+    pub highlighted_source_at: Option<Instant>,
     pub streaming: bool,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
@@ -1881,6 +2047,9 @@ pub struct GuiState {
     pub input_focus: InputFocus,
     /// Open keyboard-accessible message actions menu target `(seq, display_text)`.
     pub message_menu: Option<(u64, String)>,
+    pub focused_message_action: Option<MessageActionFocus>,
+    pub copied_message: Option<CopiedMessageFeedback>,
+    copied_message_generation: u64,
     next_file_request_id: u64,
     pending_file_requests: HashMap<u64, PendingFileRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
@@ -1947,6 +2116,28 @@ pub struct GuiState {
     review_generation: u64,
 }
 
+/// Action buttons exposed on copyable transcript messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageActionKind {
+    Copy,
+    OpenInSideChat,
+}
+
+/// Which transcript message action currently holds keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageActionFocus {
+    pub block_idx: usize,
+    pub action: MessageActionKind,
+}
+
+/// Transient confirmation state shown after copying a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopiedMessageFeedback {
+    pub block_idx: usize,
+    pub seq: u64,
+    pub generation: u64,
+}
+
 impl GuiState {
     /// Initializes a fresh launchpad state for `workspace_root`.
     #[must_use]
@@ -1964,6 +2155,7 @@ impl GuiState {
             forward_stack: Vec::new(),
             active_backend: BackendKind::Claude,
             model: None,
+            model_report: None,
             acp_agent: None,
             reasoning_effort: None,
             available_backends: Vec::new(),
@@ -1976,6 +2168,10 @@ impl GuiState {
             pending_worktree_prompt: None,
             blocks: Vec::new(),
             chat_scroll_state: ChatScrollState::default(),
+            focused_message_seq: None,
+            pending_source_reveal_seq: None,
+            highlighted_source_seq: None,
+            highlighted_source_at: None,
             streaming: false,
             turn_started_at: None,
             thinking_started_at: None,
@@ -2019,6 +2215,9 @@ impl GuiState {
             saved_panes_before_focus: None,
             input_focus: InputFocus::Composer,
             message_menu: None,
+            focused_message_action: None,
+            copied_message: None,
+            copied_message_generation: 0,
             next_file_request_id: 1,
             pending_file_requests: HashMap::new(),
             pending_confirmation: None,
@@ -2323,6 +2522,7 @@ impl GuiState {
         self.session_title = "New chat".to_string();
         self.blocks.clear();
         self.block_seqs.clear();
+        self.clear_source_reveal();
         self.reset_turn_progress();
         self.streaming = false;
         self.turn_started_at = None;
@@ -2360,6 +2560,9 @@ impl GuiState {
         self.replaying = false;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.model_report = None;
+        self.focused_message_action = None;
+        self.copied_message = None;
         self.invalidate_pulls();
         self.clear_active_review_for_session_switch();
     }
@@ -2415,6 +2618,37 @@ impl GuiState {
         self.titlebar_renaming = false;
         self.left_pane.close_thread_menu();
         self.left_pane.cancel_rename();
+        self.focused_message_action = None;
+    }
+
+    /// Effective model requested for the next turn.
+    ///
+    /// Returns the explicit session selection if non-blank; otherwise, for `Native`,
+    /// returns `[llm] default_model` once `config.toml` has loaded without errors.
+    #[must_use]
+    pub fn requested_model(&self) -> Option<&str> {
+        if let Some(m) = zeal_protocol::explicit_model(self.model.as_deref()) {
+            return Some(m);
+        }
+        if self.active_backend == BackendKind::Native
+            && self.settings.config_loaded
+            && self.settings.config_problem.is_none()
+        {
+            return zeal_protocol::explicit_model(Some(
+                &self.settings.parsed_config.llm.default_model,
+            ));
+        }
+        None
+    }
+
+    /// Truthful model identity for the active session, combining selection and report.
+    #[must_use]
+    pub fn model_identity(&self) -> zeal_protocol::ModelIdentity<'_> {
+        zeal_protocol::identify_model(
+            self.active_backend,
+            self.requested_model(),
+            self.model_report.as_ref(),
+        )
     }
 
     /// Returns the provider-grouped models visible in the composer model selector popup.
@@ -2424,7 +2658,7 @@ impl GuiState {
             &self.settings.provider_keys,
             &self.available_backends,
             self.active_backend,
-            self.model.as_deref(),
+            self.requested_model(),
             self.acp_agent.as_deref(),
         )
     }
@@ -2433,12 +2667,144 @@ impl GuiState {
     #[must_use]
     pub fn active_model_spec(&self) -> ModelSpec {
         let groups = self.visible_model_groups();
-        resolve_active_model(
+        let mut spec = resolve_active_model(
             &groups,
             self.active_backend,
-            self.model.as_deref(),
+            self.requested_model(),
             self.acp_agent.as_deref(),
-        )
+        );
+        if spec.is_provider_default()
+            && let zeal_protocol::ModelIdentity::DefaultConfirmed { model } = self.model_identity()
+        {
+            let catalog = crate::models::curated_catalog(&self.available_backends);
+            if let Some(matched) = catalog.iter().find(|entry| {
+                entry.backend == self.active_backend && zeal_protocol::same_model(&entry.id, model)
+            }) {
+                spec.supported_reasoning = matched.supported_reasoning.clone();
+                spec.unset_display_reasoning = matched.unset_display_reasoning;
+                spec.context_window_tokens = matched.context_window_tokens;
+            }
+        }
+        spec
+    }
+
+    /// Pure presentation model for the composer model trigger button.
+    #[must_use]
+    pub fn model_trigger(&self) -> ModelTrigger {
+        if self.active_backend == BackendKind::Acp {
+            let spec = self.active_model_spec();
+            return ModelTrigger {
+                name: spec.display_name,
+                note: None,
+                tooltip: "Select model & reasoning mode".to_string(),
+            };
+        }
+        let catalog = crate::models::curated_catalog(&self.available_backends);
+        let display_for = |id: &str| -> String {
+            catalog
+                .iter()
+                .find(|entry| {
+                    entry.backend == self.active_backend && zeal_protocol::same_model(&entry.id, id)
+                })
+                .map_or_else(|| id.to_string(), |entry| entry.display_name.clone())
+        };
+        let is_native_config_default = self.active_backend == BackendKind::Native
+            && zeal_protocol::explicit_model(self.model.as_deref()).is_none()
+            && self.requested_model().is_some();
+        let prefix = if is_native_config_default {
+            "Default from config.toml. "
+        } else {
+            ""
+        };
+        match self.model_identity() {
+            zeal_protocol::ModelIdentity::Default => ModelTrigger {
+                name: self.active_model_spec().display_name,
+                note: None,
+                tooltip: format!(
+                    "{prefix}Provider default. The provider has not reported a model yet."
+                ),
+            },
+            zeal_protocol::ModelIdentity::DefaultConfirmed { model } => ModelTrigger {
+                name: display_for(model),
+                note: Some("default".to_string()),
+                tooltip: format!("{prefix}Provider default. Last answered by `{model}`."),
+            },
+            zeal_protocol::ModelIdentity::Requested { model } => ModelTrigger {
+                name: display_for(model),
+                note: None,
+                tooltip: format!("{prefix}Requested `{model}`. Not confirmed yet."),
+            },
+            zeal_protocol::ModelIdentity::Confirmed { model } => ModelTrigger {
+                name: display_for(model),
+                note: None,
+                tooltip: format!("{prefix}Last answered by `{model}`."),
+            },
+            zeal_protocol::ModelIdentity::AnsweredBy { requested, model } => ModelTrigger {
+                name: display_for(requested),
+                note: Some(format!("→ {model}")),
+                tooltip: format!(
+                    "{prefix}Requested `{requested}`. Last answered by `{model}`. The next turn requests `{requested}`."
+                ),
+            },
+        }
+    }
+
+    /// Presentation model for the side-chat model trigger (selection only; side chat turns
+    /// are not confirmed by main-session reports).
+    #[must_use]
+    pub fn side_chat_model_trigger(&self) -> ModelTrigger {
+        let spec = self.active_model_spec();
+        if self.active_backend == BackendKind::Acp {
+            return ModelTrigger {
+                name: spec.display_name,
+                note: None,
+                tooltip: "Select model & reasoning mode".to_string(),
+            };
+        }
+        let is_native_config_default = self.active_backend == BackendKind::Native
+            && zeal_protocol::explicit_model(self.model.as_deref()).is_none()
+            && self.requested_model().is_some();
+        let prefix = if is_native_config_default {
+            "Default from config.toml. "
+        } else {
+            ""
+        };
+        match self.requested_model() {
+            None => ModelTrigger {
+                name: spec.display_name,
+                note: None,
+                tooltip: format!("{prefix}Provider default."),
+            },
+            Some(requested) => {
+                let catalog = crate::models::curated_catalog(&self.available_backends);
+                let name = catalog
+                    .iter()
+                    .find(|entry| {
+                        entry.backend == self.active_backend
+                            && zeal_protocol::same_model(&entry.id, requested)
+                    })
+                    .map_or_else(|| requested.to_string(), |entry| entry.display_name.clone());
+                ModelTrigger {
+                    name,
+                    note: None,
+                    tooltip: format!("{prefix}Requested `{requested}`."),
+                }
+            }
+        }
+    }
+
+    /// Builds `CreateSession` using only the current UI selection (never launch flags).
+    #[must_use]
+    pub fn new_session_command(&self, workspace_root: String) -> ClientCommand {
+        ClientCommand::CreateSession {
+            workspace_root,
+            title: None,
+            backend: Some(self.active_backend),
+            model: zeal_protocol::explicit_model(self.model.as_deref()).map(ToString::to_string),
+            autonomy_mode: Some(self.autonomy_mode),
+            acp_agent: self.acp_agent.clone(),
+            reasoning_effort: None,
+        }
     }
 
     /// Returns the effective [`ReasoningLevel`] displayed for the active model.
@@ -2453,6 +2819,8 @@ impl GuiState {
         let spec = self.active_model_spec();
         if spec.context_window_tokens > 0 {
             self.context_gauge.window_tokens = spec.context_window_tokens;
+        } else {
+            self.context_gauge.window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS;
         }
     }
 
@@ -2523,6 +2891,14 @@ impl GuiState {
             InputFocus::ActivityPanel if self.activity.is_expanded() => KeyTarget::ActivityPanel,
             InputFocus::ActivityTrigger => KeyTarget::ActivityTrigger,
             InputFocus::PullReview if self.pull_review.is_some() => KeyTarget::PullReview,
+            InputFocus::MessageAction
+                if !self.is_launchpad()
+                    && self
+                        .focused_message_action
+                        .is_some_and(|f| self.copyable_message_text(f.block_idx).is_some()) =>
+            {
+                KeyTarget::MessageAction
+            }
             _ => KeyTarget::Composer,
         }
     }
@@ -4877,6 +5253,7 @@ impl GuiState {
             self.trust_banner = None;
         }
         self.active_session_id = Some(session_id);
+        self.model_report = None;
         self.awaiting_session_create = false;
         self.awaiting_initial_workspace = false;
         self.checkout_mode = CheckoutMode::Local;
@@ -4887,6 +5264,7 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.blocks.clear();
         self.block_seqs.clear();
+        self.clear_source_reveal();
         self.reset_turn_progress();
         self.streaming = false;
         self.turn_started_at = None;
@@ -4913,6 +5291,8 @@ impl GuiState {
         self.replaying = true;
         self.status_message = None;
         self.last_checkpoint_failure = None;
+        self.focused_message_action = None;
+        self.copied_message = None;
         self.chat_scroll_state.pin_to_bottom();
         self.invalidate_changes();
         self.invalidate_pulls();
@@ -4975,7 +5355,7 @@ impl GuiState {
     }
 
     /// Computes the highest-priority session status for the Activity trigger
-    /// and header: approvals and failures always outrank cancelled, running, and idle states.
+    /// and header: approvals and failures always outrank running, interrupted, cancelled, and idle states.
     #[must_use]
     pub fn activity_status(&self) -> (ActivityStatusKind, String) {
         if !self.pending_approvals.is_empty() {
@@ -5041,6 +5421,9 @@ impl GuiState {
             .is_some_and(|t| t.status == TaskStatus::Running);
         if self.streaming || any_running_agent || running_task {
             return (ActivityStatusKind::Working, "Working".to_string());
+        }
+        if matches!(self.turn_outcome, SessionTurnOutcome::Interrupted) {
+            return (ActivityStatusKind::Interrupted, "Interrupted".to_string());
         }
         if matches!(self.turn_outcome, SessionTurnOutcome::Cancelled)
             || self
@@ -5558,6 +5941,32 @@ impl GuiState {
         }
     }
 
+    /// Toggles the disclosure state of visible reasoning text for the assistant
+    /// block at `block_index`. No-op when reasoning text is empty or whitespace-only.
+    pub fn toggle_thinking(&mut self, block_index: usize) {
+        if let Some(ChatBlock::Assistant {
+            thinking,
+            thinking_expanded,
+            ..
+        }) = self.blocks.get_mut(block_index)
+            && !thinking.trim().is_empty()
+        {
+            *thinking_expanded = !*thinking_expanded;
+        }
+    }
+
+    /// Toggles the disclosure state of the latest assistant block that contains
+    /// visible reasoning text. Returns `true` if a block was toggled.
+    pub fn toggle_latest_thinking(&mut self) -> bool {
+        let Some(idx) = self.blocks.iter().rposition(
+            |b| matches!(b, ChatBlock::Assistant { thinking, .. } if !thinking.trim().is_empty()),
+        ) else {
+            return false;
+        };
+        self.toggle_thinking(idx);
+        true
+    }
+
     /// Toggles the disclosure state of the turn summary block at `block_index`.
     pub fn toggle_turn_summary(&mut self, block_index: usize) {
         if let Some(ChatBlock::TurnSummary(block)) = self.blocks.get_mut(block_index) {
@@ -5862,13 +6271,74 @@ impl GuiState {
         self.input_focus = InputFocus::BrowserAddress;
     }
 
+    /// Navigates a genuinely fresh, user-opened Browser tab to the default home page once.
+    pub fn fresh_browser_open_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        let is_fresh = browser.phase == BrowserPhase::Closed
+            && browser.url.is_empty()
+            && !browser.no_browser
+            && browser.address_text().is_empty()
+            && browser.message.is_none()
+            && !browser.home_navigated;
+        if !is_fresh {
+            return None;
+        }
+        browser.home_navigated = true;
+        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    }
+
+    /// Navigates the visible Browser tab to the default home page.
+    pub fn navigate_home_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        browser.address_reset();
+        browser.overflow_open = false;
+        browser.home_navigated = true;
+        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
+        self.input_focus = InputFocus::Composer;
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    }
+
+    /// Retries the last URL (or current URL, or default home page) in the visible Browser tab.
+    pub fn retry_browser_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        let target = browser
+            .last_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .or_else(|| (!browser.url.is_empty()).then_some(browser.url.as_str()))
+            .unwrap_or(DEFAULT_BROWSER_HOME_URL)
+            .to_string();
+        browser.overflow_open = false;
+        browser.home_navigated = true;
+        browser.last_url = Some(target.clone());
+        Some(ClientCommand::BrowserNavigate {
+            session_id,
+            url: target.into(),
+        })
+    }
+
     /// The command that opens what was typed into the URL bar.
     pub fn navigate_command(&mut self) -> Option<ClientCommand> {
         let typed = self.right_pane.browser.take_address();
         self.input_focus = InputFocus::Composer;
         let url = complete_url(typed?.expose());
         let session_id = self.visible_browser_session()?.to_string();
-        (!url.is_empty()).then(|| ClientCommand::BrowserNavigate {
+        if url.is_empty() {
+            return None;
+        }
+        self.right_pane.browser.home_navigated = true;
+        self.right_pane.browser.last_url = Some(url.clone());
+        Some(ClientCommand::BrowserNavigate {
             session_id,
             url: url.into(),
         })
@@ -5909,6 +6379,167 @@ impl GuiState {
         self.message_menu.take().is_some()
     }
 
+    /// Returns the exact copyable text for `block_idx`, if that block supports Copy.
+    #[must_use]
+    pub fn copyable_message_text(&self, block_idx: usize) -> Option<&str> {
+        match self.blocks.get(block_idx)? {
+            ChatBlock::User(text) if !text.is_empty() => Some(text.as_str()),
+            ChatBlock::Assistant {
+                markdown,
+                streaming: false,
+                ..
+            } if !markdown.trim().is_empty() => Some(markdown.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Indices of all transcript blocks that currently expose Copy / Open in Side Chat actions.
+    #[must_use]
+    pub fn actionable_message_indices(&self) -> Vec<usize> {
+        (0..self.blocks.len())
+            .filter(|&idx| self.copyable_message_text(idx).is_some())
+            .collect()
+    }
+
+    /// Steps keyboard focus across `(block_idx, Copy)` and `(block_idx, OpenInSideChat)`.
+    /// Returns `false` when focus leaves message actions back to the composer.
+    pub fn step_message_action_focus(&mut self, backwards: bool) -> bool {
+        let indices = self.actionable_message_indices();
+        if indices.is_empty() {
+            self.clear_message_action_focus();
+            return false;
+        }
+        let next = match self.focused_message_action {
+            None => {
+                let (block_idx, action) = if backwards {
+                    (
+                        indices[indices.len() - 1],
+                        MessageActionKind::OpenInSideChat,
+                    )
+                } else {
+                    (indices[0], MessageActionKind::Copy)
+                };
+                Some(MessageActionFocus { block_idx, action })
+            }
+            Some(cur) => {
+                let pos = indices.iter().position(|&idx| idx == cur.block_idx);
+                match pos {
+                    None => {
+                        let (block_idx, action) = if backwards {
+                            (
+                                indices[indices.len() - 1],
+                                MessageActionKind::OpenInSideChat,
+                            )
+                        } else {
+                            (indices[0], MessageActionKind::Copy)
+                        };
+                        Some(MessageActionFocus { block_idx, action })
+                    }
+                    Some(i) if backwards => match cur.action {
+                        MessageActionKind::OpenInSideChat => Some(MessageActionFocus {
+                            block_idx: cur.block_idx,
+                            action: MessageActionKind::Copy,
+                        }),
+                        MessageActionKind::Copy if i > 0 => Some(MessageActionFocus {
+                            block_idx: indices[i - 1],
+                            action: MessageActionKind::OpenInSideChat,
+                        }),
+                        MessageActionKind::Copy => None,
+                    },
+                    Some(i) => match cur.action {
+                        MessageActionKind::Copy => Some(MessageActionFocus {
+                            block_idx: cur.block_idx,
+                            action: MessageActionKind::OpenInSideChat,
+                        }),
+                        MessageActionKind::OpenInSideChat if i + 1 < indices.len() => {
+                            Some(MessageActionFocus {
+                                block_idx: indices[i + 1],
+                                action: MessageActionKind::Copy,
+                            })
+                        }
+                        MessageActionKind::OpenInSideChat => None,
+                    },
+                }
+            }
+        };
+        if let Some(target) = next {
+            self.focused_message_action = Some(target);
+            self.input_focus = InputFocus::MessageAction;
+            true
+        } else {
+            self.clear_message_action_focus();
+            false
+        }
+    }
+
+    /// Moves focus between actionable messages while preserving the focused action kind.
+    pub fn step_focused_message(&mut self, delta: isize) -> bool {
+        let Some(cur) = self.focused_message_action else {
+            return false;
+        };
+        let indices = self.actionable_message_indices();
+        if indices.is_empty() {
+            self.clear_message_action_focus();
+            return false;
+        }
+        let Some(pos) = indices.iter().position(|&idx| idx == cur.block_idx) else {
+            self.clear_message_action_focus();
+            return false;
+        };
+        let next_pos = pos.saturating_add_signed(delta).min(indices.len() - 1);
+        if next_pos == pos {
+            return false;
+        }
+        self.focused_message_action = Some(MessageActionFocus {
+            block_idx: indices[next_pos],
+            action: cur.action,
+        });
+        self.input_focus = InputFocus::MessageAction;
+        true
+    }
+
+    /// Clears focused message action and restores composer focus if it owned focus.
+    pub fn clear_message_action_focus(&mut self) {
+        self.focused_message_action = None;
+        if self.input_focus == InputFocus::MessageAction {
+            self.input_focus = InputFocus::Composer;
+        }
+    }
+
+    /// Records temporary "Copied" feedback for `block_idx` and returns its generation token.
+    pub fn mark_message_copied(&mut self, block_idx: usize) -> u64 {
+        self.copied_message_generation = self.copied_message_generation.wrapping_add(1);
+        let generation = self.copied_message_generation;
+        let seq = self.block_seqs.get(block_idx).copied().unwrap_or(0);
+        self.copied_message = Some(CopiedMessageFeedback {
+            block_idx,
+            seq,
+            generation,
+        });
+        self.message_menu = None;
+        generation
+    }
+
+    /// Clears "Copied" feedback only if it still matches `generation`.
+    pub fn clear_copied_message_if(&mut self, generation: u64) -> bool {
+        if self
+            .copied_message
+            .is_some_and(|c| c.generation == generation)
+        {
+            self.copied_message = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns whether `(block_idx, seq)` currently displays "Copied" feedback.
+    #[must_use]
+    pub fn is_message_copied(&self, block_idx: usize, seq: u64) -> bool {
+        self.copied_message
+            .is_some_and(|c| c.block_idx == block_idx && c.seq == seq)
+    }
+
     /// Opens a fresh focused Side Chat tab quoting `excerpt` (or the message
     /// text at `source_seq`). Never modifies main draft, scroll, or active turn,
     /// and never auto-sends.
@@ -5925,25 +6556,104 @@ impl GuiState {
             .map(|q| q.trim().to_string())
             .filter(|q| !q.is_empty());
         self.message_menu = None;
+        self.focused_message_action = None;
         self.right_pane_open = true;
         self.saved_panes_before_focus = None;
         let tab_id = self.right_pane.open_new_tab(RightPaneTab::SideChat);
         if let Some(side) = self.right_pane.side_mut(tab_id) {
             side.quote = quote;
             side.source_seq = Some(source_seq);
+            side.source_session_id = self.active_session_id.clone();
+            side.source_notice = None;
         }
         self.input_focus = InputFocus::SideChatInput;
         tab_id
     }
 
-    /// Returns focus to the main transcript at `source_seq` if still present.
+    /// Clears any pending or active main-transcript source reveal state.
+    pub fn clear_source_reveal(&mut self) {
+        self.focused_message_seq = None;
+        self.pending_source_reveal_seq = None;
+        self.highlighted_source_seq = None;
+        self.highlighted_source_at = None;
+    }
+
+    /// Returns the subtle highlight intensity `[0.0, 1.0]` for `seq` at `now`,
+    /// or `None` once finished. Honors reduced motion with a static `Some(1.0)`
+    /// until cleared.
+    #[must_use]
+    pub fn source_highlight_opacity(&self, seq: u64, now: Instant) -> Option<f32> {
+        if self.highlighted_source_seq != Some(seq) {
+            return None;
+        }
+        if self.appearance.reduced_motion {
+            return Some(1.0);
+        }
+        let started_at = self.highlighted_source_at?;
+        let elapsed = now.saturating_duration_since(started_at);
+        if elapsed >= SOURCE_HIGHLIGHT_DURATION {
+            return None;
+        }
+        let progress = elapsed.as_secs_f32() / SOURCE_HIGHLIGHT_DURATION.as_secs_f32();
+        Some((1.0 - progress).powi(2).clamp(0.0, 1.0))
+    }
+
+    /// Reveals and focuses the main transcript message matching `source_seq` strictly by sequence.
+    /// Returns `Some(idx)` when found; leaves focus, scroll, and reveal state untouched when missing.
     pub fn return_to_source_message(&mut self, source_seq: u64) -> Option<usize> {
+        let idx = self.block_seqs.iter().position(|&s| s == source_seq)?;
         if self.can_focus_conversation() {
             self.focus_conversation();
         } else {
             self.focus_composer();
         }
-        self.block_seqs.iter().position(|&s| s == source_seq)
+        self.focused_message_seq = Some(source_seq);
+        self.pending_source_reveal_seq = Some(source_seq);
+        self.highlighted_source_seq = Some(source_seq);
+        self.highlighted_source_at = Some(Instant::now());
+        self.chat_scroll_state.pinned_to_bottom = false;
+        Some(idx)
+    }
+
+    /// Reveals the quoted source message for Side Chat tab `tab_id`, checking
+    /// originating session identity first. Keeps draft, attachments, quote, and
+    /// source metadata intact in all outcomes. Sets a calm inline `source_notice`
+    /// instead of jumping when the source is unavailable.
+    pub fn return_side_tab_to_source(&mut self, tab_id: u64) -> Option<usize> {
+        let (source_seq, source_session_id) = {
+            let side = self.right_pane.side(tab_id)?;
+            (side.source_seq, side.source_session_id.clone())
+        };
+        let Some(seq) = source_seq else {
+            if let Some(side) = self.right_pane.side_mut(tab_id) {
+                side.source_notice = Some("Original message is no longer available.".to_string());
+            }
+            return None;
+        };
+        if let Some(orig_session) = source_session_id.as_deref()
+            && self.active_session_id.as_deref() != Some(orig_session)
+        {
+            if let Some(side) = self.right_pane.side_mut(tab_id) {
+                side.source_notice =
+                    Some("Original message belongs to another conversation.".to_string());
+            }
+            return None;
+        }
+        match self.return_to_source_message(seq) {
+            Some(idx) => {
+                if let Some(side) = self.right_pane.side_mut(tab_id) {
+                    side.source_notice = None;
+                }
+                Some(idx)
+            }
+            None => {
+                if let Some(side) = self.right_pane.side_mut(tab_id) {
+                    side.source_notice =
+                        Some("Original message is no longer in this conversation.".to_string());
+                }
+                None
+            }
+        }
     }
 
     /// Removes the attached file at `index` if present.
@@ -6457,8 +7167,12 @@ impl GuiState {
                 let should_adopt = self.awaiting_session_create || self.active_session_id.is_none();
                 if matches_active || should_adopt {
                     self.active_session_id = Some(session_id);
+                    self.model_report = None;
                     self.awaiting_session_create = false;
                     self.blocks.clear();
+                    self.focused_message_action = None;
+                    self.copied_message = None;
+                    self.clear_source_reveal();
                     self.streaming = false;
                     self.reset_turn_progress();
                     self.turn_started_at = None;
@@ -6597,6 +7311,7 @@ impl GuiState {
                 } else {
                     self.blocks.push(ChatBlock::Assistant {
                         thinking: text,
+                        thinking_expanded: false,
                         markdown: String::new(),
                         streaming: true,
                     });
@@ -6616,6 +7331,7 @@ impl GuiState {
                 } else {
                     self.blocks.push(ChatBlock::Assistant {
                         thinking: String::new(),
+                        thinking_expanded: false,
                         markdown: text,
                         streaming: true,
                     });
@@ -6869,6 +7585,10 @@ impl GuiState {
                     self.context_gauge.cost_micros = v;
                 }
             }
+            ServerEvent::ModelReported { report } => {
+                self.model_report = Some(report);
+                self.sync_context_window_for_active_model();
+            }
             ServerEvent::RateLimitHit {
                 backend, message, ..
             } => {
@@ -6919,8 +7639,8 @@ impl GuiState {
                     zeal_protocol::TurnOutcome::Failed => SessionTurnOutcome::Failed {
                         message: summary.reason.clone().unwrap_or_default(),
                     },
-                    zeal_protocol::TurnOutcome::Cancelled
-                    | zeal_protocol::TurnOutcome::Interrupted => SessionTurnOutcome::Cancelled,
+                    zeal_protocol::TurnOutcome::Interrupted => SessionTurnOutcome::Interrupted,
+                    zeal_protocol::TurnOutcome::Cancelled => SessionTurnOutcome::Cancelled,
                 };
                 let expanded = summary.should_auto_expand();
                 self.blocks
@@ -6941,8 +7661,22 @@ impl GuiState {
                 ambiguous_tools,
                 affected_tools,
             } => {
+                self.streaming = false;
+                self.turn_started_at = None;
+                self.thinking_started_at = None;
                 self.cancelling = false;
                 self.recovery_sent = false;
+                self.turn_outcome = match kind {
+                    zeal_protocol::TurnFailureKind::Interrupted
+                    | zeal_protocol::TurnFailureKind::DaemonRestarted => {
+                        SessionTurnOutcome::Interrupted
+                    }
+                    zeal_protocol::TurnFailureKind::Auth
+                    | zeal_protocol::TurnFailureKind::RateLimit
+                    | zeal_protocol::TurnFailureKind::Other => SessionTurnOutcome::Failed {
+                        message: reason.clone(),
+                    },
+                };
                 // The card says the same as the error before it.
                 if let Some(idx) = self.last_turn_error.take()
                     && matches!(self.blocks.get(idx), Some(ChatBlock::SystemNotice(_)))

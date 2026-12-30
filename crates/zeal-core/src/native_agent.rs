@@ -610,6 +610,15 @@ impl AgentBackend for NativeAgentBackend {
                         } => {
                             tool_calls.push((id, name, input, gemini));
                         }
+                        LlmStreamEvent::ModelReported(model) => {
+                            if event_tx
+                                .send(BackendEvent::ModelReported(model))
+                                .await
+                                .is_err()
+                            {
+                                return Err(AgentError::Cancelled);
+                            }
+                        }
                         LlmStreamEvent::Usage(u) => {
                             if let Some(input) = u.input_tokens {
                                 last_measured_input = Some(input);
@@ -869,6 +878,7 @@ async fn compact_history(
                 }
                 LlmStreamEvent::ThinkingDelta(_)
                 | LlmStreamEvent::ThinkingSignature(_)
+                | LlmStreamEvent::ModelReported(_)
                 | LlmStreamEvent::Done => {}
             }
         }

@@ -92,6 +92,21 @@ pub(crate) struct ClassifiedFailure {
     pub reset_at_unix: Option<i64>,
 }
 
+/// Matches Gemini's `models/<id> is not found`, but not a path such as `src/models/x`.
+fn reports_missing_model(lower: &str) -> bool {
+    lower.match_indices("models/").any(|(start, prefix)| {
+        let in_path = lower[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || "/\\_-.".contains(c));
+        let rest = &lower[start + prefix.len()..];
+        !in_path
+            && rest.find(char::is_whitespace).is_some_and(|end| {
+                end > 0 && !rest[..end].contains('/') && rest[end..].starts_with(" is not found")
+            })
+    })
+}
+
 /// Classifies a raw backend/engine error string into a redacted, actionable
 /// [`ClassifiedFailure`] without leaking secrets. `rate_limit` is set, with the reset time if
 /// the provider gave one, when it reported a limit and sent nothing since.
@@ -104,6 +119,37 @@ pub(crate) fn classify_turn_failure(
 ) -> ClassifiedFailure {
     let redacted = start_of(redact_secrets(raw_error).trim(), MAX_REASON_CHARS);
     let lower = redacted.to_ascii_lowercase();
+
+    let is_rejected_model = rate_limit.is_none()
+        && ([
+            "model_not_found",
+            "issue with the selected model",
+            "model is not supported when using codex",
+            "does not have access to model",
+            "do not have access to the model",
+            "unknown model",
+            "invalid model",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+            || (lower.contains("not_found_error") && lower.contains("model:"))
+            || reports_missing_model(&lower));
+
+    if is_rejected_model {
+        return ClassifiedFailure {
+            kind: TurnFailureKind::Other,
+            reason: if redacted.is_empty() {
+                "The selected model was rejected by the provider.".to_string()
+            } else {
+                redacted
+            },
+            hint: Some(
+                "Zeal kept your selection and did not switch models. Choose another model or the provider default, then retry."
+                    .to_string(),
+            ),
+            reset_at_unix: None,
+        };
+    }
 
     let is_auth = [
         "missing api key",
@@ -359,6 +405,73 @@ mod tests {
             true,
         );
         assert_eq!(drop.kind, TurnFailureKind::Interrupted);
+    }
+
+    #[test]
+    fn a_rejected_model_is_not_a_sign_in_problem() {
+        let rejected_cases = [
+            (
+                BackendKind::Claude,
+                "There's an issue with the selected model (claude-bad-id).",
+            ),
+            (
+                BackendKind::Codex,
+                "The 'gpt-99' model is not supported when using Codex with a ChatGPT account.",
+            ),
+            (
+                BackendKind::Native,
+                "HTTP 403 Forbidden: Project does not have access to model `o3-pro` (model_not_found)",
+            ),
+            (
+                BackendKind::Native,
+                "HTTP 404: not_found_error: model: claude-nonexistent",
+            ),
+            (
+                BackendKind::Native,
+                "HTTP 404: models/gemini-99-ultra is not found for API version v1beta",
+            ),
+        ];
+        for (backend, msg) in rejected_cases {
+            let classified = classify_turn_failure(backend, msg, None, false);
+            assert_eq!(
+                classified.kind,
+                TurnFailureKind::Other,
+                "rejected model must not classify as Auth: {msg}"
+            );
+            assert!(
+                classified
+                    .hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("Zeal kept your selection")),
+                "missing actionable hint for: {msg}"
+            );
+        }
+
+        // A missing file under a `models` folder is not a rejected model.
+        let unrelated = classify_turn_failure(
+            BackendKind::Native,
+            "HTTP 401 Unauthorized: src/models/user.rs is not found",
+            None,
+            false,
+        );
+        assert_eq!(unrelated.kind, TurnFailureKind::Auth);
+
+        // Plain auth and rate-limit errors must still classify as before.
+        let auth = classify_turn_failure(
+            BackendKind::Native,
+            "HTTP 401 Unauthorized: invalid_api_key",
+            None,
+            false,
+        );
+        assert_eq!(auth.kind, TurnFailureKind::Auth);
+
+        let rl = classify_turn_failure(
+            BackendKind::Native,
+            "HTTP 429 Too Many Requests: model_not_found should not override active rate_limit",
+            Some(Some(1_800_000_000)),
+            false,
+        );
+        assert_eq!(rl.kind, TurnFailureKind::RateLimit);
     }
 
     #[test]

@@ -9,14 +9,14 @@ use zeal_protocol::{
     DiffHunk, DiffLine, DiffLineKind, DiskUsageReport, EventEnvelope, ExtensionScope, FileDiff,
     FileDiffStatus, Hello, HelloResponse, HookStage, KeptWorktree, LlmProviderKind,
     MAX_FRAME_BYTES, McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance,
-    MemoryScope, MentionSuggestion, MentionSuggestionKind, NamedCount, PROTOCOL_VERSION,
-    PermissionDecision, PermissionScope, PinSource, PinnedItem, PluginInfo, ProfileStats,
-    ProjectConfigFile, ProtocolError, ProviderKeyStatus, ProviderLoginAction, ProviderLoginMethod,
-    ProviderLoginPhase, ProviderLoginStatus, ReviewFinding, ReviewSeverity, SecretText,
-    ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo, SkillState, SubagentActivityStep,
-    SubagentStatus, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary, TurnFailureKind,
-    UsageRow, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState, WorktreeStatus,
-    WorktreeSummary, read_frame, write_frame,
+    MemoryScope, MentionSuggestion, MentionSuggestionKind, ModelReport, NamedCount,
+    PROTOCOL_VERSION, PermissionDecision, PermissionScope, PinSource, PinnedItem, PluginInfo,
+    ProfileStats, ProjectConfigFile, ProtocolError, ProviderKeyStatus, ProviderLoginAction,
+    ProviderLoginMethod, ProviderLoginPhase, ProviderLoginStatus, ReviewFinding, ReviewSeverity,
+    SecretText, ServerEvent, SessionSearchMatch, SessionSummary, SkillInfo, SkillState,
+    SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation, TaskStatus, TaskSummary,
+    TurnFailureKind, UsageRow, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState,
+    WorktreeStatus, WorktreeSummary, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -2144,7 +2144,7 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 }
 
 #[test]
-fn protocol_version_is_24() {
+fn protocol_version_is_25() {
     assert_eq!(PROTOCOL_VERSION, 25);
 }
 
@@ -3638,6 +3638,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         pre_shell_checkpoint_ids: vec!["cp-2".to_string()],
         checkpoint_failed: None,
         pull_requests: vec![pr],
+        models: vec!["claude-opus-4-6".to_string()],
     };
 
     assert!(coding_summary.is_meaningful_coding_turn());
@@ -3671,6 +3672,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         pre_shell_checkpoint_ids: Vec::new(),
         checkpoint_failed: None,
         pull_requests: Vec::new(),
+        models: Vec::new(),
     };
     assert!(!casual_summary.is_meaningful_coding_turn());
     assert!(!casual_summary.has_failed_checks());
@@ -3752,6 +3754,48 @@ async fn v23_recovery_and_queue_types_roundtrip_and_privilege_gating() {
             affected_tools: Vec::new(),
         }
     );
+}
+
+#[tokio::test]
+async fn v24_model_reported_and_turn_summary_models_roundtrip() {
+    let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+
+    let events = [
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 3,
+                backend: BackendKind::Claude,
+                requested: None,
+                model: "claude-sonnet-4-6".to_string(),
+            },
+        },
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 5,
+                backend: BackendKind::Codex,
+                requested: Some("gpt-5.4".to_string()),
+                model: "gpt-5.4-mini".to_string(),
+            },
+        },
+    ];
+
+    for ev in events {
+        assert!(!ev.is_privileged());
+        write_frame(&mut server, &ev).await.unwrap();
+        let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
+        assert_eq!(decoded, Some(ev));
+    }
+
+    // Legacy TurnSummary JSON without `models` must still deserialize cleanly.
+    let legacy_summary: zeal_protocol::TurnSummary = serde_json::from_str(
+        r#"{
+            "turn_seq": 1,
+            "outcome": "completed",
+            "changes": {"scope": {"type": "turn_delta"}, "files": [], "total_files": 0, "total_added": 0, "total_removed": 0, "partial": false}
+        }"#,
+    )
+    .expect("legacy TurnSummary without models");
+    assert!(legacy_summary.models.is_empty());
 }
 
 #[tokio::test]

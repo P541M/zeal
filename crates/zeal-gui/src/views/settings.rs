@@ -2505,6 +2505,10 @@ fn render_agents_section(
                                                     is_expanded,
                                                     tokens,
                                                 )
+                                                .tab_index(0)
+                                                .border_1()
+                                                .border_color(gpui::transparent_black())
+                                                .focus(super::provider_login::focus_style(tokens))
                                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                                     app.state
                                                         .provider_login

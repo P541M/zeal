@@ -1,12 +1,14 @@
 //! Shared IPC wire protocol types and framing for Zeal.
 
 pub mod frame;
+pub mod model;
 pub mod permission;
 pub mod recovery;
 pub mod redact;
 pub mod sanitize;
 
 pub use frame::{MAX_FRAME_BYTES, ProtocolError, read_frame, write_frame};
+pub use model::{ModelIdentity, ModelReport, explicit_model, identify_model, same_model};
 pub use permission::PermissionRequestDetails;
 pub use redact::{StreamRedactor, redact_secrets};
 pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_terminal_text};
@@ -1653,6 +1655,9 @@ pub struct TurnSummary {
     pub checkpoint_failed: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<TurnPullRequestRef>,
+    /// Provider-reported model IDs used during this turn in order of first use (cap 8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 impl TurnSummary {
@@ -3195,6 +3200,10 @@ pub enum ServerEvent {
         output_tokens: Option<u64>,
         cost_micros: Option<u64>,
     },
+    /// Model ID reported by the executing provider for a turn.
+    ModelReported {
+        report: ModelReport,
+    },
     RateLimitHit {
         backend: BackendKind,
         reset_at_unix: Option<i64>,
@@ -3764,6 +3773,7 @@ impl ServerEvent {
             | Self::PermissionRequested { .. }
             | Self::PermissionResolved { .. }
             | Self::UsageUpdated { .. }
+            | Self::ModelReported { .. }
             | Self::RateLimitHit { .. }
             | Self::TurnCompleted
             | Self::TurnCancelled

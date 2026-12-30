@@ -162,6 +162,8 @@ pub enum LlmStreamEvent {
         gemini: Option<GeminiToolUse>,
     },
     Usage(TokenUsage),
+    /// Model identifier reported by the provider in the response stream.
+    ModelReported(String),
     RateLimited {
         reset_at_unix: Option<i64>,
         message: String,

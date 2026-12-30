@@ -105,6 +105,91 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - clamped).powi(3)
 }
 
+/// Parametric CSS `cubic-bezier(x1, y1, x2, y2)` easing curve.
+///
+/// Matches CSS `animation-timing-function` and Web Animations API
+/// `cubic-bezier(...)` for control points with `x1, x2 ∈ [0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CubicBezier {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+}
+
+impl CubicBezier {
+    /// Standard CSS `ease-in-out`: `cubic-bezier(0.42, 0.0, 0.58, 1.0)`.
+    pub const EASE_IN_OUT: Self = Self::new(0.42, 0.0, 0.58, 1.0);
+
+    /// Creates a cubic Bézier curve from its two inner control points.
+    #[must_use]
+    pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
+        Self { x1, y1, x2, y2 }
+    }
+
+    /// Evaluates the eased output for normalized progress `t ∈ 0.0..=1.0`.
+    #[must_use]
+    pub fn sample(self, t: f32) -> f32 {
+        if !t.is_finite() || t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+
+        let cx = 3.0 * self.x1;
+        let bx = 3.0 * (self.x2 - self.x1) - cx;
+        let ax = 1.0 - cx - bx;
+
+        let cy = 3.0 * self.y1;
+        let by = 3.0 * (self.y2 - self.y1) - cy;
+        let ay = 1.0 - cy - by;
+
+        let sample_x = |u: f32| ((ax * u + bx) * u + cx) * u;
+        let sample_dx = |u: f32| (3.0 * ax * u + 2.0 * bx) * u + cx;
+        let sample_y = |u: f32| ((ay * u + by) * u + cy) * u;
+
+        let mut u = t;
+        for _ in 0..8 {
+            let err = sample_x(u) - t;
+            if err.abs() < 1e-6 {
+                return sample_y(u);
+            }
+            let dx = sample_dx(u);
+            if dx.abs() < 1e-6 {
+                break;
+            }
+            u = (u - err / dx).clamp(0.0, 1.0);
+        }
+
+        if (sample_x(u) - t).abs() >= 1e-6 {
+            let mut lo = 0.0_f32;
+            let mut hi = 1.0_f32;
+            u = t;
+            for _ in 0..24 {
+                let x = sample_x(u);
+                if (x - t).abs() < 1e-6 {
+                    break;
+                }
+                if x < t {
+                    lo = u;
+                } else {
+                    hi = u;
+                }
+                u = 0.5 * (lo + hi);
+            }
+        }
+
+        sample_y(u)
+    }
+}
+
+/// Standard CSS `ease-in-out` (`cubic-bezier(0.42, 0.0, 0.58, 1.0)`).
+#[must_use]
+pub fn ease_in_out(t: f32) -> f32 {
+    CubicBezier::EASE_IN_OUT.sample(t)
+}
+
 /// Returns the popup entrance duration respecting `reduced_motion`.
 #[must_use]
 pub const fn popup_duration(reduced_motion: bool) -> Duration {
@@ -424,5 +509,42 @@ mod tests {
         assert_eq!(nearest_stop_index(0.6, 2), 1);
         assert_eq!(stop_fraction(0, 1), 0.0);
         assert!((stop_fraction(1, 4) - (1.0 / 3.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn cubic_bezier_matches_endpoints_symmetry_and_fast_out_curves() {
+        assert_eq!(ease_in_out(-0.5), 0.0);
+        assert_eq!(ease_in_out(0.0), 0.0);
+        assert_eq!(ease_in_out(1.0), 1.0);
+        assert_eq!(ease_in_out(1.5), 1.0);
+        assert_eq!(ease_in_out(f32::NAN), 0.0);
+
+        // CSS ease-in-out (0.42, 0, 0.58, 1) is point-symmetric about (0.5, 0.5).
+        assert!((ease_in_out(0.5) - 0.5).abs() < 1e-5);
+        for step in 1..10 {
+            let t = step as f32 / 10.0;
+            let mirror = ease_in_out(t) + ease_in_out(1.0 - t);
+            assert!(
+                (mirror - 1.0).abs() < 1e-4,
+                "ease_in_out({t}) + ease_in_out({}) = {mirror}",
+                1.0 - t
+            );
+        }
+        assert!(ease_in_out(0.25) < 0.25, "ease-in-out should start slow");
+        assert!(ease_in_out(0.75) > 0.75, "ease-in-out should finish slow");
+
+        // Fast-out launch curve (0.2, 0.75, 0.22, 1.0) rises rapidly and monotonically.
+        let fast_out = CubicBezier::new(0.2, 0.75, 0.22, 1.0);
+        let mut prev = 0.0_f32;
+        for step in 1..=20 {
+            let t = step as f32 / 20.0;
+            let y = fast_out.sample(t);
+            assert!(y >= prev, "curve must be monotonic at t={t}: {y} < {prev}");
+            prev = y;
+        }
+        assert!(
+            fast_out.sample(0.25) > 0.60,
+            "fast-out curve should exceed 0.60 by t=0.25"
+        );
     }
 }

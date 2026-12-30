@@ -170,6 +170,7 @@ pub(crate) async fn answer(
                 }
                 LlmStreamEvent::ThinkingDelta(_)
                 | LlmStreamEvent::ThinkingSignature(_)
+                | LlmStreamEvent::ModelReported(_)
                 | LlmStreamEvent::RateLimited { .. }
                 | LlmStreamEvent::Done => {}
             }

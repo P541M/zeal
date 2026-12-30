@@ -5,7 +5,8 @@ use base64::Engine as _;
 use std::time::{Duration, Instant};
 use zeal_gui::actions::{InputFocus, KeyTarget};
 use zeal_gui::browser_model::{
-    BrowserView, MAX_FRAME_BYTES, complete_url, from_page_point, key_to_input, to_page_point,
+    BrowserDisplayState, BrowserView, DEFAULT_BROWSER_HOME_URL, MAX_FRAME_BYTES, complete_url,
+    from_page_point, key_to_input, to_page_point,
 };
 use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::state::GuiState;
@@ -493,4 +494,195 @@ fn urls_are_completed() {
     ] {
         assert_eq!(complete_url(typed), url, "{typed:?}");
     }
+}
+
+#[test]
+fn fresh_browser_open_navigates_to_google_once() {
+    // App launch and unrelated pane changes never emit BrowserNavigate.
+    let mut state = state();
+    assert!(state.sync_browser_watch().is_empty());
+    assert_eq!(state.fresh_browser_open_command(), None);
+
+    state.right_pane_open = true;
+    state.right_pane.open_tab(RightPaneTab::Files);
+    assert!(state.sync_browser_watch().is_empty());
+    assert_eq!(state.fresh_browser_open_command(), None);
+
+    // Opening a genuinely fresh Browser tab emits Google once.
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    assert_eq!(
+        state.fresh_browser_open_command(),
+        Some(ClientCommand::BrowserNavigate {
+            session_id: "s1".to_string(),
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    );
+    assert_eq!(DEFAULT_BROWSER_HOME_URL, "https://www.google.com/");
+    assert_eq!(
+        state.right_pane.browser.last_url.as_deref(),
+        Some(DEFAULT_BROWSER_HOME_URL)
+    );
+
+    // Calling again, switching tabs, or reopening the right pane does not re-navigate.
+    assert_eq!(state.fresh_browser_open_command(), None);
+    state.right_pane.open_tab(RightPaneTab::Files);
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    assert_eq!(state.fresh_browser_open_command(), None);
+    state.toggle_right_pane();
+    state.toggle_right_pane();
+    assert_eq!(state.fresh_browser_open_command(), None);
+}
+
+#[test]
+fn fresh_browser_open_preserves_restored_and_agent_pages() {
+    // Restored or agent-navigated page with Ready phase and URL.
+    let mut state = browsing();
+    status(&mut state, false);
+    assert_eq!(state.fresh_browser_open_command(), None);
+
+    // Agent already started loading a page before URL arrived.
+    let mut loading = browsing();
+    apply(
+        &mut loading,
+        "s1",
+        status_event("s1", BrowserPhase::Starting, "", false),
+    );
+    assert_eq!(loading.fresh_browser_open_command(), None);
+
+    // Even if it closes afterwards, home_navigated prevents overwriting.
+    apply(
+        &mut loading,
+        "s1",
+        status_event("s1", BrowserPhase::Closed, "", false),
+    );
+    assert_eq!(loading.fresh_browser_open_command(), None);
+
+    // User already typed into the address bar before open hook ran.
+    let mut typed = browsing();
+    typed.right_pane.browser.address_type("example.com");
+    assert_eq!(typed.fresh_browser_open_command(), None);
+
+    // No browser installed.
+    let mut none = browsing();
+    none.right_pane.browser.no_browser = true;
+    assert_eq!(none.fresh_browser_open_command(), None);
+}
+
+#[test]
+fn retry_and_home_commands_use_last_or_default_url() {
+    let mut state = browsing();
+    // With nothing visited yet, retry falls back to Google home.
+    assert_eq!(
+        state.retry_browser_command(),
+        Some(ClientCommand::BrowserNavigate {
+            session_id: "s1".to_string(),
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    );
+
+    // Explicit URL navigation updates last_url for retry.
+    state.focus_address();
+    state.right_pane.browser.address_type("example.com/docs");
+    assert_eq!(
+        state.navigate_command(),
+        Some(ClientCommand::BrowserNavigate {
+            session_id: "s1".to_string(),
+            url: "https://example.com/docs".into(),
+        })
+    );
+    assert_eq!(
+        state.retry_browser_command(),
+        Some(ClientCommand::BrowserNavigate {
+            session_id: "s1".to_string(),
+            url: "https://example.com/docs".into(),
+        })
+    );
+
+    // Home command resets address bar and overflow menu and navigates to Google.
+    state.right_pane.browser.overflow_open = true;
+    state.right_pane.browser.address_type("draft");
+    assert_eq!(
+        state.navigate_home_command(),
+        Some(ClientCommand::BrowserNavigate {
+            session_id: "s1".to_string(),
+            url: DEFAULT_BROWSER_HOME_URL.into(),
+        })
+    );
+    assert!(!state.right_pane.browser.overflow_open);
+    assert_eq!(state.right_pane.browser.address_text(), "");
+}
+
+#[test]
+fn display_state_classifies_loading_blocked_offline_failed_and_empty() {
+    let mut view = BrowserView::default();
+    assert_eq!(view.display_state(), BrowserDisplayState::Empty);
+
+    view.no_browser = true;
+    assert_eq!(view.display_state(), BrowserDisplayState::NoBrowser);
+    view.no_browser = false;
+
+    view.apply(&status_event("s1", BrowserPhase::Starting, "", false));
+    assert_eq!(view.display_state(), BrowserDisplayState::Loading);
+
+    view.apply(&status_event(
+        "s1",
+        BrowserPhase::Loading,
+        "https://www.google.com/",
+        false,
+    ));
+    assert_eq!(view.display_state(), BrowserDisplayState::Loading);
+
+    view.apply(&status_event(
+        "s1",
+        BrowserPhase::Ready,
+        "https://www.google.com/",
+        false,
+    ));
+    assert_eq!(view.display_state(), BrowserDisplayState::Loading);
+
+    view.apply(&frame(1, &jpeg(1280, 800)));
+    assert_eq!(view.display_state(), BrowserDisplayState::Page);
+
+    // Blocked by Zeal policy.
+    view.apply(&ServerEvent::BrowserStatus {
+        session_id: "s1".to_string(),
+        phase: BrowserPhase::Closed,
+        url: "https://blocked.test/".into(),
+        title: "".into(),
+        taken_over: false,
+        message: Some("https://blocked.test is not allowed".into()),
+        click: None,
+    });
+    assert_eq!(view.display_state(), BrowserDisplayState::Blocked);
+
+    // Offline / network error (including ERR_CONNECTION_REFUSED).
+    for msg in [
+        "net::ERR_INTERNET_DISCONNECTED",
+        "net::ERR_NAME_NOT_RESOLVED",
+        "net::ERR_CONNECTION_REFUSED",
+        "browser did not answer in time; request timed out",
+    ] {
+        view.apply(&ServerEvent::BrowserStatus {
+            session_id: "s1".to_string(),
+            phase: BrowserPhase::Failed,
+            url: "https://example.com/".into(),
+            title: "".into(),
+            taken_over: false,
+            message: Some(msg.into()),
+            click: None,
+        });
+        assert_eq!(view.display_state(), BrowserDisplayState::Offline, "{msg}");
+    }
+
+    // Generic failure.
+    view.apply(&ServerEvent::BrowserStatus {
+        session_id: "s1".to_string(),
+        phase: BrowserPhase::Failed,
+        url: "https://example.com/".into(),
+        title: "".into(),
+        taken_over: false,
+        message: Some("browser crashed unexpectedly".into()),
+        click: None,
+    });
+    assert_eq!(view.display_state(), BrowserDisplayState::Failed);
 }

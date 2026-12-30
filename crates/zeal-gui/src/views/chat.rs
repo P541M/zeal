@@ -1,7 +1,7 @@
 //! Centered ~720px streaming chat canvas with styled Markdown, auto-folding
 //! tool activity groups, inline permission queue, and Workspace Trust banner.
 
-use crate::actions::{sanitize_single_line, sanitize_untrusted_text};
+use crate::actions::{KeyTarget, sanitize_single_line, sanitize_untrusted_text};
 use crate::activity_model::{
     backend_display_label, first_line_preview, plan_status_label, subagent_status_label,
     task_status_label,
@@ -9,12 +9,14 @@ use crate::activity_model::{
 use crate::icons::{Icon, lucide_icon};
 use crate::markdown::{InlineSpan, MarkdownBlock, parse_streaming_markdown};
 use crate::settings_model::SettingsSection;
-use crate::state::{ChatBlock, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines};
+use crate::state::{
+    ChatBlock, MessageActionKind, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines,
+};
 use crate::theme::{ThemeTokens, font_size, radius, space};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
 use gpui::{
     ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
-    ParentElement, Styled, StyledText, div, prelude::*, px,
+    ParentElement, ScrollHandle, Styled, StyledText, canvas, div, prelude::*, px,
 };
 use std::ops::Range;
 use std::time::Instant;
@@ -26,17 +28,33 @@ use zeal_protocol::{
     TaskIsolation, TaskStatus, TaskSummary, TurnFailureKind, WorkspaceRef,
 };
 
+const CHAT_COLUMN_MAX_WIDTH: f32 = 720.0;
+const USER_BUBBLE_MAX_WIDTH: f32 = 560.0;
+// chat-scroll uses px_6() (24px * 2 = 48px) + center pane border_1() (2px).
+const CHAT_HORIZONTAL_INSET: f32 = 50.0;
+
+pub(crate) fn user_bubble_max_width(conversation_w: f32) -> f32 {
+    if !conversation_w.is_finite() || conversation_w <= 0.0 {
+        return USER_BUBBLE_MAX_WIDTH;
+    }
+    let transcript_w = (conversation_w - CHAT_HORIZONTAL_INSET).clamp(0.0, CHAT_COLUMN_MAX_WIDTH);
+    transcript_w.min(USER_BUBBLE_MAX_WIDTH)
+}
+
 pub(crate) fn render_chat_canvas(
     app: &ZealGuiApp,
+    conversation_w: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let compact = app.state.appearance.density.is_compact();
     let mono_family = app.state.appearance.mono_font_family();
+    let bubble_max_w = user_bubble_max_width(conversation_w);
 
     let mut column = div()
         .w_full()
-        .max_w(px(720.0))
+        .min_w_0()
+        .max_w(px(CHAT_COLUMN_MAX_WIDTH))
         .flex()
         .flex_col()
         .gap(px(if compact { 8.0 } else { 16.0 }))
@@ -68,6 +86,8 @@ pub(crate) fn render_chat_canvas(
         }
     }
 
+    let now = Instant::now();
+    let conversation_focused = app.state.key_target() == KeyTarget::Conversation;
     for (idx, block) in app.state.blocks.iter().enumerate() {
         let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
         let menu_open = app
@@ -75,18 +95,50 @@ pub(crate) fn render_chat_canvas(
             .message_menu
             .as_ref()
             .is_some_and(|(s, _)| *s == this_seq);
+        let is_copied = app.state.is_message_copied(idx, this_seq);
+        let focused_action = app
+            .state
+            .focused_message_action
+            .filter(|f| f.block_idx == idx)
+            .map(|f| f.action);
+        let copy_focused = focused_action == Some(MessageActionKind::Copy);
+        let side_focused = focused_action == Some(MessageActionKind::OpenInSideChat);
+        let row_visible = menu_open || is_copied || focused_action.is_some();
+        let needs_reveal = this_seq != 0 && app.state.pending_source_reveal_seq == Some(this_seq);
+        let highlight_alpha = if this_seq != 0 {
+            app.state.source_highlight_opacity(this_seq, now)
+        } else {
+            None
+        };
+        let is_focused_target = this_seq != 0
+            && conversation_focused
+            && app.state.focused_message_seq == Some(this_seq);
+        let reveal_scroll = needs_reveal.then(|| app.chat_scroll.clone());
         column = column.child(match block {
             ChatBlock::User(text) => {
                 let msg_text = text.clone();
                 let menu_text = text.clone();
+                let show_actions = !text.is_empty();
                 div()
                     .id(("chat-msg-user", idx))
                     .relative()
                     .group(format!("msg-grp-{idx}"))
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .when(highlight_alpha.is_some() || is_focused_target, |el| {
+                        el.child(render_source_highlight_overlay(
+                            highlight_alpha,
+                            is_focused_target,
+                            app.state.appearance.reduced_motion,
+                            tokens,
+                        ))
+                    })
+                    .when_some(reveal_scroll, |el, scroll| {
+                        el.child(render_source_reveal_canvas(this_seq, scroll, cx))
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |app, _ev, _w, cx| {
@@ -95,7 +147,7 @@ pub(crate) fn render_chat_canvas(
                             cx.notify();
                         }),
                     )
-                    .child(render_user_bubble(text, tokens))
+                    .child(render_user_bubble(text, bubble_max_w, tokens))
                     .when(app.state.queued_messages.contains(this_seq), |el| {
                         el.child(
                             div()
@@ -110,30 +162,24 @@ pub(crate) fn render_chat_canvas(
                                 .child("Waits for the current turn"),
                         )
                     })
-                    .child(
-                        div().w_full().flex().justify_end().child(
-                            div()
-                                .id(("msg-actions-btn", idx))
-                                .cursor_pointer()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(crate::theme::radius::TRIGGER))
-                                .opacity(if menu_open { 1.0 } else { 0.0 })
-                                .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child("Open in Side Chat")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    app.state
-                                        .open_side_from_message(this_seq, Some(menu_text.clone()));
-                                    cx.notify();
-                                })),
-                        ),
-                    )
+                    .when(show_actions, |el| {
+                        el.child(div().w_full().flex().justify_end().child(
+                            render_message_action_row(
+                                idx,
+                                this_seq,
+                                menu_text,
+                                row_visible,
+                                is_copied,
+                                copy_focused,
+                                side_focused,
+                                tokens,
+                                cx,
+                            ),
+                        ))
+                    })
                     .when(menu_open, |el| {
                         el.child(render_message_actions_popover(
+                            idx,
                             this_seq,
                             text.clone(),
                             tokens,
@@ -144,6 +190,7 @@ pub(crate) fn render_chat_canvas(
             }
             ChatBlock::Assistant {
                 thinking,
+                thinking_expanded,
                 markdown,
                 streaming,
             } => {
@@ -154,9 +201,21 @@ pub(crate) fn render_chat_canvas(
                     .relative()
                     .group(format!("msg-grp-{idx}"))
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .when(highlight_alpha.is_some() || is_focused_target, |el| {
+                        el.child(render_source_highlight_overlay(
+                            highlight_alpha,
+                            is_focused_target,
+                            app.state.appearance.reduced_motion,
+                            tokens,
+                        ))
+                    })
+                    .when_some(reveal_scroll, |el, scroll| {
+                        el.child(render_source_reveal_canvas(this_seq, scroll, cx))
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |app, _ev, _w, cx| {
@@ -166,41 +225,32 @@ pub(crate) fn render_chat_canvas(
                         }),
                     )
                     .child(render_assistant_block(
+                        idx,
                         thinking,
+                        *thinking_expanded,
                         markdown,
                         *streaming,
                         app.state.thinking_started_at,
                         &app.state.appearance,
                         tokens,
+                        cx,
                     ))
                     .when(!*streaming && !markdown.trim().is_empty(), |el| {
-                        el.child(
-                            div().flex().items_center().child(
-                                div()
-                                    .id(("msg-actions-btn", idx))
-                                    .cursor_pointer()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(crate::theme::radius::TRIGGER))
-                                    .opacity(if menu_open { 1.0 } else { 0.0 })
-                                    .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
-                                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("Open in Side Chat")
-                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        cx.stop_propagation();
-                                        app.state.open_side_from_message(
-                                            this_seq,
-                                            Some(menu_text.clone()),
-                                        );
-                                        cx.notify();
-                                    })),
-                            ),
-                        )
+                        el.child(render_message_action_row(
+                            idx,
+                            this_seq,
+                            menu_text,
+                            row_visible,
+                            is_copied,
+                            copy_focused,
+                            side_focused,
+                            tokens,
+                            cx,
+                        ))
                     })
                     .when(menu_open, |el| {
                         el.child(render_message_actions_popover(
+                            idx,
                             this_seq,
                             markdown.clone(),
                             tokens,
@@ -303,19 +353,24 @@ pub(crate) fn render_chat_canvas(
 
     div()
         .size_full()
+        .min_h_0()
+        .min_w_0()
         .flex()
         .flex_col()
         .child(
             div()
                 .relative()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .child(
                     div()
                         .id("chat-scroll")
                         .flex_1()
+                        .min_w_0()
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&app.chat_scroll)
@@ -371,12 +426,16 @@ pub(crate) fn render_chat_canvas(
         // and Deny remain visible regardless of transcript scroll position or window height.
         .when_some(active_approval, |el, approval| {
             el.child(
-                div().w_full().flex().justify_center().px_6().pt_2().child(
-                    div()
-                        .w_full()
-                        .max_w(px(720.0))
-                        .min_w_0()
-                        .child(render_permission_card(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .px_6()
+                    .pt_2()
+                    .child(div().w_full().max_w(px(720.0)).min_w_0().child(
+                        render_permission_card(
                             app,
                             approval,
                             app.state.pending_approvals.len(),
@@ -384,13 +443,15 @@ pub(crate) fn render_chat_canvas(
                             mono_family,
                             tokens,
                             cx,
-                        )),
-                ),
+                        ),
+                    )),
             )
         })
         .child(
             div()
                 .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -403,6 +464,7 @@ pub(crate) fn render_chat_canvas(
                         div()
                             .w_full()
                             .max_w(px(720.0))
+                            .min_w_0()
                             .child(render_structured_plan_strip(app, tokens, cx)),
                     )
                 })
@@ -410,9 +472,116 @@ pub(crate) fn render_chat_canvas(
                     div()
                         .w_full()
                         .max_w(px(720.0))
+                        .min_w_0()
+                        .flex_shrink_0()
                         .child(composer::render_composer(app, tokens, cx)),
                 ),
         )
+}
+
+/// Computes the new `ScrollHandle` vertical offset (`y <= 0.0`) that brings
+/// a target block into view inside the transcript viewport without jumping past
+/// either end.
+pub(crate) fn compute_reveal_scroll_offset(
+    current_y: f32,
+    max_offset_height: f32,
+    viewport_top: f32,
+    viewport_height: f32,
+    target_top: f32,
+    target_height: f32,
+) -> f32 {
+    let max_scroll = max_offset_height.max(0.0);
+    if max_scroll <= 0.0 || viewport_height <= 0.0 {
+        return 0.0;
+    }
+    let margin = (viewport_height * 0.18).clamp(16.0, 96.0);
+    // For tall messages, align the top edge near the top of the viewport so the
+    // start of the quoted message is always visible.
+    let desired_top = if target_height >= viewport_height * 0.6 {
+        viewport_top + margin.min(32.0)
+    } else {
+        let centered_top = viewport_top + (viewport_height - target_height) * 0.5;
+        centered_top.min(viewport_top + margin)
+    };
+    let delta = target_top - desired_top;
+    (current_y - delta).clamp(-max_scroll, 0.0)
+}
+
+fn render_source_highlight_overlay(
+    highlight_alpha: Option<f32>,
+    is_focused_target: bool,
+    reduced_motion: bool,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let (bg_alpha, border_alpha) = if let Some(alpha) = highlight_alpha {
+        if reduced_motion {
+            (0.06_f32, 0.30_f32)
+        } else {
+            (0.09 * alpha, 0.40 * alpha)
+        }
+    } else if is_focused_target {
+        (0.025, 0.22)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut bg_color = ThemeTokens::color(tokens.accent);
+    bg_color.a = bg_alpha;
+    let mut border_color = ThemeTokens::color(tokens.accent);
+    border_color.a = border_alpha;
+    div()
+        .absolute()
+        .top(px(-4.0))
+        .bottom(px(-4.0))
+        .left(px(-8.0))
+        .right(px(-8.0))
+        .rounded(px(radius::ROW))
+        .bg(bg_color)
+        .border_1()
+        .border_color(border_color)
+}
+
+fn render_source_reveal_canvas(
+    seq: u64,
+    scroll: ScrollHandle,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let entity = cx.entity();
+    canvas(
+        move |bounds, _window, cx| {
+            let vp_bounds = scroll.bounds();
+            let vp_height = f32::from(vp_bounds.size.height);
+            if vp_height <= 0.0 {
+                return;
+            }
+            let current_offset = scroll.offset();
+            let max_offset = scroll.max_offset();
+            let new_y = compute_reveal_scroll_offset(
+                f32::from(current_offset.y),
+                f32::from(max_offset.height),
+                f32::from(vp_bounds.origin.y),
+                vp_height,
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.height),
+            );
+            let entity = entity.clone();
+            let scroll = scroll.clone();
+            cx.defer(move |cx| {
+                entity.update(cx, |app, cx| {
+                    if app.state.pending_source_reveal_seq == Some(seq) {
+                        scroll.set_offset(gpui::point(current_offset.x, px(new_y)));
+                        app.state.pending_source_reveal_seq = None;
+                        app.state.chat_scroll_state.pinned_to_bottom = false;
+                        cx.notify();
+                    }
+                });
+            });
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 fn render_linked_task_strip(
@@ -1023,19 +1192,113 @@ fn render_structured_plan_strip(
     container
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_message_action_row(
+    idx: usize,
+    source_seq: u64,
+    menu_text: String,
+    row_visible: bool,
+    is_copied: bool,
+    copy_focused: bool,
+    side_focused: bool,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let copy_fg = if is_copied {
+        tokens.status_ready_text
+    } else if copy_focused {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+    let copy_icon = if is_copied { Icon::Check } else { Icon::Copy };
+    let copy_label = if is_copied { "Copied" } else { "Copy" };
+    let side_fg = if side_focused {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .opacity(if row_visible { 1.0 } else { 0.0 })
+        .group_hover(format!("msg-grp-{idx}"), |s| s.opacity(1.0))
+        .child(
+            div()
+                .id(("msg-copy-btn", idx))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(radius::TRIGGER))
+                .border_1()
+                .border_color(if copy_focused {
+                    ThemeTokens::color(tokens.border_focus)
+                } else {
+                    gpui::rgba(0x0000_0000)
+                })
+                .when(copy_focused, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_subtle))
+                })
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .text_xs()
+                .text_color(ThemeTokens::color(copy_fg))
+                .tooltip(text_tooltip("Copy message as Markdown", tokens))
+                .child(lucide_icon(copy_icon, 12.0, copy_fg))
+                .child(copy_label)
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.copy_message_at(idx, cx);
+                })),
+        )
+        .child(
+            div()
+                .id(("msg-actions-btn", idx))
+                .cursor_pointer()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(radius::TRIGGER))
+                .border_1()
+                .border_color(if side_focused {
+                    ThemeTokens::color(tokens.border_focus)
+                } else {
+                    gpui::rgba(0x0000_0000)
+                })
+                .when(side_focused, |el| {
+                    el.bg(ThemeTokens::color(tokens.surface_subtle))
+                })
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .text_xs()
+                .text_color(ThemeTokens::color(side_fg))
+                .child("Open in Side Chat")
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.state
+                        .open_side_from_message(source_seq, Some(menu_text.clone()));
+                    cx.notify();
+                })),
+        )
+}
+
 fn render_message_actions_popover(
+    block_idx: usize,
     source_seq: u64,
     text: String,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let show_copy = !text.is_empty();
     div()
         .id(("msg-actions-popover", source_seq))
         .absolute()
         .top(px(4.0))
         .right(px(4.0))
         .p_1()
-        .rounded(px(crate::theme::radius::POPOVER))
+        .rounded(px(radius::POPOVER))
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(tokens.surface_raised))
@@ -1043,13 +1306,35 @@ fn render_message_actions_popover(
         .flex()
         .flex_col()
         .gap_0p5()
+        .when(show_copy, |el| {
+            el.child(
+                div()
+                    .id(("msg-popover-copy", source_seq))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(radius::ROW))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(lucide_icon(Icon::Copy, 12.0, tokens.text_secondary))
+                    .child("Copy")
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.copy_message_at(block_idx, cx);
+                    })),
+            )
+        })
         .child(
             div()
                 .id(("msg-open-side-chat", source_seq))
                 .cursor_pointer()
                 .px_2p5()
                 .py_1()
-                .rounded(px(crate::theme::radius::ROW))
+                .rounded(px(radius::ROW))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_primary))
@@ -1063,10 +1348,12 @@ fn render_message_actions_popover(
         )
 }
 
-fn render_user_bubble(text: &str, tokens: &ThemeTokens) -> impl IntoElement {
-    div().w_full().flex().justify_end().child(
+fn render_user_bubble(text: &str, max_width: f32, tokens: &ThemeTokens) -> impl IntoElement {
+    div().w_full().min_w_0().flex().justify_end().child(
         div()
-            .max_w(px(560.0))
+            .min_w_0()
+            .max_w(px(max_width))
+            .overflow_hidden()
             .px_4()
             .py_2p5()
             .rounded_xl()
@@ -1079,55 +1366,214 @@ fn render_user_bubble(text: &str, tokens: &ThemeTokens) -> impl IntoElement {
     )
 }
 
-fn render_assistant_block(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThinkingRowPresentation {
+    status_label: &'static str,
+    timer_label: Option<String>,
+    preview: Option<String>,
+    has_detail: bool,
+}
+
+const THINKING_PREVIEW_MAX_CHARS: usize = 96;
+
+fn normalize_single_line_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn build_thinking_row_presentation(
     thinking: &str,
+    streaming: bool,
+    elapsed_secs: Option<u64>,
+    reduced_motion: bool,
+) -> Option<ThinkingRowPresentation> {
+    if thinking.trim().is_empty() {
+        return None;
+    }
+    let mut non_empty_lines = thinking
+        .lines()
+        .map(sanitize_single_line)
+        .map(|line| normalize_single_line_whitespace(&line))
+        .filter(|line| !line.is_empty());
+    let first_line = non_empty_lines.next()?;
+    let has_more_lines = non_empty_lines.next().is_some();
+    let char_count = first_line.chars().count();
+    let preview = if char_count > THINKING_PREVIEW_MAX_CHARS
+        || (has_more_lines && char_count == THINKING_PREVIEW_MAX_CHARS)
+    {
+        let keep = THINKING_PREVIEW_MAX_CHARS.saturating_sub(1);
+        let mut out: String = first_line.chars().take(keep).collect();
+        out.push('…');
+        out
+    } else if has_more_lines {
+        format!("{first_line}…")
+    } else {
+        first_line
+    };
+    let status_label = if streaming { "Thinking" } else { "Thought" };
+    let timer_label = if streaming && !reduced_motion {
+        Some(format!("{}s", elapsed_secs.unwrap_or(0)))
+    } else {
+        None
+    };
+    Some(ThinkingRowPresentation {
+        status_label,
+        timer_label,
+        preview: Some(preview),
+        has_detail: true,
+    })
+}
+
+fn format_thinking_detail(thinking: &str) -> String {
+    sanitize_untrusted_text(thinking)
+}
+
+pub(crate) fn parse_sanitized_markdown(input: &str) -> Vec<MarkdownBlock> {
+    parse_streaming_markdown(&sanitize_untrusted_text(input))
+}
+
+pub(crate) fn render_sanitized_markdown_content(
+    markdown: &str,
+    appearance: &crate::theme::GuiAppearance,
+    tokens: &ThemeTokens,
+    id_prefix: (&'static str, u64),
+) -> impl IntoElement {
+    let mono_px = appearance.mono_px();
+    let mono_family = appearance.mono_font_family();
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
+    for (block_idx, block) in parse_sanitized_markdown(markdown).iter().enumerate() {
+        container = container.child(render_markdown_block(
+            block,
+            mono_px,
+            mono_family,
+            tokens,
+            id_prefix,
+            block_idx,
+        ));
+    }
+    container
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_assistant_block(
+    block_idx: usize,
+    thinking: &str,
+    thinking_expanded: bool,
     markdown: &str,
     streaming: bool,
     thinking_started_at: Option<Instant>,
     appearance: &crate::theme::GuiAppearance,
     tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let mono_px = appearance.mono_px();
     let mono_family = appearance.mono_font_family();
     let reduced_motion = appearance.reduced_motion;
-    let mut container = div().w_full().flex().flex_col().gap_2();
-    if !thinking.is_empty() {
-        let label = if streaming {
-            if reduced_motion {
-                format!("Thinking… {thinking}")
-            } else {
-                let secs = thinking_started_at
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0);
-                format!("Thinking… ({secs}s) {thinking}")
-            }
+    let elapsed_secs = thinking_started_at.map(|t| t.elapsed().as_secs());
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
+    if let Some(pres) =
+        build_thinking_row_presentation(thinking, streaming, elapsed_secs, reduced_motion)
+    {
+        let show_detail = thinking_expanded && pres.has_detail;
+        let chevron = if show_detail {
+            Icon::ChevronDown
         } else {
-            let first_line = thinking.lines().next().unwrap_or(thinking);
-            let chars = thinking.chars().count();
-            if chars > 120 {
-                format!("Thought ({chars} chars): {first_line}…")
-            } else {
-                format!("Thought: {first_line}")
-            }
+            Icon::ChevronRight
+        };
+        let border_color = if streaming {
+            tokens.accent
+        } else {
+            tokens.border_subtle
+        };
+        let tooltip_label = if show_detail {
+            "Hide reasoning (t)"
+        } else {
+            "Show reasoning (t)"
         };
         container = container.child(
             div()
-                .px_3()
-                .py_1p5()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
                 .rounded_md()
                 .bg(ThemeTokens::color(tokens.bg_surface))
                 .border_l_2()
-                .border_color(ThemeTokens::color(tokens.accent))
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(label),
+                .border_color(ThemeTokens::color(border_color))
+                .child(
+                    div()
+                        .id(("thinking-toggle", block_idx))
+                        .cursor_pointer()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .focus(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .tooltip(text_tooltip(tooltip_label, tokens))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.toggle_thinking(block_idx);
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(chevron, 12.0, tokens.text_secondary))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(pres.status_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .when(!show_detail, |el| {
+                                    el.when_some(pres.preview, |el, preview| el.child(preview))
+                                }),
+                        )
+                        .when_some(pres.timer_label, |el, timer| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono_family)
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(timer),
+                            )
+                        }),
+                )
+                .when(show_detail, |el| {
+                    el.child(
+                        div()
+                            .id(("thinking-detail", block_idx))
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(220.0))
+                            .overflow_y_scroll()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(ThemeTokens::color(tokens.border_hairline))
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format_thinking_detail(thinking)),
+                    )
+                }),
         );
     }
 
-    for block in parse_streaming_markdown(markdown) {
-        container = container.child(render_markdown_block(&block, mono_px, mono_family, tokens));
-    }
-    container
+    container.child(render_sanitized_markdown_content(
+        markdown,
+        appearance,
+        tokens,
+        ("chat-md-code", block_idx as u64),
+    ))
 }
 
 fn render_markdown_block(
@@ -1135,10 +1581,14 @@ fn render_markdown_block(
     mono_px: f32,
     mono_family: &'static str,
     tokens: &ThemeTokens,
+    id_prefix: (&'static str, u64),
+    block_idx: usize,
 ) -> impl IntoElement {
     match block {
         MarkdownBlock::Heading { level, spans } => {
             let el = div()
+                .w_full()
+                .min_w_0()
                 .font_weight(FontWeight::BOLD)
                 .text_color(ThemeTokens::color(tokens.text_primary))
                 .child(styled_inline_text(spans, tokens));
@@ -1149,11 +1599,15 @@ fn render_markdown_block(
             }
         }
         MarkdownBlock::Paragraph(spans) => div()
+            .w_full()
+            .min_w_0()
             .text_sm()
             .text_color(ThemeTokens::color(tokens.text_primary))
             .child(styled_inline_text(spans, tokens))
             .into_any_element(),
         MarkdownBlock::BulletItem(spans) => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .gap_2()
             .pl_2()
@@ -1168,6 +1622,8 @@ fn render_markdown_block(
             )
             .into_any_element(),
         MarkdownBlock::NumberedItem { number, spans } => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .gap_2()
             .pl_2()
@@ -1182,6 +1638,8 @@ fn render_markdown_block(
             )
             .into_any_element(),
         MarkdownBlock::Blockquote(spans) => div()
+            .w_full()
+            .min_w_0()
             .pl_3()
             .py_1()
             .border_l_2()
@@ -1192,6 +1650,8 @@ fn render_markdown_block(
             .into_any_element(),
         MarkdownBlock::HorizontalRule => div().w_full().h(px(12.0)).into_any_element(),
         MarkdownBlock::CodeBlock { lang, code, closed } => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .rounded_md()
@@ -1215,6 +1675,16 @@ fn render_markdown_block(
             )
             .child(
                 div()
+                    .id((
+                        id_prefix.0,
+                        id_prefix
+                            .1
+                            .saturating_mul(1_000)
+                            .saturating_add(block_idx as u64),
+                    ))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
                     .p_3()
                     .font_family(mono_family)
                     .text_size(px(mono_px))
@@ -1548,10 +2018,22 @@ fn render_tool_call_row(
 }
 
 fn format_turn_usage_segments(
+    models: &[String],
     elapsed_ms: Option<u64>,
     usage: &zeal_protocol::TurnUsageSummary,
 ) -> Vec<String> {
     let mut parts = Vec::new();
+    if !models.is_empty() {
+        let joined = models
+            .iter()
+            .map(|m| sanitize_single_line(m))
+            .filter(|m| !m.is_empty())
+            .collect::<Vec<_>>()
+            .join(" → ");
+        if !joined.is_empty() {
+            parts.push(joined);
+        }
+    }
     if let Some(ms) = elapsed_ms {
         parts.push(crate::state::format_duration_ms(ms));
     }
@@ -1859,7 +2341,8 @@ fn render_turn_summary(
     };
 
     let summary = &block.summary;
-    let meta_parts = format_turn_usage_segments(summary.elapsed_ms, &summary.usage);
+    let meta_parts =
+        format_turn_usage_segments(&summary.models, summary.elapsed_ms, &summary.usage);
     let meta_text = meta_parts.join(" · ");
 
     // Tier 1: Ordinary completed chat reply — quiet borderless single-line muted footer.
@@ -3688,4 +4171,134 @@ fn render_pull_suggestion(
                     cx.notify();
                 })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        THINKING_PREVIEW_MAX_CHARS, USER_BUBBLE_MAX_WIDTH, build_thinking_row_presentation,
+        compute_reveal_scroll_offset, format_thinking_detail, user_bubble_max_width,
+    };
+
+    #[test]
+    fn user_bubble_max_width_scales_and_clamps() {
+        assert!((user_bubble_max_width(457.0) - 407.0).abs() < 0.01);
+        assert_eq!(user_bubble_max_width(1200.0), USER_BUBBLE_MAX_WIDTH);
+        assert!((user_bubble_max_width(80.0) - 30.0).abs() < 0.01);
+        assert_eq!(user_bubble_max_width(30.0), 0.0);
+        assert_eq!(user_bubble_max_width(0.0), USER_BUBBLE_MAX_WIDTH);
+        assert_eq!(user_bubble_max_width(-10.0), USER_BUBBLE_MAX_WIDTH);
+        assert_eq!(user_bubble_max_width(f32::NAN), USER_BUBBLE_MAX_WIDTH);
+        assert_eq!(user_bubble_max_width(f32::INFINITY), USER_BUBBLE_MAX_WIDTH);
+    }
+
+    #[test]
+    fn thinking_row_bounds_long_single_line_and_hides_char_count() {
+        let long = "x".repeat(2000);
+
+        let streaming = build_thinking_row_presentation(&long, true, Some(7), false)
+            .expect("non-empty thinking produces a row");
+        assert_eq!(streaming.status_label, "Thinking");
+        assert_eq!(streaming.timer_label.as_deref(), Some("7s"));
+        assert!(streaming.has_detail);
+        let streaming_preview = streaming.preview.expect("preview present");
+        assert!(streaming_preview.ends_with('…'));
+        assert!(!streaming_preview.contains('\n'));
+        assert!(streaming_preview.chars().count() <= THINKING_PREVIEW_MAX_CHARS);
+        assert!(!streaming_preview.contains("chars"));
+        assert!(!streaming_preview.contains("2000"));
+
+        let reduced = build_thinking_row_presentation(&long, true, Some(7), true)
+            .expect("non-empty thinking produces a row");
+        assert_eq!(reduced.status_label, "Thinking");
+        assert_eq!(reduced.timer_label, None);
+        assert_eq!(reduced.preview.as_deref(), Some(streaming_preview.as_str()));
+
+        let completed = build_thinking_row_presentation(&long, false, Some(7), false)
+            .expect("completed thinking produces a row");
+        assert_eq!(completed.status_label, "Thought");
+        assert_eq!(completed.timer_label, None);
+        assert_eq!(
+            completed.preview.as_deref(),
+            Some(streaming_preview.as_str())
+        );
+    }
+
+    #[test]
+    fn thinking_row_multiline_uses_first_non_empty_line_and_preserves_detail() {
+        let raw = "\n   \n  First   check  \u{202E}here  \r\nSecond\tline\u{0007}\nThird line";
+
+        let streaming = build_thinking_row_presentation(raw, true, Some(0), false)
+            .expect("multiline thinking produces a row");
+        assert_eq!(streaming.status_label, "Thinking");
+        assert_eq!(streaming.timer_label.as_deref(), Some("0s"));
+        assert_eq!(streaming.preview.as_deref(), Some("First check here…"));
+
+        let completed = build_thinking_row_presentation(raw, false, Some(12), false)
+            .expect("completed multiline thinking produces a row");
+        assert_eq!(completed.status_label, "Thought");
+        assert_eq!(completed.timer_label, None);
+        assert_eq!(completed.preview.as_deref(), Some("First check here…"));
+
+        let detail = format_thinking_detail(raw);
+        assert!(detail.contains("First   check  here  \nSecond\tline\nThird line"));
+        assert!(!detail.contains('\u{202E}'));
+        assert!(!detail.contains('\u{0007}'));
+    }
+
+    #[test]
+    fn thinking_row_omits_empty_whitespace_and_control_only_text() {
+        for empty in ["", "   ", "\n\t\r\n", "\u{202E}\u{0007}"] {
+            assert_eq!(
+                build_thinking_row_presentation(empty, true, Some(3), false),
+                None
+            );
+            assert_eq!(
+                build_thinking_row_presentation(empty, false, None, false),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_row_exact_limit_multiline_stays_within_bound() {
+        let first = "a".repeat(THINKING_PREVIEW_MAX_CHARS);
+        let text = format!("{first}\nsecond line");
+        let pres = build_thinking_row_presentation(&text, false, None, false)
+            .expect("multiline exact-limit thinking produces a row");
+        let preview = pres.preview.expect("preview present");
+        assert!(preview.ends_with('…'));
+        assert_eq!(preview.chars().count(), THINKING_PREVIEW_MAX_CHARS);
+    }
+
+    #[test]
+    fn reveal_scroll_offset_brings_target_into_view_and_clamps() {
+        // Target above viewport scrolls up (offset moves closer to 0.0).
+        let up = compute_reveal_scroll_offset(-1500.0, 2000.0, 100.0, 500.0, -300.0, 60.0);
+        assert_eq!(up, -1010.0);
+
+        // Target below viewport scrolls down (offset becomes more negative).
+        let down = compute_reveal_scroll_offset(-200.0, 2000.0, 100.0, 500.0, 800.0, 60.0);
+        assert_eq!(down, -810.0);
+
+        // Tall target aligns near top margin instead of centering past the start.
+        let tall = compute_reveal_scroll_offset(-500.0, 2000.0, 100.0, 500.0, 600.0, 450.0);
+        assert_eq!(tall, -968.0);
+
+        // Clamps to top (0.0) and bottom (-max_offset).
+        assert_eq!(
+            compute_reveal_scroll_offset(-10.0, 2000.0, 100.0, 500.0, 20.0, 60.0),
+            0.0
+        );
+        assert_eq!(
+            compute_reveal_scroll_offset(-1950.0, 2000.0, 100.0, 500.0, 600.0, 60.0),
+            -2000.0
+        );
+
+        // Non-scrollable transcript stays at 0.0.
+        assert_eq!(
+            compute_reveal_scroll_offset(0.0, 0.0, 100.0, 500.0, 250.0, 60.0),
+            0.0
+        );
+    }
 }

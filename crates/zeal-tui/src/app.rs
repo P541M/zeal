@@ -549,6 +549,7 @@ pub struct TuiApp {
     autonomy_mode: AutonomyMode,
     active_backend: BackendKind,
     model: Option<String>,
+    model_report: Option<zeal_protocol::ModelReport>,
     acp_agent: Option<String>,
     explicit_backend: bool,
     session_backend_known: bool,
@@ -656,6 +657,7 @@ impl TuiApp {
             autonomy_mode: AutonomyMode::Supervised,
             active_backend: BackendKind::Claude,
             model: None,
+            model_report: None,
             acp_agent: None,
             explicit_backend: false,
             session_backend_known: false,
@@ -966,7 +968,17 @@ impl TuiApp {
         self.pending_submission = None;
         self.last_seq = 0;
         self.session_backend_known = false;
+        self.model = None;
         self.acp_agent = None;
+        if let Some(sid) = self.session_id.as_deref()
+            && let Some(summary) = self.sessions.iter().find(|s| s.session_id == sid).cloned()
+        {
+            self.active_backend = summary.active_backend;
+            self.model = summary.model;
+            self.acp_agent = summary.acp_agent;
+            self.autonomy_mode = summary.autonomy_mode;
+            self.session_backend_known = true;
+        }
         self.trust = None;
         self.checkpoints = None;
         if self.pending_extension_section.take().is_some() {
@@ -981,6 +993,7 @@ impl TuiApp {
     fn clear_transcript(&mut self) {
         self.replaying = true;
         self.agent_state = "idle".to_string();
+        self.model_report = None;
         self.rate_limit_notice = None;
         self.reset_turn_progress();
         self.plan_entries.clear();
@@ -1258,11 +1271,11 @@ impl TuiApp {
         let default_model = self
             .parsed_settings_config()
             .map(|cfg| cfg.llm.default_model);
-        let active_native_provider = self
-            .model
-            .as_deref()
-            .or(default_model.as_deref())
-            .map(|m| parse_provider_and_model(m).0);
+        let explicit_model = zeal_protocol::explicit_model(self.model.as_deref());
+        // What a native turn runs: the session's model, else the config default.
+        let effective_model =
+            explicit_model.or_else(|| zeal_protocol::explicit_model(default_model.as_deref()));
+        let active_native_provider = effective_model.map(|m| parse_provider_and_model(m).0);
         let configured_providers = self.configured_native_providers();
         let mut seen_acp: Vec<&str> = Vec::new();
 
@@ -1280,6 +1293,38 @@ impl TuiApp {
                 }
                 ModelModeOption::SetBackend(BackendKind::Native) => {
                     if self.settings_loaded && !configured_providers.is_empty() {
+                        let custom = effective_model.filter(|m| {
+                            let (provider, name) = parse_provider_and_model(m);
+                            self.active_backend == BackendKind::Native
+                                && !(configured_providers.contains(&provider)
+                                    && parse_provider_and_model(canonical_native_model(provider))
+                                        .1
+                                        .eq_ignore_ascii_case(&name))
+                        });
+                        let is_custom_native = custom.is_some();
+                        if let Some(custom) = custom {
+                            let source = if explicit_model.is_some() {
+                                ""
+                            } else {
+                                ", config default"
+                            };
+                            choices.push(ModelModeChoice {
+                                option: ModelModeOption::SetBackend(BackendKind::Native),
+                                label: format!(
+                                    "Backend: Native ({}{source})",
+                                    escape_untrusted(custom)
+                                ),
+                                // The config default stays unpinned.
+                                model: explicit_model.map(str::to_string),
+                                acp_agent: None,
+                                available: self.is_backend_available(
+                                    BackendKind::Native,
+                                    None,
+                                    Some(custom),
+                                ),
+                                is_active: true,
+                            });
+                        }
                         for provider in &configured_providers {
                             let model = canonical_native_model(*provider);
                             choices.push(ModelModeChoice {
@@ -1291,10 +1336,30 @@ impl TuiApp {
                                 model: Some(model.to_string()),
                                 acp_agent: None,
                                 available: Some(true),
-                                is_active: self.active_backend == BackendKind::Native
+                                is_active: !is_custom_native
+                                    && self.active_backend == BackendKind::Native
                                     && active_native_provider == Some(*provider),
                             });
                         }
+                    } else if self.active_backend == BackendKind::Native
+                        && let Some(custom) = explicit_model
+                    {
+                        choices.push(ModelModeChoice {
+                            option: opt.clone(),
+                            label: format!("Backend: Native ({})", escape_untrusted(custom)),
+                            model: Some(custom.to_string()),
+                            acp_agent: None,
+                            available: self.is_backend_available(BackendKind::Native, None, None),
+                            is_active: true,
+                        });
+                        choices.push(ModelModeChoice {
+                            option: opt.clone(),
+                            label: opt.label().to_string(),
+                            model: None,
+                            acp_agent: None,
+                            available: self.is_backend_available(BackendKind::Native, None, None),
+                            is_active: false,
+                        });
                     } else {
                         choices.push(ModelModeChoice {
                             option: opt.clone(),
@@ -1307,14 +1372,36 @@ impl TuiApp {
                     }
                 }
                 ModelModeOption::SetBackend(backend) => {
-                    choices.push(ModelModeChoice {
-                        option: opt.clone(),
-                        label: opt.label().to_string(),
-                        model: None,
-                        acp_agent: None,
-                        available: self.is_backend_available(*backend, None, None),
-                        is_active: self.active_backend == *backend,
-                    });
+                    let available = self.is_backend_available(*backend, None, None);
+                    if self.active_backend == *backend
+                        && let Some(explicit) = zeal_protocol::explicit_model(self.model.as_deref())
+                    {
+                        choices.push(ModelModeChoice {
+                            option: opt.clone(),
+                            label: format!("{} ({})", opt.label(), escape_untrusted(explicit)),
+                            model: Some(explicit.to_string()),
+                            acp_agent: None,
+                            available,
+                            is_active: true,
+                        });
+                        choices.push(ModelModeChoice {
+                            option: opt.clone(),
+                            label: format!("{} (provider default)", opt.label()),
+                            model: None,
+                            acp_agent: None,
+                            available,
+                            is_active: false,
+                        });
+                    } else {
+                        choices.push(ModelModeChoice {
+                            option: opt.clone(),
+                            label: opt.label().to_string(),
+                            model: None,
+                            acp_agent: None,
+                            available,
+                            is_active: self.active_backend == *backend,
+                        });
+                    }
                 }
                 ModelModeOption::SetAcpAgent(agent) => {
                     seen_acp.push(agent);
@@ -1387,6 +1474,17 @@ impl TuiApp {
                 )
             }
         }
+    }
+
+    /// The model that survives `/backend`: naming the active backend again keeps it.
+    pub(crate) fn model_kept_by(
+        &self,
+        backend: BackendKind,
+        acp_agent: Option<&str>,
+    ) -> Option<String> {
+        let same_target = backend == self.active_backend
+            && (backend != BackendKind::Acp || acp_agent == self.acp_agent.as_deref());
+        same_target.then(|| self.model.clone()).flatten()
     }
 
     /// Builds the command that changes the backend of the current session. A conversation
@@ -2281,6 +2379,16 @@ impl TuiApp {
             }
             ServerEvent::SessionList { sessions } => {
                 self.sessions = sessions;
+                if let Some(sid) = self.session_id.as_deref()
+                    && let Some(summary) =
+                        self.sessions.iter().find(|s| s.session_id == sid).cloned()
+                {
+                    self.active_backend = summary.active_backend;
+                    self.model = summary.model;
+                    self.acp_agent = summary.acp_agent;
+                    self.autonomy_mode = summary.autonomy_mode;
+                    self.session_backend_known = true;
+                }
                 if let ActiveModal::Sessions { selected } = &mut self.active_modal {
                     *selected = (*selected).min(self.sessions.len());
                 }
@@ -2550,6 +2658,9 @@ impl TuiApp {
                 if let Some(out) = output_tokens {
                     self.output_tokens = self.output_tokens.saturating_add(out);
                 }
+            }
+            ServerEvent::ModelReported { report } => {
+                self.model_report = Some(report);
             }
             ServerEvent::RateLimitHit {
                 backend,
@@ -3174,6 +3285,58 @@ impl TuiApp {
         self.transcript_follow_bottom.set(true);
     }
 
+    fn status_backend_label(&self) -> String {
+        if self.active_backend == BackendKind::Acp {
+            return match self
+                .acp_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(agent) => format!("acp/{}", escape_untrusted(agent)),
+                None => "acp".to_string(),
+            };
+        }
+        let explicit = zeal_protocol::explicit_model(self.model.as_deref());
+        let config_default = if explicit.is_none()
+            && self.active_backend == BackendKind::Native
+            && self.settings_loaded
+        {
+            self.parsed_settings_config().and_then(|cfg| {
+                zeal_protocol::explicit_model(Some(&cfg.llm.default_model)).map(ToString::to_string)
+            })
+        } else {
+            None
+        };
+        let selection = explicit.or(config_default.as_deref());
+        let backend = self.active_backend.as_str();
+        match zeal_protocol::identify_model(
+            self.active_backend,
+            selection,
+            self.model_report.as_ref(),
+        ) {
+            zeal_protocol::ModelIdentity::Default => format!("{backend}/default"),
+            zeal_protocol::ModelIdentity::DefaultConfirmed { model } => {
+                format!("{backend}/{} (default)", escape_untrusted(model))
+            }
+            zeal_protocol::ModelIdentity::Requested { model }
+            | zeal_protocol::ModelIdentity::Confirmed { model } => {
+                if explicit.is_none() && config_default.is_some() {
+                    format!("{backend}/{} (default)", escape_untrusted(model))
+                } else {
+                    format!("{backend}/{}", escape_untrusted(model))
+                }
+            }
+            zeal_protocol::ModelIdentity::AnsweredBy { requested, model } => {
+                format!(
+                    "{backend}/{} → {}",
+                    escape_untrusted(requested),
+                    escape_untrusted(model)
+                )
+            }
+        }
+    }
+
     /// Renders the Option A single-column TUI layout into `frame`.
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
@@ -3251,10 +3414,7 @@ impl TuiApp {
 
         // 1. Top status bar (1 line)
         let session_label = self.session_id.as_deref().unwrap_or("<creating>");
-        let backend_label = match self.model.as_deref() {
-            Some(m) => format!("{}/{m}", self.active_backend.as_str()),
-            None => self.active_backend.as_str().to_string(),
-        };
+        let backend_label = self.status_backend_label();
         let limit_suffix = self
             .rate_limit_notice
             .as_deref()
@@ -3294,7 +3454,7 @@ impl TuiApp {
                 .unwrap_or_default();
             format!(" | Plan: {done}/{total}{active}")
         };
-        let status_text = format!(
+        let full_status = format!(
             "Zeal | {} | {} | {:?} | {} | {} | tok:{}/{}{plan_suffix}{limit_suffix}{cooldown_suffix}{trust_suffix}",
             self.mode.as_str(),
             backend_label,
@@ -3304,6 +3464,16 @@ impl TuiApp {
             self.input_tokens,
             self.output_tokens,
         );
+        let status_text = if full_status.chars().count() > usize::from(area.width)
+            && !trust_suffix.is_empty()
+        {
+            format!(
+                "Zeal | {} | {:?} | {} | {}{plan_suffix}{limit_suffix}{cooldown_suffix}{trust_suffix}",
+                backend_label, self.autonomy_mode, session_label, self.agent_state,
+            )
+        } else {
+            full_status
+        };
         let status_text = match &self.disconnected {
             Some(_) if self.reconnecting => "[DISCONNECTED] Reconnecting…".to_string(),
             Some(reason) => format!("[DISCONNECTED] {}", escape_untrusted(reason)),
@@ -4160,6 +4330,18 @@ impl TuiApp {
         };
 
         let mut meta = Vec::new();
+        if !summary.models.is_empty() {
+            let joined = summary
+                .models
+                .iter()
+                .map(|m| escape_untrusted(m))
+                .filter(|m| !m.is_empty())
+                .collect::<Vec<_>>()
+                .join(" → ");
+            if !joined.is_empty() {
+                meta.push(joined);
+            }
+        }
         if let Some(ms) = summary.elapsed_ms {
             meta.push(format_tui_duration_ms(ms));
         }
@@ -8713,6 +8895,7 @@ mod tests {
                     pre_shell_checkpoint_ids: Vec::new(),
                     checkpoint_failed: None,
                     pull_requests: Vec::new(),
+                    models: Vec::new(),
                 }),
             },
         });
@@ -8785,6 +8968,7 @@ mod tests {
                         state: None,
                         source: TurnPullRequestSource::Linked,
                     }],
+                    models: Vec::new(),
                 }),
             },
         });
@@ -8799,5 +8983,258 @@ mod tests {
         assert!(all_text.contains("build PASS · lint NOT RUN · test FAIL (cargo test)"));
         assert!(all_text.contains("Checkpoint: cp_1234abcd [/rewind]"));
         assert!(all_text.contains("PR: Acme/Zeal#99 (Linked)"));
+    }
+
+    #[test]
+    fn status_bar_names_the_model_only_when_it_is_known() {
+        use zeal_protocol::ModelReport;
+
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        // Default Claude, no report -> claude/default
+        assert_eq!(app.status_backend_label(), "claude/default");
+
+        // Default confirmed -> claude/<model> (default)
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 2,
+            event: ServerEvent::ModelReported {
+                report: ModelReport {
+                    turn_seq: 1,
+                    backend: BackendKind::Claude,
+                    requested: None,
+                    model: "claude-opus-4-8".to_string(),
+                },
+            },
+        });
+        assert_eq!(
+            app.status_backend_label(),
+            "claude/claude-opus-4-8 (default)"
+        );
+
+        // Explicit Codex model -> codex/gpt-5.4
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 3,
+            event: ServerEvent::SessionUpdated {
+                session_id: "s1".to_string(),
+                autonomy_mode: AutonomyMode::Supervised,
+                active_backend: BackendKind::Codex,
+                model: Some("gpt-5.4".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+        });
+        assert_eq!(app.status_backend_label(), "codex/gpt-5.4");
+
+        // AnsweredBy -> claude/opus → claude-opus-4-8
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 4,
+            event: ServerEvent::SessionUpdated {
+                session_id: "s1".to_string(),
+                autonomy_mode: AutonomyMode::Supervised,
+                active_backend: BackendKind::Claude,
+                model: Some("opus".to_string()),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+        });
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 5,
+            event: ServerEvent::ModelReported {
+                report: ModelReport {
+                    turn_seq: 4,
+                    backend: BackendKind::Claude,
+                    requested: Some("opus".to_string()),
+                    model: "claude-opus-4-8".to_string(),
+                },
+            },
+        });
+        assert_eq!(app.status_backend_label(), "claude/opus → claude-opus-4-8");
+
+        // Escape sequence in reported ID must be neutralized.
+        app.apply_event(EventEnvelope {
+            session_id: "s1".to_string(),
+            seq: 6,
+            event: ServerEvent::ModelReported {
+                report: ModelReport {
+                    turn_seq: 4,
+                    backend: BackendKind::Claude,
+                    requested: Some("opus".to_string()),
+                    model: "bad\x1b[31m-id".to_string(),
+                },
+            },
+        });
+        assert!(!app.status_backend_label().contains('\x1b'));
+
+        // Session switch clears previous session's model and report.
+        app.reset_for_session(Some("s2".to_string()));
+        assert_eq!(app.model, None);
+        assert_eq!(app.model_report, None);
+
+        // SessionList on resume populates stored model & backend for the active session.
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::SessionList {
+                sessions: vec![SessionSummary {
+                    session_id: "s2".to_string(),
+                    title: "Resumed".to_string(),
+                    workspace_root: "C:\\repo".to_string(),
+                    autonomy_mode: AutonomyMode::Supervised,
+                    active_backend: BackendKind::Codex,
+                    model: Some("my-custom-codex".to_string()),
+                    acp_agent: None,
+                    reasoning_effort: None,
+                    pinned: false,
+                    archived: false,
+                    last_message_at: 1,
+                    created_at: 1,
+                }],
+            },
+        });
+        assert_eq!(app.status_backend_label(), "codex/my-custom-codex");
+
+        // Native without explicit model shows native/default until settings load, then
+        // native/<config default> (default).
+        app.active_backend = BackendKind::Native;
+        app.model = None;
+        assert_eq!(app.status_backend_label(), "native/default");
+        app.settings_raw_toml = Some(SecretText::new(
+            "[llm]\ndefault_model = \"openai/gpt-5.4\"\n".to_string(),
+        ));
+        app.settings_loaded = true;
+        assert_eq!(
+            app.status_backend_label(),
+            "native/openai/gpt-5.4 (default)"
+        );
+
+        // ACP shows acp/<agent>.
+        app.active_backend = BackendKind::Acp;
+        app.acp_agent = Some("agy".to_string());
+        assert_eq!(app.status_backend_label(), "acp/agy");
+    }
+
+    #[test]
+    fn reselecting_the_active_backend_keeps_a_custom_model() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.active_backend = BackendKind::Claude;
+        app.model = Some("my-org/custom-claude".to_string());
+
+        let choices = app.model_mode_choices();
+        let claude_rows: Vec<_> = choices
+            .iter()
+            .filter(|c| c.option == ModelModeOption::SetBackend(BackendKind::Claude))
+            .collect();
+        assert_eq!(claude_rows.len(), 2);
+        assert!(claude_rows[0].is_active);
+        assert_eq!(
+            claude_rows[0].label,
+            "Backend: Claude Code (my-org/custom-claude)"
+        );
+        assert_eq!(
+            claude_rows[0].model.as_deref(),
+            Some("my-org/custom-claude")
+        );
+        assert!(!claude_rows[1].is_active);
+        assert_eq!(
+            claude_rows[1].label,
+            "Backend: Claude Code (provider default)"
+        );
+        assert_eq!(claude_rows[1].model, None);
+
+        // Native with a non-canonical custom model adds an active row and leaves canonical inactive.
+        app.active_backend = BackendKind::Native;
+        app.model = Some("anthropic/my-custom-native".to_string());
+        app.settings_loaded = true;
+        app.provider_keys = vec![ProviderKeyStatus {
+            provider: LlmProviderKind::Anthropic,
+            source: ApiKeySource::Keychain,
+        }];
+        let native_choices: Vec<_> = app
+            .model_mode_choices()
+            .into_iter()
+            .filter(|c| c.option == ModelModeOption::SetBackend(BackendKind::Native))
+            .collect();
+        assert_eq!(native_choices.len(), 2);
+        assert!(native_choices[0].is_active);
+        assert_eq!(
+            native_choices[0].model.as_deref(),
+            Some("anthropic/my-custom-native")
+        );
+        assert!(!native_choices[1].is_active);
+
+        // A custom config default is the active row and selecting it sends no model.
+        app.model = None;
+        app.settings_raw_toml = Some(SecretText::new(
+            "[llm]\ndefault_model = \"anthropic/my-custom-default\"\n".to_string(),
+        ));
+        let choices = app.model_mode_choices();
+        let row = choices.iter().position(|c| {
+            c.option == ModelModeOption::SetBackend(BackendKind::Native) && c.is_active
+        });
+        let row = row.expect("an active native row");
+        assert!(choices[row].label.contains("anthropic/my-custom-default"));
+        assert_eq!(choices[row].model, None);
+        assert_eq!(
+            app.apply_model_mode_choice(row, true),
+            Some(ClientCommand::SetSessionBackend {
+                session_id: "s1".to_string(),
+                backend: BackendKind::Native,
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            })
+        );
+        let saved = app.take_commands();
+        assert!(matches!(
+            &saved[..],
+            [ClientCommand::UpdateSettings { raw_toml, .. }]
+                if raw_toml.expose().contains("anthropic/my-custom-default")
+        ));
+
+        // A canonical default without the provider prefix adds no extra row.
+        app.settings_raw_toml = Some(SecretText::new(
+            "[llm]\ndefault_model = \"claude-sonnet-4-6\"\n".to_string(),
+        ));
+        let native_choices: Vec<_> = app
+            .model_mode_choices()
+            .into_iter()
+            .filter(|c| c.option == ModelModeOption::SetBackend(BackendKind::Native))
+            .collect();
+        assert_eq!(native_choices.len(), 1);
+        assert!(native_choices[0].is_active);
+    }
+
+    #[test]
+    fn a_model_report_does_not_split_the_streaming_reply() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        for (seq, event) in [
+            ServerEvent::TokenDelta {
+                text: "Hel".to_string(),
+            },
+            ServerEvent::ModelReported {
+                report: zeal_protocol::ModelReport {
+                    turn_seq: 1,
+                    backend: BackendKind::Claude,
+                    requested: None,
+                    model: "claude-opus-4-8".to_string(),
+                },
+            },
+            ServerEvent::TokenDelta {
+                text: "lo".to_string(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.apply_event(EventEnvelope {
+                session_id: "s1".to_string(),
+                seq: seq as u64 + 1,
+                event,
+            });
+        }
+        assert_eq!(app.items, [TranscriptItem::Assistant("Hello".to_string())]);
     }
 }

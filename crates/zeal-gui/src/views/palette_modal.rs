@@ -7,7 +7,7 @@ use crate::icons::{Icon, lucide_icon};
 use crate::palette::{PaletteAction, PaletteDisplayRow, build_palette_display_rows};
 use crate::state::{NewProjectField, NewProjectMode};
 use crate::theme::{ThemeTokens, radius};
-use crate::views::{ZealGuiApp, caret_bar};
+use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
 use gpui::{
     Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, Styled, div,
     prelude::*, px, uniform_list,
@@ -430,6 +430,221 @@ pub(crate) fn render_confirmation_modal(
     )
 }
 
+const NEW_PROJECT_FOLDER_VISIBLE_CHARS: usize = 40;
+const NEW_PROJECT_NAME_VISIBLE_CHARS: usize = 52;
+const NEW_PROJECT_PREVIEW_VISIBLE_CHARS: usize = 54;
+
+/// Splits a path into `(root_with_sep, rest, preferred_sep)`.
+///
+/// Recognizes Windows UNC shares (`\\server\share\` or `//server/share/`),
+/// Windows drive roots (`C:\` or `C:/`), and Unix roots (`/`).
+fn split_path_root(path: &str) -> (&str, &str, char) {
+    let sep = if path.contains('\\') { '\\' } else { '/' };
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && (path.starts_with(r"\\") || path.starts_with("//")) {
+        let unc_sep = if path.starts_with(r"\\") { '\\' } else { '/' };
+        let after_prefix = &path[2..];
+        if let Some(server_end) = after_prefix.find(['\\', '/'])
+            && server_end > 0
+        {
+            let after_server = &after_prefix[server_end + 1..];
+            let share_end = after_server.find(['\\', '/']).unwrap_or(after_server.len());
+            if share_end > 0 {
+                let root_end = 2 + server_end + 1 + share_end;
+                let with_sep = if path
+                    .as_bytes()
+                    .get(root_end)
+                    .is_some_and(|b| *b == b'\\' || *b == b'/')
+                {
+                    root_end + 1
+                } else {
+                    root_end
+                };
+                return (&path[..with_sep], &path[with_sep..], unc_sep);
+            }
+        }
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return (&path[..3], &path[3..], bytes[2] as char);
+    }
+    if let Some(rest) = path.strip_prefix('/') {
+        return (&path[..1], rest, '/');
+    }
+    ("", path, sep)
+}
+
+/// Elides the middle of a filesystem path to at most `max_chars` characters while
+/// preserving its root (drive letter, UNC share, or Unix `/`) and trailing segments.
+pub(crate) fn elide_path_middle(path: &str, max_chars: usize) -> String {
+    let total_chars = path.chars().count();
+    if total_chars <= max_chars {
+        return path.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+
+    let (root, rest, sep) = split_path_root(path);
+    let segments: Vec<&str> = rest
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let has_trailing_sep = !segments.is_empty() && (rest.ends_with('\\') || rest.ends_with('/'));
+
+    let prefix = format!("{root}…");
+    let prefix_chars = prefix.chars().count();
+
+    if segments.is_empty() || prefix_chars >= max_chars {
+        let tail: Vec<char> = path.chars().collect();
+        let keep = max_chars.saturating_sub(1);
+        let tail_str: String = tail[tail.len().saturating_sub(keep)..].iter().collect();
+        return format!("…{tail_str}");
+    }
+
+    let mut kept_len = 0usize;
+    let mut kept_start = segments.len();
+    for (idx, segment) in segments.iter().enumerate().rev() {
+        let seg_chars = segment.chars().count();
+        let added = if kept_start == segments.len() {
+            seg_chars + usize::from(has_trailing_sep)
+        } else {
+            1 + seg_chars
+        };
+        if prefix_chars + 1 + kept_len + added <= max_chars {
+            kept_len += added;
+            kept_start = idx;
+        } else {
+            break;
+        }
+    }
+
+    if kept_start < segments.len() {
+        let mut tail = segments[kept_start..].join(&sep.to_string());
+        if has_trailing_sep {
+            tail.push(sep);
+        }
+        return format!("{prefix}{sep}{tail}");
+    }
+
+    // Even the final segment alone exceeds the remaining budget: show its tail chars.
+    let last = segments[segments.len() - 1];
+    let budget = max_chars.saturating_sub(prefix_chars + 1 + usize::from(has_trailing_sep));
+    if budget == 0 {
+        return prefix;
+    }
+    let last_chars: Vec<char> = last.chars().collect();
+    let tail_str: String = last_chars[last_chars.len().saturating_sub(budget)..]
+        .iter()
+        .collect();
+    let mut out = format!("{prefix}{sep}{tail_str}");
+    if has_trailing_sep {
+        out.push(sep);
+    }
+    out
+}
+
+/// Horizontal display slice of a single-line editable field centered around the caret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EditableTextWindow {
+    pub(crate) before: String,
+    pub(crate) after: String,
+    pub(crate) clipped_left: bool,
+    pub(crate) clipped_right: bool,
+}
+
+/// Computes a caret-following horizontal window of `text` without mutating it.
+pub(crate) fn editable_text_window(
+    text: &str,
+    cursor_byte: usize,
+    max_chars: usize,
+) -> EditableTextWindow {
+    let mut clamped = cursor_byte.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len();
+    let cursor_char = text[..clamped].chars().count();
+
+    if max_chars == 0 {
+        return EditableTextWindow {
+            before: String::new(),
+            after: String::new(),
+            clipped_left: cursor_char > 0,
+            clipped_right: cursor_char < total,
+        };
+    }
+
+    if total <= max_chars {
+        return EditableTextWindow {
+            before: text[..clamped].to_string(),
+            after: text[clamped..].to_string(),
+            clipped_left: false,
+            clipped_right: false,
+        };
+    }
+
+    let lookahead = (max_chars / 4).min(8);
+    let mut start = cursor_char.saturating_sub(max_chars.saturating_sub(lookahead));
+    let mut end = (start + max_chars).min(total);
+    if end < cursor_char {
+        end = cursor_char;
+        start = end.saturating_sub(max_chars);
+    }
+    if end - start < max_chars {
+        start = total.saturating_sub(max_chars);
+        end = total;
+    }
+
+    let mut clipped_left = start > 0;
+    let mut clipped_right = end < total;
+    if max_chars >= 3 {
+        if clipped_left && start < cursor_char {
+            start += 1;
+        }
+        if clipped_right && end > cursor_char {
+            end -= 1;
+        }
+        clipped_left = start > 0;
+        clipped_right = end < total;
+    }
+
+    let before_slice: String = chars[start..cursor_char].iter().collect();
+    let after_slice: String = chars[cursor_char..end].iter().collect();
+    EditableTextWindow {
+        before: if clipped_left {
+            format!("…{before_slice}")
+        } else {
+            before_slice
+        },
+        after: if clipped_right {
+            format!("{after_slice}…")
+        } else {
+            after_slice
+        },
+        clipped_left,
+        clipped_right,
+    }
+}
+
+fn sanitized_with_cursor(raw: &str, cursor_byte: usize) -> (String, usize) {
+    let mut idx = cursor_byte.min(raw.len());
+    while idx > 0 && !raw.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    let before = sanitize_single_line(&raw[..idx]);
+    let after = sanitize_single_line(&raw[idx..]);
+    let cursor = before.len();
+    (format!("{before}{after}"), cursor)
+}
+
 /// Shared Open Folder / Create New project form fields reused by both the
 /// standalone Add Project modal and the desktop onboarding dialog.
 pub(crate) fn render_new_project_form_fields(
@@ -440,31 +655,57 @@ pub(crate) fn render_new_project_form_fields(
     let modal = &app.state.new_project_modal;
     let mode = modal.mode;
     let focus = modal.focus;
-    let name_display = if modal.name.is_empty() {
-        if mode == NewProjectMode::CreateNew {
-            "my-project".to_string()
-        } else {
-            "Optional project label…".to_string()
-        }
+    let name_focused = focus == NewProjectField::Name;
+    let folder_focused = focus == NewProjectField::Folder;
+    let name_empty = modal.name.is_empty();
+    let folder_empty = modal.folder.is_empty();
+    let (sanitized_name, name_cursor) =
+        sanitized_with_cursor(&modal.name, modal.cursor_byte_offset(NewProjectField::Name));
+    let (sanitized_folder, folder_cursor) = sanitized_with_cursor(
+        &modal.folder,
+        modal.cursor_byte_offset(NewProjectField::Folder),
+    );
+    let name_placeholder = if mode == NewProjectMode::CreateNew {
+        "my-project".to_string()
     } else {
-        sanitize_single_line(&modal.name)
+        "Optional project label…".to_string()
     };
-    let folder_display = if modal.folder.is_empty() {
-        if mode == NewProjectMode::CreateNew {
-            "Parent directory…".to_string()
-        } else {
-            "Select or enter folder path…".to_string()
-        }
+    let folder_placeholder = if mode == NewProjectMode::CreateNew {
+        "Parent directory…".to_string()
     } else {
-        sanitize_single_line(&modal.folder)
+        "Select or enter folder path…".to_string()
     };
-    let preview_path = modal.target_path().map(|p| {
+    let name_window = (name_focused && !name_empty).then(|| {
+        editable_text_window(&sanitized_name, name_cursor, NEW_PROJECT_NAME_VISIBLE_CHARS)
+    });
+    let folder_window = (folder_focused && !folder_empty).then(|| {
+        editable_text_window(
+            &sanitized_folder,
+            folder_cursor,
+            NEW_PROJECT_FOLDER_VISIBLE_CHARS,
+        )
+    });
+    let folder_elided = (!folder_focused && !folder_empty)
+        .then(|| elide_path_middle(&sanitized_folder, NEW_PROJECT_FOLDER_VISIBLE_CHARS));
+    let folder_tooltip = (!folder_empty).then(|| sanitized_folder.clone());
+    let expand_preview = folder_focused || (mode == NewProjectMode::CreateNew && name_focused);
+    let preview_info = modal.target_path().map(|p| {
         let label = if mode == NewProjectMode::CreateNew {
             "Creates"
         } else {
             "Opens"
         };
-        format!("{label}: {}", sanitize_single_line(&p.to_string_lossy()))
+        let target_str = sanitize_single_line(&p.to_string_lossy());
+        let full = format!("{label}: {target_str}");
+        let display = if expand_preview {
+            full.clone()
+        } else {
+            format!(
+                "{label}: {}",
+                elide_path_middle(&target_str, NEW_PROJECT_PREVIEW_VISIBLE_CHARS)
+            )
+        };
+        (display, full)
     });
     let init_git = modal.init_git;
     let error_msg = modal.error.clone();
@@ -507,7 +748,9 @@ pub(crate) fn render_new_project_form_fields(
                         .child("Open existing folder")
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.new_project_modal.mode = NewProjectMode::OpenExisting;
-                            app.state.new_project_modal.focus = NewProjectField::Folder;
+                            app.state
+                                .new_project_modal
+                                .set_focus(NewProjectField::Folder);
                             app.state.new_project_modal.error = None;
                             cx.notify();
                         })),
@@ -534,7 +777,7 @@ pub(crate) fn render_new_project_form_fields(
                         .child("Create new project")
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.new_project_modal.mode = NewProjectMode::CreateNew;
-                            app.state.new_project_modal.focus = NewProjectField::Name;
+                            app.state.new_project_modal.set_focus(NewProjectField::Name);
                             app.state.new_project_modal.error = None;
                             cx.notify();
                         })),
@@ -565,7 +808,7 @@ pub(crate) fn render_new_project_form_fields(
                         .py_2()
                         .rounded_xl()
                         .border_1()
-                        .border_color(ThemeTokens::color(if focus == NewProjectField::Name {
+                        .border_color(ThemeTokens::color(if name_focused {
                             tokens.border_focus
                         } else {
                             tokens.border_hairline
@@ -573,23 +816,36 @@ pub(crate) fn render_new_project_form_fields(
                         .bg(ThemeTokens::color(tokens.bg_canvas))
                         .flex()
                         .items_center()
+                        .overflow_hidden()
                         .text_xs()
-                        .text_color(ThemeTokens::color(if modal.name.is_empty() {
+                        .text_color(ThemeTokens::color(if name_empty {
                             tokens.text_secondary
                         } else {
                             tokens.text_primary
                         }))
-                        .when(
-                            focus == NewProjectField::Name && modal.name.is_empty(),
-                            |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                        )
-                        .child(div().min_w_0().truncate().child(name_display))
-                        .when(
-                            focus == NewProjectField::Name && !modal.name.is_empty(),
-                            |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                        )
+                        .when_some(name_window, |row, win| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .when(!win.before.is_empty(), |el| el.child(win.before))
+                                    .child(caret_bar(app.caret_visible, 13.0, tokens))
+                                    .when(!win.after.is_empty(), |el| el.child(win.after)),
+                            )
+                        })
+                        .when(name_empty, |row| {
+                            row.when(name_focused, |r| {
+                                r.child(caret_bar(app.caret_visible, 13.0, tokens))
+                            })
+                            .child(div().min_w_0().truncate().child(name_placeholder))
+                        })
+                        .when(!name_focused && !name_empty, |row| {
+                            row.child(div().min_w_0().truncate().child(sanitized_name))
+                        })
                         .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.new_project_modal.focus = NewProjectField::Name;
+                            app.state.new_project_modal.set_focus(NewProjectField::Name);
                             cx.notify();
                         })),
                 ),
@@ -625,33 +881,49 @@ pub(crate) fn render_new_project_form_fields(
                                 .py_2()
                                 .rounded_xl()
                                 .border_1()
-                                .border_color(ThemeTokens::color(
-                                    if focus == NewProjectField::Folder {
-                                        tokens.border_focus
-                                    } else {
-                                        tokens.border_hairline
-                                    },
-                                ))
+                                .border_color(ThemeTokens::color(if folder_focused {
+                                    tokens.border_focus
+                                } else {
+                                    tokens.border_hairline
+                                }))
                                 .bg(ThemeTokens::color(tokens.bg_canvas))
                                 .flex()
                                 .items_center()
+                                .overflow_hidden()
                                 .text_xs()
-                                .text_color(ThemeTokens::color(if modal.folder.is_empty() {
+                                .text_color(ThemeTokens::color(if folder_empty {
                                     tokens.text_secondary
                                 } else {
                                     tokens.text_primary
                                 }))
-                                .when(
-                                    focus == NewProjectField::Folder && modal.folder.is_empty(),
-                                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                                )
-                                .child(div().min_w_0().truncate().child(folder_display))
-                                .when(
-                                    focus == NewProjectField::Folder && !modal.folder.is_empty(),
-                                    |row| row.child(caret_bar(app.caret_visible, 13.0, tokens)),
-                                )
+                                .when_some(folder_tooltip, |el, full| {
+                                    el.tooltip(text_tooltip(full, tokens))
+                                })
+                                .when_some(folder_window, |row, win| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .when(!win.before.is_empty(), |el| el.child(win.before))
+                                            .child(caret_bar(app.caret_visible, 13.0, tokens))
+                                            .when(!win.after.is_empty(), |el| el.child(win.after)),
+                                    )
+                                })
+                                .when(folder_empty, |row| {
+                                    row.when(folder_focused, |r| {
+                                        r.child(caret_bar(app.caret_visible, 13.0, tokens))
+                                    })
+                                    .child(div().min_w_0().truncate().child(folder_placeholder))
+                                })
+                                .when_some(folder_elided, |row, display| {
+                                    row.child(div().min_w_0().truncate().child(display))
+                                })
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.state.new_project_modal.focus = NewProjectField::Folder;
+                                    app.state
+                                        .new_project_modal
+                                        .set_focus(NewProjectField::Folder);
                                     cx.notify();
                                 })),
                         )
@@ -677,13 +949,17 @@ pub(crate) fn render_new_project_form_fields(
                                 })),
                         ),
                 )
-                .when_some(preview_path, |col, path| {
+                .when_some(preview_info, |col, (display, full)| {
                     col.child(
                         div()
+                            .id("new-project-target-preview")
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .truncate()
-                            .child(path),
+                            .tooltip(text_tooltip(full, tokens))
+                            .when(!expand_preview, Styled::truncate)
+                            .child(display),
                     )
                 }),
         )
@@ -891,4 +1167,157 @@ pub(crate) fn render_new_project_modal(
                 |el, delta| el.opacity(delta),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{NewProjectModalState, strip_windows_verbatim_prefix};
+    use std::path::PathBuf;
+
+    #[test]
+    fn elide_path_middle_preserves_windows_drive_and_distinguishing_tails() {
+        let a = r"C:\Users\Developer\Workspaces\Organization\LongProjectGroup\Service\alpha";
+        let b = r"C:\Users\Developer\Workspaces\Organization\LongProjectGroup\Service\beta";
+        let ea = elide_path_middle(a, 40);
+        let eb = elide_path_middle(b, 40);
+        assert!(ea.starts_with(r"C:\…\"), "unexpected prefix: {ea}");
+        assert!(eb.starts_with(r"C:\…\"), "unexpected prefix: {eb}");
+        assert!(ea.ends_with(r"\alpha"), "lost leaf segment: {ea}");
+        assert!(eb.ends_with(r"\beta"), "lost leaf segment: {eb}");
+        assert_ne!(ea, eb);
+        assert!(ea.chars().count() <= 40);
+        assert!(eb.chars().count() <= 40);
+    }
+
+    #[test]
+    fn elide_path_middle_preserves_unc_share_and_handles_spaces_unicode() {
+        let a =
+            r"\\fileserver\engineering-share\teams\platform\monorepo\日本語 プロジェクト\sibling-a";
+        let b =
+            r"\\fileserver\engineering-share\teams\platform\monorepo\日本語 プロジェクト\sibling-b";
+        let ea = elide_path_middle(a, 54);
+        let eb = elide_path_middle(b, 54);
+        assert!(
+            ea.starts_with(r"\\fileserver\engineering-share\…\"),
+            "unexpected UNC prefix: {ea}"
+        );
+        assert!(ea.ends_with(r"\sibling-a"), "lost UNC leaf: {ea}");
+        assert!(eb.ends_with(r"\sibling-b"), "lost UNC leaf: {eb}");
+        assert_ne!(ea, eb);
+        assert!(ea.chars().count() <= 54);
+        assert!(eb.chars().count() <= 54);
+    }
+
+    #[test]
+    fn elide_path_middle_handles_single_oversized_segment_with_unicode() {
+        let path = r"C:\super-long-日本語-folder-name-with-spaces-and-more-characters-here";
+        let elided = elide_path_middle(path, 24);
+        assert!(elided.starts_with(r"C:\…\"), "unexpected: {elided}");
+        assert!(elided.ends_with("here"), "expected tail chars: {elided}");
+        assert!(elided.chars().count() <= 24);
+    }
+
+    #[test]
+    fn editable_text_window_follows_caret_at_home_middle_and_end() {
+        let text = r"C:\Users\Developer\Workspaces\日本語 プロジェクト\services\my-awesome-app";
+        let home = editable_text_window(text, 0, 28);
+        assert_eq!(home.before, "");
+        assert!(!home.clipped_left);
+        assert!(home.clipped_right);
+        assert!(home.after.starts_with(r"C:\Users\"));
+        assert!(home.after.ends_with('…'));
+
+        let mid_byte = text.find("日本語").expect("utf8 marker");
+        let mid = editable_text_window(text, mid_byte, 28);
+        assert!(mid.clipped_left);
+        assert!(mid.clipped_right);
+        assert!(mid.before.starts_with('…'));
+        assert!(mid.after.starts_with("日本語"));
+        assert!(mid.after.ends_with('…'));
+
+        let end = editable_text_window(text, text.len(), 28);
+        assert!(end.clipped_left);
+        assert!(!end.clipped_right);
+        assert!(end.before.starts_with('…'));
+        assert!(end.before.ends_with("my-awesome-app"));
+        assert_eq!(end.after, "");
+    }
+
+    #[test]
+    fn new_project_modal_cursor_navigation_and_utf8_safety() {
+        let mut modal = NewProjectModalState::default();
+        modal.open_for_mode("", NewProjectMode::OpenExisting);
+        modal.insert_str("C:\\café\\app");
+        assert_eq!(
+            modal.cursor_byte_offset(NewProjectField::Folder),
+            modal.folder.len()
+        );
+
+        // Move home, right past "C:\\café", insert suffix, verify caret & intact UTF-8.
+        modal.move_home();
+        assert_eq!(modal.cursor_byte_offset(NewProjectField::Folder), 0);
+        for _ in 0..7 {
+            modal.move_right();
+        }
+        modal.insert_str("-2");
+        assert_eq!(modal.folder, "C:\\café-2\\app");
+
+        // Backspace removes '2', delete removes '\\'.
+        modal.backspace();
+        assert_eq!(modal.folder, "C:\\café-\\app");
+        modal.delete();
+        assert_eq!(modal.folder, "C:\\café-app");
+
+        // Mid-codepoint cursor is clamped down safely.
+        modal.folder_cursor = Some(7); // inside 'é' (bytes 6..8)
+        assert_eq!(modal.cursor_byte_offset(NewProjectField::Folder), 6);
+        modal.move_end();
+        assert_eq!(
+            modal.cursor_byte_offset(NewProjectField::Folder),
+            modal.folder.len()
+        );
+
+        // Rendering a window never mutates modal.folder.
+        let before = modal.folder.clone();
+        let _ = editable_text_window(&modal.folder, 0, 6);
+        let _ = elide_path_middle(&modal.folder, 8);
+        assert_eq!(modal.folder, before);
+    }
+
+    #[test]
+    fn new_project_target_path_and_verbatim_prefix_strip() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\repo"),
+            r"C:\Users\dev\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\fileserver\share\team\repo"),
+            r"\\fileserver\share\team\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\fileserver\share\team\repo"),
+            r"\\fileserver\share\team\repo"
+        );
+
+        let mut modal = NewProjectModalState::default();
+        modal.open_for_mode("", NewProjectMode::OpenExisting);
+        modal.folder = r"\\fileserver\engineering-share\日本語 プロジェクト\alpha".to_string();
+        assert_eq!(
+            modal.target_path(),
+            Some(PathBuf::from(
+                r"\\fileserver\engineering-share\日本語 プロジェクト\alpha"
+            ))
+        );
+
+        modal.mode = NewProjectMode::CreateNew;
+        modal.name = "new app".to_string();
+        assert_eq!(
+            modal.target_path(),
+            Some(
+                PathBuf::from(r"\\fileserver\engineering-share\日本語 プロジェクト\alpha")
+                    .join("new app")
+            )
+        );
+    }
 }
