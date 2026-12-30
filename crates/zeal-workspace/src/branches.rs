@@ -93,12 +93,8 @@ pub fn switch_branch(git: &GitBinary, root: &Path, branch: &str) -> Result<(), W
     let git = git
         .with_work_tree(state.repo_root.clone())
         .with_line_endings(&state.repo_root)?;
-    let full = format!("refs/heads/{branch}");
-    let exists = !branch.starts_with('-')
-        && git
-            .run_in_repo_optional(&state.repo_root, ["show-ref", "--verify", "-q", &full])?
-            .is_some();
-    if !exists {
+    // Compared with the listed names, because on Windows git also finds `Main` for `main`.
+    if !state.branches.iter().any(|b| b.name == branch) {
         return refuse(format!("there is no local branch '{branch}'"));
     }
     if state.current.as_deref() == Some(branch) {
@@ -133,7 +129,7 @@ pub fn switch_branch(git: &GitBinary, root: &Path, branch: &str) -> Result<(), W
             );
         }
     }
-    refuse_filtered_files(&git, &state.repo_root, &full)?;
+    refuse_incomplete_checkout(&git, &state.repo_root, &format!("refs/heads/{branch}"))?;
     git.run_in_repo(
         &state.repo_root,
         [
@@ -148,29 +144,89 @@ pub fn switch_branch(git: &GitBinary, root: &Path, branch: &str) -> Result<(), W
     Ok(())
 }
 
-/// Zeal runs no filters such as Git LFS, so a switch would write their stored form into the
-/// user's files.
-fn refuse_filtered_files(git: &GitBinary, root: &Path, target: &str) -> Result<(), WorkspaceError> {
-    if try_rev_parse_commit(git, root, "HEAD")?.is_none() {
-        return Ok(());
-    }
-    let changed = git.run_in_repo(
+/// Refuses a target whose files git could write only in part or in the wrong form.
+///
+/// Zeal downloads no missing objects, and git deletes files before it notices that one is
+/// missing. Zeal also runs no filters such as Git LFS, so their stored form would end up in
+/// the user's files.
+fn refuse_incomplete_checkout(
+    git: &GitBinary,
+    root: &Path,
+    target: &str,
+) -> Result<(), WorkspaceError> {
+    let base = match try_rev_parse_commit(git, root, "HEAD")? {
+        Some(head) => head,
+        None => {
+            let empty_tree =
+                git.run_in_repo_with_stdin(root, ["hash-object", "-t", "tree", "--stdin"], vec![])?;
+            String::from_utf8_lossy(&empty_tree).trim().to_string()
+        }
+    };
+    let changes = git.run_in_repo(
         root,
-        ["diff", "--name-only", "-z", "--no-renames", "HEAD", target],
+        [
+            "diff",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--ignore-submodules=none",
+            &base,
+            target,
+        ],
     )?;
-    if changed.is_empty() {
+    let mut paths = Vec::new();
+    let mut objects = Vec::new();
+    let mut attributes_change = false;
+    // Records of `:<old mode> <new mode> <old id> <new id> <status>` and path.
+    let mut fields = changes.split(|byte| *byte == 0);
+    while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+        let mut columns = change.split(|byte| *byte == b' ').skip(1);
+        let mode = columns.next().unwrap_or_default();
+        // Deleted files and submodules need no object here.
+        if !matches!(mode, b"000000" | b"160000")
+            && let Some(id) = columns.nth(1)
+        {
+            objects.extend_from_slice(id);
+            objects.push(b'\n');
+        }
+        attributes_change |= path.ends_with(b".gitattributes");
+        paths.extend_from_slice(path);
+        paths.push(0);
+    }
+    if paths.is_empty() {
         return Ok(());
     }
-    let attributes =
-        git.run_in_repo_with_stdin(root, ["check-attr", "-z", "--stdin", "filter"], changed)?;
-    // Records of path, attribute and value.
-    let mut fields = attributes.split(|byte| *byte == 0);
-    while let (Some(path), Some(_), Some(value)) = (fields.next(), fields.next(), fields.next()) {
-        if !matches!(value, b"unspecified" | b"unset") {
-            return Err(WorkspaceError::Unsupported(format!(
-                "'{}' uses a Git filter (such as LFS), which Zeal does not run; switch in a terminal",
-                String::from_utf8_lossy(path)
-            )));
+    let found = git.run_in_repo_with_stdin(root, ["cat-file", "--batch-check"], objects)?;
+    if found
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.ends_with(b" missing"))
+    {
+        return Err(WorkspaceError::Unsupported(
+            "this clone does not have all files of that branch yet; switch in a terminal, \
+             where Git can download them"
+                .to_string(),
+        ));
+    }
+
+    let source = format!("--source={target}");
+    let mut checks = vec![vec!["check-attr", "-z", "--stdin", "filter"]];
+    if attributes_change {
+        checks.push(vec!["check-attr", "-z", "--stdin", &source, "filter"]);
+    }
+    for check in checks {
+        let attributes = git.run_in_repo_with_stdin(root, check, paths.clone())?;
+        // Records of path, attribute and value.
+        let mut fields = attributes.split(|byte| *byte == 0);
+        while let (Some(path), Some(_), Some(value)) = (fields.next(), fields.next(), fields.next())
+        {
+            if !matches!(value, b"unspecified" | b"unset") {
+                return Err(WorkspaceError::Unsupported(format!(
+                    "'{}' uses a Git filter (such as LFS), which Zeal does not run; switch in a \
+                     terminal",
+                    String::from_utf8_lossy(path)
+                )));
+            }
         }
     }
     Ok(())

@@ -540,6 +540,8 @@ fn switch_keeps_uncommitted_and_unreachable_work() {
 
     refused("busy", "worktree");
     refused("--force", "no local branch");
+    // Windows also finds this ref, and git would then be on a branch with a wrong name.
+    refused("Topic", "no local branch");
 
     std::fs::write(root.join("README.md"), "edited\n").expect("edit");
     assert!(checkout_state(&git, root).expect("state").dirty);
@@ -607,4 +609,44 @@ fn line_ending_settings_of_the_machine_do_not_make_a_checkout_dirty() {
     let git = find_git(None, root).expect("find git");
     let state = checkout_state(&git, root).expect("state");
     assert_eq!(state.dirty, !changed.is_empty());
+}
+
+#[test]
+fn switch_refuses_files_that_git_could_not_write_completely() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().join("origin");
+    std::fs::create_dir(&root).expect("dir");
+    init_repo_with_commit(&root);
+    run_git(&root, &["branch", "-M", "main"]);
+    run_git(&root, &["config", "uploadpack.allowFilter", "true"]);
+    run_git(&root, &["switch", "-q", "-c", "filtered"]);
+    std::fs::write(root.join(".gitattributes"), "*.bin filter=lfs\n").expect("write");
+    std::fs::write(root.join("a.bin"), "stored form\n").expect("write");
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "filtered"]);
+    run_git(&root, &["switch", "-q", "main"]);
+    run_git(&root, &["switch", "-q", "-c", "topic"]);
+    run_git(&root, &["rm", "-q", "README.md"]);
+    std::fs::write(root.join("new.txt"), "new\n").expect("write");
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "topic"]);
+    run_git(&root, &["switch", "-q", "main"]);
+    let git = find_git(None, &root).expect("find git");
+
+    // Only the target branch says that the file is filtered.
+    let err = switch_branch(&git, &root, "filtered").expect_err("filtered");
+    assert!(err.to_string().contains("a.bin"), "{err}");
+    assert!(!root.join("a.bin").exists());
+
+    // In a partial clone, git deletes README.md before it misses new.txt.
+    let url = format!("file:///{}", root.to_string_lossy().replace('\\', "/"));
+    run_git(
+        dir.path(),
+        &["clone", "-q", "--filter=blob:none", &url, "clone"],
+    );
+    let clone = dir.path().join("clone");
+    run_git(&clone, &["branch", "-q", "topic", "origin/topic"]);
+    let err = switch_branch(&git, &clone, "topic").expect_err("missing");
+    assert!(err.to_string().contains("does not have all files"), "{err}");
+    assert!(clone.join("README.md").is_file());
 }

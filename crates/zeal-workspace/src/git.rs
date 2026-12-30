@@ -67,6 +67,8 @@ impl GitBinary {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            // Else git looks up the folder in `core.worktree`, which can be on a server.
+            cmd.env("GIT_WORK_TREE", repo);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -113,8 +115,8 @@ impl GitBinary {
         }
     }
 
-    /// Runs `cat-file` with input on stdin. Without `--filters` or `--textconv`
-    /// it starts no repository programs, so no overrides are needed.
+    /// Runs a command such as `cat-file` with input on stdin. It must start no repository
+    /// programs, because none are overridden.
     pub(crate) fn run_in_repo_with_stdin<I, S>(
         &self,
         cwd: &Path,

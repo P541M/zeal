@@ -229,6 +229,12 @@ impl TaskQueueScheduler {
         self.state.lock().await.running.len()
     }
 
+    /// Keeps tasks from starting while the result lives. `None` if one runs already.
+    pub(crate) async fn hold_if_idle(&self) -> Option<impl Sized> {
+        let state = self.state.lock().await;
+        state.running.is_empty().then_some(state)
+    }
+
     /// Stops the scheduler loop and cancels all active background tasks.
     pub async fn shutdown(&self) {
         self.shutdown.cancel();

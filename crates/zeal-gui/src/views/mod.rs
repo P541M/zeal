@@ -935,7 +935,6 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    /// Opens the main or side model picker with clean highlight, search, and notice state.
     /// The checkout button. Without a chat there is no checkout to list yet, so it only
     /// chooses where the first prompt runs.
     pub(crate) fn toggle_branch_picker(&mut self, cx: &mut Context<Self>) {
@@ -966,6 +965,7 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    /// Opens the main or side model picker with clean highlight, search, and notice state.
     pub(crate) fn open_model_picker(&mut self, origin: ModelPickerOrigin) {
         let _ = self.state.dismiss_tool_chooser(false);
         self.model_picker_origin = origin;

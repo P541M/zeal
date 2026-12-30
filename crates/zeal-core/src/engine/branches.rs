@@ -60,8 +60,8 @@ async fn read_state(engine: &CoreEngine, root: &Path) -> Result<CheckoutState, C
     .map_err(CoreError::Internal)
 }
 
-/// Chats whose turns change the files of the repository at `repo_root`: those in it or above
-/// it that have no worktree of their own.
+/// Chats whose folder is in the repository at `repo_root` or above it. One with a worktree
+/// counts too: a turn that started before the worktree was made still works here.
 async fn sessions_in_checkout(
     engine: &CoreEngine,
     repo_root: &Path,
@@ -75,13 +75,7 @@ async fn sessions_in_checkout(
             if !path_starts_with(&root, &repo) && !path_starts_with(&repo, &root) {
                 continue;
             }
-            let isolated = store
-                .list_worktrees(&session.id)?
-                .iter()
-                .any(|w| w.status == WorktreeStatus::Active);
-            if !isolated {
-                found.push((session.id, session.workspace_root));
-            }
+            found.push((session.id, session.workspace_root));
         }
         Ok(found)
     })
@@ -177,7 +171,11 @@ pub(super) async fn handle_switch(
         Err(CoreError::Internal(message)) => return rejected(message),
         Err(err) => return Err(err),
     };
-    if background_work(engine).await {
+    // Held until Git is done, like the turns below.
+    let Some(tasks) = engine.queue.hold_if_idle().await else {
+        return rejected(BUSY.to_string());
+    };
+    if engine.orchestrator.running_count() > 0 {
         return rejected(BUSY.to_string());
     }
     let sessions = sessions_in_checkout(engine, &state.repo_root).await?;
@@ -199,13 +197,30 @@ pub(super) async fn handle_switch(
     }
     // The same claim as a rewind: compaction, side answers and restores wait too.
     let mut claims = Vec::new();
-    if let Some(service) = engine.shared().checkpoints() {
+    if let Some(service) = &engine.checkpoints {
         for workspace in roots.values() {
             match service.try_begin_rewind(workspace) {
                 Some(claim) => claims.push(claim),
                 None => return rejected(BUSY.to_string()),
             }
         }
+    }
+    // As before a rewind: the new files can hold settings that a running server would act on,
+    // and a server can keep files open.
+    let mut pauses = Vec::new();
+    for workspace in roots.values().map(Path::new) {
+        let mcp = match &engine.extensions {
+            Some(extensions) => Some(extensions.pause(workspace).await),
+            None => None,
+        };
+        if mcp.as_ref().is_some_and(|pause| !pause.all_stopped()) {
+            return rejected("An MCP server of this project did not stop. Try again.".to_string());
+        }
+        let lsp = match &engine.lsp {
+            Some(lsp) => Some(lsp.pause(workspace).await),
+            None => None,
+        };
+        pauses.push((mcp, lsp));
     }
     let configured = engine.config().checkpoints.git_binary.clone();
     let target = branch.clone();
@@ -215,12 +230,16 @@ pub(super) async fn handle_switch(
             .map_err(reason))
     })
     .await?;
-    drop((turns, claims));
+    drop((pauses, turns, claims, tasks));
     match switched {
-        Ok(()) => Ok(CommandOutcome::Direct(ServerEvent::CheckoutSwitched {
-            session_id,
-            branch,
-        })),
+        Ok(()) => {
+            // Review would go on to show why an earlier worktree could not be made.
+            engine.checkout_states.lock().await.remove(&session_id);
+            Ok(CommandOutcome::Direct(ServerEvent::CheckoutSwitched {
+                session_id,
+                branch,
+            }))
+        }
         Err(reason) => rejected(reason),
     }
 }
