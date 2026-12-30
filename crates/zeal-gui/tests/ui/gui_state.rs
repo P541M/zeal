@@ -2672,15 +2672,13 @@ fn turn_summary_reducer_handles_casual_coding_toggle_and_navigation_state() {
         .diffs_mut(diff_tab_id)
         .expect("diffs tab")
         .focus_change_path("src/lib.rs");
-    assert_eq!(
+    assert!(
         state
             .right_pane
             .diffs(diff_tab_id)
             .expect("diffs tab")
             .changes
-            .expanded_path
-            .as_deref(),
-        Some("src/lib.rs")
+            .is_expanded("src/lib.rs")
     );
     state.right_pane.checkpoints.highlighted_checkpoint_id = Some("cp-2".to_string());
     assert_eq!(

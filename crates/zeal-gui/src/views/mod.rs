@@ -779,6 +779,11 @@ impl ZealGuiApp {
         if merged && let Some(session_id) = active {
             self.send(ClientCommand::ListWorktrees { session_id });
         }
+        if is_session_changes {
+            for cmd in self.state.take_detail_refresh() {
+                self.send(cmd);
+            }
+        }
         if is_session_changes && let Some(cmd) = self.state.take_trailing_changes_refresh() {
             self.send(cmd);
         } else if refresh_changes
@@ -4103,6 +4108,15 @@ impl ZealGuiApp {
         true
     }
 
+    /// Closes the overflow menu of every Review tab. Returns `true` if one was open.
+    fn close_review_menus(&mut self) -> bool {
+        let mut closed = false;
+        for diffs in self.state.right_pane.iter_diffs_mut() {
+            closed |= std::mem::take(&mut diffs.header_menu);
+        }
+        closed
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -4367,6 +4381,11 @@ impl ZealGuiApp {
         }
         if self.state.right_pane.browser.overflow_open && key == "escape" {
             self.state.right_pane.browser.overflow_open = false;
+            cx.notify();
+            return;
+        }
+        if key == "escape" && self.close_review_menus() {
+            self.focus_handle.focus(window);
             cx.notify();
             return;
         }
@@ -5418,6 +5437,7 @@ impl Render for ZealGuiApp {
                     if app.state.right_pane.close_tab_overflow() {
                         changed = true;
                     }
+                    changed |= app.close_review_menus();
                     for diffs in app.state.right_pane.iter_diffs_mut() {
                         if diffs.branch.menu.take().is_some() {
                             changed = true;

@@ -2193,7 +2193,10 @@ pub struct GuiState {
     last_checkpoint_failure: Option<(String, String)>,
     changes_generation: u64,
     changes_expected_summary: Option<(String, u64)>,
-    changes_expected_detail: Option<(String, u64, String)>,
+    /// Requested working-tree file diffs, as session, generation and path.
+    changes_expected_detail: Vec<(String, u64, String)>,
+    /// A new working-tree summary arrived, so open diffs can be out of date.
+    changes_details_stale: bool,
     changes_trailing_refresh: bool,
     pub block_seqs: Vec<u64>,
     pub pulls: Vec<zeal_protocol::PullRecord>,
@@ -2376,7 +2379,8 @@ impl GuiState {
             last_checkpoint_failure: None,
             changes_generation: 0,
             changes_expected_summary: None,
-            changes_expected_detail: None,
+            changes_expected_detail: Vec::new(),
+            changes_details_stale: false,
             changes_trailing_refresh: false,
             block_seqs: Vec::new(),
             pulls: Vec::new(),
@@ -5777,7 +5781,8 @@ impl GuiState {
     fn invalidate_changes(&mut self) {
         self.changes_generation = self.changes_generation.wrapping_add(1);
         self.changes_expected_summary = None;
-        self.changes_expected_detail = None;
+        self.changes_expected_detail.clear();
+        self.changes_details_stale = false;
         self.changes_trailing_refresh = false;
         for diffs in self.right_pane.iter_diffs_mut() {
             diffs.branch.clear_awaited();
@@ -5791,7 +5796,9 @@ impl GuiState {
         self.changes_generation = self.changes_generation.wrapping_add(1);
         let generation = self.changes_generation;
         if let Some(ref p) = path {
-            self.changes_expected_detail = Some((session_id.clone(), generation, p.clone()));
+            self.changes_expected_detail.retain(|(.., path)| path != p);
+            self.changes_expected_detail
+                .push((session_id.clone(), generation, p.clone()));
         } else {
             self.changes_expected_summary = Some((session_id.clone(), generation));
             self.changes_trailing_refresh = false;
@@ -5826,6 +5833,33 @@ impl GuiState {
         None
     }
 
+    /// Requests the open diffs of the active Review tab again, once after each new summary.
+    /// The shown diffs stay until the answers arrive.
+    pub fn take_detail_refresh(&mut self) -> Vec<ClientCommand> {
+        if !std::mem::take(&mut self.changes_details_stale) {
+            return Vec::new();
+        }
+        let paths: Vec<String> = self
+            .right_pane
+            .active_diffs()
+            .changes
+            .expanded
+            .keys()
+            // A request in flight answers for this row; replacing it each time could starve it.
+            .filter(|path| {
+                !self
+                    .changes_expected_detail
+                    .iter()
+                    .any(|(.., awaited)| awaited == *path)
+            })
+            .cloned()
+            .collect();
+        paths
+            .into_iter()
+            .map(|path| self.request_changes(Some(path)))
+            .collect()
+    }
+
     /// Requests a branch comparison summary (`path: None`) or file detail (`path: Some(p)`)
     /// for a specific Review tab, tagging the tab with the awaited generation.
     pub fn request_branch_changes(
@@ -5839,7 +5873,7 @@ impl GuiState {
         let diffs = self.right_pane.diffs_mut(tab_id)?;
         let cmd = if let Some(p) = path {
             let revisions = diffs.branch.comparison.as_ref()?.revisions.clone()?;
-            diffs.branch.expect_detail(next_gen);
+            diffs.branch.expect_detail(next_gen, p.clone());
             ClientCommand::GetBranchChanges {
                 session_id,
                 generation: next_gen,
@@ -9795,23 +9829,24 @@ impl GuiState {
                 }
                 match &status {
                     zeal_protocol::SessionChangesStatus::Detail { file, .. } => {
-                        let matches = self.changes_expected_detail.as_ref().is_some_and(
+                        let Some(index) = self.changes_expected_detail.iter().position(
                             |(sid, expected_gen, path)| {
                                 sid == &session_id
                                     && *expected_gen == generation
                                     && path == &file.path
                             },
-                        );
-                        if !matches {
+                        ) else {
                             return;
+                        };
+                        self.changes_expected_detail.remove(index);
+                        // The row can be open in a Review tab that is not the active one.
+                        for diffs in self.right_pane.iter_diffs_mut() {
+                            diffs.changes.apply_status(status.clone());
                         }
-                        self.changes_expected_detail = None;
-                        self.right_pane
-                            .active_diffs_mut()
-                            .apply_session_changes(checkout, status);
+                        self.right_pane.active_diffs_mut().checkout = Some(checkout);
                     }
                     zeal_protocol::SessionChangesStatus::Unavailable { reason } => {
-                        let matches_detail = self.changes_expected_detail.as_ref().is_some_and(
+                        let detail = self.changes_expected_detail.iter().position(
                             |(sid, expected_gen, _)| {
                                 sid == &session_id && *expected_gen == generation
                             },
@@ -9819,10 +9854,11 @@ impl GuiState {
                         let matches_summary = self.changes_expected_summary.as_ref().is_some_and(
                             |(sid, expected_gen)| sid == &session_id && *expected_gen == generation,
                         );
-                        if matches_detail {
-                            self.changes_expected_detail = None;
-                            self.right_pane.active_diffs_mut().changes.detail_error =
-                                Some(reason.clone());
+                        if let Some(index) = detail {
+                            let (.., path) = self.changes_expected_detail.remove(index);
+                            for diffs in self.right_pane.iter_diffs_mut() {
+                                diffs.changes.fail(&path, reason.clone());
+                            }
                         } else if matches_summary {
                             self.changes_expected_summary = None;
                             self.right_pane
@@ -9839,6 +9875,8 @@ impl GuiState {
                             return;
                         }
                         self.changes_expected_summary = None;
+                        self.changes_details_stale =
+                            matches!(status, zeal_protocol::SessionChangesStatus::Summary { .. });
                         self.right_pane
                             .active_diffs_mut()
                             .apply_session_changes(checkout, status);
