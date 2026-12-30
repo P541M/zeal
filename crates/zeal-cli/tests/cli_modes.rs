@@ -535,6 +535,38 @@ async fn cli_run_native_backend_against_mock_http_sse_server() {
     assert!(saw_completed, "expected TurnCompleted in NDJSON");
 }
 
+/// A `PATH` directory, so `zeal health` never probes the developer's real CLIs.
+/// It holds a signed-out `claude` and no `codex`.
+fn fake_cli_path() -> TempDir {
+    let dir = TempDir::new().expect("fake PATH dir");
+    let status = r#"{"loggedIn":false,"authMethod":"none","email":"tester@example.test"}"#;
+    #[cfg(windows)]
+    std::fs::write(
+        dir.path().join("claude.cmd"),
+        format!(
+            "@echo off\r\nif \"%~1\"==\"--version\" goto version\r\necho {status}\r\n\
+             exit /b 1\r\n:version\r\necho 2.1.358 (Claude Code)\r\n"
+        ),
+    )
+    .expect("write fake claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.path().join("claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.1.358 (Claude Code)'; exit 0; fi\n\
+                 echo '{status}'\nexit 1\n"
+            ),
+        )
+        .expect("write fake claude");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make executable");
+    }
+    dir
+}
+
 #[test]
 fn cli_health_json_reports_providers_and_sandbox_capabilities() {
     let state_dir = TempDir::new().expect("state dir");
@@ -546,8 +578,10 @@ fn cli_health_json_reports_providers_and_sandbox_capabilities() {
     )
     .expect("write config.toml");
 
+    let path_dir = fake_cli_path();
     let output = Command::new(zeal_bin())
         .args(["health", "--no-daemon", "--json"])
+        .env("PATH", path_dir.path())
         .env("ZEAL_STATE_DIR", state_dir.path())
         .env("ZEAL_CONFIG_DIR", config_dir.path())
         .env("OPENAI_API_KEY", fake_openai)
@@ -667,6 +701,16 @@ fn cli_health_json_reports_providers_and_sandbox_capabilities() {
             "missing backend '{expected}' in {providers:?}"
         );
     }
+    let cli = |backend: &str| {
+        providers
+            .iter()
+            .find(|p| p["backend"] == backend)
+            .expect("CLI entry")
+    };
+    assert_eq!(cli("claude")["sign_in"]["state"], "signed_out");
+    assert_eq!(cli("claude")["cli_version"], "2.1.358");
+    assert_eq!(cli("codex")["status"]["type"], "unavailable");
+    assert!(!stdout.contains("tester@example.test"), "{stdout}");
     let aggregate_native = providers
         .iter()
         .find(|p| {
@@ -1034,8 +1078,10 @@ fn cli_health_human_output_explains_capabilities_and_default_limits() {
     let state_dir = TempDir::new().expect("create state temp dir");
     let config_dir = TempDir::new().expect("create config temp dir");
 
+    let path_dir = fake_cli_path();
     let output = Command::new(zeal_bin())
         .args(["health", "--no-daemon"])
+        .env("PATH", path_dir.path())
         .env("ZEAL_STATE_DIR", state_dir.path())
         .env("ZEAL_CONFIG_DIR", config_dir.path())
         .output()
@@ -1048,6 +1094,10 @@ fn cli_health_human_output_explains_capabilities_and_default_limits() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("installed 2.1.358, signed out"),
+        "expected the fake claude in:\n{stdout}"
+    );
     assert!(
         stdout.contains("Enforced capabilities:"),
         "expected capabilities summary in:\n{stdout}"

@@ -6,10 +6,11 @@ use crate::terminal_model::TerminalScreen;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zeal_protocol::{
-    ChangeAttribution, CheckoutMode, CheckpointSummary, ClientCommand, CrossReviewSummary,
-    DiffHunk, DiffLineKind, FileDiff, FileDiffStatus, ProviderHealthEntry, ReviewFinding,
-    ReviewSeverity, SessionChangeEntry, SessionChangesStatus, SessionCheckoutIdentity,
-    SessionSummary, SideChatTarget, SubagentSummary, TaskStatus, TaskSummary, WorkspaceFileEntry,
+    BranchComparison, ChangeAttribution, CheckoutMode, CheckpointSummary, ClientCommand,
+    CrossReviewSummary, DiffHunk, DiffLineKind, FileDiff, FileDiffStatus, ProviderHealthEntry,
+    ReviewFinding, ReviewSeverity, SessionChangeEntry, SessionChangesStatus,
+    SessionCheckoutIdentity, SessionSummary, SideChatTarget, SubagentSummary, TaskStatus,
+    TaskSummary, WorkspaceFileEntry,
 };
 
 /// Lines of a file that are requested at once.
@@ -362,79 +363,51 @@ pub struct ExpandedChangeDetail {
     pub attribution: ChangeAttribution,
 }
 
-/// Pure state for the Diffs & Worktrees tab with inline cross-review findings.
+/// A list of changed files, and the one that is open.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct DiffPanelState {
-    pub worktree_id: Option<String>,
-    pub requested_worktree_id: Option<String>,
-    pub files: Vec<FileDiff>,
-    pub accepted_hunks: HashSet<String>,
-    pub review: Option<CrossReviewSummary>,
-    pub last_merge_report: Option<String>,
-    /// Latest confirmed checkout identity from `ServerEvent::SessionChanges`.
-    pub checkout: Option<SessionCheckoutIdentity>,
-    /// Latest summary / pending / unavailable status from `ServerEvent::SessionChanges`.
-    pub changes_state: Option<ChangesViewState>,
-    /// Path currently expanded to show inline hunks in the checkout summary list.
-    pub expanded_change_path: Option<String>,
-    /// On-demand detail payload for `expanded_change_path`.
+pub struct ChangesList {
+    pub state: Option<ChangesViewState>,
+    pub expanded_path: Option<String>,
     pub expanded_detail: Option<ExpandedChangeDetail>,
-    /// Error message when fetching on-demand detail for `expanded_change_path` failed.
     pub detail_error: Option<String>,
-    /// Hunks that were merged, for each worktree. A diff still contains them, because it
-    /// always starts at the commit that the worktree was made from.
-    merged_hunks: HashMap<String, HashSet<String>>,
-    /// The connection ended, so the diff can be out of date and no requested one arrives.
-    outdated: bool,
-    rows: CachedRows<DiffRow>,
 }
 
-impl DiffPanelState {
-    /// Clears all diff and review state (used on session switch), but remembers merged hunks.
-    pub fn reset(&mut self) {
-        self.rows = None;
-        self.worktree_id = None;
-        self.requested_worktree_id = None;
-        self.files.clear();
-        self.accepted_hunks.clear();
-        self.review = None;
-        self.last_merge_report = None;
-        self.reset_session_changes();
+impl ChangesList {
+    /// Clears summary state and any expanded detail.
+    pub fn clear(&mut self) {
+        self.state = None;
+        self.collapse();
     }
 
-    /// Clears only the `SessionChanges` summary/detail projection.
-    pub fn reset_session_changes(&mut self) {
-        self.checkout = None;
-        self.changes_state = None;
-        self.expanded_change_path = None;
+    /// Collapses the currently expanded file, if any.
+    pub fn collapse(&mut self) {
+        self.expanded_path = None;
         self.expanded_detail = None;
         self.detail_error = None;
     }
 
-    /// Focuses and expands a specific changed file path in the Review tab.
-    pub fn focus_change_path(&mut self, path: &str) {
-        self.expanded_change_path = Some(path.to_string());
+    /// Focuses and expands `path`, clearing any prior detail payload.
+    pub fn focus_path(&mut self, path: &str) {
+        self.expanded_path = Some(path.to_string());
         self.expanded_detail = None;
         self.detail_error = None;
     }
 
-    /// Returns the active checkout branch name reported by `SessionChanges`.
-    #[must_use]
-    pub fn visible_branch(&self) -> Option<&str> {
-        self.checkout.as_ref().and_then(|c| c.branch.as_deref())
+    /// Toggles expansion for `path`. Returns `true` when now expanded and detail should be fetched.
+    pub fn toggle_expand(&mut self, path: &str) -> bool {
+        if self.expanded_path.as_deref() == Some(path) {
+            self.collapse();
+            false
+        } else {
+            self.focus_path(path);
+            true
+        }
     }
 
-    /// Returns the active checkout mode reported by `SessionChanges`.
+    /// Returns `(file_count, added_lines, removed_lines)` for non-index-only entries.
     #[must_use]
-    pub fn checkout_mode(&self) -> Option<CheckoutMode> {
-        self.checkout.as_ref().map(|c| c.mode)
-    }
-
-    /// Returns `(file_count, added_lines, removed_lines)` for non-index-only entries
-    /// in the active `Summary` state, keeping index-only changes separate from net totals.
-    #[must_use]
-    pub fn net_change_totals(&self) -> Option<(usize, u32, u32)> {
-        let Some(ChangesViewState::Summary { files, .. }) = self.changes_state.as_ref() else {
+    pub fn totals(&self) -> Option<(usize, u32, u32)> {
+        let Some(ChangesViewState::Summary { files, .. }) = self.state.as_ref() else {
             return None;
         };
         let mut count = 0usize;
@@ -454,26 +427,258 @@ impl DiffPanelState {
     /// Returns the count of `index_only` entries in the active `Summary` state.
     #[must_use]
     pub fn index_only_count(&self) -> usize {
-        let Some(ChangesViewState::Summary { files, .. }) = self.changes_state.as_ref() else {
+        let Some(ChangesViewState::Summary { files, .. }) = self.state.as_ref() else {
             return 0;
         };
         files.iter().filter(|f| f.index_only).count()
     }
 
+    /// Applies a `SessionChangesStatus` update to this list.
+    pub fn apply_status(&mut self, status: SessionChangesStatus) {
+        match status {
+            SessionChangesStatus::Pending { message } => {
+                self.state = Some(ChangesViewState::Pending { message });
+                self.collapse();
+            }
+            SessionChangesStatus::Unavailable { reason } => {
+                if self.expanded_path.is_some()
+                    && matches!(self.state, Some(ChangesViewState::Summary { .. }))
+                {
+                    self.detail_error = Some(reason);
+                } else {
+                    self.state = Some(ChangesViewState::Unavailable { reason });
+                    self.collapse();
+                }
+            }
+            SessionChangesStatus::Summary { files, partial } => {
+                if let Some(ref exp) = self.expanded_path
+                    && !files.iter().any(|f| &f.path == exp)
+                {
+                    self.collapse();
+                }
+                self.state = Some(ChangesViewState::Summary { files, partial });
+            }
+            SessionChangesStatus::Detail {
+                file,
+                old_path,
+                index_only,
+                attribution,
+            } => {
+                let path = file.path.clone();
+                if self.expanded_path.as_deref() == Some(path.as_str()) {
+                    self.detail_error = None;
+                    self.expanded_detail = Some(ExpandedChangeDetail {
+                        path,
+                        file,
+                        old_path,
+                        index_only,
+                        attribution,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Which ref picker menu is open in Branch review mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchMenuSide {
+    Branch,
+    Base,
+}
+
+/// Open ref picker state inside a Review tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchMenu {
+    pub side: BranchMenuSide,
+    pub selected_index: usize,
+}
+
+/// State for comparing committed branch changes against a base inside a Review tab.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BranchReview {
+    pub active: bool,
+    /// Full ref name, or `None` for the checkout's current `HEAD`.
+    pub branch: Option<String>,
+    /// Full ref name, or `None` for the repository's default base.
+    pub base: Option<String>,
+    pub comparison: Option<BranchComparison>,
+    pub list: ChangesList,
+    pub menu: Option<BranchMenu>,
+    awaiting_summary: Option<u64>,
+    awaiting_detail: Option<u64>,
+}
+
+impl BranchReview {
+    /// Clears awaited request generations without discarding displayed results.
+    pub fn clear_awaited(&mut self) {
+        self.awaiting_summary = None;
+        self.awaiting_detail = None;
+    }
+
+    pub(crate) fn expect_summary(&mut self, generation: u64) {
+        self.awaiting_summary = Some(generation);
+    }
+
+    pub(crate) fn expect_detail(&mut self, generation: u64) {
+        self.awaiting_detail = Some(generation);
+    }
+
+    /// Returns whether this tab is waiting for `generation` (summary or detail).
+    #[must_use]
+    pub(crate) fn awaits_generation(&self, generation: u64) -> bool {
+        self.awaiting_summary == Some(generation) || self.awaiting_detail == Some(generation)
+    }
+
+    /// Selects a branch ref (`None` = current checkout), clearing the current file list.
+    pub fn select_branch(&mut self, branch: Option<String>) {
+        self.branch = branch;
+        self.menu = None;
+        self.list.clear();
+        self.awaiting_detail = None;
+    }
+
+    /// Selects a base ref (`None` = repository default), clearing the current file list.
+    pub fn select_base(&mut self, base: Option<String>) {
+        self.base = base;
+        self.menu = None;
+        self.list.clear();
+        self.awaiting_detail = None;
+    }
+
+    /// Returns the selectable ref options for `side`, starting with `None` (current/default).
+    #[must_use]
+    pub fn menu_options(&self, _side: BranchMenuSide) -> Vec<Option<String>> {
+        let mut opts = vec![None];
+        if let Some(cmp) = &self.comparison {
+            for b in &cmp.branches {
+                opts.push(Some(b.clone()));
+            }
+        }
+        opts
+    }
+
+    /// Applies a validated `ServerEvent::BranchChanges` reply if this tab awaited `generation`.
+    pub fn apply_reply(
+        &mut self,
+        generation: u64,
+        comparison: BranchComparison,
+        status: SessionChangesStatus,
+    ) -> bool {
+        if self.awaiting_detail == Some(generation) {
+            self.awaiting_detail = None;
+            match status {
+                SessionChangesStatus::Detail { .. } => {
+                    self.list.apply_status(status);
+                }
+                SessionChangesStatus::Unavailable { reason } => {
+                    self.list.detail_error = Some(reason);
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.awaiting_summary == Some(generation) {
+            self.awaiting_summary = None;
+            let prev_revisions = self.comparison.as_ref().and_then(|c| c.revisions.as_ref());
+            if prev_revisions != comparison.revisions.as_ref() {
+                self.list.collapse();
+                self.awaiting_detail = None;
+            }
+            self.comparison = Some(comparison);
+            match status {
+                SessionChangesStatus::Unavailable { reason } => {
+                    self.list.state = Some(ChangesViewState::Unavailable { reason });
+                    self.list.collapse();
+                }
+                other => {
+                    self.list.apply_status(other);
+                }
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Pure state for the Diffs & Worktrees tab with inline cross-review findings.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DiffPanelState {
+    pub worktree_id: Option<String>,
+    pub requested_worktree_id: Option<String>,
+    pub files: Vec<FileDiff>,
+    pub accepted_hunks: HashSet<String>,
+    pub review: Option<CrossReviewSummary>,
+    pub last_merge_report: Option<String>,
+    /// Latest confirmed checkout identity from `ServerEvent::SessionChanges`.
+    pub checkout: Option<SessionCheckoutIdentity>,
+    /// Working-tree change list from `ServerEvent::SessionChanges`.
+    pub changes: ChangesList,
+    /// Committed branch comparison state from `ServerEvent::BranchChanges`.
+    pub branch: BranchReview,
+    /// Hunks that were merged, for each worktree. A diff still contains them, because it
+    /// always starts at the commit that the worktree was made from.
+    merged_hunks: HashMap<String, HashSet<String>>,
+    /// The connection ended, so the diff can be out of date and no requested one arrives.
+    outdated: bool,
+    rows: CachedRows<DiffRow>,
+}
+
+impl DiffPanelState {
+    /// Clears all diff and review state (used on session switch), but remembers merged hunks.
+    pub fn reset(&mut self) {
+        self.rows = None;
+        self.worktree_id = None;
+        self.requested_worktree_id = None;
+        self.files.clear();
+        self.accepted_hunks.clear();
+        self.review = None;
+        self.last_merge_report = None;
+        self.branch = BranchReview::default();
+        self.reset_session_changes();
+    }
+
+    /// Clears only the `SessionChanges` summary/detail projection and awaited branch requests.
+    pub fn reset_session_changes(&mut self) {
+        self.checkout = None;
+        self.changes.clear();
+        self.branch.clear_awaited();
+    }
+
+    /// Focuses and expands a specific changed file path in the Review tab.
+    pub fn focus_change_path(&mut self, path: &str) {
+        self.changes.focus_path(path);
+    }
+
+    /// Returns the active checkout branch name reported by `SessionChanges`.
+    #[must_use]
+    pub fn visible_branch(&self) -> Option<&str> {
+        self.checkout.as_ref().and_then(|c| c.branch.as_deref())
+    }
+
+    /// Returns the active checkout mode reported by `SessionChanges`.
+    #[must_use]
+    pub fn checkout_mode(&self) -> Option<CheckoutMode> {
+        self.checkout.as_ref().map(|c| c.mode)
+    }
+
+    /// Returns `(file_count, added_lines, removed_lines)` for non-index-only entries
+    /// in the active working-tree `Summary` state, keeping index-only changes separate from net totals.
+    #[must_use]
+    pub fn net_change_totals(&self) -> Option<(usize, u32, u32)> {
+        self.changes.totals()
+    }
+
+    /// Returns the count of `index_only` entries in the active working-tree `Summary` state.
+    #[must_use]
+    pub fn index_only_count(&self) -> usize {
+        self.changes.index_only_count()
+    }
+
     /// Toggles expansion for `path` in the checkout summary list.
     /// Returns `true` when the row is now expanded and detail should be fetched.
     pub fn toggle_change_expand(&mut self, path: &str) -> bool {
-        if self.expanded_change_path.as_deref() == Some(path) {
-            self.expanded_change_path = None;
-            self.expanded_detail = None;
-            self.detail_error = None;
-            false
-        } else {
-            self.expanded_change_path = Some(path.to_string());
-            self.expanded_detail = None;
-            self.detail_error = None;
-            true
-        }
+        self.changes.toggle_expand(path)
     }
 
     /// Applies a validated `ServerEvent::SessionChanges` reply.
@@ -489,55 +694,7 @@ impl DiffPanelState {
             self.review = None;
         }
         self.checkout = Some(checkout);
-        match status {
-            SessionChangesStatus::Pending { message } => {
-                self.changes_state = Some(ChangesViewState::Pending { message });
-                self.expanded_change_path = None;
-                self.expanded_detail = None;
-                self.detail_error = None;
-            }
-            SessionChangesStatus::Unavailable { reason } => {
-                if self.expanded_change_path.is_some()
-                    && matches!(self.changes_state, Some(ChangesViewState::Summary { .. }))
-                {
-                    self.detail_error = Some(reason);
-                } else {
-                    self.changes_state = Some(ChangesViewState::Unavailable { reason });
-                    self.expanded_change_path = None;
-                    self.expanded_detail = None;
-                    self.detail_error = None;
-                }
-            }
-            SessionChangesStatus::Summary { files, partial } => {
-                // Collapse expanded detail if the file disappeared from the fresh summary.
-                if let Some(ref exp) = self.expanded_change_path
-                    && !files.iter().any(|f| &f.path == exp)
-                {
-                    self.expanded_change_path = None;
-                    self.expanded_detail = None;
-                    self.detail_error = None;
-                }
-                self.changes_state = Some(ChangesViewState::Summary { files, partial });
-            }
-            SessionChangesStatus::Detail {
-                file,
-                old_path,
-                index_only,
-                attribution,
-            } => {
-                let path = file.path.clone();
-                if self.expanded_change_path.as_deref() == Some(path.as_str()) {
-                    self.detail_error = None;
-                    self.expanded_detail = Some(ExpandedChangeDetail {
-                        path,
-                        file,
-                        old_path,
-                        index_only,
-                        attribution,
-                    });
-                }
-            }
-        }
+        self.changes.apply_status(status);
     }
 
     /// Records the worktree the user is requesting a diff for so late responses
@@ -840,9 +997,12 @@ impl DiffPanelState {
     }
 
     /// Builds an `ApplyWorktreeHunks` command for accepted hunks, returning
-    /// `None` if no worktree is active or no hunks are accepted.
+    /// `None` if no worktree is active, Branch review mode is active, or no hunks are accepted.
     #[must_use]
     pub fn build_apply_command(&self) -> Option<ClientCommand> {
+        if self.branch.active {
+            return None;
+        }
         let worktree_id = self.worktree_id.clone()?;
         let selected_hunk_ids: Vec<String> = self
             .files

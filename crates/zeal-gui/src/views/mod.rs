@@ -185,6 +185,10 @@ pub struct ZealGuiApp {
     pub(crate) bridge: GuiBridge,
     pub(crate) state: GuiState,
     pub(crate) focus_handle: FocusHandle,
+    /// The chat link under the pointer and where the pointer is.
+    pub(crate) hovered_link: Option<(chat::LinkRef, gpui::Point<Pixels>)>,
+    /// The chat link whose destination a right-click pinned open.
+    pub(crate) pinned_link: Option<chat::LinkRef>,
     /// The Cancel button of the sign-out confirmation, focused when it opens.
     pub(crate) sign_out_cancel_focus: FocusHandle,
     reconnect_paths: ZealPaths,
@@ -225,6 +229,7 @@ pub struct ZealGuiApp {
     pub(crate) model_picker_origin: ModelPickerOrigin,
     pub(crate) model_picker_notice: Option<String>,
     pub(crate) model_list_scroll: ScrollHandle,
+    pub(crate) branch_menu_scroll: ScrollHandle,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
@@ -367,6 +372,8 @@ impl ZealGuiApp {
             state,
             focus_handle,
             sign_out_cancel_focus,
+            hovered_link: None,
+            pinned_link: None,
             reconnect_paths: opts.paths.clone(),
             reconnect_exe_path: opts.exe_path.clone(),
             no_daemon: opts.no_daemon,
@@ -398,6 +405,7 @@ impl ZealGuiApp {
             model_picker_origin: ModelPickerOrigin::Main,
             model_picker_notice: None,
             model_list_scroll: ScrollHandle::new(),
+            branch_menu_scroll: ScrollHandle::new(),
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
             project_expand_anims: HashMap::new(),
@@ -573,7 +581,13 @@ impl ZealGuiApp {
                 changed = true;
             }
             if self.checking_providers {
-                self.provider_check_failed();
+                let replied = self.state.setup.provider_health.iter();
+                if replied.clone().any(|entry| entry.sign_in_checking) {
+                    // The daemon answered; only a CLI is slow.
+                    self.checking_providers = false;
+                } else {
+                    self.provider_check_failed();
+                }
                 changed = true;
             }
         }
@@ -650,7 +664,10 @@ impl ZealGuiApp {
         }
         if self.checking_providers {
             match envelope.event {
-                ServerEvent::ProviderHealthUpdated { .. } => self.checking_providers = false,
+                // The check runs until no CLI reports one of its own.
+                ServerEvent::ProviderHealthUpdated { ref providers } => {
+                    self.checking_providers = providers.iter().any(|entry| entry.sign_in_checking);
+                }
                 ServerEvent::CommandRejected { .. } | ServerEvent::Error { .. } => {
                     self.provider_check_failed();
                 }
@@ -760,6 +777,12 @@ impl ZealGuiApp {
         } else if refresh_changes
             && self.state.active_session_id.is_some()
             && let Some(cmd) = self.state.request_summary_refresh()
+        {
+            self.send(cmd);
+        }
+        if refresh_changes
+            && self.state.active_session_id.is_some()
+            && let Some(cmd) = self.state.request_branch_refresh()
         {
             self.send(cmd);
         }
@@ -3361,6 +3384,12 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn copy_link(&mut self, url: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.state.status_message = Some("Copied link".to_string());
+        cx.notify();
+    }
+
     pub(crate) fn select_right_tab(&mut self, tab: RightPaneTab, cx: &mut Context<Self>) {
         let had_tab = self
             .state
@@ -3386,16 +3415,20 @@ impl ZealGuiApp {
         cx: &mut Context<Self>,
     ) {
         self.select_right_tab(RightPaneTab::Diffs, cx);
-        if let Some(path) = target_path {
-            if let Some(tab_id) = self.state.right_pane.active_diffs_tab_id()
-                && let Some(diffs) = self.state.right_pane.diffs_mut(tab_id)
-            {
-                diffs.focus_change_path(&path);
+        if let Some(tab_id) = self.state.right_pane.active_diffs_tab_id()
+            && let Some(diffs) = self.state.right_pane.diffs_mut(tab_id)
+        {
+            diffs.branch.active = false;
+            diffs.branch.menu = None;
+            if let Some(ref path) = target_path {
+                diffs.focus_change_path(path);
             }
-            if self.state.active_session_id.is_some() {
-                let cmd = self.state.request_changes(Some(path));
-                self.send(cmd);
-            }
+        }
+        if let Some(path) = target_path
+            && self.state.active_session_id.is_some()
+        {
+            let cmd = self.state.request_changes(Some(path));
+            self.send(cmd);
         }
         cx.notify();
     }
@@ -4355,6 +4388,74 @@ impl ZealGuiApp {
                 _ => {}
             }
         }
+        if self.state.right_pane_open
+            && let Some(diff_tab_id) = self.state.right_pane.active_diffs_tab_id()
+            && let Some(menu) = self
+                .state
+                .right_pane
+                .diffs(diff_tab_id)
+                .and_then(|d| d.branch.menu)
+        {
+            let options = self
+                .state
+                .right_pane
+                .diffs(diff_tab_id)
+                .map(|d| d.branch.menu_options(menu.side))
+                .unwrap_or_default();
+            let count = options.len();
+            match key {
+                "escape" => {
+                    if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id) {
+                        d.branch.menu = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                "up" if count > 0 => {
+                    if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id)
+                        && let Some(m) = d.branch.menu.as_mut()
+                    {
+                        m.selected_index = if m.selected_index == 0 {
+                            count - 1
+                        } else {
+                            m.selected_index - 1
+                        };
+                        self.branch_menu_scroll.scroll_to_item(m.selected_index);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "down" if count > 0 => {
+                    if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id)
+                        && let Some(m) = d.branch.menu.as_mut()
+                    {
+                        m.selected_index = (m.selected_index + 1) % count;
+                        self.branch_menu_scroll.scroll_to_item(m.selected_index);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "enter" if count > 0 => {
+                    let choice = options.get(menu.selected_index).cloned().flatten();
+                    if let Some(d) = self.state.right_pane.diffs_mut(diff_tab_id) {
+                        match menu.side {
+                            crate::right_pane::BranchMenuSide::Branch => {
+                                d.branch.select_branch(choice);
+                            }
+                            crate::right_pane::BranchMenuSide::Base => {
+                                d.branch.select_base(choice);
+                            }
+                        }
+                    }
+                    if let Some(cmd) = self.state.request_branch_changes(diff_tab_id, None) {
+                        self.send(cmd);
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key == "escape" && self.state.handle_activity_escape() {
             cx.notify();
             return;
@@ -4409,6 +4510,20 @@ impl ZealGuiApp {
                     }
                     "enter" | "space" if !event.is_held && !primary_mod && !ks.modifiers.alt => {
                         match focused.action {
+                            crate::state::MessageActionKind::Link(n) => {
+                                if let Some(url) =
+                                    self.state.message_links(focused.block_idx).get(n)
+                                {
+                                    self.open_web_link(url, cx);
+                                }
+                            }
+                            crate::state::MessageActionKind::CopyLink(n) => {
+                                if let Some(url) =
+                                    self.state.message_links(focused.block_idx).get(n)
+                                {
+                                    self.copy_link(url.clone(), cx);
+                                }
+                            }
                             crate::state::MessageActionKind::Copy => {
                                 self.copy_message_at(focused.block_idx, cx);
                             }
@@ -5252,6 +5367,11 @@ impl Render for ZealGuiApp {
                     }
                     if app.state.right_pane.close_tab_overflow() {
                         changed = true;
+                    }
+                    for diffs in app.state.right_pane.iter_diffs_mut() {
+                        if diffs.branch.menu.take().is_some() {
+                            changed = true;
+                        }
                     }
                     if app.state.dismiss_transient_activity() {
                         changed = true;

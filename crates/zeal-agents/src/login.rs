@@ -54,6 +54,8 @@ const MAX_MODEL_LIST_PAGES: usize = 20;
 const MAX_PROBE_STDERR_BYTES: usize = 4 * 1024;
 /// Request ID used for the Claude Code `initialize` model-discovery handshake.
 const CLAUDE_MODELS_REQUEST_ID: &str = "zeal-models";
+/// Maximum length of a CLI version string.
+const MAX_VERSION_BYTES: usize = 32;
 /// Maximum byte length of a sign-in URL accepted from a CLI.
 const MAX_URL_BYTES: usize = 8 * 1024;
 /// Maximum byte length of a device code accepted from a CLI.
@@ -74,6 +76,8 @@ pub struct CliProbe {
     pub sign_in: CliSignIn,
     /// Identifies the account within this process only. Never sent, stored or logged.
     pub account: Option<u64>,
+    /// Version the CLI reported. `None` if it gave no usable one.
+    pub version: Option<String>,
     /// `None` if models were not asked for (e.g. signed out or unsupported backend).
     pub models: Option<Result<Vec<AdvertisedModel>, ModelListError>>,
 }
@@ -359,14 +363,27 @@ pub fn parse_codex_account_read_result(result: &Value) -> CliSignIn {
     }
 }
 
+/// Accepts a version a CLI reported: up to 32 characters of letters, digits,
+/// `.`, `-` and `+`, starting with a digit. Anything else is dropped.
+#[must_use]
+pub fn parse_cli_version(raw: &str) -> Option<String> {
+    let valid = raw.len() <= MAX_VERSION_BYTES
+        && raw.starts_with(|c: char| c.is_ascii_digit())
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+    valid.then(|| raw.to_string())
+}
+
 /// Probes the current CLI sign-in state and model catalog for `backend`.
 ///
-/// `on_sign_in` gets the sign-in state before the model list is requested.
+/// `on_sign_in` gets the sign-in state and CLI version before the model list is
+/// requested.
 pub async fn probe_cli(
     backend: BackendKind,
     program: &CliProgram,
     ctx: &LoginContext,
-    on_sign_in: impl FnOnce(CliSignIn),
+    on_sign_in: impl FnOnce(CliSignIn, Option<&str>),
 ) -> CliProbe {
     let started = Instant::now();
     let result = match backend {
@@ -375,6 +392,7 @@ pub async fn probe_cli(
         _ => CliProbe {
             sign_in: CliSignIn::Unknown,
             account: None,
+            version: None,
             models: None,
         },
     };
@@ -524,11 +542,12 @@ fn claude_args(program: &CliProgram, subcommand: &[&str]) -> Vec<String> {
 async fn probe_codex_cli(
     program: &CliProgram,
     ctx: &LoginContext,
-    on_sign_in: impl FnOnce(CliSignIn),
+    on_sign_in: impl FnOnce(CliSignIn, Option<&str>),
 ) -> CliProbe {
     let failed = CliProbe {
         sign_in: CliSignIn::Unknown,
         account: None,
+        version: None,
         models: Some(Err(ModelListError::Failed)),
     };
     let args = codex_args(program);
@@ -633,8 +652,14 @@ async fn sign_out_codex(program: &CliProgram, ctx: &LoginContext) -> LoginOutcom
     outcome
 }
 
-async fn read_claude_auth_status(program: &CliProgram, ctx: &LoginContext) -> Option<String> {
-    let args = claude_args(program, &["auth", "status", "--json"]);
+/// Runs a short `claude` command. Returns its bounded stdout and whether it
+/// exited successfully.
+async fn read_claude_output(
+    program: &CliProgram,
+    ctx: &LoginContext,
+    subcommand: &[&str],
+) -> Option<(String, bool)> {
+    let args = claude_args(program, subcommand);
     let Ok((mut child, _guard)) = spawn_login_child(
         BackendKind::Claude,
         program,
@@ -654,17 +679,31 @@ async fn read_claude_auth_status(program: &CliProgram, ctx: &LoginContext) -> Op
         let mut buf = Vec::new();
         let mut limited = (&mut stdout).take(MAX_OUTPUT_LINE_BYTES as u64);
         let _ = limited.read_to_end(&mut buf).await;
-        let _ = child.wait().await;
-        buf
+        let success = child.wait().await.is_ok_and(|status| status.success());
+        (buf, success)
     };
     match tokio::time::timeout(PROBE_TIMEOUT, read_fut).await {
-        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok((bytes, success)) => Some((String::from_utf8_lossy(&bytes).into_owned(), success)),
         Err(_) => {
             child.kill_tree();
             let _ = child.wait().await;
             None
         }
     }
+}
+
+/// `claude auth status` exits with a failure when signed out, so the exit
+/// status is not used.
+async fn read_claude_auth_status(program: &CliProgram, ctx: &LoginContext) -> Option<String> {
+    let args = ["auth", "status", "--json"];
+    Some(read_claude_output(program, ctx, &args).await?.0)
+}
+
+async fn read_claude_version(program: &CliProgram, ctx: &LoginContext) -> Option<String> {
+    let (text, success) = read_claude_output(program, ctx, &["--version"]).await?;
+    // The last line, so that a warning a shim prints first does not hide it.
+    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    parse_cli_version(line.split_whitespace().next().filter(|_| success)?)
 }
 
 async fn probe_claude_sign_in(program: &CliProgram, ctx: &LoginContext) -> CliSignIn {
@@ -676,11 +715,25 @@ async fn probe_claude_sign_in(program: &CliProgram, ctx: &LoginContext) -> CliSi
 async fn probe_claude_cli(
     program: &CliProgram,
     ctx: &LoginContext,
+    on_sign_in: impl FnOnce(CliSignIn, Option<&str>),
+) -> CliProbe {
+    let (status, version) = tokio::join!(
+        read_claude_auth_status(program, ctx),
+        read_claude_version(program, ctx)
+    );
+    let on_sign_in = |sign_in| on_sign_in(sign_in, version.as_deref());
+    let mut probe = probe_claude_models(program, ctx, status, on_sign_in).await;
+    probe.version = version;
+    probe
+}
+
+async fn probe_claude_models(
+    program: &CliProgram,
+    ctx: &LoginContext,
+    status: Option<String>,
     on_sign_in: impl FnOnce(CliSignIn),
 ) -> CliProbe {
-    let status_json = read_claude_auth_status(program, ctx)
-        .await
-        .and_then(|text| parse_claude_auth_status_json(&text));
+    let status_json = status.and_then(|text| parse_claude_auth_status_json(&text));
     let sign_in = status_json
         .as_ref()
         .map_or(CliSignIn::Unknown, parse_claude_auth_status_value);
@@ -691,6 +744,7 @@ async fn probe_claude_cli(
             return CliProbe {
                 sign_in,
                 account: None,
+                version: None,
                 models: None,
             };
         }
@@ -698,6 +752,7 @@ async fn probe_claude_cli(
             return CliProbe {
                 sign_in,
                 account: None,
+                version: None,
                 models: Some(Err(ModelListError::Failed)),
             };
         }
@@ -730,6 +785,7 @@ async fn probe_claude_cli(
         return CliProbe {
             sign_in,
             account,
+            version: None,
             models: Some(Err(ModelListError::Failed)),
         };
     };
@@ -738,6 +794,7 @@ async fn probe_claude_cli(
         return CliProbe {
             sign_in,
             account,
+            version: None,
             models: Some(Err(ModelListError::Failed)),
         };
     };
@@ -746,6 +803,7 @@ async fn probe_claude_cli(
         return CliProbe {
             sign_in,
             account,
+            version: None,
             models: Some(Err(ModelListError::Failed)),
         };
     };
@@ -776,6 +834,7 @@ async fn probe_claude_cli(
     CliProbe {
         sign_in,
         account,
+        version: None,
         models: Some(models),
     }
 }
@@ -1035,7 +1094,7 @@ async fn send_codex_initialize<R, W>(
     reader: &mut R,
     writer: &mut W,
     timeout: Duration,
-) -> Result<(), ProviderLoginFailure>
+) -> Result<Option<String>, ProviderLoginFailure>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -1064,12 +1123,18 @@ where
                 if msg.get("error").is_some() {
                     return Err(ProviderLoginFailure::CliFailed);
                 }
-                return Ok(());
+                // `userAgent` is `{originator}/{version} ...`. Only the version is kept.
+                return Ok(msg
+                    .pointer("/result/userAgent")
+                    .and_then(Value::as_str)
+                    .and_then(|agent| agent.split_once('/'))
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .and_then(parse_cli_version));
             }
         }
         Err(ProviderLoginFailure::CliFailed)
     };
-    tokio::time::timeout(timeout, wait_init)
+    let version = tokio::time::timeout(timeout, wait_init)
         .await
         .map_err(|_| ProviderLoginFailure::TimedOut)??;
 
@@ -1080,7 +1145,7 @@ where
     write_jsonrpc(writer, &initialized)
         .await
         .map_err(|_| ProviderLoginFailure::CliFailed)?;
-    Ok(())
+    Ok(version)
 }
 
 fn classify_rpc_error(err: &Value, is_device: bool) -> ProviderLoginFailure {
@@ -1197,24 +1262,23 @@ where
 
 /// Runs the Codex `account/read` and `model/list` JSON-RPC protocol over generic async streams.
 ///
-/// `on_sign_in` gets the sign-in state before the model list is requested.
+/// `on_sign_in` gets the sign-in state and CLI version before the model list is
+/// requested.
 pub async fn run_codex_probe_protocol<R, W>(
     mut reader: R,
     mut writer: W,
     timeout: Duration,
-    on_sign_in: impl FnOnce(CliSignIn),
+    on_sign_in: impl FnOnce(CliSignIn, Option<&str>),
 ) -> CliProbe
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut version = None;
     let account_work = async {
-        if send_codex_initialize(&mut reader, &mut writer, timeout)
+        version = send_codex_initialize(&mut reader, &mut writer, timeout)
             .await
-            .is_err()
-        {
-            return None;
-        }
+            .ok()?;
         let req = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -1247,6 +1311,7 @@ where
         return CliProbe {
             sign_in: CliSignIn::Unknown,
             account: None,
+            version,
             models: Some(Err(ModelListError::Failed)),
         };
     };
@@ -1255,15 +1320,17 @@ where
         return CliProbe {
             sign_in,
             account,
+            version,
             models: None,
         };
     }
 
-    on_sign_in(sign_in);
+    on_sign_in(sign_in, version.as_deref());
     let models = fetch_codex_model_list(&mut reader, &mut writer, timeout).await;
     CliProbe {
         sign_in,
         account,
+        version,
         models: Some(models),
     }
 }

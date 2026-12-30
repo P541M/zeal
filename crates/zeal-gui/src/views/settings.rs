@@ -801,7 +801,7 @@ pub(super) fn setting_card(tokens: &ThemeTokens) -> gpui::Div {
         .gap_3()
 }
 
-pub(super) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
+pub(crate) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
     div()
         .flex_shrink_0()
         .p(px(2.0))
@@ -813,7 +813,7 @@ pub(super) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
         .gap(px(2.0))
 }
 
-pub(super) fn segment_pill(
+pub(crate) fn segment_pill(
     id: (&'static str, usize),
     label: &str,
     active: bool,
@@ -2493,7 +2493,17 @@ fn render_agents_section(
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                                 .child(display_name),
-                                        ),
+                                        )
+                                        .when_some(entry.cli_version.as_deref(), |row, version| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(font_size::TRIGGER))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_secondary,
+                                                    ))
+                                                    .child(sanitize_single_line(version)),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
