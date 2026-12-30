@@ -4257,7 +4257,7 @@ fn a_displayed_codex_default_does_not_become_a_claude_effort() {
 
 #[test]
 fn picker_marks_providers_it_cannot_trust_or_use() {
-    use zeal_gui::models::ProviderBrand;
+    use zeal_gui::models::{ProviderBrand, ReasoningLevel};
     use zeal_protocol::{
         ApiKeySource, BackendAvailability, BackendKind, CliSignIn, LlmProviderKind, ModelCatalog,
         ProviderHealthEntry, ProviderHealthStatus, ProviderKeyStatus, ProviderModels,
@@ -4318,6 +4318,14 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
             .missing_providers(false)
             .contains(&ProviderBrand::ClaudeCode)
     );
+    // Without a list, "Signed out" replaces the "Not checked yet" notice.
+    state.provider_models.clear();
+    assert!(state.catalog_notices().is_empty());
+    // An "Extra High" saved for Opus stays visible, since the CLI still receives it.
+    state.model = Some("opus".to_string());
+    state.reasoning_effort = Some("xhigh".to_string());
+    assert_eq!(state.active_reasoning_level(), Some(ReasoningLevel::XHigh));
+
     // A side chat runs on API models only.
     assert_eq!(
         state.missing_providers(true),

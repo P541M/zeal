@@ -3184,6 +3184,10 @@ impl GuiState {
                 .iter()
                 .find(|p| p.backend == backend)
                 .map(|p| &p.catalog);
+            // No check runs until the CLI is ready, and the group header says why.
+            if catalog.is_none() && self.group_note(brand) != Some("Suggested") {
+                continue;
+            }
             let notice = match (backend, catalog) {
                 (_, Some(zeal_protocol::ModelCatalog::Live { .. })) => None,
                 (BackendKind::Claude, Some(zeal_protocol::ModelCatalog::Stale { .. })) => {

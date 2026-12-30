@@ -294,7 +294,6 @@ impl SignInService {
         apply_sign_in(&self.lock_state(), providers);
     }
 
-    /// Broadcasts the current provider models snapshot.
     /// Drops an effort that the CLI's own model list rules out. Without a list, or for
     /// an unlisted model, the effort passes unchanged.
     pub(super) fn supported_effort(
@@ -306,6 +305,7 @@ impl SignInService {
         listed_effort(&self.lock_state(), backend, model, effort)
     }
 
+    /// Broadcasts the current provider models snapshot.
     pub(super) fn announce_models(&self) {
         self.send_models(&self.lock_state());
     }

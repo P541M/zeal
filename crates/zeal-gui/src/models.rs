@@ -466,7 +466,7 @@ pub fn curated_catalog(
             provider: ProviderBrand::ClaudeCode,
             backend: BackendKind::Claude,
             acp_agent: None,
-            supported_reasoning: vec![R::Low, R::Medium, R::High, R::Max],
+            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh, R::Max],
             default_reasoning: None,
             unset_display_reasoning: None,
             context_window_tokens: 0,
