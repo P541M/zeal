@@ -787,3 +787,23 @@ fn owner_only_file_handles_spaces_unicode_and_long_paths_on_windows() {
     );
     assert_windows_dacl_owner_only(&verbatim_file);
 }
+
+#[test]
+fn provider_switches_keep_the_rest_of_the_file() {
+    use zeal_core::{ProviderId, ZealConfig, set_provider_enabled_toml};
+
+    let raw = "# mine\r\n[logging]\r\nlevel = \"debug\"\r\nfuture_key = 1\r\n";
+    let off = set_provider_enabled_toml(raw, &ProviderId::Codex, false).expect("disable");
+    assert!(off.starts_with(raw), "{off}");
+    assert!(off.contains("[providers]\r\ndisabled = [\"codex\"]\r\n"), "{off}");
+    assert_eq!(
+        set_provider_enabled_toml(&off, &ProviderId::Codex, false).expect("no-op"),
+        off
+    );
+    let off = set_provider_enabled_toml(&off, &ProviderId::Claude, false).expect("second");
+    assert!(off.contains("[\"claude\", \"codex\"]"), "{off}");
+    let on = set_provider_enabled_toml(&off, &ProviderId::Claude, true).expect("enable");
+    let on = set_provider_enabled_toml(&on, &ProviderId::Codex, true).expect("enable");
+    let config = ZealConfig::parse(std::path::Path::new("config.toml"), &on).expect("parse");
+    assert!(config.providers.disabled.is_empty());
+}
