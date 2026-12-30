@@ -2249,7 +2249,10 @@ async fn a_turned_off_provider_takes_no_new_chat_but_keeps_existing_ones() {
             .iter()
             .any(|e| matches!(e.event, ServerEvent::SideChatQuestion { .. }))
     );
-    hub.update(CODEX_OFF).await;
+    let two_off = "[providers]\ndisabled = [\"codex\", \"acp/first\"]\n\
+         [acp.agents.first]\ncommand = \"zeal-missing\"\n\
+         [acp.agents.second]\ncommand = \"zeal-missing\"\n";
+    hub.update(two_off).await;
 
     let (registry, mut restarted, gate) = gated_codex();
     gate.send(true).expect("open the gate");
@@ -2260,12 +2263,16 @@ async fn a_turned_off_provider_takes_no_new_chat_but_keeps_existing_ones() {
             .await
             .contains("turned off")
     );
+    assert!(hub.reject(agent("first")).await.contains("turned off"));
+    hub.accept(agent("second")).await;
     hub.prompt(&existing, "two").await;
     within("the existing chat", restarted.recv())
         .await
         .expect("turn");
     assert!(started.try_recv().is_ok(), "only the first turn ran before");
-    hub.update("").await;
+    hub.update(&two_off.replace("\"codex\", \"acp/first\"", ""))
+        .await;
+    hub.accept(agent("first")).await;
     hub.accept(on(&other, BackendKind::Codex, None)).await;
     hub.prompt(&other, "three").await;
 }
@@ -2388,6 +2395,10 @@ async fn a_new_default_does_not_move_a_chat_onto_a_turned_off_provider() {
         content: "three".to_string(),
     };
     assert!(hub.reject(message).await.contains("OpenAI API"));
+    let compact = ClientCommand::CompactSession {
+        session_id: chat.clone(),
+    };
+    assert!(hub.reject(compact).await.contains("OpenAI API"));
 
     // An ACP chat without an agent is given the default one, and stays with it.
     hub.accept(on(&chat, BackendKind::Acp, None)).await;

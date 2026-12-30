@@ -3629,6 +3629,16 @@ impl CoreEngine {
                         ),
                     });
                 }
+                // A summary is a model call, so it follows the same rule as a turn.
+                if let Some(off) =
+                    self.config()
+                        .off_provider(BackendKind::Native, session.model.as_deref(), None)
+                    && !self.chat_keeps(&session, &off).await?
+                {
+                    return Ok(CommandOutcome::Rejected {
+                        reason: off.off_reason(),
+                    });
+                }
                 let Some(backend) = self.backends.get(BackendKind::Native) else {
                     return Ok(CommandOutcome::Rejected {
                         reason: "backend 'native' is not registered".to_string(),
