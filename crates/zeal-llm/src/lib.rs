@@ -325,7 +325,10 @@ pub fn is_loopback_url(base_url: &str) -> bool {
 }
 
 pub(crate) fn build_http_client(base_url: &str) -> Client {
-    let mut builder = Client::builder().connect_timeout(Duration::from_secs(10));
+    // reqwest keeps `x-api-key` and `x-goog-api-key` when it follows a redirect.
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
     if is_loopback_url(base_url) {
         builder = builder.no_proxy();
     }
