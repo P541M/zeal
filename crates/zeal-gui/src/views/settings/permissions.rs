@@ -29,7 +29,7 @@ pub(super) fn render_permissions_section(
         Some(banner) => {
             let ws = app
                 .state
-                .shown(&sanitize_single_line(&banner.workspace_root));
+                .shown_name(&sanitize_single_line(&banner.workspace_root));
             match banner.state {
                 WorkspaceTrustState::Trusted => (
                     "Trusted",

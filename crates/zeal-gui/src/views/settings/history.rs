@@ -67,7 +67,7 @@ pub(super) fn render_history_section(
             .map(sanitize_single_line)
             .unwrap_or_else(|| sanitize_single_line(workspace));
         let workspace_name = app.state.shown_project(workspace, &workspace_name);
-        let workspace_path = app.state.shown(&sanitize_single_line(workspace));
+        let workspace_path = app.state.shown_name(&sanitize_single_line(workspace));
 
         let size_label = match &settings.browser_info {
             None => "Loading…".to_string(),

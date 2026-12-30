@@ -143,7 +143,7 @@ pub(crate) fn render_palette_modal(
     let selected = palette.selected_filtered_index();
     let selected_full_label = selected
         .and_then(|idx| filtered.get(idx))
-        .map(|(_, label, _)| label.clone())
+        .map(|(_, label, _)| app.state.shown(label))
         .filter(|label| label.chars().count() > 60);
     let row_count = display_rows.len();
     let tokens_copy = *tokens;
@@ -381,13 +381,23 @@ pub(crate) fn render_confirmation_modal(
 ) -> Option<impl IntoElement> {
     let pending = app.state.pending_confirmation.as_ref()?;
     let title = pending.title();
-    let mut description = app.state.shown(&pending.description());
-    if app.state.privacy_mode()
-        && let crate::actions::PendingConfirmation::DeleteProject { display_name, .. }
-        | crate::actions::PendingConfirmation::HideProject { display_name, .. } = pending
-    {
-        description = description.replace(display_name.as_str(), "this project");
+    use crate::actions::PendingConfirmation;
+    let mut drawn = pending.clone();
+    match &mut drawn {
+        PendingConfirmation::DeleteProject { display_name, .. }
+        | PendingConfirmation::HideProject { display_name, .. } => {
+            *display_name = app.state.shown_name(display_name);
+        }
+        PendingConfirmation::RelocateProject { from, to, .. } => {
+            *from = app.state.shown_name(from);
+            *to = app.state.shown_name(to);
+        }
+        PendingConfirmation::CleanupOrphanWorktrees { workspace_root } => {
+            *workspace_root = app.state.shown_name(workspace_root);
+        }
+        _ => {}
     }
+    let description = app.state.shown(&drawn.description());
     let confirm_label = pending.confirm_label();
     let is_auto_warning = matches!(
         pending,
@@ -801,11 +811,11 @@ pub(crate) fn render_new_project_form_fields(
     });
     let folder_elided = (!folder_focused && !folder_empty).then(|| {
         elide_path_middle(
-            &app.state.shown(&sanitized_folder),
+            &app.state.shown_name(&sanitized_folder),
             NEW_PROJECT_FOLDER_VISIBLE_CHARS,
         )
     });
-    let folder_tooltip = (!folder_empty).then(|| app.state.shown(&sanitized_folder));
+    let folder_tooltip = (!folder_empty).then(|| app.state.shown_name(&sanitized_folder));
     let expand_preview = folder_focused || (mode == NewProjectMode::CreateNew && name_focused);
     let preview_info = modal.target_path().map(|p| {
         let label = if mode == NewProjectMode::CreateNew {
@@ -813,7 +823,9 @@ pub(crate) fn render_new_project_form_fields(
         } else {
             "Opens"
         };
-        let target_str = app.state.shown(&sanitize_single_line(&p.to_string_lossy()));
+        let target_str = app
+            .state
+            .shown_name(&sanitize_single_line(&p.to_string_lossy()));
         let full = format!("{label}: {target_str}");
         let display = if expand_preview {
             full.clone()
@@ -1139,7 +1151,7 @@ pub(crate) fn render_new_project_form_fields(
                     .bg(ThemeTokens::color(tokens.bg_surface_elevated))
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.danger))
-                    .child(sanitize_single_line(&err)),
+                    .child(app.state.shown(&sanitize_single_line(&err))),
             )
         })
 }

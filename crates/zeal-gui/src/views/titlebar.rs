@@ -295,10 +295,10 @@ pub(crate) fn render_titlebar(
                                             Some(branch) => {
                                                 format!(
                                                     "{} · {branch}",
-                                                    state.execution_directory()
+                                                    state.shown_name(state.execution_directory())
                                                 )
                                             }
-                                            None => state.execution_directory().to_string(),
+                                            None => state.shown_name(state.execution_directory()),
                                         },
                                         tokens,
                                     ))

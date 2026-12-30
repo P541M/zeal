@@ -453,7 +453,7 @@ pub(super) fn render_skills_section(
                 let summary_text = app.state.shown(&sanitize_single_line(
                     skill.detail.as_deref().unwrap_or(&skill.description),
                 ));
-                let path_text = app.state.shown(&sanitize_single_line(&skill.path));
+                let path_text = app.state.shown_name(&sanitize_single_line(&skill.path));
                 let scope_note = match skill.state {
                     SkillState::Untrusted => {
                         "Project skill stays inert until hash-pinned workspace trust is granted."
@@ -695,7 +695,7 @@ pub(super) fn render_skills_section(
         let path_display = settings
             .selected_skill_path
             .as_deref()
-            .map(|path| app.state.shown(&sanitize_single_line(path)))
+            .map(|path| app.state.shown_name(&sanitize_single_line(path)))
             .unwrap_or_default();
 
         grouped_card(tokens)

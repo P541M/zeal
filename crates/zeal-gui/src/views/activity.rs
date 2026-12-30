@@ -325,7 +325,7 @@ fn render_activity_row(
             mode_label,
             path,
         } => {
-            let full_path = app.state.shown(&sanitize_single_line(&path));
+            let full_path = app.state.shown_name(&sanitize_single_line(&path));
             let project_name = app
                 .state
                 .shown_project(&app.state.workspace_root, &project_name);
@@ -903,7 +903,7 @@ fn render_activity_row(
                                     Some(ref err) if status == TaskStatus::Failed => format!(
                                         "{backend} · {} — {}",
                                         task_status_label(status),
-                                        sanitize_single_line(err)
+                                        app.state.shown(&sanitize_single_line(err))
                                     ),
                                     _ => format!("{backend} · {}", task_status_label(status)),
                                 }),

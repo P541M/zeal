@@ -120,7 +120,7 @@ fn render_project_picker(
             (
                 s.session_id.clone(),
                 app.state.shown_project(&s.workspace_root, &name),
-                app.state.shown(&s.workspace_root),
+                app.state.shown_name(&s.workspace_root),
             )
         })
         .collect();

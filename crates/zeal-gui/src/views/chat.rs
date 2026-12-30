@@ -89,7 +89,7 @@ pub(crate) fn render_chat_canvas(
     }
 
     if let Some(task) = app.state.linked_session_task() {
-        column = column.child(render_linked_task_strip(task, tokens, cx));
+        column = column.child(render_linked_task_strip(app, task, tokens, cx));
     }
 
     let mut placed = vec![false; app.state.pulls.len()];
@@ -297,7 +297,7 @@ pub(crate) fn render_chat_canvas(
             ChatBlock::TurnSummary(block) => {
                 let explained =
                     matches!(app.state.blocks.get(idx + 1), Some(ChatBlock::Recovery(_)));
-                render_turn_summary(idx, block, explained, mono_family, tokens, cx)
+                render_turn_summary(app, idx, block, explained, mono_family, tokens, cx)
                     .into_any_element()
             }
             ChatBlock::Recovery(block) => {
@@ -637,6 +637,7 @@ fn render_source_reveal_canvas(
 }
 
 fn render_linked_task_strip(
+    app: &ZealGuiApp,
     task: &TaskSummary,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -672,7 +673,7 @@ fn render_linked_task_strip(
     let err_line = (task.status == TaskStatus::Failed)
         .then_some(task.error.as_deref())
         .flatten()
-        .map(sanitize_single_line)
+        .map(|err| app.state.shown(&sanitize_single_line(err)))
         .filter(|s| !s.is_empty());
 
     div()
@@ -2897,6 +2898,7 @@ fn render_recovery(
 }
 
 fn render_turn_summary(
+    app: &ZealGuiApp,
     block_idx: usize,
     block: &crate::state::TurnSummaryBlock,
     explained_below: bool,
@@ -3355,7 +3357,8 @@ fn render_turn_summary(
                     TurnPullRequestSource::Linked => "Linked",
                     TurnPullRequestSource::ObservedInToolOutput => "From tool",
                 };
-                let mut label = format!("{}/{}#{}", pr.owner, pr.repo, pr.number);
+                let repo = app.state.shown_name(&format!("{}/{}", pr.owner, pr.repo));
+                let mut label = format!("{repo}#{}", pr.number);
                 if let Some(title) = &pr.title {
                     label.push_str(" · ");
                     label.push_str(title);
@@ -3749,7 +3752,7 @@ fn render_trust_banner(
                         .child(
                             div()
                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(app.state.shown(&banner.workspace_root)),
+                                .child(app.state.shown_name(&banner.workspace_root)),
                         ),
                 )
                 .child(
@@ -4363,8 +4366,10 @@ fn render_pull_controls(
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.accent_text))
                     .child(format!(
-                        "Preview: {}/{} #{}",
-                        preview.owner, preview.repo, preview.number
+                        "Preview: {} #{}",
+                        app.state
+                            .shown_name(&format!("{}/{}", preview.owner, preview.repo)),
+                        preview.number
                     )),
             );
         } else if let Some(err) = &app.state.link_pr_error {

@@ -50,7 +50,7 @@ fn path_block(
     path: &str,
     tokens: &ThemeTokens,
 ) -> gpui::Div {
-    let full = app.state.shown(&sanitize_single_line(path));
+    let full = app.state.shown_name(&sanitize_single_line(path));
     let mono_family = app.state.appearance.mono_font_family();
     div()
         .w_full()
@@ -139,7 +139,10 @@ fn worktree_card(
     };
     if let Some(problem) = location.and_then(|l| l.problem.as_deref()) {
         card = card.child(row_divider(tokens)).child(note(
-            format!("Cannot be used: {}", sanitize_single_line(problem)),
+            format!(
+                "Cannot be used: {}",
+                app.state.shown(&sanitize_single_line(problem))
+            ),
             tokens.warning,
         ));
     }
@@ -356,12 +359,9 @@ fn accounts_card(
             if has_content {
                 card = card.child(row_divider(tokens));
             }
-            let (mut read, write) = account_lines(account, now);
-            if app.state.privacy_mode()
-                && let Some(login) = &account.read_login
-            {
-                read = read.replace(login, crate::privacy::HIDDEN);
-            }
+            let mut drawn = account.clone();
+            drawn.read_login = drawn.read_login.map(|login| app.state.shown_name(&login));
+            let (read, write) = account_lines(&drawn, now);
             let badge = if account.write_configured && !account.identity_matched {
                 status_badge("Mismatch", tokens.warning, tokens.status_warning_bg)
             } else if account.read_configured {
@@ -497,7 +497,8 @@ fn discovery_card(
             };
             card = card.child(setting_row(
                 app,
-                sanitize_single_line(&format!("{owner}/{repo}")),
+                app.state
+                    .shown_name(&sanitize_single_line(&format!("{owner}/{repo}"))),
                 Some("Repository of this project."),
                 policy_control(0, &current, tokens, cx),
                 tokens,
@@ -518,7 +519,10 @@ fn discovery_card(
     for (index, choice) in others.enumerate() {
         card = card.child(row_divider(tokens)).child(setting_row(
             app,
-            sanitize_single_line(&format!("{}/{}", choice.owner, choice.repo)),
+            app.state.shown_name(&sanitize_single_line(&format!(
+                "{}/{}",
+                choice.owner, choice.repo
+            ))),
             None,
             policy_control(index + 1, choice, tokens, cx),
             tokens,

@@ -2,6 +2,9 @@
 //!
 //! Only drawn text changes. Commands, stored data and identities keep the real values.
 
+use crate::state::PullReviewState;
+use zeal_protocol::{PullIntent, PullMutationOutcome};
+
 /// Stands in for a hidden value.
 pub const HIDDEN: &str = "••••";
 
@@ -40,6 +43,77 @@ pub fn mask_text(text: &str) -> String {
         }
     }
     out.into_iter().collect()
+}
+
+/// Hides account and repository names in the messages of a copy of `review` made for
+/// drawing. The fields its buttons send keep the real values.
+pub(crate) fn mask_review_messages(review: &mut PullReviewState) {
+    let mut repos: Vec<(String, String)> = review
+        .target
+        .iter()
+        .map(|target| &target.pull)
+        .chain(&review.draft.existing_pull)
+        .map(|pull| (pull.owner.clone(), pull.repo.clone()))
+        .chain(review.draft.selected_remote.clone())
+        .chain(review.mutation.unresolved_repo.clone())
+        .chain([(
+            review.draft.head_owner.clone(),
+            review.draft.head_repo.clone(),
+        )])
+        .collect();
+    if let Some(evidence) = &review.draft.evidence {
+        repos.extend(evidence.target_repo.clone());
+        repos.extend(evidence.head_owner.clone().zip(evidence.head_repo.clone()));
+    }
+    match review.mutation.preview.as_ref().map(|p| &p.intent) {
+        Some(PullIntent::Create {
+            repo_owner,
+            repo_name,
+            head_owner,
+            head_repo,
+            ..
+        }) => repos.extend([
+            (repo_owner.clone(), repo_name.clone()),
+            (head_owner.clone(), head_repo.clone()),
+        ]),
+        Some(PullIntent::Update { pull, .. } | PullIntent::Merge { pull, .. }) => {
+            repos.push((pull.owner.clone(), pull.repo.clone()));
+        }
+        None => {}
+    }
+    repos.retain(|(owner, _)| !owner.is_empty());
+    let hide = |text: &mut String| {
+        for (owner, repo) in &repos {
+            *text = text
+                .replace(&format!("{owner}/{repo}"), HIDDEN)
+                .replace(&format!("{owner}:"), &format!("{HIDDEN}:"));
+        }
+        *text = mask_text(text);
+    };
+    let mutation = &mut review.mutation;
+    for error in [
+        &mut review.draft.error,
+        &mut review.feedback.error,
+        &mut mutation.prepare_error,
+    ] {
+        error.iter_mut().for_each(hide);
+    }
+    if let Some(preview) = &mut mutation.preview {
+        hide(&mut preview.summary);
+        preview.account_login = HIDDEN.to_string();
+    }
+    match &mut mutation.last_outcome {
+        Some(
+            PullMutationOutcome::Succeeded { message, .. }
+            | PullMutationOutcome::AlreadyExists { message, .. },
+        ) => hide(message),
+        Some(
+            PullMutationOutcome::PreconditionFailed { reason }
+            | PullMutationOutcome::Rejected { reason }
+            | PullMutationOutcome::OutcomeUnknown { reason, .. },
+        ) => hide(reason),
+        None => {}
+    }
 }
 
 fn starts(rest: &[char], prefix: &str) -> bool {
@@ -116,8 +190,11 @@ fn path_end(chars: &[char], from: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::mask_text;
+    use super::{mask_review_messages, mask_text};
     use crate::state::GuiState;
+    use zeal_protocol::{
+        PendingPullPreview, PullIntent, PullKey, PullMergeMethod, PullMutationOutcome,
+    };
 
     #[test]
     fn privacy_mode_numbers_projects_without_changing_them() {
@@ -125,11 +202,59 @@ mod tests {
         assert_eq!(state.shown_project("C:/work/orchid", "orchid"), "orchid");
         state.settings.parsed_config.privacy.mode = true;
         assert_eq!(
-            state.shown_project(r"c:\work\Orchid\", "orchid"),
+            state.shown_project(r"C:\work\orchid\", "orchid"),
             "Project 1"
         );
         assert_eq!(state.shown_project("C:/work/unknown", "unknown"), "Project");
         assert_eq!(state.workspace_root, "C:/work/orchid");
+        // `mask_text` would stop at the bracket.
+        assert_eq!(state.shown_name(r"C:\work\Acme (2025) audit"), "••••");
+    }
+
+    #[test]
+    fn review_messages_hide_the_repository_and_account_but_the_target_stays() {
+        let pull = PullKey {
+            owner: "alexdoe".to_string(),
+            repo: "atlas".to_string(),
+            number: 7,
+        };
+        let mut state = GuiState::new("C:/work/orchid".to_string());
+        state.active_session_id = Some("s1".to_string());
+        let _ = state.open_pull_review(pull.clone());
+        let mut review = state.active_review().cloned().expect("review is open");
+        let target = review.target.clone();
+        review.mutation.preview = Some(PendingPullPreview {
+            preview_id: "p".to_string(),
+            session_id: "s1".to_string(),
+            account_id: "a".to_string(),
+            intent: PullIntent::Merge {
+                pull,
+                base_branch: "main".to_string(),
+                expected_head_sha: "abc1234".to_string(),
+                method: PullMergeMethod::Merge,
+            },
+            account_login: "alexdoe".to_string(),
+            summary: "Merge alexdoe/atlas#7 into main via merge (head abc1234)".to_string(),
+            expires_at_unix: 0,
+        });
+        review.mutation.last_outcome = Some(PullMutationOutcome::Rejected {
+            reason: "A pull request already exists for alexdoe:fix.".to_string(),
+        });
+        mask_review_messages(&mut review);
+
+        let preview = review.mutation.preview.expect("preview");
+        assert_eq!(
+            preview.summary,
+            "Merge ••••#7 into main via merge (head abc1234)"
+        );
+        assert_eq!(preview.account_login, "••••");
+        assert_eq!(
+            review.mutation.last_outcome,
+            Some(PullMutationOutcome::Rejected {
+                reason: "A pull request already exists for ••••:fix.".to_string(),
+            })
+        );
+        assert_eq!(review.target, target);
     }
 
     #[test]

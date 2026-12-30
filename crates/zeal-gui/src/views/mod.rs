@@ -1224,7 +1224,7 @@ impl ZealGuiApp {
         cx.write_to_clipboard(ClipboardItem::new_string(display_name.clone()));
         self.state.status_message = Some(format!(
             "Copied \"{}\"",
-            sanitize_single_line(&display_name)
+            self.state.shown_name(&sanitize_single_line(&display_name))
         ));
         cx.notify();
     }
@@ -5991,7 +5991,7 @@ impl Render for ZealGuiApp {
                                 .child(
                                     div()
                                         .text_color(ThemeTokens::color(tokens.danger))
-                                        .child(sanitize_single_line(&reason).to_string()),
+                                        .child(self.state.shown(&sanitize_single_line(&reason))),
                                 )
                                 .when(reconnecting, |row| {
                                     row.child(Loading::new(
@@ -6269,7 +6269,9 @@ impl Render for ZealGuiApp {
                                                     tokens.text_primary
                                                 }))
                                                 .truncate()
-                                                .child(sanitize_single_line(&msg)),
+                                                .child(
+                                                    self.state.shown(&sanitize_single_line(&msg)),
+                                                ),
                                         )
                                         .child(
                                             div()

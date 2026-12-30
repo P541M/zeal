@@ -234,7 +234,7 @@ fn project_subtitle(
     row: &ProjectRow,
     tokens: &ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
-    let full_path = app.state.shown(&sanitize_single_line(&row.root));
+    let full_path = app.state.shown_name(&sanitize_single_line(&row.root));
     let elided = elide_middle(&full_path, MAX_LOCATION_CHARS);
     let (trust_label, warns) = project_trust_status(row);
     let mut sessions = count(row.chats, "session");
@@ -521,7 +521,7 @@ pub(super) fn render_archived_section(
     let all = std::iter::once((None, "All projects".to_string()));
     let each = filters
         .iter()
-        .map(|(key, label)| (Some(key.clone()), label.clone()));
+        .map(|(key, label)| (Some(key.clone()), state.shown_project(key, label)));
     for (idx, (key, label)) in all.chain(each).enumerate() {
         let active = selected == key.as_deref();
         chips = chips.child(
@@ -597,7 +597,7 @@ pub(super) fn render_archived_section(
                 .child(app.state.shown_project(root, &project))
                 .child(format!("· {activity}"));
             if !root.is_empty() {
-                let full_path = app.state.shown(&sanitize_single_line(root));
+                let full_path = app.state.shown_name(&sanitize_single_line(root));
                 let elided = elide_middle(&full_path, MAX_LOCATION_CHARS);
                 meta = meta
                     .child(format!("· {elided}"))

@@ -16,7 +16,8 @@ use crate::palette::CommandPaletteState;
 use crate::projects::ProjectsPage;
 use crate::provider_login::{ProviderLoginState, cli_sign_in_label};
 use crate::right_pane::{
-    ChangesViewState, LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts,
+    ChangesViewState, LeftPaneState, RightPaneState, RightPaneTab, normalize_workspace_key,
+    session_activity_ts,
 };
 use crate::settings_model::{GitPreferences, SettingsFocus, SettingsSection, SettingsViewState};
 use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
@@ -24,8 +25,8 @@ use crate::terminal_model::TerminalScreen;
 use crate::theme::{
     GuiAppearance, SurfaceStyle, ThemeMode, ThemePreference, ThemePreset, ThemeTokens, UiDensity,
 };
-use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 use unicode_segmentation::GraphemeCursor;
 use zeal_core::config::{
@@ -8320,10 +8321,11 @@ impl GuiState {
         }
     }
 
-    /// An account, login, or repository name as it may be drawn.
+    /// A value that is hidden as a whole, as it may be drawn: an account, login, or
+    /// repository name, or a folder path, whose end [`Self::shown`] would have to guess.
     #[must_use]
     pub fn shown_name(&self, name: &str) -> String {
-        if self.privacy_mode() {
+        if self.privacy_mode() && !name.is_empty() {
             crate::privacy::HIDDEN.to_string()
         } else {
             name.to_string()
@@ -8337,23 +8339,23 @@ impl GuiState {
         if !self.privacy_mode() {
             return name.to_string();
         }
-        let key = |root: &str| {
-            root.replace('\\', "/")
-                .trim_end_matches('/')
-                .to_ascii_lowercase()
-        };
-        let mut roots: Vec<String> = self
+        // Called for every drawn project, so chats of one project are merged before the
+        // roots are normalized.
+        let roots: BTreeSet<&str> = self
             .sessions
             .iter()
-            .map(|session| key(&session.workspace_root))
-            .chain([key(&self.workspace_root)])
+            .map(|session| session.workspace_root.trim())
+            .chain([self.workspace_root.trim()])
+            .collect();
+        let roots: BTreeSet<String> = roots
+            .into_iter()
+            .map(normalize_workspace_key)
             .filter(|root| !root.is_empty())
             .collect();
-        roots.sort();
-        roots.dedup();
-        match roots.binary_search(&key(root)) {
-            Ok(index) => format!("Project {}", index + 1),
-            Err(_) => "Project".to_string(),
+        let key = normalize_workspace_key(root.trim());
+        match roots.iter().position(|root| *root == key) {
+            Some(index) => format!("Project {}", index + 1),
+            None => "Project".to_string(),
         }
     }
 

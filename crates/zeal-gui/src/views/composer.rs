@@ -84,7 +84,7 @@ pub(crate) fn render_composer(
     let checkout_label = state.checkout_label();
     let worktree_locked = state.is_worktree_locked();
     let branch_label = state.displayed_branch_label();
-    let execution_dir = state.shown(state.execution_directory());
+    let execution_dir = state.shown_name(state.execution_directory());
     let checkout_tooltip = if state.worktree_pending {
         "Creating isolated Git worktree…".to_string()
     } else if worktree_locked {
@@ -1249,7 +1249,7 @@ pub(crate) fn render_model_popover_anchored(
                     .bg(ThemeTokens::color(tokens.surface_subtle))
                     .text_size(px(10.5))
                     .text_color(ThemeTokens::color(tokens.warning))
-                    .child(sanitize_single_line(&notice)),
+                    .child(app.state.shown(&sanitize_single_line(&notice))),
             )
         })
         .when(streaming && app.model_picker_notice.is_none(), |card| {

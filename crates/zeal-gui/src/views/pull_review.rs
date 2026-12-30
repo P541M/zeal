@@ -177,10 +177,13 @@ fn open_github_link_button(
     cx: &mut Context<ZealGuiApp>,
 ) -> Option<gpui::AnyElement> {
     let safe = safe_github_url(url)?.to_string();
-    let tip = safe.clone();
+    let (tip, tip_tokens, app) = (safe.clone(), *tokens, cx.entity());
     Some(
         action_button(id, label, false, tokens)
-            .tooltip(text_tooltip(tip, tokens))
+            .tooltip(move |window, cx| {
+                let tip = app.read(cx).state.shown(&tip);
+                text_tooltip(tip, &tip_tokens)(window, cx)
+            })
             .on_click(cx.listener(move |app, _ev, _w, cx| {
                 app.open_web_link(&safe, cx);
             }))
@@ -509,9 +512,12 @@ pub(crate) fn render_pull_review(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let Some(review) = app.state.active_review().cloned() else {
+    let Some(mut review) = app.state.active_review().cloned() else {
         return div().flex_1().into_any_element();
     };
+    if app.state.privacy_mode() {
+        crate::privacy::mask_review_messages(&mut review);
+    }
     let mono_family = app.state.appearance.mono_font_family();
 
     let branch_pair = review.target.as_ref().and_then(|t| {

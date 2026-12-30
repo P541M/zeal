@@ -302,7 +302,7 @@ pub(super) fn render_github_section(
                                     row.child(
                                         option_pill(
                                             ("gh-grant-origin", idx),
-                                            &format!("Grant {slug}"),
+                                            &format!("Grant {}", app.state.shown_name(&slug)),
                                             false,
                                             tokens,
                                         )
@@ -618,7 +618,7 @@ pub(super) fn render_github_section(
                     .bg(ThemeTokens::color(tokens.status_danger_bg))
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.danger))
-                    .child(sanitize_single_line(err)),
+                    .child(app.state.shown(&sanitize_single_line(err))),
             )
         })
         .child(group_label("Account status", tokens))

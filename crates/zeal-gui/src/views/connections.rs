@@ -409,7 +409,7 @@ fn render_list_view(
                             13.0,
                             tokens.danger,
                         ))
-                        .child(sanitize_single_line(&err)),
+                        .child(app.state.shown(&sanitize_single_line(&err))),
                 )
                 .when(!mutating, |el| {
                     el.child(
@@ -798,7 +798,7 @@ fn render_list_view(
                                                 .text_color(ThemeTokens::color(
                                                     tokens.text_secondary,
                                                 ))
-                                                .child(app.state.shown(&dir)),
+                                                .child(app.state.shown_name(&dir)),
                                         )
                                         .child(
                                             icon_action_button(
@@ -903,7 +903,7 @@ fn render_group_section(
             .map(sanitize_single_line)
             .filter(|s| !s.is_empty())
         {
-            (purpose, false)
+            (app.state.shown(&purpose), false)
         } else {
             (
                 format!(
@@ -1156,7 +1156,7 @@ fn render_detail_view(
                 .bg(ThemeTokens::color(tokens.status_danger_bg))
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.danger))
-                .child(sanitize_single_line(&err)),
+                .child(app.state.shown(&sanitize_single_line(&err))),
         );
     }
     if let Some(note) = info_note {
@@ -1214,7 +1214,7 @@ fn render_detail_view(
                     div()
                         .text_size(px(font_size::BASE))
                         .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(sanitize_single_line(&purpose)),
+                        .child(app.state.shown(&sanitize_single_line(&purpose))),
                 )
             })
             .when_some(entry.detail.clone(), |col, detail| {
