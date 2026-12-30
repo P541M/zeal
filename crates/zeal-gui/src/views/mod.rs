@@ -578,6 +578,9 @@ impl ZealGuiApp {
         let previous_root = is_session_list.then(|| self.state.workspace_root.clone());
         let was_awaiting_initial = self.state.awaiting_initial_workspace;
         self.state.apply_event(envelope);
+        for cmd in self.state.take_git_commands() {
+            self.send(cmd);
+        }
         for cmd in self.state.take_connection_commands() {
             if !self.send(cmd) {
                 self.state.connections.apply_send_failure();
@@ -2460,6 +2463,36 @@ impl ZealGuiApp {
             self.state.settings.saving_config = false;
         }
         cx.notify();
+    }
+
+    /// Asks for a folder, and saves it as the place for new worktrees.
+    pub(crate) fn choose_worktree_root(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose worktree folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if let Some(cmd) = app
+                    .state
+                    .settings
+                    .build_set_worktree_root_command(&path.to_string_lossy())
+                    && !app.send(cmd)
+                {
+                    app.state.settings.saving_config = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn add_allowlist_host(&mut self, cx: &mut Context<Self>) {

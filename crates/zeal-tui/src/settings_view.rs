@@ -17,8 +17,9 @@ use std::path::Path;
 use zeal_core::config::{BrowserViewport, ZealConfig, reset_tui_defaults_toml, set_tui_theme_toml};
 use zeal_protocol::{
     ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
-    NamedCount, ProfileStats, ProviderKeyStatus, SandboxMode, SandboxSupport, SecretText,
-    SkillInfo, SkillState, UsageRow, redact_secrets,
+    NamedCount, ProfileStats, ProviderKeyStatus, PullDiscoveryPolicy, RepoPullDiscovery,
+    SandboxMode, SandboxSupport, SecretText, SkillInfo, SkillState, UsageRow, WorktreeLocation,
+    redact_secrets,
 };
 
 /// Heatmap glyphs from no activity to the most.
@@ -322,6 +323,14 @@ pub(crate) struct SettingsContext<'a> {
     pub workspace_root: Option<&'a str>,
 }
 
+/// Where worktrees of the workspace go, and its stored discovery choice.
+#[derive(Debug)]
+struct GitPreferences {
+    worktrees: WorktreeLocation,
+    origin: Option<(String, String)>,
+    repos: Vec<RepoPullDiscovery>,
+}
+
 /// State of the settings modal.
 #[derive(Debug, Default)]
 pub struct SettingsModalState {
@@ -341,6 +350,7 @@ pub struct SettingsModalState {
     key_entry: Option<KeyEntry>,
     confirm: Option<Confirm>,
     storage: Option<DiskUsageReport>,
+    git: Option<GitPreferences>,
     cleaned: Option<(u32, Vec<KeptWorktree>)>,
     /// Result of the last action, or why it was refused.
     message: Option<String>,
@@ -391,6 +401,7 @@ impl SettingsModalState {
         self.skills = None;
         self.stale_lists += std::mem::take(&mut self.expected_lists);
         self.storage = None;
+        self.git = None;
         self.cleaned = None;
     }
 
@@ -414,13 +425,16 @@ impl SettingsModalState {
             }],
             SettingsTab::Skills => self.load_skills(context).into_iter().collect(),
             SettingsTab::Config => vec![ClientCommand::GetSettings],
-            SettingsTab::Storage => context
-                .workspace_root
-                .map(|root| ClientCommand::GetDiskUsage {
-                    workspace_root: root.to_string(),
-                })
-                .into_iter()
-                .collect(),
+            SettingsTab::Storage => context.workspace_root.map_or_else(Vec::new, |root| {
+                vec![
+                    ClientCommand::GetDiskUsage {
+                        workspace_root: root.to_string(),
+                    },
+                    ClientCommand::GetGitPreferences {
+                        workspace_root: root.to_string(),
+                    },
+                ]
+            }),
         }
     }
 
@@ -730,6 +744,25 @@ impl SettingsModalState {
 
     pub(crate) fn set_storage(&mut self, report: DiskUsageReport) {
         self.storage = Some(report);
+    }
+
+    pub(crate) fn set_git_preferences(
+        &mut self,
+        worktrees: WorktreeLocation,
+        origin: Option<(String, String)>,
+        repos: Vec<RepoPullDiscovery>,
+    ) {
+        self.git = Some(GitPreferences {
+            worktrees,
+            origin,
+            repos,
+        });
+    }
+
+    pub(crate) fn set_repo_pull_discovery(&mut self, repos: Vec<RepoPullDiscovery>) {
+        if let Some(git) = &mut self.git {
+            git.repos = repos;
+        }
     }
 
     pub(crate) fn set_cleaned(&mut self, removed: u32, kept: Vec<KeptWorktree>) {
@@ -1057,6 +1090,9 @@ impl SettingsModalState {
             }
             None => lines.push(Line::from("Loading...")),
         }
+        if let Some(git) = &self.git {
+            lines.extend(git_lines(git, theme));
+        }
         if let Some((removed, kept)) = &self.cleaned {
             lines.push(heading(
                 &format!("Cleanup: {removed} removed, {} kept", kept.len()),
@@ -1072,6 +1108,46 @@ impl SettingsModalState {
         }
         lines
     }
+}
+
+/// Read-only. The folder is changed on the Config tab.
+fn git_lines(git: &GitPreferences, theme: Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let location = &git.worktrees;
+    if let Some(dir) = &location.effective_dir {
+        let kind = if location.configured_root.is_some() {
+            "Custom"
+        } else {
+            "Default"
+        };
+        lines.push(heading(&format!("New worktrees ({kind})"), theme));
+        lines.push(Line::from(format!("  {}", escape_untrusted(dir))));
+    }
+    if let Some(problem) = &location.problem {
+        lines.push(Line::from(format!(
+            "  [WARN] {}",
+            escape_untrusted(problem)
+        )));
+    }
+    if let Some((owner, repo)) = &git.origin {
+        let policy = git
+            .repos
+            .iter()
+            .find(|choice| {
+                choice.owner.eq_ignore_ascii_case(owner) && choice.repo.eq_ignore_ascii_case(repo)
+            })
+            .map_or("Per chat", |choice| match choice.policy {
+                PullDiscoveryPolicy::PerChat => "Per chat",
+                PullDiscoveryPolicy::On => "On",
+                PullDiscoveryPolicy::Off => "Off",
+            });
+        lines.push(Line::from(format!(
+            "Pull request discovery for {}/{}: {policy}",
+            escape_untrusted(owner),
+            escape_untrusted(repo)
+        )));
+    }
+    lines
 }
 
 fn is_text(modifiers: KeyModifiers) -> bool {
@@ -1844,7 +1920,18 @@ mod tests {
             }],
         );
         state.set_rejected(EVIL);
-        screens.push(draw(&state, 100, 30));
+        state.set_git_preferences(
+            WorktreeLocation {
+                effective_dir: Some(EVIL.to_string()),
+                problem: Some(EVIL.to_string()),
+                ..WorktreeLocation::default()
+            },
+            Some((EVIL.to_string(), EVIL.to_string())),
+            Vec::new(),
+        );
+        let screen = draw(&state, 100, 30);
+        assert!(screen.contains("New worktrees (Default)"), "{screen}");
+        screens.push(screen);
 
         let mut state = with_config(&format!("# {EVIL}"));
         screens.push(draw(&state, 100, 30));

@@ -15,7 +15,7 @@ use zeal_agents::{
 };
 use zeal_core::bridge::{AgentCapability, CapabilityRegistry};
 use zeal_core::orchestrator::{DelegationRequest, Orchestrator};
-use zeal_core::{BackendRegistry, EventStore, ZealConfig};
+use zeal_core::{BackendRegistry, EventStore, LiveConfig, ZealConfig};
 use zeal_protocol::{AutonomyMode, BackendKind, ClientCommand, EventEnvelope, ServerEvent};
 
 fn init_git_repo(dir: &Path) {
@@ -158,6 +158,7 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
     backends.register(backend.clone());
     let (tx, mut rx) = tokio::sync::broadcast::channel::<EventEnvelope>(64);
 
+    let worktree_root = TempDir::new().expect("worktree root");
     let orchestrator = Orchestrator::new(
         Arc::clone(&store),
         Arc::new(backends),
@@ -166,7 +167,12 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
         config.sandbox.clone(),
         config.checkpoints.git_binary.clone(),
         tx,
-    );
+    )
+    .with_live_config(LiveConfig::new({
+        let mut config = config.clone();
+        config.worktrees.root = Some(worktree_root.path().to_path_buf());
+        config
+    }));
 
     let parent_cap = AgentCapability {
         agent_id: "parent-root".to_string(),
@@ -237,7 +243,8 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
         "expected SubagentUpdated event for read-only child"
     );
 
-    // 2. Writing child gets an isolated worktree under .zeal/worktrees/ and primary checkout is untouched.
+    // 2. Writing child gets an isolated worktree under the chosen folder and primary checkout is
+    // untouched.
     let rw_result = orchestrator
         .spawn_child(
             DelegationRequest {
@@ -266,11 +273,10 @@ async fn read_only_child_shares_workspace_while_writing_child_gets_isolated_work
     assert_ne!(child_root, repo);
     assert!(child_root.join("child.txt").exists());
     assert!(
-        child_root
-            .to_string_lossy()
-            .replace('\\', "/")
-            .contains(".zeal/worktrees/"),
-        "expected worktree under .zeal/worktrees/, got {child_root:?}"
+        std::fs::canonicalize(&child_root)
+            .expect("child root")
+            .starts_with(std::fs::canonicalize(worktree_root.path()).expect("root")),
+        "expected worktree under the chosen folder, got {child_root:?}"
     );
 
     // SQLite agents row must record worktree_path and branch_name.

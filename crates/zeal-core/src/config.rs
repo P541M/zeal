@@ -917,6 +917,47 @@ pub struct ZealConfig {
     pub browser: BrowserSettings,
     pub updates: UpdateSettings,
     pub tool_output: ToolOutputConfig,
+    pub worktrees: WorktreeConfig,
+}
+
+/// Where new Git worktrees are made (`[worktrees]`, global config only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreeConfig {
+    /// Folder for the worktrees of all repositories. Without it, they are made in
+    /// `.zeal/worktrees` of their repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
+}
+
+impl WorktreeConfig {
+    /// Checks the form of the path only. A drive that is unplugged must not make the whole
+    /// settings file invalid. What is on disk is checked before the folder is used.
+    fn validate(&self) -> Result<(), String> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let text = root.to_string_lossy();
+        if text.chars().any(char::is_control) {
+            return Err("root must not contain control characters".to_string());
+        }
+        if text.starts_with(r"\\") || text.starts_with("//") {
+            return Err("root must not be a network or device path".to_string());
+        }
+        if !root.is_absolute() {
+            return Err("root must be an absolute path".to_string());
+        }
+        if root
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err("root must not contain '..'".to_string());
+        }
+        if root.parent().is_none() {
+            return Err("root must be a folder, not a whole drive or file system".to_string());
+        }
+        Ok(())
+    }
 }
 
 impl ZealConfig {
@@ -968,6 +1009,7 @@ impl ZealConfig {
             .validate()
             .map_err(section("keybindings"))?;
         self.tui.validate().map_err(section("tui"))?;
+        self.worktrees.validate().map_err(section("worktrees"))?;
         self.tool_output.validate().map_err(section("tool_output"))
     }
 }

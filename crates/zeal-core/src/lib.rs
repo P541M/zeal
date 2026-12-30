@@ -39,6 +39,7 @@ pub mod turn_summary;
 mod turn_text;
 pub mod updates;
 pub mod usage;
+mod worktree_location;
 
 use std::path::PathBuf;
 use thiserror::Error;
@@ -55,7 +56,7 @@ pub use config::{
     LlmConfig, LoggingConfig, LspConfig, LspServerConfig, McpConfig, MemoryConfig,
     NotificationConfig, PermissionsConfig, PluginSettings, QueueConfig, RepoMapConfig,
     ReviewConfig, RoutingConfig, SandboxSettings, SideChatConfig, UpdateChannel, UpdateSettings,
-    ZealConfig,
+    WorktreeConfig, ZealConfig,
 };
 pub use engine::pull_requests::extract_created_pull;
 pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};

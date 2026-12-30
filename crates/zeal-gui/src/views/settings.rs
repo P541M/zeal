@@ -5,6 +5,7 @@
 
 mod browser;
 mod general;
+mod git;
 mod keybindings;
 mod permissions;
 
@@ -61,6 +62,7 @@ fn section_icon(section: SettingsSection) -> Icon {
         SettingsSection::BrowserPreview => Icon::Globe,
         SettingsSection::Usage => Icon::ChartColumn,
         SettingsSection::Keybindings => Icon::Keyboard,
+        SettingsSection::GitWorktrees => Icon::GitBranch,
         SettingsSection::DataStorage => Icon::HardDrive,
     }
 }
@@ -466,6 +468,9 @@ pub(crate) fn render_settings_overlay(
             SettingsSection::Usage => render_usage_section(app, tokens, cx).into_any_element(),
             SettingsSection::Keybindings => {
                 keybindings::render_keybindings_section(app, tokens, cx).into_any_element()
+            }
+            SettingsSection::GitWorktrees => {
+                git::render_git_section(app, tokens, cx).into_any_element()
             }
             SettingsSection::DataStorage => {
                 render_data_storage_section(app, tokens, cx).into_any_element()

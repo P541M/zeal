@@ -698,7 +698,8 @@ async fn discovery_is_read_only() {
     use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, ZealConfig};
     use zeal_llm::{InMemorySecretStore, SecretStore, SecretString};
     use zeal_protocol::{
-        ClientCommand, PullChecksState, PullKey, PullLookupOutcome, PullSource, PullState,
+        ClientCommand, PullChecksState, PullDiscoveryPolicy, PullKey, PullLookupOutcome,
+        PullSource, PullState,
     };
 
     let secret_marker = "ghp_SUPER_SECRET_TEST_TOKEN_999";
@@ -842,6 +843,74 @@ async fn discovery_is_read_only() {
     assert!(pulls.is_empty());
     assert!(suggestions.is_empty());
     assert_eq!(calls.lock().expect("calls").len(), 0);
+
+    // The Git & Worktrees page stays on this computer.
+    for command in [
+        ClientCommand::GetGitPreferences {
+            workspace_root: repo_dir.path().to_string_lossy().into_owned(),
+        },
+        ClientCommand::GetGitHubAccounts,
+    ] {
+        engine.handle_command(command, true).await.expect("page");
+    }
+    assert_eq!(calls.lock().expect("calls").len(), 0);
+
+    // Consent for the repository covers a chat without a choice of its own.
+    let other = store
+        .create_session(&repo_dir.path().to_string_lossy(), Some("Other"))
+        .expect("session");
+    let choose = |policy| ClientCommand::SetRepoPullDiscovery {
+        owner: "acme".to_string(),
+        repo: "zeal".to_string(),
+        policy,
+    };
+    let lookup = |generation| ClientCommand::GetSessionPulls {
+        session_id: other.id.clone(),
+        generation,
+        refresh: false,
+    };
+    let toggle = ClientCommand::SetPullDiscovery {
+        session_id: other.id.clone(),
+        enabled: true,
+    };
+    engine
+        .handle_command(choose(PullDiscoveryPolicy::Off), true)
+        .await
+        .expect("off");
+    let rejected = engine.handle_command(toggle, true).await.expect("toggle");
+    assert!(matches!(rejected, CommandOutcome::Rejected { .. }));
+    let off = engine
+        .handle_command(lookup(20), true)
+        .await
+        .expect("pulls");
+    assert!(matches!(
+        off,
+        CommandOutcome::Direct(ServerEvent::SessionPulls {
+            discovery_enabled: false,
+            ..
+        })
+    ));
+    assert_eq!(calls.lock().expect("calls").len(), 0);
+    engine
+        .handle_command(choose(PullDiscoveryPolicy::On), true)
+        .await
+        .expect("on");
+    let on = engine
+        .handle_command(lookup(21), true)
+        .await
+        .expect("pulls");
+    assert!(matches!(
+        on,
+        CommandOutcome::Direct(ServerEvent::SessionPulls {
+            discovery_enabled: true,
+            ..
+        })
+    ));
+    assert!(!calls.lock().expect("calls").is_empty());
+    engine
+        .handle_command(choose(PullDiscoveryPolicy::PerChat), true)
+        .await
+        .expect("per chat");
 
     // 2. After opt-in: 2 matching PRs (fork excluded), zero persisted links, zero write calls.
     engine

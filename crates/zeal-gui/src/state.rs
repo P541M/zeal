@@ -12,7 +12,7 @@ use crate::models::{
 };
 use crate::palette::CommandPaletteState;
 use crate::right_pane::{LeftPaneState, RightPaneState, RightPaneTab, session_activity_ts};
-use crate::settings_model::{SettingsFocus, SettingsSection, SettingsViewState};
+use crate::settings_model::{GitPreferences, SettingsFocus, SettingsSection, SettingsViewState};
 use crate::shortcuts::{Movement, Preset, Shortcuts, movement_for};
 use crate::terminal_model::TerminalScreen;
 use crate::theme::{
@@ -29,8 +29,9 @@ use zeal_protocol::{
     ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserPhase,
     CheckoutMode, CheckpointKind, ClientCommand, ConnectionKey, EventEnvelope, HookStage,
     LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind, PermissionDecision,
-    ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus, ServerEvent, SessionSearchMatch,
-    SessionSummary, SetupStatus, TaskStatus, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus, RepoPullDiscovery, ServerEvent,
+    SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus, WorkspaceTrustState,
+    WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -2043,6 +2044,7 @@ pub struct GuiState {
     pub settings: SettingsViewState,
     pub connections: ConnectionsHubState,
     pending_connection_commands: Vec<ClientCommand>,
+    pending_git_commands: Vec<ClientCommand>,
     pub theme_preference: ThemePreference,
     pub system_dark: bool,
     pub theme_mode: ThemeMode,
@@ -2214,6 +2216,7 @@ impl GuiState {
             settings: SettingsViewState::default(),
             connections: ConnectionsHubState::new(),
             pending_connection_commands: Vec::new(),
+            pending_git_commands: Vec::new(),
             theme_preference: ThemePreference::Dark,
             system_dark: true,
             theme_mode: ThemeMode::Dark,
@@ -5206,6 +5209,40 @@ impl GuiState {
         std::mem::take(&mut self.pending_connection_commands)
     }
 
+    /// Commands that follow from a change of the Git preferences.
+    pub fn take_git_commands(&mut self) -> Vec<ClientCommand> {
+        std::mem::take(&mut self.pending_git_commands)
+    }
+
+    /// The page shows the location that is configured, so it asks again after a change.
+    fn refresh_git_preferences(&mut self) {
+        if self.settings.open && self.settings.section == SettingsSection::GitWorktrees {
+            self.pending_git_commands.extend(
+                self.settings
+                    .build_git_preferences_command(&self.workspace_root),
+            );
+        }
+    }
+
+    fn apply_repo_pull_discovery(&mut self, repos: Vec<RepoPullDiscovery>) {
+        let origin = self.pull_origin.clone();
+        let Some(preferences) = self.settings.git_preferences.as_mut() else {
+            return;
+        };
+        let policy = |preferences: &GitPreferences| {
+            origin
+                .as_ref()
+                .map(|(owner, repo)| preferences.policy(owner, repo))
+        };
+        let before = policy(preferences);
+        preferences.repos = repos;
+        // The open chat follows the choice for its repository.
+        if before != policy(preferences) && self.active_session_id.is_some() {
+            let command = self.request_pulls(false);
+            self.pending_git_commands.push(command);
+        }
+    }
+
     fn reset_for_session(&mut self, session_id: String) {
         self.leave_session();
         let prev_workspace = self.workspace_root.clone();
@@ -7087,6 +7124,8 @@ impl GuiState {
                 | ServerEvent::SessionPulls { .. }
                 | ServerEvent::SessionPullsUpdated { .. }
                 | ServerEvent::GitHubAccounts { .. }
+                | ServerEvent::GitPreferences { .. }
+                | ServerEvent::RepoPullDiscoveryUpdated { .. }
                 | ServerEvent::PullReviewDetails { .. }
                 | ServerEvent::PullJobLogExcerpt { .. }
                 | ServerEvent::ReviewFeedbackPreview { .. }
@@ -8259,6 +8298,7 @@ impl GuiState {
                     self.setup.api_key_error = None;
                 }
                 self.sync_setup_acks(problem.as_deref());
+                self.refresh_git_preferences();
                 self.sync_context_window_for_active_model();
                 if let Some(cmd) = self.connections.invalidate_for_settings_reload() {
                     self.pending_connection_commands.push(cmd);
@@ -8563,6 +8603,24 @@ impl GuiState {
                 self.pull_discovery_enabled = discovery_enabled;
                 self.merge_pull_links(links);
                 self.sync_active_review_with_pulls();
+            }
+            ServerEvent::GitPreferences {
+                workspace_root,
+                worktrees,
+                origin,
+                repos,
+            } => {
+                self.settings.apply_git_preferences(
+                    &workspace_root,
+                    GitPreferences {
+                        worktrees,
+                        origin,
+                        repos,
+                    },
+                );
+            }
+            ServerEvent::RepoPullDiscoveryUpdated { repos } => {
+                self.apply_repo_pull_discovery(repos);
             }
             ServerEvent::GitHubAccounts { accounts, error } => {
                 self.settings.github_accounts = accounts;

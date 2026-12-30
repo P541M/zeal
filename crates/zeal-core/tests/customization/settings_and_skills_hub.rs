@@ -1394,6 +1394,14 @@ async fn settings_and_audit_log_are_refused_to_child_processes() {
         ClientCommand::CleanupOrphanWorktrees {
             workspace_root: text(&workspace),
         },
+        ClientCommand::GetGitPreferences {
+            workspace_root: text(&workspace),
+        },
+        ClientCommand::SetRepoPullDiscovery {
+            owner: "Acme".to_string(),
+            repo: "Zeal".to_string(),
+            policy: zeal_protocol::PullDiscoveryPolicy::On,
+        },
     ] {
         let outcome = hub
             .engine
@@ -1999,4 +2007,99 @@ async fn hub_edit_conflict() {
     assert!(!removed_text.contains("drop-me"));
     assert!(!removed_text.contains("X-Test"));
     assert!(removed_text.contains("[plugins.github]"));
+}
+
+#[tokio::test]
+async fn a_chosen_worktree_folder_is_checked_and_never_silently_replaced() {
+    let hub = Hub::new();
+    let repo = Repo::new(&hub).await;
+    let old = repo.worktree(&hub, "old");
+    let root = hub.folder("worktrees");
+    let config_path = hub.config_dir.join("config.toml");
+    let with_root =
+        |root: &Path| format!("[worktrees]\nroot = {}\n", toml::Value::String(text(root)));
+    let create = || ClientCommand::CreateWorktree {
+        session_id: repo.session_id.clone(),
+        label: None,
+    };
+
+    hub.update("[logging]\nlevel = \"info\"\n").await;
+    let before = std::fs::read(&config_path).expect("config");
+    let inside = repo.root.join("sub");
+    std::fs::create_dir(&inside).expect("folder");
+    for bad in [&inside, &hub.state_dir, &root.join("missing")] {
+        let outcome = hub.send(update(&with_root(bad), None)).await;
+        assert!(
+            matches!(outcome, CommandOutcome::Rejected { .. }),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&config_path).expect("config"), before);
+
+    hub.update(&with_root(&root)).await;
+    let ServerEvent::WorktreeStatusChanged { worktree } = hub.direct(create()).await else {
+        panic!("expected a worktree");
+    };
+    let chosen = std::fs::canonicalize(&root).expect("root");
+    assert!(
+        std::fs::canonicalize(&worktree.path)
+            .expect("worktree")
+            .starts_with(chosen)
+    );
+    let ServerEvent::GitPreferences { worktrees, .. } = hub
+        .direct(ClientCommand::GetGitPreferences {
+            workspace_root: text(&repo.root),
+        })
+        .await
+    else {
+        panic!("expected preferences");
+    };
+    assert_eq!(worktrees.configured_root, Some(text(&root)));
+    assert_eq!(worktrees.problem, None);
+
+    // Worktrees of both locations are cleaned up.
+    let cleaned = hub
+        .direct(ClientCommand::CleanupOrphanWorktrees {
+            workspace_root: text(&repo.root),
+        })
+        .await;
+    let ServerEvent::OrphanWorktreesCleaned { removed, .. } = cleaned else {
+        panic!("expected a cleanup, got {cleaned:?}");
+    };
+    assert_eq!(removed, 2);
+    assert!(!old.path.exists() && !Path::new(&worktree.path).exists());
+
+    // The folder disappears, as an unplugged drive would.
+    std::fs::remove_dir_all(&root).expect("remove root");
+    std::fs::remove_dir_all(repo.root.join(".zeal")).expect("remove default folder");
+    let CommandOutcome::Rejected { reason } = hub.send(create()).await else {
+        panic!("expected a rejection");
+    };
+    assert!(reason.contains("not available"), "{reason}");
+    assert!(!repo.root.join(".zeal").exists());
+    hub.update(&format!(
+        "[logging]\nlevel = \"debug\"\n{}",
+        with_root(&root)
+    ))
+    .await;
+
+    // A worktree that was swapped for a link refuses the turn.
+    hub.update("").await;
+    let ServerEvent::WorktreeStatusChanged { worktree } = hub.direct(create()).await else {
+        panic!("expected a worktree");
+    };
+    let path = PathBuf::from(&worktree.path);
+    let moved = hub.dir.path().join("moved");
+    std::fs::rename(&path, &moved).expect("move");
+    link_dir(&path, &moved);
+    let outcome = hub
+        .send(ClientCommand::SendPrompt {
+            session_id: repo.session_id.clone(),
+            content: "hi".to_string(),
+        })
+        .await;
+    let CommandOutcome::Rejected { reason } = outcome else {
+        panic!("expected a rejection, got {outcome:?}");
+    };
+    assert!(reason.contains("link"), "{reason}");
 }

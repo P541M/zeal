@@ -26,7 +26,7 @@ const TOOLCHAIN_CACHE_VARS: &[&str] = &[
 ];
 
 /// Secret folders below the home directory that sandboxed processes cannot read.
-const SECRET_HOME_PATHS: &[&str] = &[".ssh", ".aws", ".gnupg"];
+pub(crate) const SECRET_HOME_PATHS: &[&str] = &[".ssh", ".aws", ".gnupg"];
 
 /// How long the temporary files of a session are kept after their last change.
 pub(crate) const SANDBOX_TEMP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);

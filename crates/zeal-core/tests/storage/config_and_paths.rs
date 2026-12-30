@@ -787,3 +787,33 @@ fn owner_only_file_handles_spaces_unicode_and_long_paths_on_windows() {
     );
     assert_windows_dacl_owner_only(&verbatim_file);
 }
+
+#[test]
+fn worktree_root_is_checked_by_form_only() {
+    let parse = |root: &str| {
+        let raw = format!(
+            "[worktrees]\nroot = {}\n",
+            toml::Value::String(root.to_string())
+        );
+        ZealConfig::parse(std::path::Path::new("config.toml"), &raw)
+    };
+    assert_eq!(ZealConfig::default().worktrees.root, None);
+    let tmp = TempDir::new().expect("tempdir");
+    // A folder that is not there, such as on an unplugged drive, still loads.
+    let missing = tmp.path().join("secret-name");
+    let cfg = parse(&missing.to_string_lossy()).expect("parse");
+    assert_eq!(cfg.worktrees.root.as_deref(), Some(missing.as_path()));
+    let climbing = tmp.path().join("..").join("secret-name");
+    let drive = if cfg!(windows) { r"C:\" } else { "/" };
+    for bad in [
+        "secret-name",
+        r"\\server\secret-name",
+        r"\\?\C:\secret-name",
+        &climbing.to_string_lossy(),
+        drive,
+    ] {
+        let err = parse(bad).expect_err(bad).to_string();
+        assert!(err.contains("[worktrees] root"), "{err}");
+        assert!(!err.contains("secret-name"), "{err}");
+    }
+}

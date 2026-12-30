@@ -73,7 +73,7 @@ const ACP_AGENT_DIRS: &[(&str, FileMatch, &[&str])] = &[
 /// Files that agents look for in the workspace and in every directory above it.
 ///
 /// `bunfig.toml` can name scripts that the runtime of OpenCode loads when it starts.
-const FILES_IN_ALL_PARENTS: &[&str] = &[
+pub(crate) const FILES_IN_ALL_PARENTS: &[&str] = &[
     ".mcp.json",
     "opencode.json",
     "opencode.jsonc",

@@ -368,6 +368,8 @@ async fn enforces_concurrency_limits_and_completes_tasks_in_isolated_worktrees()
     let mut cfg = ZealConfig::default();
     cfg.queue.max_concurrent = 2;
     cfg.queue.max_per_backend = 2;
+    let worktree_root = TempDir::new().expect("worktree root");
+    cfg.worktrees.root = Some(worktree_root.path().to_path_buf());
 
     let active = Arc::new(AtomicUsize::new(0));
     let max_seen = Arc::new(AtomicUsize::new(0));
@@ -425,6 +427,14 @@ async fn enforces_concurrency_limits_and_completes_tasks_in_isolated_worktrees()
     wt_ids.sort();
     wt_ids.dedup();
     assert_eq!(wt_ids.len(), 3, "each task must run in a distinct worktree");
+    let chosen = std::fs::canonicalize(worktree_root.path()).expect("root");
+    for root in seen_roots.lock().expect("roots").iter() {
+        assert!(
+            std::fs::canonicalize(root)
+                .expect("cwd")
+                .starts_with(&chosen)
+        );
+    }
 
     // Primary checkout must NEVER be auto-merged.
     let entries: Vec<_> = std::fs::read_dir(&repo)

@@ -22,7 +22,9 @@ pub use shadow::{
     RestoreReport, RestoreTarget, ShadowDiffSummary, ShadowOptions, ShadowRepo, SkipReason,
     SkippedFile, Snapshot,
 };
-pub use worktree::{CleanRemoval, WorktreeInfo, WorktreeManager, resolve_worktree_execution_dir};
+pub use worktree::{
+    CleanRemoval, WorktreeInfo, WorktreeManager, leads_through_link, resolve_worktree_execution_dir,
+};
 
 use std::path::PathBuf;
 use thiserror::Error;

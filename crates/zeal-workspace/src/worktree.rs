@@ -1,12 +1,16 @@
-//! Smart Git worktree lifecycle isolated under `<repo_root>/.zeal/worktrees/`.
+//! Smart Git worktree lifecycle. Worktrees live under `<repo_root>/.zeal/worktrees/`, or in a
+//! folder per repository below a root that the user chose.
 
 use crate::WorkspaceError;
 use crate::diff::is_link;
 use crate::git::GitBinary;
+use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const MAX_IDENT_LEN: usize = 48;
+/// Longest part of a repository name in the name of its folder below a custom root.
+const MAX_REPO_NAME_LEN: usize = 24;
 const LOCK_RETRY_BACKOFFS: [Duration; 3] = [
     Duration::from_millis(50),
     Duration::from_millis(150),
@@ -22,12 +26,16 @@ pub struct WorktreeInfo {
     pub base_oid: String,
 }
 
-/// Manages isolated Git worktrees stored under `<repo_root>/.zeal/worktrees/<id>`
-/// on dedicated `zeal/<session_short>/<id>` branches.
+/// Manages isolated Git worktrees on dedicated `zeal/<session_short>/<id>` branches.
+///
+/// New worktrees go to [`Self::worktrees_dir`]. Removal works from the recorded path of a
+/// worktree, so it also reaches those made before the root changed.
 #[derive(Debug, Clone)]
 pub struct WorktreeManager {
     git: GitBinary,
     repo_root: PathBuf,
+    /// Folder for the worktrees of all repositories, instead of `<repo_root>/.zeal/worktrees`.
+    root: Option<PathBuf>,
 }
 
 /// Result of [`WorktreeManager::remove_if_clean`].
@@ -55,6 +63,7 @@ impl WorktreeManager {
         Ok(Self {
             git,
             repo_root: normalize_path(&PathBuf::from(top)),
+            root: None,
         })
     }
 
@@ -64,14 +73,74 @@ impl WorktreeManager {
         &self.repo_root
     }
 
-    /// Returns the `<repo_root>/.zeal/worktrees` directory path.
+    /// Puts new worktrees into a folder for this repository below `root`, if given.
+    #[must_use]
+    pub fn with_root(mut self, root: Option<PathBuf>) -> Self {
+        self.root = root;
+        self
+    }
+
+    /// The folder that new worktrees are made in.
     #[must_use]
     pub fn worktrees_dir(&self) -> PathBuf {
+        match &self.root {
+            Some(root) => root.join(self.repo_folder_name()),
+            None => self.default_worktrees_dir(),
+        }
+    }
+
+    /// Returns the `<repo_root>/.zeal/worktrees` directory path.
+    #[must_use]
+    pub fn default_worktrees_dir(&self) -> PathBuf {
         self.repo_root.join(".zeal").join("worktrees")
     }
 
-    /// Creates a new worktree at `<repo_root>/.zeal/worktrees/<id>` on branch
-    /// `zeal/<session_short>/<id>` branching from `HEAD`.
+    /// The name of this repository's folder below a custom root. The hash keeps apart
+    /// repositories with the same name.
+    fn repo_folder_name(&self) -> String {
+        let name: String = self
+            .repo_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(MAX_REPO_NAME_LEN)
+            .collect();
+        let hash = Sha256::digest(normalize_compare_key(&self.repo_root).as_bytes());
+        let short: String = hash.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        format!("{name}-{short}")
+    }
+
+    /// Whether `path` is where this repository has, or had, worktree `id`.
+    fn is_managed_path(&self, id: &str, path: &Path) -> bool {
+        let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+            return false;
+        };
+        let same = |a: &std::ffi::OsStr, b: &str| {
+            let a = a.to_string_lossy();
+            if cfg!(windows) {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        };
+        same(name, id)
+            && (normalize_compare_key(parent)
+                == normalize_compare_key(&self.default_worktrees_dir())
+                || parent
+                    .file_name()
+                    .is_some_and(|name| same(name, &self.repo_folder_name())))
+    }
+
+    /// Creates a new worktree at `<worktrees_dir>/<id>` on branch `zeal/<session_short>/<id>`
+    /// branching from `HEAD`. A custom root must exist and not lead through a link.
     pub fn create(&self, session_short: &str, id: &str) -> Result<WorktreeInfo, WorkspaceError> {
         validate_ident(session_short, "session_short")?;
         validate_ident(id, "worktree id")?;
@@ -87,14 +156,45 @@ impl WorktreeManager {
             });
         }
 
-        // A repository can contain links, also as `.zeal`. Agents would then work at a place
-        // that the repository chose.
-        crate::diff::check_no_symlink_inside(&self.repo_root, ".zeal/worktrees")?;
         let worktrees_dir = self.worktrees_dir();
-        std::fs::create_dir_all(&worktrees_dir)
-            .map_err(|err| WorkspaceError::io(&worktrees_dir, err))?;
+        match &self.root {
+            None => {
+                // A repository can contain links, also as `.zeal`. Agents would then work at
+                // a place that the repository chose.
+                crate::diff::check_no_symlink_inside(&self.repo_root, ".zeal/worktrees")?;
+                std::fs::create_dir_all(&worktrees_dir)
+                    .map_err(|err| WorkspaceError::io(&worktrees_dir, err))?;
+            }
+            Some(root) => {
+                if !root.is_dir() || leads_through_link(root) {
+                    return Err(WorkspaceError::Unsupported(format!(
+                        "the worktree folder {} is not a folder, or leads through a link",
+                        root.display()
+                    )));
+                }
+                match std::fs::create_dir(&worktrees_dir) {
+                    Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => {
+                        return Err(WorkspaceError::io(&worktrees_dir, err));
+                    }
+                    _ => {}
+                }
+                if !is_plain_dir(&worktrees_dir) {
+                    return Err(WorkspaceError::Unsupported(format!(
+                        "{} is a link",
+                        worktrees_dir.display()
+                    )));
+                }
+            }
+        }
 
         let target_path = worktrees_dir.join(id);
+        // Git accepts an empty folder that is already there.
+        if std::fs::symlink_metadata(&target_path).is_ok() {
+            return Err(WorkspaceError::Unsupported(format!(
+                "{} already exists",
+                target_path.display()
+            )));
+        }
         let branch = format!("zeal/{session_short}/{id}");
         self.git.run_in_repo(
             &self.repo_root,
@@ -113,7 +213,7 @@ impl WorktreeManager {
             &target_path,
             ["reset", "--hard", "--quiet", "--no-recurse-submodules"],
         ) {
-            if let Err(cleanup) = self.remove(id, true) {
+            if let Err(cleanup) = self.remove(id, &normalize_path(&target_path), true) {
                 tracing::warn!(id, error = %cleanup, "could not remove an incomplete worktree");
             }
             return Err(err);
@@ -127,13 +227,12 @@ impl WorktreeManager {
         })
     }
 
-    /// Lists active Zeal-managed worktrees under `<repo_root>/.zeal/worktrees/`.
+    /// Lists the Zeal-managed worktrees of this repository, also those made with another root.
     pub fn list(&self) -> Result<Vec<WorktreeInfo>, WorkspaceError> {
         let out = self
             .git
             .run_in_repo(&self.repo_root, ["worktree", "list", "--porcelain"])?;
         let text = String::from_utf8_lossy(&out);
-        let managed_prefix = normalize_compare_key(&self.worktrees_dir());
         let mut results = Vec::new();
 
         for entry in parse_porcelain(&text) {
@@ -141,18 +240,12 @@ impl WorktreeManager {
                 continue;
             }
             let norm = normalize_path(&entry.path);
-            let key = normalize_compare_key(&norm);
-            let prefix_with_sep = format!("{managed_prefix}/");
-            let Some(rest) = key.strip_prefix(&prefix_with_sep) else {
+            let Some(id) = norm.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
-            if rest.is_empty() || rest.contains('/') {
+            if !self.is_managed_path(&id, &norm) {
                 continue;
             }
-            let id = norm
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| rest.to_string());
             results.push(WorktreeInfo {
                 id,
                 path: norm,
@@ -167,33 +260,40 @@ impl WorktreeManager {
         Ok(results)
     }
 
-    /// Removes the managed worktree `id` and deletes its `zeal/...` branch.
-    pub fn remove(&self, id: &str, force: bool) -> Result<(), WorkspaceError> {
+    /// Removes the managed worktree `id` at `path` and deletes its `zeal/...` branch.
+    ///
+    /// `path` is the recorded path of the worktree, which need not be below the current root.
+    pub fn remove(&self, id: &str, path: &Path, force: bool) -> Result<(), WorkspaceError> {
         validate_ident(id, "worktree id")?;
+        let refused = |reason: &str| {
+            Err(WorkspaceError::Unsupported(format!(
+                "{} {reason}",
+                path.display()
+            )))
+        };
+        if !self.is_managed_path(id, path) {
+            return refused("is not in a worktree folder of this repository");
+        }
+        // Removing through a link could delete files of another folder.
+        let on_disk = std::fs::symlink_metadata(path).is_ok();
+        if on_disk && leads_through_link(path) {
+            return refused("leads through a link");
+        }
         let out = self
             .git
             .run_in_repo(&self.repo_root, ["worktree", "list", "--porcelain"])?;
         let text = String::from_utf8_lossy(&out);
-        let managed_prefix = normalize_compare_key(&self.worktrees_dir());
-        let prefix_with_sep = format!("{managed_prefix}/");
-        let existing = parse_porcelain(&text).into_iter().find(|entry| {
-            let norm = normalize_path(&entry.path);
-            let key = normalize_compare_key(&norm);
-            key.strip_prefix(&prefix_with_sep).is_some_and(|rest| {
-                !rest.is_empty() && !rest.contains('/') && {
-                    let entry_id = norm
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| rest.to_string());
-                    entry_id == id
-                }
-            })
-        });
+        let key = normalize_compare_key(&normalize_path(path));
+        let existing = parse_porcelain(&text)
+            .into_iter()
+            .find(|entry| normalize_compare_key(&normalize_path(&entry.path)) == key);
+        if existing.is_none() && on_disk {
+            return refused("is not a worktree of this repository");
+        }
 
-        let target_path = existing.as_ref().map_or_else(
-            || self.worktrees_dir().join(id),
-            |w| normalize_path(&w.path),
-        );
+        let target_path = existing
+            .as_ref()
+            .map_or_else(|| path.to_path_buf(), |w| normalize_path(&w.path));
         let branch = existing.as_ref().map(|w| {
             w.branch
                 .strip_prefix("refs/heads/")
@@ -244,6 +344,13 @@ impl WorktreeManager {
                 return Err(err);
             }
         }
+        // The folder of the repository below a custom root goes with its last worktree.
+        // This fails while it holds anything.
+        if let Some(parent) = path.parent()
+            && normalize_compare_key(parent) != normalize_compare_key(&self.default_worktrees_dir())
+        {
+            let _ = std::fs::remove_dir(parent);
+        }
 
         if let Some(branch_name) = branch
             && branch_name.starts_with("zeal/")
@@ -265,8 +372,8 @@ impl WorktreeManager {
 
     /// Removes worktree `id` at `path` with its branch `branch`, unless that could lose work.
     ///
-    /// It is kept if it is not a plain folder below [`Self::worktrees_dir`], if it holds
-    /// files that are not committed (also ignored ones), or if it or its branch has commits
+    /// It is kept if it is not a plain folder in a worktree folder of this repository, if it
+    /// holds files that are not committed (also ignored ones), or if it or its branch has commits
     /// that `HEAD` of the main checkout does not contain.
     pub fn remove_if_clean(
         &self,
@@ -276,18 +383,25 @@ impl WorktreeManager {
     ) -> Result<CleanRemoval, WorkspaceError> {
         validate_ident(id, "worktree id")?;
         let kept = |reason: &str| Ok(CleanRemoval::Kept(reason.to_string()));
-        let target = self.worktrees_dir().join(id);
+        let target = path.to_path_buf();
         let key = normalize_compare_key(&normalize_path(&target));
-        if normalize_compare_key(&normalize_path(path)) != key {
+        let Some(parent) = path.parent().filter(|_| self.is_managed_path(id, path)) else {
             return kept("it is not in the worktree folder of this workspace");
-        }
+        };
 
+        let is_default =
+            normalize_compare_key(parent) == normalize_compare_key(&self.default_worktrees_dir());
+        // A custom root on an unplugged drive still holds the worktree and its changes.
+        if !is_default && !parent.parent().is_some_and(Path::is_dir) {
+            return kept("its worktree folder is not available");
+        }
+        let mut dirs = vec![parent.to_path_buf(), target.clone()];
+        // In the repository, `.zeal` must not be a link either.
+        if is_default {
+            dirs.insert(0, self.repo_root.join(".zeal"));
+        }
         let mut exists = true;
-        for dir in [
-            &self.repo_root.join(".zeal"),
-            &self.worktrees_dir(),
-            &target,
-        ] {
+        for dir in &dirs {
             match std::fs::symlink_metadata(dir) {
                 Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
                 Ok(_) => return kept("its path leads through a link"),
@@ -297,6 +411,9 @@ impl WorktreeManager {
                 }
                 Err(err) => return Err(WorkspaceError::io(dir, err)),
             }
+        }
+        if exists && leads_through_link(&target) {
+            return kept("its path leads through a link");
         }
 
         let head = format!("refs/heads/{branch}^{{commit}}");
@@ -354,7 +471,7 @@ impl WorktreeManager {
                 }
             }
         }
-        self.remove(id, false)?;
+        self.remove(id, path, false)?;
         Ok(CleanRemoval::Removed)
     }
 
@@ -439,6 +556,16 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
         raw.into_owned()
     };
     PathBuf::from(stripped)
+}
+
+/// Whether the existing `path` is, or is below, a link or junction.
+#[must_use]
+pub fn leads_through_link(path: &Path) -> bool {
+    normalize_compare_key(&normalize_path(path)) != normalize_compare_key(path)
+}
+
+fn is_plain_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
 }
 
 /// Resolves the directory inside `worktree_path` where a session rooted at

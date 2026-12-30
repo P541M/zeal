@@ -42,7 +42,8 @@ fn create_list_edit_and_remove_worktree_isolated_from_primary() {
     assert_eq!(listed[0].branch, "zeal/sess1/wt-alpha");
     assert_eq!(listed[0].base_oid, info.base_oid);
 
-    mgr.remove("wt-alpha", true).expect("remove worktree");
+    mgr.remove("wt-alpha", &info.path, true)
+        .expect("remove worktree");
     assert!(!info.path.exists());
     assert!(mgr.list().expect("list after remove").is_empty());
 
@@ -147,7 +148,7 @@ fn remove_force_cleans_up_prunable_manually_deleted_worktree_and_branch() {
     let info = mgr.create("sess4", "wt-stale").expect("create");
     std::fs::remove_dir_all(&info.path).expect("manually delete dir");
 
-    mgr.remove("wt-stale", true)
+    mgr.remove("wt-stale", &info.path, true)
         .expect("force remove prunable worktree must succeed");
 
     let branches = run_git(dir.path(), &["branch", "--list", "zeal/sess4/wt-stale"]);
@@ -355,4 +356,118 @@ fn link_dir(link: &Path, target: &Path) {
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+fn rooted(mgr: &WorktreeManager, root: &Path) -> WorktreeManager {
+    let root = std::fs::canonicalize(root).expect("canonical root");
+    let plain = root
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    mgr.clone().with_root(Some(plain.into()))
+}
+
+#[test]
+fn worktrees_under_a_custom_root_and_the_default_stay_removable_from_each_other() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = TempDir::new().expect("root");
+    let default = manager(&dir);
+    let old = default.create("sess", "old").expect("create");
+    let custom = rooted(&default, root.path());
+
+    let new = custom.create("sess", "new").expect("create");
+    assert_eq!(new.path.parent(), Some(custom.worktrees_dir().as_path()));
+    assert!(
+        custom
+            .worktrees_dir()
+            .starts_with(custom.worktrees_dir().parent().expect("root"))
+    );
+    assert_ne!(custom.worktrees_dir(), default.worktrees_dir());
+    // The setting changed, in both directions.
+    assert_eq!(clean_up(&custom, &old), CleanRemoval::Removed);
+    default.remove("new", &new.path, false).expect("remove");
+    assert!(!new.path.exists());
+    assert!(
+        !custom.worktrees_dir().exists(),
+        "the empty folder of the repository stays"
+    );
+    assert!(root.path().is_dir(), "the root is never removed");
+
+    let again = custom.create("sess", "again").expect("create");
+    assert_eq!(clean_up(&default, &again), CleanRemoval::Removed);
+}
+
+#[test]
+fn a_custom_root_creates_nothing_in_the_repository() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = TempDir::new().expect("root");
+    let custom = rooted(&manager(&dir), root.path());
+    custom.create("sess", "one").expect("create");
+    assert!(!dir.path().join(".zeal").exists());
+
+    let gone = custom.clone().with_root(Some(root.path().join("missing")));
+    assert!(gone.create("sess", "two").is_err());
+    assert!(!root.path().join("missing").exists());
+    assert!(!dir.path().join(".zeal").exists());
+}
+
+#[test]
+fn existing_targets_links_and_foreign_paths_are_refused() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = TempDir::new().expect("root");
+    let outside = TempDir::new().expect("outside");
+    let default = manager(&dir);
+    let custom = rooted(&default, root.path());
+
+    // Git would accept an empty folder that is already there.
+    for mgr in [&default, &custom] {
+        let taken = mgr.worktrees_dir().join("taken");
+        std::fs::create_dir_all(&taken).expect("folder");
+        assert!(matches!(
+            mgr.create("sess", "taken"),
+            Err(WorkspaceError::Unsupported(_))
+        ));
+        assert_eq!(std::fs::read_dir(&taken).expect("read").count(), 0);
+        std::fs::remove_dir(&taken).expect("remove");
+    }
+
+    let swapped = custom.create("sess", "swapped").expect("create");
+    let moved = outside.path().join("swapped");
+    std::fs::rename(&swapped.path, &moved).expect("move");
+    link_dir(&swapped.path, &moved);
+    assert_kept(&custom, &swapped, "link");
+    assert!(custom.remove("swapped", &swapped.path, true).is_err());
+    assert!(moved.join("README.md").exists());
+
+    let other_dir = TempDir::new().expect("other");
+    let other = manager(&other_dir);
+    let foreign = other.create("sess", "foreign").expect("create");
+    for force in [false, true] {
+        assert!(default.remove("foreign", &foreign.path, force).is_err());
+    }
+    assert!(foreign.path.exists());
+
+    let linked_root = TempDir::new().expect("linked root");
+    let linked = rooted(&default, linked_root.path());
+    link_dir(&linked.worktrees_dir(), outside.path());
+    assert!(matches!(
+        linked.create("sess", "via-link"),
+        Err(WorkspaceError::Unsupported(_))
+    ));
+    assert!(!outside.path().join("via-link").exists());
+}
+
+#[test]
+fn cleanup_keeps_a_worktree_while_its_custom_root_is_away() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = TempDir::new().expect("root");
+    let custom = rooted(&manager(&dir), root.path());
+    let info = custom.create("sess", "away").expect("create");
+    // As an unplugged drive: the files still exist, but cannot be looked at.
+    let aside = root.path().with_extension("aside");
+    std::fs::rename(root.path(), &aside).expect("unplug");
+    let kept = clean_up(&custom, &info);
+    std::fs::rename(&aside, root.path()).expect("plug in");
+    assert!(matches!(kept, CleanRemoval::Kept(reason) if reason.contains("not available")));
+    assert_eq!(clean_up(&custom, &info), CleanRemoval::Removed);
 }

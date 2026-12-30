@@ -9,8 +9,9 @@ use zeal_core::ZealConfig;
 use zeal_protocol::{
     ApiKeySource, AuditLogEntry, ClientCommand, DailyActivityBucket, DetectedBrowser,
     DiskUsageReport, ExtensionScope, GitHubAccountSummary, KeptWorktree, LlmProviderKind,
-    McpServerInfo, MemoryEntry, PluginInfo, ProfileStats, ProviderKeyStatus, SandboxSupport,
-    SecretText, SkillInfo, SkillState, UsageRow, redact_secrets,
+    McpServerInfo, MemoryEntry, PluginInfo, ProfileStats, ProviderKeyStatus, PullDiscoveryPolicy,
+    RepoPullDiscovery, SandboxSupport, SecretText, SkillInfo, SkillState, UsageRow,
+    WorktreeLocation, redact_secrets,
 };
 
 /// Longest time that the daemon reports usage for.
@@ -88,12 +89,13 @@ pub enum SettingsSection {
     BrowserPreview,
     Usage,
     Keybindings,
+    GitWorktrees,
     DataStorage,
 }
 
 impl SettingsSection {
     /// Ordered list of every Settings section shown in the left navigation rail.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Profile,
         Self::General,
         Self::Appearance,
@@ -109,6 +111,7 @@ impl SettingsSection {
         Self::BrowserPreview,
         Self::Usage,
         Self::Keybindings,
+        Self::GitWorktrees,
         Self::DataStorage,
     ];
 
@@ -128,7 +131,7 @@ impl SettingsSection {
             | Self::Hooks
             | Self::BrowserPreview => SettingsGroup::Extensions,
             Self::Permissions => SettingsGroup::Safety,
-            Self::Usage | Self::DataStorage => SettingsGroup::System,
+            Self::Usage | Self::GitWorktrees | Self::DataStorage => SettingsGroup::System,
         }
     }
 
@@ -151,6 +154,7 @@ impl SettingsSection {
             Self::BrowserPreview => "Browser",
             Self::Usage => "Usage & Export",
             Self::Keybindings => "Keybindings",
+            Self::GitWorktrees => "Git & Worktrees",
             Self::DataStorage => "Data & Storage",
         }
     }
@@ -161,7 +165,7 @@ impl SettingsSection {
         match self {
             Self::Profile => "profile activity heatmap tokens sessions chats streak stats",
             Self::General => {
-                "general default backend autonomy workspace checkout worktree logging daemon update version"
+                "general default backend autonomy workspace logging daemon update version"
             }
             Self::Appearance => {
                 "appearance theme mode dark light system window surface solid frosted glass accent color font size monospace density compact comfortable reduced motion"
@@ -184,6 +188,9 @@ impl SettingsSection {
             }
             Self::Usage => "usage export csv json cost tokens analytics spend",
             Self::Keybindings => "keybindings shortcuts hotkeys keyboard",
+            Self::GitWorktrees => {
+                "git worktree location folder root github account pull request branch discovery"
+            }
             Self::DataStorage => "data storage disk cleanup orphan worktrees database sqlite",
         }
     }
@@ -202,6 +209,28 @@ impl SettingsSection {
             let tok = tok.to_lowercase();
             label_lower.contains(&tok) || kw_lower.contains(&tok)
         })
+    }
+}
+
+/// What the Git & Worktrees page shows about the current project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitPreferences {
+    pub worktrees: WorktreeLocation,
+    /// GitHub repository of the project.
+    pub origin: Option<(String, String)>,
+    /// Stored discovery choices of all repositories.
+    pub repos: Vec<RepoPullDiscovery>,
+}
+
+impl GitPreferences {
+    #[must_use]
+    pub fn policy(&self, owner: &str, repo: &str) -> PullDiscoveryPolicy {
+        self.repos
+            .iter()
+            .find(|choice| {
+                choice.owner.eq_ignore_ascii_case(owner) && choice.repo.eq_ignore_ascii_case(repo)
+            })
+            .map_or(PullDiscoveryPolicy::PerChat, |choice| choice.policy)
     }
 }
 
@@ -1368,6 +1397,9 @@ pub struct SettingsViewState {
     pending_storage: usize,
     stale_storage: usize,
     storage_workspace: Option<String>,
+    pub git_preferences: Option<GitPreferences>,
+    /// Workspace that the Git preferences were last asked for.
+    git_workspace: Option<String>,
     expected_skill_name: Option<String>,
     /// Name and text of the skill that is being saved.
     skill_sent: Option<(String, String)>,
@@ -1455,6 +1487,8 @@ impl Default for SettingsViewState {
             pending_storage: 0,
             stale_storage: 0,
             storage_workspace: None,
+            git_preferences: None,
+            git_workspace: None,
             expected_skill_name: None,
             skill_sent: None,
             new_skill_sent: None,
@@ -1559,6 +1593,8 @@ impl SettingsViewState {
             self.stale_storage += self.pending_storage;
             self.pending_storage = 0;
             self.storage_workspace = None;
+            self.git_preferences = None;
+            self.git_workspace = None;
             self.disk_usage = None;
             self.last_cleanup = None;
             if std::mem::take(&mut self.cleaning_worktrees) {
@@ -1675,6 +1711,12 @@ impl SettingsViewState {
                     days: usage_query_days(self.usage_days),
                 });
             }
+            SettingsSection::GitWorktrees => {
+                // Never `GetSessionPulls`: opening the page must not contact GitHub.
+                cmds.push(ClientCommand::GetSettings);
+                cmds.extend(self.build_git_preferences_command(workspace_root));
+                cmds.push(ClientCommand::GetGitHubAccounts);
+            }
             SettingsSection::DataStorage => {
                 cmds.push(ClientCommand::GetSettings);
                 if !workspace_root.is_empty() {
@@ -1687,6 +1729,34 @@ impl SettingsViewState {
             }
         }
         cmds
+    }
+
+    /// Asks where worktrees of `workspace_root` go, and for the discovery choices.
+    pub fn build_git_preferences_command(&mut self, workspace_root: &str) -> Option<ClientCommand> {
+        if workspace_root.is_empty() {
+            return None;
+        }
+        if self.git_workspace.as_deref() != Some(workspace_root) {
+            self.git_preferences = None;
+        }
+        self.git_workspace = Some(workspace_root.to_string());
+        Some(ClientCommand::GetGitPreferences {
+            workspace_root: workspace_root.to_string(),
+        })
+    }
+
+    /// Stores an answer, unless it is for a workspace that was left.
+    pub fn apply_git_preferences(&mut self, workspace_root: &str, preferences: GitPreferences) {
+        if self.git_workspace.as_deref() == Some(workspace_root) {
+            self.git_preferences = Some(preferences);
+        }
+    }
+
+    /// Saves `path` as the folder for new worktrees.
+    pub fn build_set_worktree_root_command(&mut self, path: &str) -> Option<ClientCommand> {
+        // As a TOML string, so that the backslashes of a Windows path survive.
+        let literal = toml::Value::String(path.to_string()).to_string();
+        self.build_set_config_value_command("worktrees", "root", &literal)
     }
 
     /// Marks an outgoing `ListExtensions` refresh request.

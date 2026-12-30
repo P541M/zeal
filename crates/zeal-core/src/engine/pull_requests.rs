@@ -10,7 +10,7 @@ use crate::github::{
     CachedReviewSnapshot, GitHubError, map_github_error, sanitize_error_text,
     sanitize_multiline_text, strip_ansi_and_controls, validate_commit_sha,
 };
-use crate::store::{PermissionAuditRecord, now_unix_secs};
+use crate::store::{PermissionAuditRecord, SessionRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -22,10 +22,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeal_protocol::{
     BackendKind, EventEnvelope, FeedbackPreview, FeedbackSourceId, GitHubCredentialRole,
-    GitHubTokenInput, HookStage, PendingPullPreview, PermissionDecision, PullDraftEvidence,
-    PullIntent, PullKey, PullLookupOutcome, PullMergeMethod, PullMutationOutcome, PullRecord,
-    PullRemoteOption, PullSource, ReviewFailureKind, ReviewSection, ReviewTarget, ServerEvent,
-    ToolCallStatus, WorktreeStatus, redact_secrets,
+    GitHubTokenInput, HookStage, PendingPullPreview, PermissionDecision, PullDiscoveryPolicy,
+    PullDraftEvidence, PullIntent, PullKey, PullLookupOutcome, PullMergeMethod,
+    PullMutationOutcome, PullRecord, PullRemoteOption, PullSource, ReviewFailureKind,
+    ReviewSection, ReviewTarget, ServerEvent, ToolCallStatus, WorktreeStatus, redact_secrets,
 };
 use zeal_workspace::{
     GitBinary, find_git, github_origin, is_builtin_secret, matches_protected_glob,
@@ -487,6 +487,7 @@ pub(super) async fn handle_set_session_pull(
             .clear_session_pull(&session_id, &key);
         engine.pull_mutations.clear_session_pull(&session_id, &key);
     }
+    let discovery_enabled = effective_discovery(engine, &session_id, discovery_enabled).await;
     broadcast_pulls_updated(engine, session_id.clone(), links, discovery_enabled);
     Ok(CommandOutcome::Accepted {
         session_id: Some(session_id),
@@ -500,33 +501,43 @@ pub(super) async fn handle_set_pull_discovery(
 ) -> Result<CommandOutcome, CoreError> {
     let store = Arc::clone(&engine.store);
     let sid = session_id.clone();
-    let (links, discovery_enabled) =
-        blocking(move || store.set_session_pull_discovery(&sid, enabled)).await?;
+    let session = blocking(move || store.get_session(&sid)).await?;
+    let (origin, _) = session_checkout(engine, &session).await?;
+    if enabled && let Some((owner, repo)) = &origin {
+        let store = Arc::clone(&engine.store);
+        let choices = blocking(move || store.list_repo_pull_discovery()).await?;
+        let is_off = choices.iter().any(|choice| {
+            choice.policy == PullDiscoveryPolicy::Off
+                && choice.owner.eq_ignore_ascii_case(owner)
+                && choice.repo.eq_ignore_ascii_case(repo)
+        });
+        if is_off {
+            return Ok(CommandOutcome::Rejected {
+                reason: format!("Branch discovery is off for {owner}/{repo} in Settings."),
+            });
+        }
+    }
+    let store = Arc::clone(&engine.store);
+    let sid = session_id.clone();
+    let (links, discovery_enabled) = blocking(move || {
+        let (links, _) = store.set_session_pull_discovery(&sid, enabled)?;
+        let effective = store.effective_pull_discovery(&sid, origin.as_ref())?;
+        Ok((links, effective))
+    })
+    .await?;
     broadcast_pulls_updated(engine, session_id.clone(), links, discovery_enabled);
     Ok(CommandOutcome::Accepted {
         session_id: Some(session_id),
     })
 }
 
-pub(super) async fn handle_get_session_pulls(
+/// GitHub repository and branch of the folder that `session` works in.
+async fn session_checkout(
     engine: &CoreEngine,
-    session_id: String,
-    generation: u64,
-    refresh: bool,
-) -> Result<CommandOutcome, CoreError> {
-    let store = Arc::clone(&engine.store);
-    let sid = session_id.clone();
-    let (session, links, discovery_enabled, trust) = blocking(move || {
-        let session = store.get_session(&sid)?;
-        let links = store.list_session_pull_links(&sid)?;
-        let discovery_enabled = store.get_session_pull_discovery(&sid)?;
-        let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
-        Ok((session, links, discovery_enabled, trust))
-    })
-    .await?;
-
+    session: &SessionRecord,
+) -> Result<(Option<(String, String)>, Option<String>), CoreError> {
     let git_bin = engine.config().checkpoints.git_binary.clone();
-    let (origin, branch) = match engine.resolve_session_worktree(&session).await {
+    let checkout = match engine.resolve_session_worktree(session).await {
         Ok(Some((effective_dir, wt_use))) => {
             blocking(move || {
                 let _hold = wt_use;
@@ -567,6 +578,97 @@ pub(super) async fn handle_get_session_pulls(
         // discover PRs against the local checkout's branch instead.
         Err(_) => (None, None),
     };
+    Ok(checkout)
+}
+
+/// The discovery state to report for a chat, or `fallback` if it cannot be told.
+async fn effective_discovery(engine: &CoreEngine, session_id: &str, fallback: bool) -> bool {
+    let store = Arc::clone(&engine.store);
+    let sid = session_id.to_string();
+    let Ok(session) = blocking(move || store.get_session(&sid)).await else {
+        return fallback;
+    };
+    let Ok((origin, _)) = session_checkout(engine, &session).await else {
+        return fallback;
+    };
+    let store = Arc::clone(&engine.store);
+    let sid = session_id.to_string();
+    blocking(move || store.effective_pull_discovery(&sid, origin.as_ref()))
+        .await
+        .unwrap_or(fallback)
+}
+
+pub(super) async fn handle_get_git_preferences(
+    engine: &CoreEngine,
+    workspace_root: String,
+) -> Result<CommandOutcome, CoreError> {
+    let store = Arc::clone(&engine.store);
+    let locations = Arc::clone(&engine.worktree_locations);
+    let git_bin = engine.config().checkpoints.git_binary.clone();
+    blocking(move || {
+        let root = PathBuf::from(&workspace_root);
+        let origin = find_git(git_bin.as_deref(), &root)
+            .ok()
+            .and_then(|git| github_origin(&git, &root).ok().flatten());
+        let worktrees = locations.describe(&root);
+        let repos = store.list_repo_pull_discovery()?;
+        Ok(CommandOutcome::Direct(ServerEvent::GitPreferences {
+            workspace_root,
+            worktrees,
+            origin,
+            repos,
+        }))
+    })
+    .await
+}
+
+pub(super) async fn handle_set_repo_pull_discovery(
+    engine: &CoreEngine,
+    owner: String,
+    repo: String,
+    policy: PullDiscoveryPolicy,
+) -> Result<CommandOutcome, CoreError> {
+    if !PullKey::is_valid_segment(&owner) || !PullKey::is_valid_segment(&repo) {
+        return Ok(CommandOutcome::Rejected {
+            reason: "invalid GitHub owner or repository name".to_string(),
+        });
+    }
+    let store = Arc::clone(&engine.store);
+    let repos = blocking(move || {
+        store.set_repo_pull_discovery(&owner, &repo, policy)?;
+        store.list_repo_pull_discovery()
+    })
+    .await?;
+    let _ = engine.tx.send(EventEnvelope {
+        session_id: String::new(),
+        seq: 0,
+        event: ServerEvent::RepoPullDiscoveryUpdated { repos },
+    });
+    Ok(CommandOutcome::Accepted { session_id: None })
+}
+
+pub(super) async fn handle_get_session_pulls(
+    engine: &CoreEngine,
+    session_id: String,
+    generation: u64,
+    refresh: bool,
+) -> Result<CommandOutcome, CoreError> {
+    let store = Arc::clone(&engine.store);
+    let sid = session_id.clone();
+    let (session, links, trust) = blocking(move || {
+        let session = store.get_session(&sid)?;
+        let links = store.list_session_pull_links(&sid)?;
+        let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
+        Ok((session, links, trust))
+    })
+    .await?;
+
+    let (origin, branch) = session_checkout(engine, &session).await?;
+    let store = Arc::clone(&engine.store);
+    let sid = session_id.clone();
+    let chat_origin = origin.clone();
+    let discovery_enabled =
+        blocking(move || store.effective_pull_discovery(&sid, chat_origin.as_ref())).await?;
 
     let (pulls, suggestions, discovery_outcome) = if let Some(extensions) = &engine.extensions {
         let cancel = CancellationToken::new();
@@ -3224,6 +3326,12 @@ pub(super) async fn handle_confirm_pull_mutation(
                                         .clear_session_pull(&entry.session_id, &created_key);
                                     let (link_error, message, outcome_tag) = match link_res {
                                         Ok((links, discovery_enabled)) => {
+                                            let discovery_enabled = effective_discovery(
+                                                engine,
+                                                &entry.session_id,
+                                                discovery_enabled,
+                                            )
+                                            .await;
                                             broadcast_pulls_updated(
                                                 engine,
                                                 entry.session_id.clone(),

@@ -16,7 +16,7 @@ use zeal_protocol::{
     DiskUsageReport, EventEnvelope, ExtensionScope, KeptWorktree, LlmProviderKind, McpServerInfo,
     McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope, NamedCount,
     PermissionDecision, PluginInfo, ProfileStats, ProviderKeyStatus, SecretText, ServerEvent,
-    SkillInfo, SkillState, UsageRow,
+    SkillInfo, SkillState, UsageRow, WorktreeLocation,
 };
 
 fn env(session_id: &str, seq: u64, event: ServerEvent) -> EventEnvelope {
@@ -329,8 +329,8 @@ fn opening_settings_sections_dispatches_expected_commands() {
     let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
     state.select_session("sess-1".to_string());
 
-    // All 16 sections exist, including BrowserPreview placeholder.
-    assert_eq!(SettingsSection::ALL.len(), 16);
+    // All 17 sections exist, including BrowserPreview placeholder.
+    assert_eq!(SettingsSection::ALL.len(), 17);
     assert_eq!(SettingsSection::BrowserPreview.label(), "Browser");
 
     let profile_cmds = state.open_settings(SettingsSection::Profile);
@@ -2048,4 +2048,60 @@ fn hub_projection() {
         state.connections.error.as_deref(),
         Some("Saved, refresh needed: daemon is unavailable.")
     );
+}
+
+#[test]
+fn git_page_stays_local_and_saves_a_windows_worktree_folder() {
+    let mut state = GuiState::new("E:\\workspace\\zeal".to_string());
+    state.select_session("sess-1".to_string());
+    let commands = state.open_settings(SettingsSection::GitWorktrees);
+    assert!(commands.iter().any(|c| matches!(
+        c,
+        ClientCommand::GetGitPreferences { workspace_root } if workspace_root == "E:\\workspace\\zeal"
+    )));
+    assert!(commands.contains(&ClientCommand::GetGitHubAccounts));
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c, ClientCommand::GetSessionPulls { .. }))
+    );
+
+    let reply = |root: &str| {
+        global_env(ServerEvent::GitPreferences {
+            workspace_root: root.to_string(),
+            worktrees: WorktreeLocation::default(),
+            origin: Some(("Acme".to_string(), "Zeal".to_string())),
+            repos: Vec::new(),
+        })
+    };
+    state.apply_event(reply("E:\\workspace\\other"));
+    assert!(state.settings.git_preferences.is_none(), "stale reply");
+    state.apply_event(reply("E:\\workspace\\zeal"));
+    assert!(state.settings.git_preferences.is_some());
+
+    let path = r"D:\zeal worktrees\new";
+    state.settings.config_loaded = true;
+    state.settings.config_toml = SecretText::new("[logging]\nlevel = \"info\"\n".to_string());
+    let Some(ClientCommand::UpdateSettings { raw_toml, .. }) =
+        state.settings.build_set_worktree_root_command(path)
+    else {
+        panic!("expected a save");
+    };
+    let saved: zeal_core::ZealConfig = toml::from_str(raw_toml.expose()).expect("valid");
+    assert_eq!(
+        saved.worktrees.root.as_deref(),
+        Some(std::path::Path::new(path))
+    );
+    // A rejected save leaves the text that the page shows as it was.
+    assert!(!state.settings.config_toml.expose().contains("worktrees"));
+
+    state.settings.config_toml = raw_toml;
+    state.settings.saving_config = false;
+    let Some(ClientCommand::UpdateSettings { raw_toml, .. }) = state
+        .settings
+        .build_remove_config_key_command("worktrees", "root")
+    else {
+        panic!("expected a reset");
+    };
+    assert!(!raw_toml.expose().contains("root ="));
 }
