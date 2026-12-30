@@ -6,8 +6,9 @@ use zeal_gui::actions::{
 };
 use zeal_gui::palette::PaletteAction;
 use zeal_gui::right_pane::{
-    DiffPanelState, DiffRow, FILE_PAGE_LINES, MAX_AUTO_EXPANDED_FILES, RightPaneTab,
-    build_terminal_input_command, inline_diff_text, numbered_lines, take_inline_lines,
+    DiffPanelState, FILE_PAGE_LINES, MAX_AUTO_EXPANDED_FILES, RightPaneTab,
+    build_terminal_input_command, file_diff_line_counts, inline_diff_text, numbered_lines,
+    selected_diff_lines_mention, selected_diff_lines_text, take_inline_lines, whole_diff_text,
 };
 use zeal_gui::state::{AttachedFile, ChatBlock, GuiState, PendingWorktreePrompt};
 use zeal_protocol::{
@@ -1326,68 +1327,11 @@ fn worktree_prompt_gating_failure_restore_and_reopen_display() {
 
 #[test]
 fn a_diff_shows_hidden_characters_and_whole_lines() {
-    let mut state = session_state();
-    let mut files = sample_diff_files("h1", "h2");
-    let long = format!("    let path = \"{}\"; // \u{202E}end", "x".repeat(60));
-    files[0].hunks[1].lines[1].content = long.clone();
-    state
-        .right_pane
-        .active_diffs_mut()
-        .expect_worktree(Some("wt-1".to_string()));
-    state.apply_event(global_env(ServerEvent::DiffUpdated {
-        worktree_id: "wt-1".to_string(),
-        files,
-    }));
-
-    let plain = FilesConfig {
-        line_numbers: false,
-        word_wrap: true,
-        ..FilesConfig::default()
-    };
-    let rows = state.right_pane.active_diffs_mut().rows(30, &plain);
-    let mut added = String::new();
-    for row in &rows[rows.len() - 4..] {
-        let DiffRow::Line { kind, text } = row else {
-            panic!("expected a line, got {row:?}");
-        };
-        assert!(text.chars().count() <= 30, "{text}");
-        if *kind == DiffLineKind::Add {
-            added.extend(text.chars().skip(1));
-        }
-    }
-    assert_eq!(added, long.replace('\u{202E}', "<U+202E>"));
-
-    // A selection changes no row, so the list keeps its place.
-    state.right_pane.active_diffs_mut().toggle_hunk("h1");
-    assert_eq!(state.right_pane.active_diffs_mut().rows(30, &plain), rows);
-    assert!(state.right_pane.active_diffs_mut().rows(200, &plain).len() < rows.len());
-
-    // Without wrap, one row per source line. Line numbers go in front of the sign.
-    let numbered = state
-        .right_pane
-        .active_diffs_mut()
-        .rows(30, &FilesConfig::default());
-    let added: Vec<&str> = numbered
-        .iter()
-        .filter_map(|row| match row {
-            DiffRow::Line {
-                kind: DiffLineKind::Add,
-                text,
-            } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let last = added.last().expect("added lines");
-    assert!(last.ends_with("<U+202E>end"), "{last}");
-    assert!(
-        last.split('+')
-            .next()
-            .expect("gutter")
-            .trim()
-            .parse::<u32>()
-            .is_ok(),
-        "{last}"
-    );
+    // Merge review writes these lines, so none is cut. Other Review lists cut long ones.
+    let long = format!("    let path = \"{}\"; // \u{202E}end\n", "x".repeat(600));
+    let whole = whole_diff_text(&long, 4);
+    assert_eq!(whole, long.trim_end().replace('\u{202E}', "<U+202E>"));
+    assert!(inline_diff_text(&long, 4).ends_with('…'));
 }
 
 #[test]
@@ -5512,4 +5456,101 @@ fn review_opens_files_once_when_asked_to() {
     };
     state.apply_event(reply(generation));
     assert!(!state.right_pane.active_diffs().changes.is_expanded("10.rs"));
+}
+
+#[test]
+fn worktree_review_collapsible_rows_and_diff_line_copy_mention() {
+    let mut state = session_state();
+    state.right_pane.open_tab(RightPaneTab::Diffs);
+
+    // Worktree files start collapsed by default and preserve per-hunk selection.
+    let mut files = sample_diff_files("h1", "h2");
+    files[0].path = "src/my file.rs".to_string();
+    state
+        .right_pane
+        .active_diffs_mut()
+        .expect_worktree(Some("wt-1".to_string()));
+    state.apply_event(global_env(ServerEvent::DiffUpdated {
+        worktree_id: "wt-1".to_string(),
+        files: files.clone(),
+    }));
+
+    let diffs = state.right_pane.active_diffs();
+    assert!(diffs.shows_worktree_diff());
+    assert!(!diffs.is_worktree_expanded("src/my file.rs"));
+    let (added, removed) = file_diff_line_counts(&files[0]);
+    assert_eq!(diffs.worktree_totals(), Some((1, added, removed)));
+    assert!(diffs.is_hunk_accepted("h1") && diffs.is_hunk_accepted("h2"));
+
+    // Expanding, selecting lines (including reverse Shift+click), copying and @mentioning.
+    let diffs = state.right_pane.active_diffs_mut();
+    assert!(diffs.toggle_worktree_expand("src/my file.rs"));
+    // Row 0 = context (new line 10), row 1 = remove (old 11, no new), row 2 = add (new 11).
+    diffs.select_worktree_line("src/my file.rs", 2, false);
+    diffs.select_worktree_line("src/my file.rs", 0, true);
+    assert_eq!(
+        diffs.selected_diff_text().as_deref(),
+        selected_diff_lines_text(&files[0], 0, 2).as_deref()
+    );
+    assert_eq!(
+        diffs.selected_diff_mention().as_deref(),
+        Some("@\"src/my file.rs\":10-11")
+    );
+
+    // Pure-deletion selection can still be copied, but produces no @mention.
+    diffs.select_worktree_line("src/my file.rs", 1, false);
+    assert!(diffs.selected_diff_text().is_some());
+    assert_eq!(diffs.selected_diff_mention(), None);
+    assert_eq!(selected_diff_lines_mention(&files[0], 1, 1), None);
+
+    // Refresh with unchanged diff keeps expansion and selection; collapsing clears selection.
+    diffs.select_worktree_line("src/my file.rs", 2, false);
+    state.apply_event(global_env(ServerEvent::DiffUpdated {
+        worktree_id: "wt-1".to_string(),
+        files: files.clone(),
+    }));
+    assert!(
+        state
+            .right_pane
+            .active_diffs()
+            .is_worktree_expanded("src/my file.rs")
+    );
+    assert_eq!(
+        state
+            .right_pane
+            .active_diffs()
+            .selected_diff_mention()
+            .as_deref(),
+        Some("@\"src/my file.rs\":11")
+    );
+
+    // Toggling a hunk still controls ApplyWorktreeHunks payload.
+    let diffs = state.right_pane.active_diffs_mut();
+    diffs.toggle_hunk("h2");
+    assert_eq!(
+        diffs.build_apply_command(),
+        Some(ClientCommand::ApplyWorktreeHunks {
+            worktree_id: "wt-1".to_string(),
+            selected_hunk_ids: vec!["h1".to_string()],
+        })
+    );
+
+    // Collapsing clears selection; expand_diffs opens new files once and respects closed ones.
+    diffs.worktree_show_all.insert("src/my file.rs".to_string());
+    assert!(!diffs.toggle_worktree_expand("src/my file.rs"));
+    assert!(diffs.worktree_show_all.is_empty());
+    assert_eq!(diffs.selected_diff_text(), None);
+
+    state.settings.parsed_config.files.expand_diffs = true;
+    let mut second = files[0].clone();
+    second.path = "src/new.rs".to_string();
+    let mut two_files = files;
+    two_files.push(second);
+    state.apply_event(global_env(ServerEvent::DiffUpdated {
+        worktree_id: "wt-1".to_string(),
+        files: two_files,
+    }));
+    let diffs = state.right_pane.active_diffs();
+    assert!(!diffs.is_worktree_expanded("src/my file.rs"));
+    assert!(diffs.is_worktree_expanded("src/new.rs"));
 }

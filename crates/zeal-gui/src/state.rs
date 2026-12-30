@@ -10192,8 +10192,10 @@ impl GuiState {
                 {
                     return;
                 }
+                let expand_diffs = self.settings.parsed_config.files.expand_diffs;
                 for diffs in self.right_pane.iter_diffs_mut() {
                     diffs.apply_diff(worktree_id.clone(), files.clone());
+                    diffs.open_new_worktree_files(expand_diffs);
                 }
             }
             ServerEvent::WorktreeMerged {
