@@ -251,8 +251,12 @@ pub const fn thermal_reasoning_color(
         (ReasoningLevel::Medium, _) => tokens.accent,
         (ReasoningLevel::High, ThemeMode::Dark) => 0xFF8B3DFF,
         (ReasoningLevel::High, ThemeMode::Light) => 0xD45E14FF,
-        (ReasoningLevel::XHigh, ThemeMode::Dark) => 0xFF5468FF,
-        (ReasoningLevel::XHigh, ThemeMode::Light) => 0xD12E47FF,
+        (ReasoningLevel::XHigh | ReasoningLevel::Max | ReasoningLevel::Ultra, ThemeMode::Dark) => {
+            0xFF5468FF
+        }
+        (ReasoningLevel::XHigh | ReasoningLevel::Max | ReasoningLevel::Ultra, ThemeMode::Light) => {
+            0xD12E47FF
+        }
     }
 }
 

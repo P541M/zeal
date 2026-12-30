@@ -4198,3 +4198,23 @@ fn long_completed_replay_and_deliberate_scroll_discipline() {
     state.select_session("s-long".to_string());
     assert!(state.chat_scroll_state.pinned_to_bottom);
 }
+
+#[test]
+fn a_displayed_codex_default_does_not_become_a_claude_effort() {
+    use zeal_gui::models::{ReasoningLevel, curated_catalog};
+    use zeal_protocol::BackendKind;
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_backend = BackendKind::Codex;
+    state.model = Some("gpt-5.4".to_string());
+    let catalog = curated_catalog(&[], &[]);
+    let opus = catalog
+        .iter()
+        .find(|m| m.id == "opus")
+        .expect("opus suggestion");
+    assert!(state.active_reasoning_level().is_some());
+    assert_eq!(state.effort_for_switch(opus), None);
+
+    state.reasoning_effort = Some("high".to_string());
+    assert_eq!(state.effort_for_switch(opus), Some(ReasoningLevel::High));
+}

@@ -75,6 +75,8 @@ pub enum ReasoningLevel {
     Medium = 2,
     High = 3,
     XHigh = 4,
+    Max = 5,
+    Ultra = 6,
 }
 
 impl ReasoningLevel {
@@ -87,10 +89,12 @@ impl ReasoningLevel {
             Self::Medium => "medium",
             Self::High => "high",
             Self::XHigh => "xhigh",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
         }
     }
 
-    /// Parses a wire string (`"off"`, `"low"`, `"medium"`, `"high"`, `"xhigh"` / `"max"`).
+    /// Parses a wire string (`"off"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, `"ultra"`).
     #[must_use]
     pub fn from_wire_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -98,7 +102,9 @@ impl ReasoningLevel {
             "low" => Some(Self::Low),
             "medium" | "med" => Some(Self::Medium),
             "high" => Some(Self::High),
-            "xhigh" | "extra_high" | "extra-high" | "max" => Some(Self::XHigh),
+            "xhigh" | "extra_high" | "extra-high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
             _ => None,
         }
     }
@@ -112,6 +118,8 @@ impl ReasoningLevel {
             Self::Medium => "Medium",
             Self::High => "High",
             Self::XHigh => "Extra High",
+            Self::Max => "Max",
+            Self::Ultra => "Ultra",
         }
     }
 
@@ -124,6 +132,8 @@ impl ReasoningLevel {
             Self::Medium => "Med",
             Self::High => "High",
             Self::XHigh => "XHigh",
+            Self::Max => "Max",
+            Self::Ultra => "Ultra",
         }
     }
 
@@ -135,7 +145,7 @@ impl ReasoningLevel {
             Self::Low => 0.25,
             Self::Medium => 0.50,
             Self::High => 0.78,
-            Self::XHigh => 1.0,
+            Self::XHigh | Self::Max | Self::Ultra => 1.0,
         }
     }
 }
@@ -238,6 +248,8 @@ fn exact_wire_level(s: &str) -> Option<ReasoningLevel> {
         ReasoningLevel::Medium,
         ReasoningLevel::High,
         ReasoningLevel::XHigh,
+        ReasoningLevel::Max,
+        ReasoningLevel::Ultra,
     ]
     .into_iter()
     .find(|lvl| lvl.as_wire_str() == s)
@@ -457,7 +469,7 @@ pub fn curated_catalog(
             provider: ProviderBrand::ClaudeCode,
             backend: BackendKind::Claude,
             acp_agent: None,
-            supported_reasoning: vec![R::Low, R::Medium, R::High, R::XHigh],
+            supported_reasoning: vec![R::Low, R::Medium, R::High, R::Max],
             default_reasoning: None,
             unset_display_reasoning: None,
             context_window_tokens: 0,
@@ -947,7 +959,13 @@ pub fn effective_reasoning_level(
     if spec.supported_reasoning.is_empty() {
         return None;
     }
-    match wire_effort.and_then(ReasoningLevel::from_wire_str) {
+    let mut parsed = wire_effort.and_then(ReasoningLevel::from_wire_str);
+    // The core drops a CLI effort that the model does not list, so show it as unset.
+    // Native adapters map unlisted levels, so those clamp instead.
+    if matches!(spec.backend, BackendKind::Claude | BackendKind::Codex) {
+        parsed = parsed.filter(|lvl| spec.supported_reasoning.contains(lvl));
+    }
+    match parsed {
         Some(parsed) => clamp_reasoning_for_switch(spec, Some(parsed)),
         None => spec
             .unset_display_reasoning
@@ -1294,10 +1312,19 @@ mod tests {
                     AdvertisedModel {
                         id: "gpt-9-ultra".to_string(),
                         display_name: "GPT-9 Ultra".to_string(),
-                        description: "Unknown default effort".to_string(),
+                        description: "Offers ultra".to_string(),
                         is_default: false,
                         reasoning_efforts: vec!["low".to_string(), "ultra".to_string()],
                         default_reasoning_effort: Some("ultra".to_string()),
+                        input_modalities: vec!["text".to_string()],
+                    },
+                    AdvertisedModel {
+                        id: "gpt-9-odd".to_string(),
+                        display_name: "GPT-9 Odd".to_string(),
+                        description: "Unknown default effort".to_string(),
+                        is_default: false,
+                        reasoning_efforts: vec!["low".to_string()],
+                        default_reasoning_effort: Some("future-level".to_string()),
                         input_modalities: vec!["text".to_string()],
                     },
                 ],
@@ -1311,7 +1338,7 @@ mod tests {
             .expect("Codex group");
         let ids: Vec<&str> = codex.models.iter().map(|m| m.id.as_str()).collect();
         // One default row + discovered rows only; curated rows like gpt-5.3-codex are gone.
-        assert_eq!(ids, vec!["", "gpt-9-future", "gpt-9-ultra"]);
+        assert_eq!(ids, vec!["", "gpt-9-future", "gpt-9-ultra", "gpt-9-odd"]);
         assert!(!ids.contains(&"gpt-5.3-codex"));
         assert_eq!(
             codex
@@ -1322,20 +1349,34 @@ mod tests {
             1
         );
 
-        // `max` and `none` must not be mapped to XHigh / Off.
+        // `max` is its own level and `none` is not mapped to Off.
         let future = &codex.models[1];
         assert_eq!(
             future.supported_reasoning,
-            vec![ReasoningLevel::Low, ReasoningLevel::High]
+            vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::High,
+                ReasoningLevel::Max
+            ]
+        );
+        // A stored level that a CLI model lacks shows the provider default.
+        assert_eq!(
+            effective_reasoning_level(future, Some("xhigh")),
+            Some(ReasoningLevel::High)
         );
         assert_eq!(future.unset_display_reasoning, Some(ReasoningLevel::High));
         assert_eq!(future.context_window_tokens, 0);
 
+        assert_eq!(
+            codex.models[2].supported_reasoning,
+            vec![ReasoningLevel::Low, ReasoningLevel::Ultra]
+        );
+
         // Unknown default effort hides the slider completely.
-        let ultra = &codex.models[2];
-        assert!(ultra.supported_reasoning.is_empty());
-        assert_eq!(ultra.default_reasoning, None);
-        assert_eq!(ultra.unset_display_reasoning, None);
+        let odd = &codex.models[3];
+        assert!(odd.supported_reasoning.is_empty());
+        assert_eq!(odd.default_reasoning, None);
+        assert_eq!(odd.unset_display_reasoning, None);
 
         // Failed keeps curated suggestions.
         let failed = vec![ProviderModels {

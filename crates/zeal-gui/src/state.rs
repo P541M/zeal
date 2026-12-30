@@ -3259,6 +3259,20 @@ impl GuiState {
         effective_reasoning_level(&spec, self.reasoning_effort.as_deref())
     }
 
+    /// The effort that picking `spec` sends. A CLI gets only what the user chose, so a
+    /// displayed default never turns into an override there.
+    #[must_use]
+    pub fn effort_for_switch(&self, spec: &ModelSpec) -> Option<ReasoningLevel> {
+        let current = if matches!(spec.backend, BackendKind::Claude | BackendKind::Codex) {
+            self.reasoning_effort
+                .as_deref()
+                .and_then(ReasoningLevel::from_wire_str)
+        } else {
+            self.active_reasoning_level()
+        };
+        crate::models::reasoning_for_selection(spec, current)
+    }
+
     /// Synchronizes `context_gauge.window_tokens` with the active model's context window.
     pub fn sync_context_window_for_active_model(&mut self) {
         let spec = self.active_model_spec();

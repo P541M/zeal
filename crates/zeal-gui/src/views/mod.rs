@@ -1480,8 +1480,7 @@ impl ZealGuiApp {
 
         let prev_backend = self.state.active_backend;
         self.state.snapshot_backend();
-        let clamped =
-            crate::models::reasoning_for_selection(spec, self.state.active_reasoning_level());
+        let clamped = self.state.effort_for_switch(spec);
         let wire_effort = clamped.map(|lvl| lvl.as_wire_str().to_string());
         let wire_model = if spec.id.is_empty() {
             None

@@ -5388,7 +5388,14 @@ async fn run_compaction(
         prompt: String::new(),
         external_session_id: session.external_session_id,
         model: session.model.clone(),
-        effort: session.reasoning_effort.clone(),
+        effort: match shared.sign_in.as_ref() {
+            Some(sign_in) => sign_in.supported_effort(
+                backend.kind(),
+                session.model.as_deref(),
+                session.reasoning_effort.clone(),
+            ),
+            None => session.reasoning_effort.clone(),
+        },
         project_config_trusted: false,
         after_tool: None,
         protected_globs: Vec::new(),
@@ -6037,13 +6044,21 @@ async fn run_single_turn(
     } else {
         (None, None)
     };
+    let effort = match shared.sign_in.as_ref() {
+        Some(sign_in) => sign_in.supported_effort(
+            backend_kind,
+            latest.model.as_deref(),
+            latest.reasoning_effort,
+        ),
+        None => latest.reasoning_effort,
+    };
     let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
         prompt,
         external_session_id: latest.external_session_id,
         model: latest.model,
-        effort: latest.reasoning_effort,
+        effort,
         project_config_trusted,
         after_tool: Some(after_tool),
         sandbox_policy: Some(sandbox_policy),
