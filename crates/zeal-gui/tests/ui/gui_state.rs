@@ -4333,7 +4333,47 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
     );
     // Without a list, "Signed out" replaces the "Not checked yet" notice.
     state.provider_models.clear();
-    assert!(state.catalog_notices().is_empty());
+    let suggested = "Some API models are suggestions. Search provider/model to enter another ID.";
+    assert_eq!(state.catalog_notices(), [suggested]);
+    assert!(state.api_models_unchecked());
+
+    // An API list replaces the label of its own provider only.
+    let api = |catalog| ProviderModels {
+        backend: BackendKind::Native,
+        llm_provider: Some(LlmProviderKind::Anthropic),
+        catalog,
+    };
+    let models = vec![zeal_protocol::AdvertisedModel {
+        id: "anthropic/claude-x".to_string(),
+        display_name: "Claude X".to_string(),
+        description: String::new(),
+        is_default: false,
+        reasoning_efforts: Vec::new(),
+        default_reasoning_effort: None,
+        input_modalities: Vec::new(),
+        context_window_tokens: None,
+    }];
+    for (catalog, note, notice) in [
+        (
+            ModelCatalog::Live {
+                models: models.clone(),
+            },
+            None,
+            "Listed API models aren't checked for access.",
+        ),
+        (
+            ModelCatalog::Stale { models },
+            Some("May be out of date"),
+            "Listed API models aren't checked for access.",
+        ),
+        (ModelCatalog::Empty, None, suggested),
+    ] {
+        state.provider_models = vec![api(catalog)];
+        assert_eq!(state.group_note(ProviderBrand::Anthropic), note);
+        assert_eq!(state.catalog_notices(), [notice]);
+        assert!(!state.api_models_unchecked());
+    }
+    state.provider_models.clear();
     // An "Extra High" saved for Opus stays visible, since the CLI still receives it.
     state.model = Some("opus".to_string());
     state.reasoning_effort = Some("xhigh".to_string());
