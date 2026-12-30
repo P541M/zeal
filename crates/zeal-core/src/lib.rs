@@ -79,7 +79,7 @@ pub use permissions::{
     BrokerVerdict, BrowserAccess, BrowserActionKind, PermissionBroker, PolicyOverlay,
     ToolActionKind, ToolPermissionRequest, canonicalize_with_ancestors, redact_secrets,
 };
-pub use providers::{ProviderId, ProviderRow, provider_rows};
+pub use providers::{ProviderId, ProviderRow, disable_notes, provider_rows};
 pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
 pub use review::{parse_review_findings, select_reviewer_backend};
 pub use routing::RateLimitTracker;

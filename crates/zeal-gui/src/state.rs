@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 use zeal_core::config::{
     LinkTarget, ReviewComparison, set_default_backend_toml, set_setup_status_toml,
 };
-use zeal_core::{AppearanceConfig, ProviderId, provider_rows, set_provider_enabled_toml};
+use zeal_core::{
+    AppearanceConfig, ProviderId, disable_notes, provider_rows, set_provider_enabled_toml,
+};
 use zeal_protocol::ProviderKeyStatus;
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
@@ -2835,33 +2837,13 @@ impl GuiState {
                 .settings
                 .build_set_provider_enabled_command(provider, true);
         }
-        let mut notes = Vec::new();
-        let name = provider.label();
-        let default = config.routing.default_backend.unwrap_or_default();
-        if ProviderId::for_route(default, None, None, config).as_ref() == Some(provider) {
-            notes.push(format!(
-                "{name} is your default. New chats will ask you to choose a model until you set another default."
-            ));
-        }
-        let side = config.side_chat.model.as_deref();
-        if ProviderId::for_route(BackendKind::Native, side, None, config).as_ref() == Some(provider)
-        {
-            notes.push(
-                "Side chats use this provider and will stop working in other chats.".to_string(),
-            );
-        }
         let rows = provider_rows(
             &self.available_backends,
             &self.settings.provider_keys,
             config,
             &self.setup.provider_health,
         );
-        if !rows
-            .iter()
-            .any(|row| row.ready && row.enabled && row.id != *provider)
-        {
-            notes.push("No other connected provider is on.".to_string());
-        }
+        let notes = disable_notes(provider, &rows, config);
         self.request_confirmation(PendingConfirmation::DisableProvider {
             provider: provider.clone(),
             notes,

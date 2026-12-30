@@ -139,12 +139,13 @@ pub(crate) fn render_composer(
                 div()
                     .px_2()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .text_xs()
                     .child(
                         div()
+                            // Takes the rest of the row; a wrapping row collapses it.
+                            .flex_1()
                             .min_w_0()
                             .text_color(ThemeTokens::color(tokens.warning))
                             .child(notice),

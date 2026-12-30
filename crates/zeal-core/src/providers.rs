@@ -241,6 +241,36 @@ pub fn provider_rows(
         .collect()
 }
 
+/// What turning `provider` off affects beyond new work, one sentence each.
+///
+/// Sentences stay short enough for one terminal line.
+#[must_use]
+pub fn disable_notes(
+    provider: &ProviderId,
+    rows: &[ProviderRow],
+    config: &ZealConfig,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let default = config.routing.default_backend.unwrap_or_default();
+    if ProviderId::for_route(default, None, None, config).as_ref() == Some(provider) {
+        notes.push(format!(
+            "{} is your default. New chats ask for a model until you change it.",
+            provider.label()
+        ));
+    }
+    let side = config.side_chat.model.as_deref();
+    if ProviderId::for_route(BackendKind::Native, side, None, config).as_ref() == Some(provider) {
+        notes.push("Side chats use it and will stop working in other chats.".to_string());
+    }
+    if !rows
+        .iter()
+        .any(|row| row.ready && row.enabled && row.id != *provider)
+    {
+        notes.push("No other connected provider is on.".to_string());
+    }
+    notes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
