@@ -111,7 +111,12 @@ impl SignInState {
     }
 
     fn start_probe(&mut self, key: AccountKey) -> Option<u64> {
-        if self.active.contains_key(&key.0) {
+        // A login changes only its own account. An install or update changes the CLI itself.
+        if self
+            .active
+            .get(&key.0)
+            .is_some_and(|active| active.status.action.is_setup() || active.status.account == key.1)
+        {
             return None;
         }
         let generation = self.generation(&key);
@@ -1413,8 +1418,11 @@ fn create_owner_only_dir(path: &Path) -> Result<(), String> {
     builder
         .create(path)
         .map_err(|err| format!("failed to create account directory: {err}"))?;
-    restrict_path_to_owner(path)
-        .map_err(|err| format!("failed to restrict account directory permissions: {err}"))
+    restrict_path_to_owner(path).map_err(|err| {
+        // The next attempt would otherwise accept the unprotected folder as an existing one.
+        let _ = std::fs::remove_dir(path);
+        format!("failed to restrict account directory permissions: {err}")
+    })
 }
 
 fn apply_sign_in(state: &SignInState, providers: &mut [ProviderHealthEntry], now_unix: i64) {

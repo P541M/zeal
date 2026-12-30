@@ -99,7 +99,12 @@ pub(crate) fn validate_account_folder(
             return Err("account folder must be a directory".to_string());
         }
     }
-    if leads_through_link(dir) {
+    // A missing folder cannot be resolved, so its nearest existing parent is checked.
+    if dir
+        .ancestors()
+        .find(|part| part.exists())
+        .is_some_and(leads_through_link)
+    {
         return Err("account folder must not lead through a link".to_string());
     }
     let canonical = canonicalize_with_ancestors(dir);
@@ -160,9 +165,9 @@ pub(crate) fn validate_account_folder(
         {
             continue;
         }
-        if path_starts_with(&canonical, &ws_canon) {
+        if path_starts_with(&canonical, &ws_canon) || path_starts_with(&ws_canon, &canonical) {
             return Err(format!(
-                "account folder cannot be inside workspace {}",
+                "account folder cannot overlap workspace {}",
                 ws.display()
             ));
         }

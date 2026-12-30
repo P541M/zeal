@@ -68,6 +68,10 @@ const CLAUDE_ACCOUNT_STRIPPED_VARS: &[&str] = &[
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "ANTHROPIC_CONFIG_DIR",
     "ANTHROPIC_PROFILE",
     "ANTHROPIC_FEDERATION_RULE_ID",
     "CLAUDE_CONFIG_DIR",
@@ -1023,6 +1027,11 @@ mod tests {
             ("anthropic_auth_token".into(), "synth-tok".into()),
             ("CLAUDE_CODE_OAUTH_TOKEN".into(), "synth-oauth".into()),
             ("CLAUDE_CODE_OAUTH_REFRESH_TOKEN".into(), "synth-ref".into()),
+            (
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR".into(),
+                "/tmp/shared".into(),
+            ),
+            ("ANTHROPIC_CONFIG_DIR".into(), "/tmp/shared".into()),
             ("ANTHROPIC_PROFILE".into(), "other".into()),
             ("ANTHROPIC_FEDERATION_RULE_ID".into(), "rule-1".into()),
             ("CLAUDE_CODE_USE_BEDROCK".into(), "1".into()),
@@ -1037,6 +1046,8 @@ mod tests {
         assert!(!has("ANTHROPIC_AUTH_TOKEN"));
         assert!(!has("CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(!has("CLAUDE_CODE_OAUTH_REFRESH_TOKEN"));
+        assert!(!has("CLAUDE_SECURESTORAGE_CONFIG_DIR"));
+        assert!(!has("ANTHROPIC_CONFIG_DIR"));
         assert!(!has("ANTHROPIC_PROFILE"));
         assert!(!has("ANTHROPIC_FEDERATION_RULE_ID"));
         assert!(!has("CLAUDE_CODE_USE_BEDROCK"));

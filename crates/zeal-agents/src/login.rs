@@ -191,7 +191,11 @@ fn with_account_env_prefix(
     };
     let quoted = quote_argument(&dir.to_string_lossy());
     if cfg!(windows) {
-        format!("$env:{var} = {quoted}; {command}")
+        // `$env:` outlives the command, so a later sign-out of the default account in the
+        // same terminal would hit this one.
+        format!(
+            "$old = $env:{var}; try {{ $env:{var} = {quoted}; {command} }} finally {{ $env:{var} = $old }}"
+        )
     } else {
         format!("{var}={quoted} {command}")
     }

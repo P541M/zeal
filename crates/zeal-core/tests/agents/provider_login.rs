@@ -2003,14 +2003,52 @@ async fn the_registry_is_asked_only_on_request_and_a_failed_check_keeps_the_answ
     engine.shutdown().await;
 }
 
+/// Temp folders can have a short name or a link in their path, which accounts refuse.
+fn real_path(dir: &TempDir) -> std::path::PathBuf {
+    zeal_core::permissions::canonicalize_with_ancestors(dir.path())
+}
+
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("mklink /J");
+        assert!(output.status.success(), "mklink /J failed");
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+async fn create_session(engine: &CoreEngine, workspace: &std::path::Path) {
+    engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: workspace.to_string_lossy().into_owned(),
+                title: None,
+                backend: Some(BackendKind::Echo),
+                model: None,
+                autonomy_mode: None,
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create session");
+}
+
 #[tokio::test]
 async fn two_isolated_accounts_report_independent_status_and_models() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("log.jsonl");
     let default_state = dir.path().join("default_state.txt");
     let default_models = dir.path().join("default_models.json");
-    let work_dir = dir.path().join("codex-work");
-    let missing_dir = dir.path().join("codex-missing");
+    let work_dir = real_path(&dir).join("codex-work");
+    let missing_dir = real_path(&dir).join("codex-missing");
     std::fs::create_dir_all(&work_dir).unwrap();
 
     std::fs::write(&default_state, "signed_in").unwrap();
@@ -2230,7 +2268,7 @@ async fn two_isolated_accounts_report_independent_status_and_models() {
 async fn login_conflict_rejects_second_account_with_running_name() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("log.jsonl");
-    let work_dir = dir.path().join("codex-work");
+    let work_dir = real_path(&dir).join("codex-work");
     std::fs::create_dir_all(&work_dir).unwrap();
     let shared_gate = dir.path().join("release_login");
     let ready = dir.path().join("login_ready");
@@ -2315,6 +2353,22 @@ async fn login_conflict_rejects_second_account_with_running_name() {
         other => panic!("expected rejection, got {other:?}"),
     }
 
+    // Work's login does not stop checks of the default account.
+    engine
+        .handle_command(ClientCommand::CheckProviderHealth, true)
+        .await
+        .expect("check health");
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderHealthUpdated { providers }
+                if providers.iter().any(|p| {
+                    p.backend == BackendKind::Codex && p.sign_in.is_some() && !p.sign_in_checking
+                })
+        )
+    })
+    .await;
+
     // Releasing the gate lets Work's login finish cleanly.
     std::fs::write(&shared_gate, "go").unwrap();
     recv_until(&mut rx, |env| {
@@ -2334,7 +2388,7 @@ async fn login_conflict_rejects_second_account_with_running_name() {
 async fn stale_discovery_dropped_when_account_removed_and_readded() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("log.jsonl");
-    let work_dir = dir.path().join("codex-work");
+    let work_dir = real_path(&dir).join("codex-work");
     std::fs::create_dir_all(&work_dir).unwrap();
     std::fs::write(work_dir.join("fake_state.txt"), "signed_in").unwrap();
     std::fs::write(
@@ -2454,9 +2508,9 @@ async fn stale_discovery_dropped_when_account_removed_and_readded() {
 #[tokio::test]
 async fn account_folder_save_rules_reject_unsafe_paths() {
     let dir = TempDir::new().unwrap();
-    let workspace = dir.path().join("workspace");
+    let workspace = real_path(&dir).join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let a_dir = dir.path().join("acct-a");
+    let a_dir = real_path(&dir).join("acct-a");
     let nested_dir = a_dir.join("nested");
     std::fs::create_dir_all(&nested_dir).unwrap();
     let in_workspace = workspace.join("claude-acct");
@@ -2477,21 +2531,7 @@ async fn account_folder_save_rules_reject_unsafe_paths() {
     );
 
     // Record workspace in the store so D19 workspace containment check sees it.
-    engine
-        .handle_command(
-            ClientCommand::CreateSession {
-                workspace_root: workspace.to_string_lossy().into_owned(),
-                title: None,
-                backend: Some(BackendKind::Echo),
-                model: None,
-                autonomy_mode: None,
-                acp_agent: None,
-                reasoning_effort: None,
-            },
-            true,
-        )
-        .await
-        .expect("create session");
+    create_session(&engine, &workspace).await;
 
     let save = |toml_body: String| async {
         engine
@@ -2545,6 +2585,34 @@ async fn account_folder_save_rules_reject_unsafe_paths() {
     .await;
     assert!(
         matches!(out, CommandOutcome::Rejected { ref reason } if reason.contains("nested")),
+        "{out:?}"
+    );
+
+    // Containing a workspace -> rejected: its files could become trusted user settings.
+    let parent = real_path(&dir).join("parent");
+    let inner = parent.join("skills");
+    std::fs::create_dir_all(&inner).unwrap();
+    create_session(&engine, &inner).await;
+    let out = save(format!(
+        "{DEAD_LLM}\n[accounts.claude]\nBad = {}\n",
+        toml::Value::String(parent.to_string_lossy().into_owned())
+    ))
+    .await;
+    assert!(
+        matches!(out, CommandOutcome::Rejected { ref reason } if reason.contains("workspace")),
+        "{out:?}"
+    );
+
+    // A missing folder below a link -> rejected before anything is created there.
+    let link = real_path(&dir).join("link");
+    link_dir(&a_dir, &link);
+    let out = save(format!(
+        "{DEAD_LLM}\n[accounts.claude]\nBad = {}\n",
+        toml::Value::String(link.join("missing").to_string_lossy().into_owned())
+    ))
+    .await;
+    assert!(
+        matches!(out, CommandOutcome::Rejected { ref reason } if reason.contains("link")),
         "{out:?}"
     );
 

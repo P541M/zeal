@@ -199,11 +199,11 @@ fn terminal_command_formatting() {
                 None,
                 Some(claude_dir),
             ),
-            r"$env:CLAUDE_CONFIG_DIR = 'C:\Users\me\.claude-work'; claude auth login"
+            r"$old = $env:CLAUDE_CONFIG_DIR; try { $env:CLAUDE_CONFIG_DIR = 'C:\Users\me\.claude-work'; claude auth login } finally { $env:CLAUDE_CONFIG_DIR = $old }"
         );
         assert_eq!(
             zeal_agents::login::logout_terminal_command(BackendKind::Codex, None, Some(codex_dir),),
-            r"$env:CODEX_HOME = 'C:\Users\me\.codex-work'; codex logout"
+            r"$old = $env:CODEX_HOME; try { $env:CODEX_HOME = 'C:\Users\me\.codex-work'; codex logout } finally { $env:CODEX_HOME = $old }"
         );
     }
     #[cfg(not(windows))]
