@@ -2966,6 +2966,37 @@ impl RightPaneState {
         self.tab_display_label(entry)
     }
 
+    /// Short tab label and full title for `entry`. A terminal is named after the title its
+    /// shell set, e.g. `pwsh` for `C:\\Program Files\\PowerShell\\7\\pwsh.exe`.
+    #[must_use]
+    pub fn tab_titles(
+        &self,
+        session_id: Option<&str>,
+        entry: RightPaneTabEntry,
+    ) -> (String, String) {
+        let title = session_id
+            .filter(|_| entry.kind == RightPaneTab::Terminal)
+            .map(|id| Self::terminal_key_for_entry(id, entry))
+            .and_then(|key| self.terminal_for_session(&key))
+            .and_then(TerminalScreen::title);
+        let Some(title) = title else {
+            return (self.tab_display_label(entry), self.tab_full_tooltip(entry));
+        };
+        let full = sanitize_single_line(title);
+        let tail = full
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        let name = tail.strip_suffix(".exe").unwrap_or(tail);
+        let label = match (name.is_empty(), entry.instance) {
+            (true, _) => self.tab_display_label(entry),
+            (false, 0 | 1) => name.to_string(),
+            (false, instance) => format!("{name} {instance}"),
+        };
+        (label, full)
+    }
+
     /// Toggles the tab overflow popover, focusing the active tab row when opened.
     pub fn toggle_tab_overflow(&mut self) {
         self.tab_overflow_open = !self.tab_overflow_open;
