@@ -3977,6 +3977,7 @@ fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() 
         reasoning_efforts: vec!["high".to_string()],
         default_reasoning_effort: Some("high".to_string()),
         input_modalities: vec!["text".to_string()],
+        context_window_tokens: None,
     };
 
     let codex_states = [
@@ -4010,6 +4011,7 @@ fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() 
             ServerEvent::ProviderModelsUpdated {
                 providers: vec![ProviderModels {
                     backend: BackendKind::Codex,
+                    llm_provider: None,
                     catalog,
                 }],
             },
@@ -4043,6 +4045,7 @@ fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() 
         reasoning_efforts: vec!["high".to_string()],
         default_reasoning_effort: None,
         input_modalities: Vec::new(),
+        context_window_tokens: None,
     };
     let claude_states = [
         (
@@ -4079,6 +4082,7 @@ fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() 
             ServerEvent::ProviderModelsUpdated {
                 providers: vec![ProviderModels {
                     backend: BackendKind::Claude,
+                    llm_provider: None,
                     catalog,
                 }],
             },
@@ -4106,10 +4110,12 @@ fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() 
             providers: vec![
                 ProviderModels {
                     backend: BackendKind::Claude,
+                    llm_provider: None,
                     catalog: ModelCatalog::Failed,
                 },
                 ProviderModels {
                     backend: BackendKind::Codex,
+                    llm_provider: None,
                     catalog: ModelCatalog::Stale {
                         models: vec![codex_model],
                     },
@@ -4283,6 +4289,7 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
     }];
     state.provider_models = vec![ProviderModels {
         backend: BackendKind::Claude,
+        llm_provider: None,
         catalog: ModelCatalog::Stale { models: Vec::new() },
     }];
     assert_eq!(

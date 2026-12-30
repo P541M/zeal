@@ -8724,10 +8724,15 @@ mod tests {
             reasoning_efforts: Vec::new(),
             default_reasoning_effort: None,
             input_modalities: Vec::new(),
+            context_window_tokens: None,
         };
         let catalog = |backend, catalog| {
             direct(ServerEvent::ProviderModelsUpdated {
-                providers: vec![ProviderModels { backend, catalog }],
+                providers: vec![ProviderModels {
+                    backend,
+                    llm_provider: None,
+                    catalog,
+                }],
             })
         };
         let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));

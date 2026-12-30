@@ -1312,6 +1312,7 @@ mod tests {
         let clis = vec![cli(BackendKind::Codex, None, true)];
         let live = vec![ProviderModels {
             backend: BackendKind::Codex,
+            llm_provider: None,
             catalog: ModelCatalog::Live {
                 models: vec![
                     AdvertisedModel {
@@ -1327,6 +1328,7 @@ mod tests {
                         ],
                         default_reasoning_effort: Some("high".to_string()),
                         input_modalities: vec!["text".to_string()],
+                        context_window_tokens: None,
                     },
                     AdvertisedModel {
                         id: "gpt-9-ultra".to_string(),
@@ -1336,6 +1338,7 @@ mod tests {
                         reasoning_efforts: vec!["low".to_string(), "ultra".to_string()],
                         default_reasoning_effort: Some("ultra".to_string()),
                         input_modalities: vec!["text".to_string()],
+                        context_window_tokens: None,
                     },
                     AdvertisedModel {
                         id: "gpt-9-odd".to_string(),
@@ -1345,6 +1348,7 @@ mod tests {
                         reasoning_efforts: vec!["low".to_string()],
                         default_reasoning_effort: Some("future-level".to_string()),
                         input_modalities: vec!["text".to_string()],
+                        context_window_tokens: None,
                     },
                 ],
             },
@@ -1403,6 +1407,7 @@ mod tests {
         // Failed keeps curated suggestions, which claim no context size.
         let failed = vec![ProviderModels {
             backend: BackendKind::Codex,
+            llm_provider: None,
             catalog: ModelCatalog::Failed,
         }];
         let failed_groups =
@@ -1475,6 +1480,7 @@ mod tests {
         // Live discovered catalog replaces aliases.
         let live = vec![ProviderModels {
             backend: BackendKind::Claude,
+            llm_provider: None,
             catalog: ModelCatalog::Live {
                 models: vec![
                     AdvertisedModel {
@@ -1489,6 +1495,7 @@ mod tests {
                         ],
                         default_reasoning_effort: None,
                         input_modalities: Vec::new(),
+                        context_window_tokens: None,
                     },
                     AdvertisedModel {
                         id: "claude-future-9".to_string(),
@@ -1498,6 +1505,7 @@ mod tests {
                         reasoning_efforts: Vec::new(),
                         default_reasoning_effort: None,
                         input_modalities: Vec::new(),
+                        context_window_tokens: None,
                     },
                 ],
             },
@@ -1526,6 +1534,7 @@ mod tests {
         // Failed keeps alias fallbacks.
         let failed = vec![ProviderModels {
             backend: BackendKind::Claude,
+            llm_provider: None,
             catalog: ModelCatalog::Failed,
         }];
         let failed_groups =

@@ -1014,6 +1014,7 @@ fn models_event_from(state: &SignInState) -> EventEnvelope {
         if let Some((_, catalog)) = state.models.get(&backend) {
             providers.push(ProviderModels {
                 backend,
+                llm_provider: None,
                 catalog: catalog.clone(),
             });
         }
@@ -1097,6 +1098,7 @@ mod tests {
             reasoning_efforts: efforts.iter().map(|e| e.to_string()).collect(),
             default_reasoning_effort: None,
             input_modalities: Vec::new(),
+            context_window_tokens: None,
         };
         let backend = BackendKind::Claude;
         let listed = vec![model("opus", &["high", "max"]), model("haiku", &[])];
@@ -1157,6 +1159,7 @@ mod tests {
             reasoning_efforts: Vec::new(),
             default_reasoning_effort: None,
             input_modalities: Vec::new(),
+            context_window_tokens: None,
         };
         let signed_in = CliSignIn::SignedIn {
             method: CliAuthMethod::Subscription,
