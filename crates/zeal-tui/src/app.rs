@@ -3066,11 +3066,18 @@ impl TuiApp {
                 content,
                 fresh,
                 thread_id,
+                target,
                 ..
             } => {
                 if thread_id.is_none() {
-                    self.side_chat
-                        .push_question(envelope.seq, content, fresh, self.replaying);
+                    let route = target.and_then(|t| t.model);
+                    self.side_chat.push_question(
+                        envelope.seq,
+                        content,
+                        fresh,
+                        self.replaying,
+                        route,
+                    );
                 }
             }
             ServerEvent::SideChatAnswer {
@@ -6767,7 +6774,12 @@ mod tests {
                 fresh: false,
                 thread_id: None,
                 quote: None,
-                target: None,
+                target: Some(zeal_protocol::SideChatTarget {
+                    backend: BackendKind::Native,
+                    model: Some("anthropic/claude-sonnet-4-5".to_string()),
+                    acp_agent: None,
+                    reasoning_effort: None,
+                }),
             },
         });
         assert!(app.is_side_panel_open());
@@ -6787,6 +6799,10 @@ mod tests {
         let open_render = render_to_string(&app, 100, 24);
         assert!(open_render.contains("main turn question"), "{open_render}");
         assert!(open_render.contains("quick side question"), "{open_render}");
+        assert!(
+            open_render.contains("asked anthropic/claude-sonnet-4-5 (API)"),
+            "{open_render}"
+        );
         assert!(
             open_render.contains("isolated side answer"),
             "{open_render}"
