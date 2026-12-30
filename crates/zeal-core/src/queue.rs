@@ -980,15 +980,24 @@ impl TaskQueueScheduler {
                 ledger.record(usage, completed_rx).await;
             });
 
-            let run_res = backend
-                .run_turn(
-                    turn_req,
-                    ev_tx,
-                    on_permission,
-                    Some(on_spawn),
-                    cancel.clone(),
-                )
-                .await;
+            let run_res = match self.deps.backends.use_cli(backend.kind(), cancel).await {
+                Ok(_cli) => {
+                    backend
+                        .run_turn(
+                            turn_req,
+                            ev_tx,
+                            on_permission,
+                            Some(on_spawn),
+                            cancel.clone(),
+                        )
+                        .await
+                }
+                Err(error) => {
+                    // Ends the forwarder, which reads until the sender is gone.
+                    drop(ev_tx);
+                    Err(error)
+                }
+            };
             if let Some(exit_cb) = self
                 .deps
                 .child_pid_exit_hook

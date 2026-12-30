@@ -4,8 +4,8 @@ mod api_models;
 mod cli_setup;
 
 use self::api_models::ApiModels;
-pub(in crate::engine) use self::cli_setup::use_cli;
-use self::cli_setup::{CliLocks, SetupHooks, SetupState};
+use self::cli_setup::{SetupHooks, SetupState};
+use super::CliLocks;
 use super::{CallerId, CoreEngine, SettingsChange, blocking, now_unix_secs};
 use crate::config::LiveConfig;
 use crate::health::evaluate_provider_health;
@@ -241,7 +241,7 @@ pub(super) struct SignInService {
     on_exit: ChildPidCallback,
     override_programs: Option<HashMap<BackendKind, CliProgram>>,
     hooks: Mutex<SetupHooks>,
-    locks: CliLocks,
+    locks: Arc<CliLocks>,
 }
 
 impl SignInService {
@@ -256,6 +256,7 @@ impl SignInService {
         on_spawn: ChildPidCallback,
         on_exit: ChildPidCallback,
         override_programs: Option<HashMap<BackendKind, CliProgram>>,
+        locks: Arc<CliLocks>,
     ) -> Self {
         Self {
             state: Mutex::new(SignInState::default()),
@@ -272,7 +273,7 @@ impl SignInService {
             on_exit,
             override_programs,
             hooks: Mutex::default(),
-            locks: CliLocks::default(),
+            locks,
         }
     }
 
@@ -535,7 +536,7 @@ impl SignInService {
                     return;
                 }
                 res = async {
-                    let _cli = use_cli(Some(&service), backend, &service.shutdown).await;
+                    let _cli = service.locks.acquire(backend, &service.shutdown).await;
                     match &ctx {
                         Some(ctx) => probe_cli(backend, &program, ctx, on_sign_in).await,
                         None => CliProbe {
@@ -1130,6 +1131,7 @@ impl CoreEngine {
             on_spawn,
             on_exit,
             overrides,
+            Arc::clone(&self.backends.cli_locks),
         ));
         let hook_svc = Arc::clone(&service);
         self.add_caller_revocation_hook(Arc::new(move |caller_id| {

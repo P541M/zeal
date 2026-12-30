@@ -1,7 +1,6 @@
 //! Side questions: one request without tools, outside the queue of turns.
 
 use super::turn_context::{MentionPlace, MentionUse};
-use super::use_cli;
 use super::{
     CommandOutcome, CoreEngine, EngineShared, blocking, record_turn_usage, resolve_ledger_model,
     workspace_globs,
@@ -353,7 +352,12 @@ async fn answer_side_question(
         attachments,
     };
     let reply = async {
-        let _cli = use_cli(shared.sign_in.as_ref(), backend.kind(), &cancel).await?;
+        let _cli = shared
+            .queue
+            .deps
+            .backends
+            .use_cli(backend.kind(), &cancel)
+            .await?;
         backend.answer(question, cancel.clone()).await
     }
     .await;

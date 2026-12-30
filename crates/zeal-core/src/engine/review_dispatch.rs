@@ -384,7 +384,7 @@ impl CoreEngine {
         });
 
         let run_res = tokio::time::timeout(CROSS_REVIEW_TIMEOUT, async {
-            let _cli = super::use_cli(self.sign_in.as_ref(), chosen_kind, &cancel).await?;
+            let _cli = self.backends.use_cli(chosen_kind, &cancel).await?;
             backend
                 .run_turn(
                     turn_req,

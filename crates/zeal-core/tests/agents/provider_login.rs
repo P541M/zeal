@@ -20,9 +20,10 @@ use zeal_core::engine::CallerId;
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_llm::{InMemorySecretStore, SecretStore as _, SecretString};
 use zeal_protocol::{
-    BackendKind, CliAuthMethod, CliInstallState, CliSignIn, ClientCommand, EventEnvelope,
-    LlmProviderKind, ModelCatalog, ProviderHealthEntry, ProviderHealthStatus, ProviderLoginAction,
-    ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase, ServerEvent,
+    AutonomyMode, BackendKind, CliAuthMethod, CliInstallState, CliSignIn, ClientCommand,
+    EventEnvelope, LlmProviderKind, ModelCatalog, ProviderHealthEntry, ProviderHealthStatus,
+    ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase,
+    ServerEvent, TaskIsolation,
 };
 
 struct FailingBackend {
@@ -1845,8 +1846,20 @@ async fn a_cli_is_never_replaced_during_a_turn() {
     release.notify_one();
     recv_until(&mut rx, |env| env.event == ServerEvent::TurnCompleted).await;
 
-    // A turn that starts during an install waits for it, and Stop still works.
+    // A turn or queued task that starts during an install waits for it, and
+    // Stop still works.
     start_install(&engine, INSTALL_CLAUDE, caller.id()).await;
+    let task = ClientCommand::EnqueueTask {
+        workspace_root: ws.display().to_string(),
+        prompt: "later".to_string(),
+        backend: Some(BackendKind::Claude),
+        model: None,
+        acp_agent: None,
+        isolation: TaskIsolation::Local,
+        autonomy_mode: AutonomyMode::AutoWorkspace,
+        verification_gate: None,
+    };
+    engine.handle_command(task, true).await.unwrap();
     engine.handle_command(prompt(), true).await.unwrap();
     let early = tokio::time::timeout(Duration::from_millis(500), turns.recv()).await;
     assert!(early.is_err(), "the CLI ran during an install");
@@ -1864,11 +1877,9 @@ async fn a_cli_is_never_replaced_during_a_turn() {
     })
     .await;
 
-    engine.handle_command(prompt(), true).await.unwrap();
     std::fs::write(&gate, "go").unwrap();
-    turns.recv().await.expect("turn starts after the install");
+    turns.recv().await.expect("the task runs after the install");
     release.notify_one();
-    recv_until(&mut rx, |env| env.event == ServerEvent::TurnCompleted).await;
     engine.shutdown().await;
 }
 

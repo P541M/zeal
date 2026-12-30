@@ -10,11 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
-use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
-use zeal_agents::AgentError;
 use zeal_agents::login::probe_cli;
 use zeal_agents::login::{CliProbe, CliProgram, LoginContext, LoginOutcome, parse_cli_version};
 use zeal_agents::process::resolve_outside_workspaces;
@@ -98,40 +96,6 @@ const fn display_name(backend: BackendKind) -> &'static str {
     match backend {
         BackendKind::Claude => "Claude Code",
         _ => "Codex",
-    }
-}
-
-/// One lock per CLI: turns and probes read, an install or update writes.
-#[derive(Default)]
-pub(super) struct CliLocks {
-    claude: Arc<RwLock<()>>,
-    codex: Arc<RwLock<()>>,
-}
-
-impl CliLocks {
-    fn get(&self, backend: BackendKind) -> Option<&Arc<RwLock<()>>> {
-        match backend {
-            BackendKind::Claude => Some(&self.claude),
-            BackendKind::Codex => Some(&self.codex),
-            _ => None,
-        }
-    }
-}
-
-/// Holds the CLI of `backend` unchanged until the guard is dropped. Waits for a
-/// running install or update, unless `cancel` fires first.
-pub(in crate::engine) async fn use_cli(
-    service: Option<&Arc<SignInService>>,
-    backend: BackendKind,
-    cancel: &CancellationToken,
-) -> Result<Option<OwnedRwLockReadGuard<()>>, AgentError> {
-    let Some(lock) = service.and_then(|service| service.locks.get(backend)) else {
-        return Ok(None);
-    };
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(AgentError::Cancelled),
-        guard = Arc::clone(lock).read_owned() => Ok(Some(guard)),
     }
 }
 

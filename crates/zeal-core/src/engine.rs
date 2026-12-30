@@ -17,7 +17,7 @@ pub use self::changes::CreateWorktreeHook;
 use self::changes::WorktreeCreationState;
 use self::settings::{SettingsChange, SettingsSource};
 use self::side::{SideChats, SideTasks};
-use self::sign_in::{PromptReply, SignInService, use_cli};
+use self::sign_in::{PromptReply, SignInService};
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
 use crate::CoreError;
 use crate::activity;
@@ -71,7 +71,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
@@ -120,6 +120,41 @@ pub struct BackendRegistry {
     backends: HashMap<BackendKind, Arc<dyn AgentBackend>>,
     symbol_indexes: Arc<SymbolIndexes>,
     plugin_skills: PluginSkillDirs,
+    cli_locks: Arc<CliLocks>,
+}
+
+/// One lock per CLI: turns and probes read, an install or update writes.
+#[derive(Default)]
+pub(crate) struct CliLocks {
+    claude: Arc<RwLock<()>>,
+    codex: Arc<RwLock<()>>,
+}
+
+impl CliLocks {
+    fn get(&self, backend: BackendKind) -> Option<&Arc<RwLock<()>>> {
+        match backend {
+            BackendKind::Claude => Some(&self.claude),
+            BackendKind::Codex => Some(&self.codex),
+            _ => None,
+        }
+    }
+
+    /// Holds the CLI of `backend` unchanged until the guard is dropped. Waits
+    /// for a running install or update, unless `cancel` fires first.
+    async fn acquire(
+        &self,
+        backend: BackendKind,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OwnedRwLockReadGuard<()>>, zeal_agents::AgentError> {
+        let Some(lock) = self.get(backend) else {
+            return Ok(None);
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(zeal_agents::AgentError::Cancelled),
+            guard = Arc::clone(lock).read_owned() => Ok(Some(guard)),
+        }
+    }
 }
 
 /// Runs each turn with the current `[codex]` settings.
@@ -156,6 +191,16 @@ impl AgentBackend for ConfiguredCodex {
 }
 
 impl BackendRegistry {
+    /// Every run of a CLI backend holds this, so no install or update can change
+    /// the CLI under it.
+    pub(crate) async fn use_cli(
+        &self,
+        backend: BackendKind,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OwnedRwLockReadGuard<()>>, zeal_agents::AgentError> {
+        self.cli_locks.acquire(backend, cancel).await
+    }
+
     /// Creates an empty [`BackendRegistry`].
     #[must_use]
     pub fn new() -> Self {
@@ -163,6 +208,7 @@ impl BackendRegistry {
             backends: HashMap::new(),
             symbol_indexes: Arc::new(SymbolIndexes::default()),
             plugin_skills: PluginSkillDirs::default(),
+            cli_locks: Arc::default(),
         }
     }
 
@@ -5480,7 +5526,12 @@ async fn run_compaction(
     };
 
     let result = async {
-        let _cli = use_cli(shared.sign_in.as_ref(), backend.kind(), &cancel).await?;
+        let _cli = shared
+            .queue
+            .deps
+            .backends
+            .use_cli(backend.kind(), &cancel)
+            .await?;
         backend.compact(request, ev_tx, cancel.clone()).await
     }
     .await;
@@ -6562,7 +6613,12 @@ async fn run_backend(
     on_permission: PermissionCallback,
 ) -> Result<(), AgentError> {
     // Held for the whole turn, so that its CLI is not replaced under it.
-    let _cli = use_cli(shared.sign_in.as_ref(), backend.kind(), &scope.cancel).await?;
+    let _cli = shared
+        .queue
+        .deps
+        .backends
+        .use_cli(backend.kind(), &scope.cancel)
+        .await?;
     let (ev_tx, ev_rx) = mpsc::channel::<BackendEvent>(TURN_EVENT_CAPACITY);
     let mut ev_rx = RedactedEvents::new(ev_rx);
     let forward = shared.clone();
