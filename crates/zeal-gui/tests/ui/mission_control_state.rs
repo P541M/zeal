@@ -4120,6 +4120,26 @@ fn side_model_choices_stay_in_their_thread() {
             && t.reasoning_effort.as_deref() == Some("high")
     ));
 
+    // A handoff from the palette pins open tabs too, before the daemon reports the new backend.
+    let _ = apply_palette_action(&mut state, PaletteAction::SwitchBackendHandoff, 24, 80);
+    state.active_backend = BackendKind::Claude;
+    state.model = None;
+    assert_eq!(
+        state.side_target(tab3).model.as_deref(),
+        Some("gemini/gemini-2.5-pro")
+    );
+
+    // Picking the inherited model is a choice, so a later main change does not move it.
+    state.active_backend = BackendKind::Native;
+    state.model = Some(model_b.id.clone());
+    let tab4 = state.right_pane.open_new_tab(RightPaneTab::SideChat);
+    state.select_side_model(tab4, &model_b).expect("keep B");
+    state.model = Some("gemini/gemini-2.5-pro".to_string());
+    assert_eq!(
+        state.side_target(tab4).model.as_deref(),
+        Some(model_b.id.as_str())
+    );
+
     // Selecting a CLI backend for a side chat is rejected and changes nothing.
     let claude_spec = zeal_gui::models::provider_default_spec(BackendKind::Claude);
     let err = state
@@ -4154,6 +4174,17 @@ fn a_refused_side_question_gives_the_draft_back() {
 
     state.apply_event(global_env(ServerEvent::CommandRejected {
         reason: "side chat cannot use Claude Code".to_string(),
+    }));
+    assert!(!state.right_pane.is_any_side_chat_busy());
+    let side = state.right_pane.side(tab).expect("tab");
+    assert_eq!(side.draft, "why did this fail?");
+    assert_eq!(side.attachments.len(), 1);
+
+    // A replay after a lost connection gives an unconfirmed question back too.
+    state.right_pane.side_mut(tab).expect("tab").mark_sent();
+    state.apply_event(global_env(ServerEvent::SessionCreated {
+        session_id: "s1".to_string(),
+        title: "s1".to_string(),
     }));
     assert!(!state.right_pane.is_any_side_chat_busy());
     let side = state.right_pane.side(tab).expect("tab");

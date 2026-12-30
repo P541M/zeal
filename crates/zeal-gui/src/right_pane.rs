@@ -138,11 +138,24 @@ impl SideChatPanelState {
         }
     }
 
-    /// Clears all side chat entries and pending state while keeping this thread's target.
+    /// Clears all entries before a replay. Keeps this thread's target and gives an
+    /// unconfirmed question back, because it may never have arrived.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.restore_unconfirmed();
+    }
+
+    /// Ends a pending send and puts its draft and attachments back where those are empty.
+    fn restore_unconfirmed(&mut self) {
         self.pending_send = false;
-        self.unconfirmed = None;
+        if let Some((draft, attachments)) = self.unconfirmed.take() {
+            if self.draft.is_empty() {
+                self.draft = draft;
+            }
+            if self.attachments.is_empty() {
+                self.attachments = attachments;
+            }
+        }
     }
 
     /// Clears transcript, draft, attachments, quote, target, and pending state for a session switch.
@@ -2320,17 +2333,7 @@ impl RightPaneState {
     pub fn restore_refused_side_question(&mut self) {
         for side in std::iter::once(&mut self.default_side_chat).chain(self.side_chats.values_mut())
         {
-            if side.pending_send {
-                side.pending_send = false;
-                if let Some((draft, attachments)) = side.unconfirmed.take() {
-                    if side.draft.is_empty() {
-                        side.draft = draft;
-                    }
-                    if side.attachments.is_empty() {
-                        side.attachments = attachments;
-                    }
-                }
-            }
+            side.restore_unconfirmed();
         }
     }
 

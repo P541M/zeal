@@ -2923,6 +2923,10 @@ impl GuiState {
             current.acp_agent.as_deref(),
             current.reasoning_effort.as_deref(),
         ) {
+            // Picking the inherited model is still a choice that later defaults must not change.
+            if let Some(side) = self.right_pane.side_mut(tab_id) {
+                side.target = Some(current);
+            }
             return Ok(());
         }
         let clamped =
@@ -7949,8 +7953,6 @@ impl GuiState {
                     && active == Some(pending.session_id.as_str())
                 {
                     self.restore_submission();
-                    // shortcut: CommandRejected carries no command ID, so a concurrent rejection can restore a sent side draft.
-                    self.right_pane.restore_refused_side_question();
                     self.pending_submission = None;
                     self.status_message =
                         Some("Your last message was not sent. It is back in the composer.".into());

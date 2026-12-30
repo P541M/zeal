@@ -970,6 +970,7 @@ pub fn apply_palette_action(
                     state.active_reasoning_level(),
                 )
                 .map(|lvl| lvl.as_wire_str().to_string());
+                state.pin_side_targets();
                 dispatch.commands.push(ClientCommand::SwitchBackend {
                     session_id,
                     target_backend,
