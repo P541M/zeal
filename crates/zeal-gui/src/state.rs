@@ -4,7 +4,7 @@ use crate::actions::{InputFocus, KeyTarget, PendingConfirmation};
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
-use crate::browser_model::{DEFAULT_BROWSER_HOME_URL, complete_url, key_to_input};
+use crate::browser_model::{AddressEntry, key_to_input, parse_address};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::models::{
     ModelSpec, ProviderGroup, ReasoningLevel, effective_reasoning_level, resolve_active_model,
@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use zeal_core::AppearanceConfig;
-use zeal_core::config::{set_default_backend_toml, set_setup_status_toml};
+use zeal_core::config::{LinkTarget, set_default_backend_toml, set_setup_status_toml};
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
@@ -49,6 +49,16 @@ const SHOW_MORE_TOOL_LINES_STEP: usize = 24;
 
 /// Maximum buffered tool output retained per activity row in memory (matches core hard cap).
 const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// What a click on a web link does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebLinkAction {
+    /// Opens it in the system browser.
+    System(String),
+    /// Opens it in the Browser tab of the chat.
+    Embedded(ClientCommand),
+    Refused(&'static str),
+}
 
 /// Visual category badge for a tool activity row inside a collapsible group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2056,6 +2066,8 @@ pub struct GuiState {
     pub right_pane: RightPaneState,
     /// The session whose page the daemon was asked to send pictures of.
     browser_watching: Option<String>,
+    /// The watched page is to be watched anew.
+    browser_rewatch: bool,
     pub left_pane_open: bool,
     pub right_pane_open: bool,
     pub saved_panes_before_focus: Option<(bool, bool)>,
@@ -2233,6 +2245,7 @@ impl GuiState {
             projects_page: ProjectsPage::default(),
             right_pane: RightPaneState::default(),
             browser_watching: None,
+            browser_rewatch: false,
             left_pane_open: false,
             right_pane_open: false,
             saved_panes_before_focus: None,
@@ -6269,7 +6282,8 @@ impl GuiState {
             return Vec::new();
         }
         let visible = self.visible_browser_session().map(str::to_string);
-        if visible == self.browser_watching {
+        let rewatch = std::mem::take(&mut self.browser_rewatch) && visible.is_some();
+        if visible == self.browser_watching && !rewatch {
             return Vec::new();
         }
         let mut commands = self.close_browser_watch();
@@ -6354,7 +6368,35 @@ impl GuiState {
         self.input_focus = InputFocus::BrowserAddress;
     }
 
-    /// Navigates a genuinely fresh, user-opened Browser tab to the default home page once.
+    /// The page that Home and a fresh tab show, from the settings.
+    #[must_use]
+    pub fn browser_home_url(&self) -> &str {
+        &self.settings.parsed_config.browser.new_tab_url
+    }
+
+    /// What a click of the user on a web link does.
+    #[must_use]
+    pub fn web_link_action(&self, url: &str) -> WebLinkAction {
+        let Some(url) = zeal_core::web_link(url) else {
+            return WebLinkAction::Refused("Zeal cannot open that link.");
+        };
+        if self.settings.parsed_config.browser.open_links == LinkTarget::System {
+            return WebLinkAction::System(url);
+        }
+        match &self.active_session_id {
+            Some(session_id) if self.disconnected.is_none() => {
+                WebLinkAction::Embedded(ClientCommand::BrowserNavigate {
+                    session_id: session_id.clone(),
+                    url: url.into(),
+                })
+            }
+            _ => WebLinkAction::Refused("Open a chat to use Zeal's browser for links."),
+        }
+    }
+
+    /// Asks for the start page in a genuinely fresh, user-opened Browser tab, once. The
+    /// daemon does nothing if the session already has a page, which this window may not
+    /// have heard of yet.
     pub fn fresh_browser_open_command(&mut self) -> Option<ClientCommand> {
         let session_id = self.visible_browser_session()?.to_string();
         let browser = &mut self.right_pane.browser;
@@ -6368,63 +6410,110 @@ impl GuiState {
             return None;
         }
         browser.home_navigated = true;
-        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
-        Some(ClientCommand::BrowserNavigate {
-            session_id,
-            url: DEFAULT_BROWSER_HOME_URL.into(),
-        })
+        Some(ClientCommand::OpenBrowserTab { session_id })
     }
 
     /// Navigates the visible Browser tab to the default home page.
     pub fn navigate_home_command(&mut self) -> Option<ClientCommand> {
         let session_id = self.visible_browser_session()?.to_string();
+        let home = self.browser_home_url().to_string();
         let browser = &mut self.right_pane.browser;
         browser.address_reset();
         browser.overflow_open = false;
         browser.home_navigated = true;
-        browser.last_url = Some(DEFAULT_BROWSER_HOME_URL.to_string());
+        browser.last_request = Some(AddressEntry::Open(home.as_str().into()));
         self.input_focus = InputFocus::Composer;
         Some(ClientCommand::BrowserNavigate {
             session_id,
-            url: DEFAULT_BROWSER_HOME_URL.into(),
+            url: home.into(),
         })
     }
 
-    /// Retries the last URL (or current URL, or default home page) in the visible Browser tab.
+    /// Does the last request of the user again, after a failure.
     pub fn retry_browser_command(&mut self) -> Option<ClientCommand> {
         let session_id = self.visible_browser_session()?.to_string();
+        let home = self.browser_home_url().to_string();
         let browser = &mut self.right_pane.browser;
-        let target = browser
-            .last_url
-            .as_deref()
-            .filter(|u| !u.is_empty())
-            .or_else(|| (!browser.url.is_empty()).then_some(browser.url.as_str()))
-            .unwrap_or(DEFAULT_BROWSER_HOME_URL)
-            .to_string();
         browser.overflow_open = false;
         browser.home_navigated = true;
-        browser.last_url = Some(target.clone());
-        Some(ClientCommand::BrowserNavigate {
-            session_id,
-            url: target.into(),
+        Some(match &browser.last_request {
+            Some(AddressEntry::Open(url)) => ClientCommand::BrowserNavigate {
+                session_id,
+                url: url.clone(),
+            },
+            Some(AddressEntry::Search(query)) => ClientCommand::SearchBrowser {
+                session_id,
+                query: query.clone(),
+            },
+            // The daemon redacts queries with `…`: such a URL is not the page.
+            None if browser.url.contains('…') && browser.phase != BrowserPhase::Closed => {
+                ClientCommand::BrowserUserInput {
+                    session_id,
+                    input: BrowserInput::Reload,
+                }
+            }
+            None => {
+                let url = Some(browser.url.as_str())
+                    .filter(|url| !url.is_empty() && !url.contains('…'))
+                    .unwrap_or(&home);
+                ClientCommand::BrowserNavigate {
+                    session_id,
+                    url: url.into(),
+                }
+            }
         })
     }
 
-    /// The command that opens what was typed into the URL bar.
+    /// Reloads the open page, which needs no control of it. Without one, the last request
+    /// is done again.
+    pub fn reload_browser_command(&mut self) -> Option<ClientCommand> {
+        let session_id = self.visible_browser_session()?.to_string();
+        let browser = &mut self.right_pane.browser;
+        browser.overflow_open = false;
+        let open = matches!(browser.phase, BrowserPhase::Ready | BrowserPhase::Loading)
+            && (browser.frame.is_some() || browser.message.is_none());
+        if browser.taken_over || open {
+            return Some(ClientCommand::BrowserUserInput {
+                session_id,
+                input: BrowserInput::Reload,
+            });
+        }
+        self.retry_browser_command()
+    }
+
+    /// Readies the Browser tab for a link that `command` opens in it.
+    pub fn prepare_embedded_link(&mut self, command: &ClientCommand) {
+        let browser = &mut self.right_pane.browser;
+        browser.address_reset();
+        browser.home_navigated = true;
+        if let ClientCommand::BrowserNavigate { url, .. } = command {
+            browser.last_request = Some(AddressEntry::Open(url.clone()));
+        }
+    }
+
+    /// The command that opens or searches what was typed into the URL bar.
     pub fn navigate_command(&mut self) -> Option<ClientCommand> {
         let typed = self.right_pane.browser.take_address();
         self.input_focus = InputFocus::Composer;
-        let url = complete_url(typed?.expose());
+        let entry = parse_address(typed?.expose())?;
         let session_id = self.visible_browser_session()?.to_string();
-        if url.is_empty() {
-            return None;
-        }
-        self.right_pane.browser.home_navigated = true;
-        self.right_pane.browser.last_url = Some(url.clone());
-        Some(ClientCommand::BrowserNavigate {
-            session_id,
-            url: url.into(),
+        let browser = &mut self.right_pane.browser;
+        browser.home_navigated = true;
+        browser.last_request = Some(entry.clone());
+        Some(match entry {
+            AddressEntry::Open(url) => ClientCommand::BrowserNavigate { session_id, url },
+            AddressEntry::Search(query) => ClientCommand::SearchBrowser { session_id, query },
         })
+    }
+
+    /// Drops the picture of the page after a change of the zoom: it has the old scale, and
+    /// a click on it would go to another place. The new picture may have arrived already,
+    /// so the page is watched again, which sends one.
+    fn drop_frame_after_zoom(&mut self, before: u16) {
+        if self.settings.parsed_config.browser.zoom_percent != before {
+            self.right_pane.browser.frame = None;
+            self.browser_rewatch = true;
+        }
     }
 
     /// Returns the terminal key for the active session and active Terminal tab.
@@ -8559,14 +8648,17 @@ impl GuiState {
                 let has_appearance_section = toml::from_str::<toml::Table>(raw_toml.expose())
                     .ok()
                     .is_some_and(|tbl| tbl.contains_key("appearance"));
-                if let Some(cfg) = self.settings.apply_settings_update(
+                let zoom = self.settings.parsed_config.browser.zoom_percent;
+                let parsed = self.settings.apply_settings_update(
                     raw_toml,
                     sha256,
                     provider_keys,
                     restart_required,
                     problem.clone(),
                     false,
-                ) {
+                );
+                self.drop_frame_after_zoom(zoom);
+                if let Some(cfg) = parsed {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
                     self.shortcuts = Shortcuts::from_config(
                         Preset::from_name(&cfg.keybindings.preset),
@@ -8604,14 +8696,17 @@ impl GuiState {
                 if !provider_health.is_empty() {
                     self.setup.provider_health = provider_health;
                 }
-                if let Some(cfg) = self.settings.apply_settings_update(
+                let zoom = self.settings.parsed_config.browser.zoom_percent;
+                let parsed = self.settings.apply_settings_update(
                     raw_toml,
                     sha256,
                     provider_keys,
                     restart_required,
                     problem.clone(),
                     true,
-                ) {
+                );
+                self.drop_frame_after_zoom(zoom);
+                if let Some(cfg) = parsed {
                     self.auto_mode_acknowledged |= cfg.permissions.auto_mode_acknowledged;
                     self.shortcuts = Shortcuts::from_config(
                         Preset::from_name(&cfg.keybindings.preset),

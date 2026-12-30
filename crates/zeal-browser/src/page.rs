@@ -8,7 +8,7 @@ use crate::url_policy::{Origin, display_url, parse_page_url};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tokio::sync::{mpsc, watch};
 use zeal_protocol::{
@@ -177,6 +177,8 @@ pub(crate) struct Page {
     pub turn: tokio::sync::Mutex<()>,
     /// Keeps the order of the input of the user.
     pub input_turn: tokio::sync::Mutex<()>,
+    /// The zoom of the viewport that the page has.
+    pub zoom: AtomicU16,
     pub main_frame: OnceLock<String>,
     /// Frames to acknowledge.
     pub acks: mpsc::UnboundedSender<Value>,
@@ -217,8 +219,8 @@ impl Page {
     }
 
     /// Prepares a new page before its first navigation.
-    pub(crate) async fn setup(&self, mobile: bool) -> Result<(), BrowserError> {
-        let (width, height, scale) = viewport(mobile);
+    pub(crate) async fn setup(&self, mobile: bool, zoom_percent: u16) -> Result<(), BrowserError> {
+        self.zoom.store(zoom_percent, Ordering::SeqCst);
         let commands = [
             ("Runtime.runIfWaitingForDebugger", json!({})),
             (
@@ -235,8 +237,7 @@ impl Page {
             ("Inspector.enable", json!({})),
             (
                 "Emulation.setDeviceMetricsOverride",
-                json!({ "width": width, "height": height, "deviceScaleFactor": scale,
-                        "mobile": mobile }),
+                device_metrics(mobile, zoom_percent),
             ),
             (
                 "Emulation.setTouchEmulationEnabled",
@@ -428,7 +429,7 @@ impl Page {
                         self.locate(element).await?
                     }
                     None => {
-                        let (width, height, _) = viewport(mobile);
+                        let (width, height, _) = viewport(mobile, self.zoom.load(Ordering::SeqCst));
                         (i64::from(width / 2), i64::from(height / 2))
                     }
                 };
@@ -556,13 +557,29 @@ impl Page {
     }
 }
 
-/// Width, height and scale of the viewport.
-pub(crate) fn viewport(mobile: bool) -> (u32, u32, u32) {
+/// Width, height and scale of the viewport without zoom.
+pub(crate) fn base_viewport(mobile: bool) -> (u32, u32, u32) {
     if mobile {
         (390, 844, 3)
     } else {
         (1280, 800, 1)
     }
+}
+
+/// CSS size and device scale of the viewport. Zoom shows the same area with fewer or more
+/// CSS pixels.
+fn viewport(mobile: bool, zoom_percent: u16) -> (u32, u32, f64) {
+    let (width, height, scale) = base_viewport(mobile);
+    let zoom = u32::from(zoom_percent.max(1));
+    // Rounded to the nearest pixel.
+    let side = |base: u32| (base * 100 + zoom / 2) / zoom;
+    (side(width), side(height), f64::from(scale * zoom) / 100.0)
+}
+
+/// The parameters of `Emulation.setDeviceMetricsOverride`.
+pub(crate) fn device_metrics(mobile: bool, zoom_percent: u16) -> Value {
+    let (width, height, scale) = viewport(mobile, zoom_percent);
+    json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile })
 }
 
 fn key_codes(key: BrowserKey) -> (&'static str, &'static str, u32) {
@@ -605,4 +622,23 @@ fn eval_text(reply: &Value) -> String {
         }
     };
     redact_secrets(&text).chars().take(EVAL_CHARS).collect()
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::viewport;
+
+    #[test]
+    fn zoom_divides_the_size_and_multiplies_the_scale() {
+        for (mobile, zoom, expected) in [
+            (false, 100, (1280, 800, 1.0)),
+            (false, 125, (1024, 640, 1.25)),
+            (false, 50, (2560, 1600, 0.5)),
+            (false, 200, (640, 400, 2.0)),
+            (true, 100, (390, 844, 3.0)),
+            (true, 150, (260, 563, 4.5)),
+        ] {
+            assert_eq!(viewport(mobile, zoom), expected, "{mobile} {zoom}");
+        }
+    }
 }

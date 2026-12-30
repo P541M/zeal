@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2865,7 +2865,17 @@ pub enum ClientCommand {
         session_id: String,
         url: SecretText,
     },
+    /// Opens the start page in `session_id`'s browser, if that session has no page yet.
+    OpenBrowserTab {
+        session_id: String,
+    },
+    /// Searches the web for `query` with the provider from the settings, on behalf of the user.
+    SearchBrowser {
+        session_id: String,
+        query: SecretText,
+    },
     /// Sends interactive pointer, wheel, text, or key input to `session_id`'s browser page.
+    /// All input but `Reload` needs control of the page.
     BrowserUserInput {
         session_id: String,
         input: BrowserInput,
@@ -2976,6 +2986,8 @@ impl ClientCommand {
                 | Self::ResizeTerminal { .. }
                 | Self::CloseTerminal { .. }
                 | Self::BrowserNavigate { .. }
+                | Self::OpenBrowserTab { .. }
+                | Self::SearchBrowser { .. }
                 | Self::BrowserUserInput { .. }
                 | Self::BrowserTakeover { .. }
                 | Self::WatchBrowser { .. }
