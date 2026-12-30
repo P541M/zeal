@@ -15,7 +15,7 @@ use zeal_agents::{
 use zeal_core::{
     BackendRegistry, CoreEngine, CoreError, EventStore, InProcessClient, LiveConfig, OsNotifier,
     RateLimitTracker, ReleaseCheck, SandboxSettings, ZealConfig, ZealPaths, evaluate_health_report,
-    overlay_rate_limits,
+    overlay_runtime_health,
 };
 use zeal_daemon::{DaemonClient, DaemonServer};
 #[cfg(feature = "gui")]
@@ -1620,7 +1620,7 @@ async fn run_health(
     let mut conn = connect_client(paths, config.clone(), no_daemon, ClientKind::Cli, local).await?;
     conn.send_command(ClientCommand::CheckProviderHealth)
         .await?;
-    let runtime_health = loop {
+    let mut runtime_health = loop {
         match conn.recv_event().await? {
             Some(env) => match env.event {
                 ServerEvent::ProviderHealthUpdated { providers } => break providers,
@@ -1632,6 +1632,20 @@ async fn run_health(
             None => bail!("connection closed before health status arrived"),
         }
     };
+    // Sign-in checks run in the background. Past the limit, report what is known.
+    let checks_done = async {
+        while runtime_health.iter().any(|entry| entry.sign_in_checking) {
+            match conn.recv_event().await {
+                Ok(Some(env)) => {
+                    if let ServerEvent::ProviderHealthUpdated { providers } = env.event {
+                        runtime_health = providers;
+                    }
+                }
+                _ => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), checks_done).await;
 
     let secrets = KeyringSecretStore::new();
     let tracker = RateLimitTracker::new(config.routing.clone());
@@ -1643,7 +1657,12 @@ async fn run_health(
         &workspace_root,
         now,
     );
-    overlay_rate_limits(&mut report, &runtime_health);
+    let custom_codex = config.codex.binary.as_deref().map(str::trim);
+    overlay_runtime_health(
+        &mut report,
+        &runtime_health,
+        custom_codex.filter(|binary| !binary.is_empty()),
+    );
 
     if json {
         let mut enforced = serde_json::to_value(capabilities)?;
@@ -1701,7 +1720,17 @@ async fn run_health(
             (None, Some(provider)) => format!("{}:{}", entry.backend.as_str(), provider.as_str()),
             (None, None) => entry.backend.as_str().to_string(),
         };
+        let sign_in = entry.sign_in.map(|state| {
+            let label = state.label();
+            format!("{}{}", label[..1].to_lowercase(), &label[1..])
+        });
         let status = match &entry.status {
+            ProviderHealthStatus::ExecutableFound { .. } if sign_in.is_some() => {
+                match entry.cli_version.as_deref() {
+                    Some(version) => format!("installed {version}"),
+                    None => "installed".to_string(),
+                }
+            }
             ProviderHealthStatus::Ready => match entry.detail.as_deref() {
                 Some(detail) => format!("ready ({detail})"),
                 None => "ready".to_string(),
@@ -1717,7 +1746,12 @@ async fn run_health(
             } => "rate_limited".to_string(),
             ProviderHealthStatus::Unavailable { reason } => format!("unavailable ({reason})"),
         };
-        println!("  {name:<18} {status}");
+        match sign_in {
+            Some(sign_in) if !matches!(entry.status, ProviderHealthStatus::Unavailable { .. }) => {
+                println!("  {name:<18} {status}, {sign_in}");
+            }
+            _ => println!("  {name:<18} {status}"),
+        }
     }
 
     println!("\nGit & Checkpoints:");

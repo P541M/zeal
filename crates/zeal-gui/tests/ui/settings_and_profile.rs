@@ -2202,12 +2202,24 @@ fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
         &state.available_backends,
         &state.settings.provider_keys,
         &state.settings.parsed_config,
+        &[zeal_protocol::ProviderHealthEntry {
+            backend: BackendKind::Codex,
+            acp_agent: None,
+            llm_provider: None,
+            detail: None,
+            status: zeal_protocol::ProviderHealthStatus::Ready,
+            sign_in: Some(zeal_protocol::CliSignIn::SignedOut),
+            cli_version: None,
+            sign_in_checking: false,
+            last_checked_at: 1,
+        }],
     );
     let codex = rows
         .iter()
         .find(|r| r.id == ProviderId::Codex)
         .expect("row");
     assert!(!codex.enabled && codex.ready);
+    assert_eq!(codex.account_text, "Signed out");
     // The empty chat keeps only the entry it is on, and says why.
     assert_eq!(offers_codex(&state), 1);
     assert!(

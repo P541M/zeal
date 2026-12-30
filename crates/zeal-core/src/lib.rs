@@ -68,7 +68,7 @@ pub use handoff::{HandoffRecord, MAX_HANDOFF_BYTES, build_handoff_bundle};
 pub use health::{
     DefaultReadiness, GitCheckpointHealth, HealthReport, NATIVE_PROVIDERS, NativeProviderStatus,
     evaluate_git_checkpoint_health, evaluate_health_report, evaluate_provider_health,
-    overlay_rate_limits,
+    overlay_runtime_health,
 };
 pub use hooks::{Hook, HookContext, HookOutcome, HookSet, HookSource, run_hook};
 pub use instructions::{DisabledSkills, InstructionFile, ProjectContext, SkillMeta};
@@ -82,7 +82,7 @@ pub use permissions::{
 pub use providers::{ProviderId, ProviderRow, provider_rows};
 pub use queue::{NoopNotifier, Notifier, OsNotifier, TaskQueueScheduler};
 pub use review::{parse_review_findings, select_reviewer_backend};
-pub use routing::{RateLimitTracker, TRACKED_PROVIDERS};
+pub use routing::RateLimitTracker;
 pub use store::{
     CheckpointRecord, EventStore, NewCheckpoint, PermissionAuditRecord, SessionRecord, TaskRecord,
     WorktreeRecord,

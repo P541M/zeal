@@ -4,7 +4,8 @@ use crate::config::ZealConfig;
 use serde::{Deserialize, Serialize};
 use zeal_llm::parse_provider_and_model;
 use zeal_protocol::{
-    ApiKeySource, BackendAvailability, BackendKind, LlmProviderKind, ProviderKeyStatus,
+    ApiKeySource, BackendAvailability, BackendKind, CliSignIn, LlmProviderKind,
+    ProviderHealthEntry, ProviderKeyStatus,
 };
 
 /// One provider that can be turned off. Echo has no ID.
@@ -160,7 +161,16 @@ pub fn provider_rows(
     available_backends: &[BackendAvailability],
     provider_keys: &[ProviderKeyStatus],
     config: &ZealConfig,
+    health: &[ProviderHealthEntry],
 ) -> Vec<ProviderRow> {
+    let signed_in_as = |backend| {
+        health
+            .iter()
+            .find(|e| e.backend == backend && e.acp_agent.is_none() && e.llm_provider.is_none())
+            .and_then(|e| e.sign_in)
+            .unwrap_or(CliSignIn::Unknown)
+            .label()
+    };
     let installed = |backend, agent: Option<&str>| {
         available_backends.iter().any(|b| {
             b.available
@@ -212,7 +222,12 @@ pub fn provider_rows(
                         ProviderId::Native(_) => false,
                     };
                     let text = if ready { "Installed" } else { "Not installed" };
-                    (ready, text, "Sign-in not verified")
+                    let account = match cli {
+                        ProviderId::Claude if ready => signed_in_as(BackendKind::Claude),
+                        ProviderId::Codex if ready => signed_in_as(BackendKind::Codex),
+                        _ => CliSignIn::Unknown.label(),
+                    };
+                    (ready, text, account)
                 }
             };
             ProviderRow {

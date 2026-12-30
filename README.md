@@ -136,7 +136,7 @@ Verify that Zeal sees your provider and check what sandbox features your OS supp
 zeal health
 ```
 
-Look for `ready` next to your chosen backend (e.g., `native`, `claude`, `codex`, or `acp:agy`).
+Look for `ready` next to `native` or `acp:agy` (ACP agents show `executable found`). `claude` and `codex` show `installed`, the CLI version and the sign-in state, such as `signed in with subscription` or `signed out`.
 
 ### 4. Run Your First Prompt (GUI, TUI & Headless)
 
@@ -193,9 +193,9 @@ Change into any project directory (`cd path/to/your-repo`) and try a harmless re
 | **Windows SmartScreen warns "Unknown publisher"** | Releases without a code-signing certificate trigger SmartScreen. Verify the download against `SHA256SUMS` with `Get-FileHash`, then choose **More info** → **Run anyway**. |
 | **`zeal` is not recognized after Windows install** | Open a new terminal so the updated `PATH` loads, or confirm `%LOCALAPPDATA%\Programs\Zeal` is in your user `PATH` (re-run the installer with the *Add Zeal to PATH* option checked). |
 | **Daemon fails to connect, hangs, or reports a version mismatch** | Stop the background daemon with `zeal daemon stop` (use `zeal daemon stop --force` if work is stuck) and retry. To isolate daemon issues, run with `--no-daemon` or start `zeal daemon` in the foreground with `RUST_LOG=debug`. |
-| **`claude` unavailable when you want the native agent or Codex/ACP** | Zeal defaults to `--backend claude`. Pass `--backend native`, `--backend codex`, or `--backend acp --acp-agent <name>`, and run `zeal health` to verify which backends are `ready`. |
+| **`claude` unavailable when you want the native agent or Codex/ACP** | Zeal defaults to `--backend claude`. Pass `--backend native`, `--backend codex`, or `--backend acp --acp-agent <name>`, and run `zeal health` to verify which backends are ready and signed in. |
 | **Native agent fails with missing key or `401` / auth error** | Run `zeal auth status`. Save a valid API key with `zeal auth set-key <anthropic\|openai\|gemini>` (or check `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, which override the keychain). Consumer chat subscriptions do not work as direct API keys. Make sure `--model` matches the provider you configured (e.g. `openai/gpt-5.4` for OpenAI, `gemini/gemini-2.5-pro` for Gemini). |
-| **External CLI (`claude`, `codex`, `gemini`, `opencode`, `agy`) not found** | Ensure the CLI is installed, on `PATH`, and signed in (for example `claude --version` or `codex --version`), then re-check with `zeal health`. |
+| **External CLI (`claude`, `codex`, `gemini`, `opencode`, `agy`) not found** | Ensure the CLI is installed, on `PATH`, and signed in (for example `claude --version` or `codex --version`), then re-check with `zeal health`, which also reports whether `claude` and `codex` are signed in. |
 | **`zeal run` fails with "project configuration ... is not trusted"** | Review the repository's config with `zeal trust status` and approve it with `zeal trust grant --sha256 <hash>`, or pass `--mode plan` for a read-only run. |
 | **Command refused by sandbox policy** | Settings your OS cannot enforce (`read_only`, `allow_network = false`, `network_allowlist` on Windows default or Linux without `bwrap`) are refused rather than silently skipped. Run `zeal health` to see what your system enforces. |
 | **Checkpoints or worktrees fail to initialize** | Install **Git 2.32+** and ensure `git` is on `PATH`, or set `git_binary` under `[checkpoints]` in `config.toml`. |

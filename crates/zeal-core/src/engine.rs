@@ -45,7 +45,7 @@ use crate::recovery::{
     ClassifiedFailure, ToolEffects, classify_turn_failure, inspect_orphaned_turn,
 };
 use crate::review::is_address_findings_prompt;
-use crate::routing::{RateLimitTracker, TRACKED_PROVIDERS};
+use crate::routing::RateLimitTracker;
 use crate::sandbox::{
     SANDBOX_TEMP_MAX_AGE, SandboxNetwork, build_terminal_sandbox_policy, build_turn_sandbox_policy,
     remove_old_sandbox_temp_dirs, sandbox_temp_root,
@@ -363,12 +363,30 @@ impl EngineShared {
         let now = now_unix_secs();
         self.rate_limits
             .record_rate_limit(backend, reset_at_unix, now);
-        let mut providers = self.rate_limits.snapshot(TRACKED_PROVIDERS, now);
+        // Clients replace their whole list, so it has to be complete. It is not
+        // stored: a replay would bring back an old sign-in state.
         if let Some(sign_in) = &self.sign_in {
-            sign_in.apply_cached_sign_in(&mut providers);
+            let secrets = self.settings_change.as_ref().map(|sc| sc.source.secrets());
+            sign_in.broadcast_health(secrets).await;
+            return;
         }
-        self.emit(session_id, ServerEvent::ProviderHealthUpdated { providers })
-            .await;
+        let config = self.live_config.current();
+        let rate_limits = Arc::clone(&self.rate_limits);
+        let probe_dir = self.state_dir.clone();
+        let providers = blocking(move || {
+            Ok(evaluate_provider_health(
+                &config,
+                BackendKind::Native,
+                None,
+                &rate_limits,
+                &probe_dir,
+                now,
+            ))
+        })
+        .await;
+        if let Ok(providers) = providers {
+            let _ = self.tx.send(sign_in::health_event(providers));
+        }
     }
 
     /// Runs a store operation that appends an event, then broadcasts that event.
@@ -3495,11 +3513,12 @@ impl CoreEngine {
                 })
                 .await?;
                 if let Some(sign_in) = &self.sign_in {
-                    sign_in.apply_cached_sign_in(&mut providers);
+                    // Probes start first, so this reply says that a check is running.
                     if allow_privileged {
                         sign_in.announce_models();
                         sign_in.spawn_probes(self.settings_change());
                     }
+                    sign_in.apply_cached_sign_in(&mut providers);
                 }
                 Ok(CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated {
                     providers,

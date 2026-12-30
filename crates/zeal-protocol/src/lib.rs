@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1820,6 +1820,27 @@ pub enum CliSignIn {
     Unknown,
 }
 
+impl CliSignIn {
+    /// Words every client shows for this state.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SignedIn {
+                method: CliAuthMethod::Subscription,
+            } => "Signed in with subscription",
+            Self::SignedIn {
+                method: CliAuthMethod::ApiKey,
+            } => "Uses an API key",
+            Self::SignedIn {
+                method: CliAuthMethod::Other,
+            } => "Signed in",
+            Self::SignedOut => "Signed out",
+            Self::Expired => "Sign-in needed again",
+            Self::Unknown => "Sign-in not verified",
+        }
+    }
+}
+
 /// Interactive login flow method for an external CLI provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1892,6 +1913,12 @@ pub struct ProviderHealthEntry {
     pub status: ProviderHealthStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<CliSignIn>,
+    /// Version the CLI reported, for example `2.1.358`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    /// A sign-in status check for this CLI is still running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in_checking: bool,
     pub last_checked_at: i64,
 }
 

@@ -22,6 +22,11 @@ Credentials remain owned and stored exclusively by each provider's CLI.
 
 ### Status & Refresh
 - Probed sign-in states (`SignedIn { Subscription | ApiKey | Other }`, `SignedOut`, `Expired`, `Unknown`) are carried alongside rate-limit cooldowns in `ProviderHealthEntry::sign_in`.
+- Each probe also reads the CLI's version: `claude --version`, or the `userAgent` of Codex's `initialize` reply. It is carried in `ProviderHealthEntry::cli_version`. Only a short version string is kept; a failed version check never changes the sign-in state.
+- `sign_in_checking` is `true` from the start of a probe until its sign-in state is known. `CheckProviderHealth` replies at once with the cached values and always sends another `ProviderHealthUpdated` when a check ends, also when nothing changed. `SettingsReloaded` is sent only when a sign-in state changed.
+- `zeal health` waits up to 20 seconds for the checks. Its JSON `providers[]` carry `sign_in` and `cli_version`, and the text output reads `claude  installed 2.1.358, signed in with subscription`.
+- `ProviderHealthUpdated` is live only. It is never stored, and events of this kind stored by older versions are not replayed.
+- Onboarding does not continue with a signed-out CLI. An expired or unverified one may continue. The TUI lists the state in Settings → Config → `p` (which also refreshes it) and marks `[signed out]` or `[sign-in needed]` in the mode picker.
 - A real turn `Auth` failure marks the backend `Expired` ("Sign-in needed again"). A `SignedIn` probe does not clear `Expired`; only a successful sign-in, a completed turn on that backend, or `SignedOut` clears it.
 - A failed sign-out shows the CLI's logout command as the terminal fallback.
 - On Desktop, Tab and Shift+Tab move between the sign-in buttons, Enter or Space presses one, and the sign-out confirmation starts on Cancel.

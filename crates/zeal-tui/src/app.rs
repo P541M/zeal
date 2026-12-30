@@ -27,7 +27,7 @@ use zeal_core::parse_provider_and_model;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt, reset_text};
 use zeal_protocol::{
     ApiKeySource, AttachedItem, AutonomyMode, BackendAvailability, BackendKind, CheckpointKind,
-    CheckpointSummary, ClientCommand, EventEnvelope, ExtensionScope, LlmProviderKind,
+    CheckpointSummary, CliSignIn, ClientCommand, EventEnvelope, ExtensionScope, LlmProviderKind,
     McpServerInfo, McpServerState, MemoryChange, MemoryEntry, MemoryProvenance, MemoryScope,
     PermissionRequestDetails, PinSource, PinnedItem, PluginInfo, ProviderHealthEntry,
     ProviderHealthStatus, ProviderKeyStatus, SecretText, ServerEvent, SessionSummary, SkillInfo,
@@ -1269,6 +1269,23 @@ impl TuiApp {
 
     /// Builds the ordered list of rows shown in `Ctrl+P`, expanding the Native entry
     /// per configured provider key when key statuses are known.
+    /// The badge of a CLI choice that cannot run a turn until the user signs
+    /// in. It stays selectable, because `/login` works from there.
+    fn sign_in_problem(&self, option: &ModelModeOption) -> Option<&'static str> {
+        let ModelModeOption::SetBackend(backend) = option else {
+            return None;
+        };
+        let entry = self
+            .provider_health
+            .iter()
+            .find(|e| e.backend == *backend && e.acp_agent.is_none() && e.llm_provider.is_none())?;
+        match entry.sign_in? {
+            CliSignIn::SignedOut => Some(" [signed out]"),
+            CliSignIn::Expired => Some(" [sign-in needed]"),
+            CliSignIn::SignedIn { .. } | CliSignIn::Unknown => None,
+        }
+    }
+
     pub(crate) fn model_mode_choices(&self) -> Vec<ModelModeChoice> {
         let mut choices = Vec::new();
         let default_model = self
@@ -1822,6 +1839,7 @@ impl TuiApp {
             .enumerate()
             .filter(|(_, c)| {
                 c.available == Some(true)
+                    && self.sign_in_problem(&c.option).is_none()
                     && !c.off
                     && !matches!(
                         c.option,
@@ -2077,7 +2095,7 @@ impl TuiApp {
     /// Opens the settings on `tab` and asks the daemon for what it shows.
     pub fn open_settings_modal(&mut self, tab: SettingsTab) {
         self.active_modal = ActiveModal::Settings;
-        let context = settings_context(&self.session_id, &self.trust);
+        let context = settings_context(&self.session_id, &self.trust, &self.provider_health);
         self.outbox.extend(self.settings.open(tab, context));
     }
 
@@ -2232,7 +2250,7 @@ impl TuiApp {
     /// Handles a key while the settings are open. They see every key first, so that no
     /// typed secret can end up in the composer or trigger a shortcut.
     pub(crate) fn settings_key(&mut self, key: KeyEvent) {
-        let context = settings_context(&self.session_id, &self.trust);
+        let context = settings_context(&self.session_id, &self.trust, &self.provider_health);
         match self.settings.handle_key(key, context) {
             Some(commands) => self.outbox.extend(commands),
             None => self.close_modal(),
@@ -3852,7 +3870,8 @@ impl TuiApp {
                 } else {
                     centered_rect(90, 90, modal_bounds)
                 };
-                let context = settings_context(&self.session_id, &self.trust);
+                let context =
+                    settings_context(&self.session_id, &self.trust, &self.provider_health);
                 self.settings.render(
                     frame,
                     area,
@@ -4880,7 +4899,9 @@ impl TuiApp {
                 " [active]"
             } else {
                 match choice.available {
-                    Some(true) => " [available]",
+                    Some(true) => self
+                        .sign_in_problem(&choice.option)
+                        .unwrap_or(" [available]"),
                     Some(false) => " [unavailable]",
                     None => "",
                 }
@@ -5386,11 +5407,13 @@ fn checkpoint_label(checkpoint: &CheckpointSummary) -> String {
 fn settings_context<'a>(
     session_id: &'a Option<String>,
     trust: &'a Option<TrustReview>,
+    provider_health: &'a [ProviderHealthEntry],
 ) -> SettingsContext<'a> {
     SettingsContext {
         session_id: session_id.as_deref(),
         // The daemon reports the trust state after each replay.
         workspace_root: trust.as_ref().map(|review| review.workspace_root.as_str()),
+        provider_health,
     }
 }
 
@@ -6550,6 +6573,8 @@ mod tests {
                         reset_at_unix: Some(now + 250),
                     },
                     sign_in: None,
+                    cli_version: None,
+                    sign_in_checking: false,
                     last_checked_at: now,
                 }],
             },
@@ -8819,6 +8844,27 @@ mod tests {
         assert!(rendered.contains("Codex CLI"), "{rendered}");
         assert!(rendered.contains("[available]"), "{rendered}");
         assert!(rendered.contains("[unavailable]"), "{rendered}");
+
+        // A signed-out CLI says so and stays selectable.
+        app.apply_event(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::ProviderHealthUpdated {
+                providers: vec![zeal_protocol::ProviderHealthEntry {
+                    backend: BackendKind::Codex,
+                    acp_agent: None,
+                    llm_provider: None,
+                    detail: None,
+                    status: zeal_protocol::ProviderHealthStatus::Ready,
+                    sign_in: Some(CliSignIn::SignedOut),
+                    cli_version: None,
+                    sign_in_checking: false,
+                    last_checked_at: 1,
+                }],
+            },
+        });
+        let rendered = render_to_string(&app, 80, 24);
+        assert!(rendered.contains("[signed out]"), "{rendered}");
 
         // Pressing `d` switches this session AND persists `[routing] default_backend = "codex"`.
         let action = handle_terminal_event(

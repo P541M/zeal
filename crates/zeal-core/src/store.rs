@@ -1355,6 +1355,7 @@ impl EventStore {
              FROM events
              WHERE session_id = ?1 AND seq > ?2
                AND (?3 OR superseded_by_checkpoint_id IS NULL)
+               AND event_type != 'provider_health_updated'
              ORDER BY seq ASC",
         )?;
 
@@ -3598,6 +3599,7 @@ fn insert_event(
             | ServerEvent::PullMutationResult { .. }
             | ServerEvent::ToolCallOutputPage { .. }
             | ServerEvent::ProviderModelsUpdated { .. }
+            | ServerEvent::ProviderHealthUpdated { .. }
             | ServerEvent::DaemonStopping { .. }
     ) {
         return Err(CoreError::InvalidData(format!(

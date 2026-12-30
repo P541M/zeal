@@ -122,6 +122,15 @@ fn serve() {
         }
         std::process::exit(0);
     }
+    // Answered before the `started` log line, so that log-based assertions
+    // count only the probes and flows.
+    if args.iter().any(|a| a == "--version") {
+        if args.iter().any(|a| a == "version=fail") {
+            std::process::exit(1);
+        }
+        println!("\n2.1.358 (Claude Code)");
+        std::process::exit(0);
+    }
     let log_path = log_path.unwrap_or_default();
     // With one test thread (as in CI) libtest prints `test <name> ... ` without
     // a newline, which would otherwise prefix the first reply.
@@ -402,7 +411,12 @@ fn run_fake_codex(
                         &json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "result": { "serverInfo": { "name": "fake-codex", "version": "0.1" } }
+                            "result": {
+                                "userAgent": "zeal/0.180.0 (Linux 6.0; x86_64) unknown (zeal; 0.1.0)",
+                                "codexHome": "/home/example/.codex",
+                                "platformFamily": "unix",
+                                "platformOs": "linux"
+                            }
                         }),
                     );
                 }

@@ -22,9 +22,9 @@ use zeal_core::{ProviderId, ProviderRow, provider_rows, set_provider_enabled_tom
 use zeal_protocol::BackendAvailability;
 use zeal_protocol::{
     ApiKeySource, ClientCommand, DiskUsageReport, ExtensionScope, KeptWorktree, LlmProviderKind,
-    NamedCount, ProfileStats, ProviderKeyStatus, PullDiscoveryPolicy, RepoPullDiscovery,
-    SandboxMode, SandboxSupport, SecretText, SkillInfo, SkillState, UsageRow, WorktreeLocation,
-    redact_secrets,
+    NamedCount, ProfileStats, ProviderHealthEntry, ProviderKeyStatus, PullDiscoveryPolicy,
+    RepoPullDiscovery, SandboxMode, SandboxSupport, SecretText, SkillInfo, SkillState, UsageRow,
+    WorktreeLocation, redact_secrets,
 };
 
 /// Heatmap glyphs from no activity to the most.
@@ -328,6 +328,8 @@ enum Confirm {
 pub(crate) struct SettingsContext<'a> {
     pub session_id: Option<&'a str>,
     pub workspace_root: Option<&'a str>,
+    /// The last health list, for the CLIs' sign-in states.
+    pub provider_health: &'a [ProviderHealthEntry],
 }
 
 /// Where worktrees of the workspace go, and its stored discovery choice.
@@ -548,7 +550,7 @@ impl SettingsModalState {
 
     fn move_rows(&mut self, by: isize) {
         if self.tab == SettingsTab::Config && self.providers_open {
-            let last = self.provider_rows().len().saturating_sub(1);
+            let last = self.provider_rows(&[]).len().saturating_sub(1);
             self.provider_cursor = self.provider_cursor.saturating_add_signed(by).min(last);
         } else if self.tab == SettingsTab::Skills {
             let last = self.skills.as_ref().map_or(0, Vec::len).saturating_sub(1);
@@ -588,18 +590,28 @@ impl SettingsModalState {
     }
 
     /// The switches, while the file that holds them is in effect.
-    fn provider_rows(&self) -> Vec<ProviderRow> {
+    fn provider_rows(&self, health: &[ProviderHealthEntry]) -> Vec<ProviderRow> {
         let Some(config) = self.config.as_ref().filter(|c| c.problem.is_none()) else {
             return Vec::new();
         };
         ZealConfig::parse(Path::new("config.toml"), config.text.expose())
-            .map(|parsed| provider_rows(&config.available_backends, &config.provider_keys, &parsed))
+            .map(|parsed| {
+                provider_rows(
+                    &config.available_backends,
+                    &config.provider_keys,
+                    &parsed,
+                    health,
+                )
+            })
             .unwrap_or_default()
     }
 
     /// Turning a provider on saves at once. Turning it off asks first.
     fn toggle_provider(&mut self) -> Option<ClientCommand> {
-        let row = self.provider_rows().into_iter().nth(self.provider_cursor)?;
+        let row = self
+            .provider_rows(&[])
+            .into_iter()
+            .nth(self.provider_cursor)?;
         if row.enabled {
             self.confirm = Some(Confirm::DisableProvider(row.id));
             return None;
@@ -648,7 +660,8 @@ impl SettingsModalState {
                 self.providers_open = true;
                 self.provider_cursor = 0;
                 self.scroll = 0;
-                return None;
+                // The TUI's refresh of the sign-in states.
+                return Some(ClientCommand::CheckProviderHealth);
             }
             'R' => {
                 self.confirm = Some(Confirm::ResetTuiDefaults);
@@ -885,7 +898,7 @@ impl SettingsModalState {
             SettingsTab::Profile => (self.profile_lines(width, theme), None),
             SettingsTab::Skills => self.skill_lines(width, context, theme),
             SettingsTab::Config => {
-                let lines = self.config_lines(theme);
+                let lines = self.config_lines(context, theme);
                 // The selected switch, or the warning that asks about it, stays visible.
                 let focus = self.providers_open.then(|| match self.confirm {
                     Some(_) => lines.len().saturating_sub(1),
@@ -1099,12 +1112,12 @@ impl SettingsModalState {
         (lines, Some(self.skill_cursor))
     }
 
-    fn config_lines(&self, theme: Theme) -> Vec<Line<'static>> {
+    fn config_lines(&self, context: SettingsContext<'_>, theme: Theme) -> Vec<Line<'static>> {
         let Some(config) = &self.config else {
             return vec![Line::from("Loading...")];
         };
         if self.providers_open {
-            return self.provider_lines(theme);
+            return self.provider_lines(context.provider_health, theme);
         }
         let mut lines = vec![heading("API Keys", theme)];
         for key in &config.provider_keys {
@@ -1122,7 +1135,7 @@ impl SettingsModalState {
             ]));
         }
         let off: Vec<String> = self
-            .provider_rows()
+            .provider_rows(&[])
             .iter()
             .filter(|row| !row.enabled)
             .map(|row| escape_untrusted(&row.id.label()))
@@ -1175,9 +1188,9 @@ impl SettingsModalState {
         lines
     }
 
-    fn provider_lines(&self, theme: Theme) -> Vec<Line<'static>> {
+    fn provider_lines(&self, health: &[ProviderHealthEntry], theme: Theme) -> Vec<Line<'static>> {
         let mut lines = vec![heading("Providers for new chats", theme)];
-        for (idx, row) in self.provider_rows().iter().enumerate() {
+        for (idx, row) in self.provider_rows(health).iter().enumerate() {
             let selected = idx == self.provider_cursor;
             let mark = if selected { "▶" } else { " " };
             let (state, style) = if row.enabled {
@@ -1189,9 +1202,16 @@ impl SettingsModalState {
                 Span::raw(format!(" {mark} ")),
                 Span::styled(state, style),
                 Span::raw(format!(
-                    " {} - {}",
+                    " {} - {}{}",
                     escape_untrusted(&row.id.label()),
-                    row.ready_text
+                    row.ready_text,
+                    // Only these two CLIs report a sign-in state.
+                    match row.id {
+                        ProviderId::Claude | ProviderId::Codex if row.ready => {
+                            format!(" · {}", row.account_text)
+                        }
+                        _ => String::new(),
+                    }
                 )),
             ]));
             if selected && let Some(line) = lines.last_mut() {
@@ -1666,6 +1686,7 @@ mod tests {
     const CONTEXT: SettingsContext<'static> = SettingsContext {
         session_id: Some("s1"),
         workspace_root: Some("E:\\work"),
+        provider_health: &[],
     };
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -2320,6 +2341,33 @@ mod tests {
     #[test]
     fn space_turns_the_selected_provider_off_only_after_confirming() {
         let mut state = with_config("# mine\n");
+        let health = [ProviderHealthEntry {
+            backend: BackendKind::Claude,
+            acp_agent: None,
+            llm_provider: None,
+            detail: None,
+            status: zeal_protocol::ProviderHealthStatus::Ready,
+            sign_in: Some(zeal_protocol::CliSignIn::SignedOut),
+            cli_version: None,
+            sign_in_checking: false,
+            last_checked_at: 1,
+        }];
+        if let Some(config) = state.config.as_mut() {
+            config.available_backends = vec![BackendAvailability {
+                backend: BackendKind::Claude,
+                acp_agent: None,
+                available: true,
+            }];
+        }
+        let rows: String = state
+            .provider_lines(&health, Theme::color())
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(
+            rows.contains("Claude Code - Installed · Signed out"),
+            "{rows}"
+        );
         assert!(draw(&state, 80, 24).contains("p: providers"));
         let press = |state: &mut SettingsModalState, code| {
             state
@@ -2329,7 +2377,10 @@ mod tests {
                 )
                 .expect("handled")
         };
-        assert!(press(&mut state, KeyCode::Char('p')).is_empty());
+        assert_eq!(
+            press(&mut state, KeyCode::Char('p')),
+            [ClientCommand::CheckProviderHealth]
+        );
         let screen = draw(&state, 80, 24);
         assert!(screen.contains("on  Codex - Not installed"), "{screen}");
         press(&mut state, KeyCode::Down);
