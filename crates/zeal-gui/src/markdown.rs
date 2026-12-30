@@ -7,6 +7,11 @@ pub enum InlineSpan {
     Bold(String),
     Italic(String),
     Code(String),
+    /// A web link that may be opened, with the exact destination it opens.
+    Link {
+        label: String,
+        url: String,
+    },
 }
 
 /// Top-level block produced by [`parse_streaming_markdown`].
@@ -31,6 +36,9 @@ pub enum MarkdownBlock {
     HorizontalRule,
 }
 
+/// An open code fence: its character, length, indent, language and code lines so far.
+type OpenFence = (char, usize, usize, Option<String>, Vec<String>);
+
 /// Parses potentially incomplete streaming Markdown into renderable blocks.
 ///
 /// Never panics on unclosed fences, unclosed inline markers, or arbitrary
@@ -39,12 +47,12 @@ pub enum MarkdownBlock {
 pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut paragraph_lines: Vec<&str> = Vec::new();
-    let mut fence: Option<(char, usize, Option<String>, Vec<String>)> = None;
+    let mut fence: Option<OpenFence> = None;
 
     for raw_line in input.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
-        if let Some((fence_char, fence_len, lang, mut code_lines)) = fence.take() {
+        if let Some((fence_char, fence_len, indent, lang, mut code_lines)) = fence.take() {
             if is_closing_fence(line, fence_char, fence_len) {
                 blocks.push(MarkdownBlock::CodeBlock {
                     lang,
@@ -52,15 +60,22 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
                     closed: true,
                 });
             } else {
-                code_lines.push(line.to_string());
-                fence = Some((fence_char, fence_len, lang, code_lines));
+                // The fence's own indentation is not part of the code.
+                code_lines.push(line[leading_spaces(line).min(indent)..].to_string());
+                fence = Some((fence_char, fence_len, indent, lang, code_lines));
             }
             continue;
         }
 
         if let Some((fence_char, fence_len, lang)) = parse_opening_fence(line) {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
-            fence = Some((fence_char, fence_len, lang, Vec::new()));
+            fence = Some((
+                fence_char,
+                fence_len,
+                leading_spaces(line),
+                lang,
+                Vec::new(),
+            ));
             continue;
         }
 
@@ -117,7 +132,15 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
         paragraph_lines.push(line);
     }
 
-    if let Some((_, _, lang, code_lines)) = fence {
+    if let Some((fence_char, fence_len, _, lang, mut code_lines)) = fence {
+        // A last line that may still become the closing fence is not code yet, so
+        // the block does not shrink when the fence completes.
+        if code_lines.last().is_some_and(|last| {
+            let last = last.trim();
+            last.len() < fence_len && last.chars().all(|ch| ch == fence_char)
+        }) {
+            code_lines.pop();
+        }
         blocks.push(MarkdownBlock::CodeBlock {
             lang,
             code: code_lines.join("\n"),
@@ -350,6 +373,36 @@ pub fn is_safe_markdown_url(url: &str) -> bool {
     true
 }
 
+/// The destinations of the actionable links in `blocks`, in reading order.
+#[must_use]
+pub fn markdown_links(blocks: &[MarkdownBlock]) -> Vec<String> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            MarkdownBlock::Heading { spans, .. }
+            | MarkdownBlock::NumberedItem { spans, .. }
+            | MarkdownBlock::Paragraph(spans)
+            | MarkdownBlock::BulletItem(spans)
+            | MarkdownBlock::Blockquote(spans) => Some(spans),
+            MarkdownBlock::CodeBlock { .. } | MarkdownBlock::HorizontalRule => None,
+        })
+        .flatten()
+        .filter_map(|span| match span {
+            InlineSpan::Link { url, .. } => Some(url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A link to an absolute `http(s)` page, in the normalized form that opens.
+fn actionable_link(label: String, url: &str) -> Option<InlineSpan> {
+    if url.contains(char::is_whitespace) || !is_safe_markdown_url(url) {
+        return None;
+    }
+    let url = zeal_core::web_link(url)?;
+    Some(InlineSpan::Link { label, url })
+}
+
 fn parse_inline_link(input: &str, start: usize) -> Option<(String, String, usize)> {
     let rest = &input[start..];
     let after_open = rest.strip_prefix('[')?;
@@ -428,7 +481,10 @@ fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
             && let Some((label, url, next_idx)) = parse_inline_link(input, idx)
         {
             flush_text(&mut buf, &mut spans);
-            if is_safe_markdown_url(&url) {
+            if let Some(link) = actionable_link(label.clone(), &url) {
+                spans.push(link);
+            } else if is_safe_markdown_url(&url) {
+                // Relative, mail and credentialed targets stay visible and inert.
                 spans.push(InlineSpan::Text(format!("{label} ({url})")));
             } else {
                 spans.push(InlineSpan::Text(label));
@@ -457,7 +513,13 @@ fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
                 if let Some(close_idx) = find_closing_emphasis(input, content_start, delim) {
                     let inner = &input[content_start..close_idx];
                     flush_text(&mut buf, &mut spans);
-                    if star_len >= 2 {
+                    // `**[label](url)**` stays a link.
+                    if let Some((label, url, end)) = parse_inline_link(inner, 0)
+                        && end == inner.len()
+                        && let Some(link) = actionable_link(label, &url)
+                    {
+                        spans.push(link);
+                    } else if star_len >= 2 {
                         spans.push(InlineSpan::Bold(inner.to_string()));
                     } else {
                         spans.push(InlineSpan::Italic(inner.to_string()));
@@ -670,13 +732,14 @@ fn main() {
                     InlineSpan::Text(t)
                     | InlineSpan::Bold(t)
                     | InlineSpan::Italic(t)
-                    | InlineSpan::Code(t) => t.as_str(),
+                    | InlineSpan::Code(t) => t.clone(),
+                    InlineSpan::Link { label, url } => format!("{label} -> {url}"),
                 })
                 .collect(),
             other => panic!("expected Paragraph, got {other:?}"),
         };
-        assert!(rendered.contains("a (https://example.com)"));
-        assert!(rendered.contains("b (http://example.org)"));
+        assert!(rendered.contains("a -> https://example.com/"));
+        assert!(rendered.contains("b -> http://example.org/"));
         assert!(rendered.contains("c (mailto:hi@example.com)"));
         assert!(rendered.contains("d (docs/guide.md)"));
         assert!(!rendered.contains("javascript:"));
@@ -684,6 +747,56 @@ fn main() {
         assert!(!rendered.contains("vbscript:"));
         assert!(!rendered.contains("file:///etc/passwd"));
         assert!(rendered.contains("Unsafe: e, f, g, h."));
+    }
+
+    #[test]
+    fn keeps_link_labels_and_targets_apart_and_partial_links_inert() {
+        let doc = "[notes](https://example.com/a_(b)?q=1&r=2) **[notes](https://example.org/x)**";
+        let link = |url: &str| InlineSpan::Link {
+            label: "notes".to_string(),
+            url: url.to_string(),
+        };
+        assert_eq!(
+            parse_streaming_markdown(doc),
+            vec![MarkdownBlock::Paragraph(vec![
+                link("https://example.com/a_(b)?q=1&r=2"),
+                InlineSpan::Text(" ".to_string()),
+                link("https://example.org/x"),
+            ])]
+        );
+
+        let first = "[notes](https://example.com/a_(b)?q=1&r=2)";
+        for end in 1..first.len() {
+            assert!(markdown_links(&parse_streaming_markdown(&first[..end])).is_empty());
+        }
+        for inert in [
+            "[a](javascript:alert(1))",
+            "[a](file:///C:/x)",
+            "[a](mailto:a@example.com)",
+            "[a](docs/guide.md)",
+            "[a](https://user:pw@example.com)",
+            "`[a](https://example.com)`",
+        ] {
+            assert!(
+                markdown_links(&parse_streaming_markdown(inert)).is_empty(),
+                "{inert}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_is_exact_and_keeps_its_height_when_the_fence_closes() {
+        let source = "  ```rust\n  fn a() {\n  \tlet s = \"→\";  \n\n  }\n  ```";
+        let code_of = |input: &str| match parse_streaming_markdown(input).pop() {
+            Some(MarkdownBlock::CodeBlock { code, .. }) => code,
+            other => panic!("expected a code block, got {other:?}"),
+        };
+        let exact = "fn a() {\n\tlet s = \"→\";  \n\n}";
+        assert_eq!(code_of(source), exact);
+        for partial in ["\n", "\n  ", "\n  `", "\n  ``"] {
+            let streaming = format!("{}{partial}", source.strip_suffix("\n  ```").unwrap_or(""));
+            assert_eq!(code_of(&streaming), exact);
+        }
     }
 
     #[test]

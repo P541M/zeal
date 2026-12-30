@@ -2434,3 +2434,75 @@ fn archived_chats_filter_and_project_actions_use_existing_commands() {
     assert!(state.left_pane.is_project_pinned("/moved/app"));
     assert!(!state.left_pane.is_project_pinned("/work/app"));
 }
+
+#[test]
+fn a_project_review_default_survives_set_change_and_remove() {
+    use zeal_core::config::{ReviewComparison, ReviewDefaults};
+    use zeal_gui::settings_model::SettingsViewState;
+
+    let mut settings = SettingsViewState::default();
+    let root = r"C:\code\my app";
+    let mut save = |raw: &str, workspace: &str, defaults: &ReviewDefaults| {
+        settings.config_loaded = true;
+        settings.saving_config = false;
+        settings.config_toml = SecretText::new(raw.to_string());
+        settings.parsed_config = toml::from_str(raw).expect("valid");
+        match settings.build_set_project_review_command(workspace, defaults) {
+            Some(ClientCommand::UpdateSettings { raw_toml, .. }) => {
+                Ok(raw_toml.expose().to_string())
+            }
+            _ => Err(settings.feedback_message.clone().unwrap_or_default()),
+        }
+    };
+    let branch = ReviewDefaults {
+        comparison: Some(ReviewComparison::Branch),
+        base: Some("refs/heads/release".to_string()),
+    };
+    let set = save(
+        "# mine\n[review]\ncomparison = \"working_tree\"\n",
+        root,
+        &branch,
+    )
+    .expect("set");
+    let parsed: zeal_core::ZealConfig = toml::from_str(&set).expect("valid");
+    assert_eq!(parsed.review.projects[root], branch);
+    assert!(set.starts_with("# mine\n"));
+
+    // The same folder in another spelling changes the entry and adds no second one.
+    let other = if cfg!(windows) {
+        "c:/code/My App"
+    } else {
+        root
+    };
+    let only_base = ReviewDefaults {
+        comparison: None,
+        ..branch.clone()
+    };
+    let changed = save(&set, other, &only_base).expect("change");
+    let parsed: zeal_core::ZealConfig = toml::from_str(&changed).expect("valid");
+    assert_eq!(parsed.review.projects.len(), 1);
+    assert_eq!(parsed.review.projects[root], only_base);
+
+    let removed = save(&changed, root, &ReviewDefaults::default()).expect("remove");
+    let parsed: zeal_core::ZealConfig = toml::from_str(&removed).expect("valid");
+    assert!(parsed.review.projects.is_empty());
+
+    // Forms that the editor cannot change are refused, never half written.
+    for (raw, workspace) in [
+        (
+            "[review.projects.'C:\\code\\my app']\nbase = \"refs/heads/x\"\n",
+            root,
+        ),
+        ("", r"C:\code\a=b"),
+    ] {
+        let message = save(raw, workspace, &branch).expect_err(workspace);
+        assert!(message.contains("raw config.toml"), "{message}");
+    }
+    let message = save(
+        "[review.projects.'C:\\code\\my app']\nbase = \"refs/heads/x\"\n",
+        root,
+        &ReviewDefaults::default(),
+    )
+    .expect_err("a remove that does nothing");
+    assert!(message.contains("raw config.toml"), "{message}");
+}

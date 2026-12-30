@@ -498,9 +498,11 @@ pub struct BranchMenu {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BranchReview {
     pub active: bool,
+    /// The user picked the mode in this tab, so the configured one no longer applies.
+    pub mode_chosen: bool,
     /// Full ref name, or `None` for the checkout's current `HEAD`.
     pub branch: Option<String>,
-    /// Full ref name, or `None` for the repository's default base.
+    /// Full ref name, or `None` for the configured or the repository's default base.
     pub base: Option<String>,
     pub comparison: Option<BranchComparison>,
     pub list: ChangesList,
@@ -528,6 +530,13 @@ impl BranchReview {
     #[must_use]
     pub(crate) fn awaits_generation(&self, generation: u64) -> bool {
         self.awaiting_summary == Some(generation) || self.awaiting_detail == Some(generation)
+    }
+
+    /// Picks Branch or Working tree mode for this tab.
+    pub fn choose_mode(&mut self, branch: bool) {
+        self.active = branch;
+        self.mode_chosen = true;
+        self.menu = None;
     }
 
     /// Selects a branch ref (`None` = current checkout), clearing the current file list.
@@ -2955,6 +2964,37 @@ impl RightPaneState {
             return sanitize_single_line(path);
         }
         self.tab_display_label(entry)
+    }
+
+    /// Short tab label and full title for `entry`. A terminal is named after the title its
+    /// shell set, e.g. `pwsh` for `C:\\Program Files\\PowerShell\\7\\pwsh.exe`.
+    #[must_use]
+    pub fn tab_titles(
+        &self,
+        session_id: Option<&str>,
+        entry: RightPaneTabEntry,
+    ) -> (String, String) {
+        let title = session_id
+            .filter(|_| entry.kind == RightPaneTab::Terminal)
+            .map(|id| Self::terminal_key_for_entry(id, entry))
+            .and_then(|key| self.terminal_for_session(&key))
+            .and_then(TerminalScreen::title);
+        let Some(title) = title else {
+            return (self.tab_display_label(entry), self.tab_full_tooltip(entry));
+        };
+        let full = sanitize_single_line(title);
+        let tail = full
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        let name = tail.strip_suffix(".exe").unwrap_or(tail);
+        let label = match (name.is_empty(), entry.instance) {
+            (true, _) => self.tab_display_label(entry),
+            (false, 0 | 1) => name.to_string(),
+            (false, instance) => format!("{name} {instance}"),
+        };
+        (label, full)
     }
 
     /// Toggles the tab overflow popover, focusing the active tab row when opened.
