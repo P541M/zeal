@@ -630,6 +630,7 @@ impl AgentBackend for NativeAgentBackend {
                                     cached_tokens: u.cached_tokens,
                                     output_tokens: u.output_tokens,
                                     cost_micros: u.cost_micros,
+                                    context_window_tokens: None,
                                 })
                                 .await;
                         }
@@ -862,6 +863,7 @@ async fn compact_history(
                             cached_tokens: u.cached_tokens,
                             output_tokens: u.output_tokens,
                             cost_micros: u.cost_micros,
+                            context_window_tokens: None,
                         })
                         .await;
                 }
@@ -911,6 +913,7 @@ async fn compact_history(
                 cached_tokens: None,
                 output_tokens: None,
                 cost_micros: None,
+                context_window_tokens: None,
             })
             .await;
     }

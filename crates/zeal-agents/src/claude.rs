@@ -676,6 +676,7 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
                     cached_tokens,
                     output_tokens,
                     cost_micros,
+                    context_window_tokens: shared_context_window(&value),
                 });
             }
             events.push(BackendEvent::TurnCompleted);
@@ -690,6 +691,18 @@ pub fn parse_stream_line(line: &str) -> Result<Option<ParsedClaudeLine>, AgentEr
             Ok(Some(ParsedClaudeLine::Ignored))
         }
     }
+}
+
+/// The limit every model in the turn's `modelUsage` agrees on.
+// shortcut: mixed-model turns report no limit, match the main model when that matters
+fn shared_context_window(result: &Value) -> Option<u64> {
+    let mut windows = result
+        .get("modelUsage")?
+        .as_object()?
+        .values()
+        .map(|usage| usage.get("contextWindow").and_then(Value::as_u64));
+    let first = windows.next()??;
+    (first > 0 && windows.all(|window| window == Some(first))).then_some(first)
 }
 
 /// Runs the bidirectional Claude Code `stream-json` stdio state machine over

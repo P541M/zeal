@@ -182,6 +182,7 @@ async fn roundtrip_phase_1a_commands_and_events() {
             cached_tokens: Some(40),
             output_tokens: Some(30),
             cost_micros: Some(4500),
+            context_window_tokens: Some(200_000),
         },
         ServerEvent::Error {
             message: "backend failed".to_string(),
@@ -4042,4 +4043,17 @@ async fn provider_login_roundtrip_and_redaction() {
         let decoded: Option<ServerEvent> = read_frame(&mut client).await.unwrap();
         assert_eq!(decoded, Some(ev));
     }
+}
+
+#[test]
+fn usage_without_a_context_limit_still_decodes() {
+    let old = r#"{"type":"UsageUpdated","input_tokens":1,"cached_tokens":null,"output_tokens":null,"cost_micros":null}"#;
+    let decoded: ServerEvent = serde_json::from_str(old).unwrap();
+    assert!(matches!(
+        decoded,
+        ServerEvent::UsageUpdated {
+            context_window_tokens: None,
+            ..
+        }
+    ));
 }

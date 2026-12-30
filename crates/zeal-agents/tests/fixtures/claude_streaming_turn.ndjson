@@ -6,4 +6,4 @@
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"test result: ok. 5 passed"}]}}
 {"type":"rate_limit_info","future":true}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"world!"}}}
-{"type":"result","subtype":"success","session_id":"claude-sess-123","total_cost_usd":0.0123,"usage":{"input_tokens":100,"cache_read_input_tokens":20,"output_tokens":15}}
+{"type":"result","subtype":"success","session_id":"claude-sess-123","total_cost_usd":0.0123,"usage":{"input_tokens":100,"cache_read_input_tokens":20,"output_tokens":15},"modelUsage":{"claude-a":{"contextWindow":300000}}}

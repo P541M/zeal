@@ -200,6 +200,7 @@ async fn parses_recorded_codex_streaming_turn_and_ignores_unknown_notifications(
             input_tokens: Some(200),
             cached_tokens: Some(50),
             output_tokens: Some(40),
+            context_window_tokens: Some(272_000),
             ..
         }
     )));
@@ -908,7 +909,7 @@ async fn codex_missing_token_fields_stay_unknown() {
             .await
             .expect("w");
         server_write
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"last\":{\"inputTokens\":80}}}}\n")
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"last\":{\"inputTokens\":80},\"modelContextWindow\":null}}}\n")
             .await
             .expect("w");
         server_write
@@ -961,6 +962,7 @@ async fn codex_missing_token_fields_stay_unknown() {
             cached_tokens: None,
             output_tokens: None,
             cost_micros: None,
+            context_window_tokens: None,
         })
     );
 }

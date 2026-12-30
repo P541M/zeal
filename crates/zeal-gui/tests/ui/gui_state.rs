@@ -4299,3 +4299,43 @@ fn picker_marks_providers_it_cannot_trust_or_use() {
         ));
     assert_eq!(state.missing_providers(true), vec![ProviderBrand::Gemini]);
 }
+
+#[test]
+fn a_reported_context_limit_stays_with_its_model() {
+    use zeal_protocol::{BackendKind, ModelReport};
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_backend = BackendKind::Claude;
+    assert_eq!(state.context_gauge.window_tokens, 0);
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::ModelReported {
+            report: ModelReport {
+                turn_seq: 1,
+                backend: BackendKind::Claude,
+                requested: None,
+                model: "claude-a".to_string(),
+            },
+        },
+    ));
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(10),
+            cached_tokens: None,
+            output_tokens: None,
+            cost_micros: None,
+            context_window_tokens: Some(300_000),
+        },
+    ));
+    assert_eq!(state.context_gauge.window_tokens, 300_000);
+
+    state.active_backend = BackendKind::Codex;
+    state.sync_context_window_for_active_model();
+    assert_eq!(state.context_gauge.window_tokens, 0);
+    state.active_backend = BackendKind::Claude;
+    state.sync_context_window_for_active_model();
+    assert_eq!(state.context_gauge.window_tokens, 300_000);
+}

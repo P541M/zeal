@@ -40,10 +40,6 @@ use zeal_protocol::{
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
 pub const SOURCE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1600);
 
-/// Default context window budget assumed by the composer gauge ring before
-/// per-model metadata arrives from the daemon.
-const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
-
 /// Default number of output lines shown inline when a tool call is expanded.
 const DEFAULT_INLINE_TOOL_LINES: usize = 8;
 
@@ -899,7 +895,7 @@ impl Default for ContextGauge {
             cached_tokens: 0,
             output_tokens: 0,
             cost_micros: 0,
-            window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+            window_tokens: 0,
         }
     }
 }
@@ -2064,6 +2060,9 @@ pub struct GuiState {
     pub model: Option<String>,
     /// Most recent provider-reported model for this session (kept separate from `model`).
     pub model_report: Option<zeal_protocol::ModelReport>,
+    /// Context limit the provider reported, with the backend and requested model
+    /// it belongs to.
+    pub reported_window: Option<(BackendKind, Option<String>, u64)>,
     pub acp_agent: Option<String>,
     pub reasoning_effort: Option<String>,
     pub available_backends: Vec<BackendAvailability>,
@@ -2258,6 +2257,7 @@ impl GuiState {
             active_backend: BackendKind::Claude,
             model: None,
             model_report: None,
+            reported_window: None,
             acp_agent: None,
             reasoning_effort: None,
             available_backends: Vec::new(),
@@ -2705,6 +2705,7 @@ impl GuiState {
         self.status_message = None;
         self.last_checkpoint_failure = None;
         self.model_report = None;
+        self.reported_window = None;
         self.focused_message_action = None;
         self.copied_message = None;
         self.invalidate_pulls();
@@ -3383,14 +3384,18 @@ impl GuiState {
         crate::models::reasoning_for_selection(spec, current)
     }
 
-    /// Synchronizes `context_gauge.window_tokens` with the active model's context window.
+    /// Sets the gauge's limit: what the provider reported, else the catalog's, else `0`.
     pub fn sync_context_window_for_active_model(&mut self) {
-        let spec = self.active_model_spec();
-        if spec.context_window_tokens > 0 {
-            self.context_gauge.window_tokens = spec.context_window_tokens;
-        } else {
-            self.context_gauge.window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS;
-        }
+        let reported = self
+            .reported_window
+            .as_ref()
+            .filter(|(backend, model, _)| {
+                *backend == self.active_backend
+                    && zeal_protocol::explicit_model(model.as_deref()) == self.requested_model()
+            })
+            .map(|(_, _, limit)| *limit);
+        self.context_gauge.window_tokens =
+            reported.unwrap_or_else(|| self.active_model_spec().context_window_tokens);
     }
 
     /// Opens or closes the thread search, which takes the keys while it is open.
@@ -5950,6 +5955,7 @@ impl GuiState {
         self.load_session_composer_draft(&session_id);
         self.active_session_id = Some(session_id);
         self.model_report = None;
+        self.reported_window = None;
         self.awaiting_session_create = false;
         self.session_switch_failed = false;
         self.awaiting_initial_workspace = false;
@@ -8299,6 +8305,7 @@ impl GuiState {
                     }
                     self.active_session_id = Some(session_id);
                     self.model_report = None;
+                    self.reported_window = None;
                     self.awaiting_session_create = false;
                     self.session_switch_failed = false;
                     self.blocks.clear();
@@ -8747,7 +8754,14 @@ impl GuiState {
                 cached_tokens,
                 output_tokens,
                 cost_micros,
+                context_window_tokens,
             } => {
+                if let Some(limit) = context_window_tokens
+                    && let Some(report) = &self.model_report
+                {
+                    self.reported_window = Some((report.backend, report.requested.clone(), limit));
+                    self.sync_context_window_for_active_model();
+                }
                 if let Some(v) = input_tokens {
                     self.context_gauge.input_tokens = v;
                 }

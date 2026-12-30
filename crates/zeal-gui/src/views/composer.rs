@@ -1649,11 +1649,18 @@ fn render_context_ring(
     let track_color = ThemeTokens::color(tokens.bg_pill);
     let fill_color = ThemeTokens::color(context_ring_color(clamped, tokens));
     let pct = (clamped * 100.0).round() as u32;
-    let tip = format!(
-        "Context window: {pct}% ({} / {} tokens)",
-        format_compact_number(used_tokens),
-        format_compact_number(window_tokens)
-    );
+    let tip = if window_tokens == 0 {
+        format!(
+            "Context: {} tokens used. This provider has not reported a limit.",
+            format_compact_number(used_tokens)
+        )
+    } else {
+        format!(
+            "Context window: {pct}% ({} / {} tokens)",
+            format_compact_number(used_tokens),
+            format_compact_number(window_tokens)
+        )
+    };
 
     div()
         .id("context-usage-ring")

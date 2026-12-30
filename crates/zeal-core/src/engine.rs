@@ -5313,12 +5313,19 @@ async fn run_compaction(
                     cached_tokens,
                     output_tokens,
                     cost_micros,
+                    context_window_tokens,
                 } => {
                     usage.add(input_tokens, cached_tokens, output_tokens, cost_micros);
                     reported = true;
-                    let has_values = [input_tokens, cached_tokens, output_tokens, cost_micros]
-                        .iter()
-                        .any(Option::is_some);
+                    let has_values = [
+                        input_tokens,
+                        cached_tokens,
+                        output_tokens,
+                        cost_micros,
+                        context_window_tokens,
+                    ]
+                    .iter()
+                    .any(Option::is_some);
                     if has_values {
                         forward
                             .emit(
@@ -5328,6 +5335,7 @@ async fn run_compaction(
                                     cached_tokens,
                                     output_tokens,
                                     cost_micros,
+                                    context_window_tokens,
                                 },
                             )
                             .await;
@@ -6944,6 +6952,7 @@ async fn run_backend(
                     cached_tokens,
                     output_tokens,
                     cost_micros,
+                    ..
                 } => {
                     if let Ok(mut usage) = forward_scope.usage.lock() {
                         usage.add(input_tokens, cached_tokens, output_tokens, cost_micros);
