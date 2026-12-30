@@ -1126,7 +1126,8 @@ pub(crate) fn render_model_popover_anchored(
                     ),
             )
         })
-        .when_some(app.state.codex_catalog_notice(), |card, notice| {
+        .when(!app.state.catalog_notices().is_empty(), |card| {
+            let notices = app.state.catalog_notices();
             let checking = app.checking_providers;
             card.child(
                 div()
@@ -1142,13 +1143,21 @@ pub(crate) fn render_model_popover_anchored(
                     .gap_1p5()
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(notice),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(notices.into_iter().map(|notice| {
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child(notice)
+                            })),
                     )
                     .child(
                         div()
-                            .id("refresh-codex-models-btn")
+                            .id("refresh-models-btn")
                             .flex_shrink_0()
                             .when(!checking, |btn| btn.cursor_pointer())
                             .px_1p5()

@@ -897,17 +897,16 @@ impl ZealGuiApp {
         }
         self.model_selected_provider = Some(self.picker_spec().provider);
         self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
-        let codex_available = self
-            .state
-            .available_backends
-            .iter()
-            .any(|b| b.backend == BackendKind::Codex && b.available);
-        let codex_checked = self
-            .state
-            .provider_models
-            .iter()
-            .any(|p| p.backend == BackendKind::Codex);
-        if codex_available && !codex_checked && !self.checking_providers {
+        let needs_model_check = [BackendKind::Claude, BackendKind::Codex]
+            .into_iter()
+            .any(|b| {
+                self.state
+                    .available_backends
+                    .iter()
+                    .any(|entry| entry.backend == b && entry.available)
+                    && !self.state.provider_models.iter().any(|p| p.backend == b)
+            });
+        if needs_model_check && !self.checking_providers {
             self.check_agents();
         }
     }

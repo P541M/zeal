@@ -3666,11 +3666,47 @@ fn review_ignores_old_generation() {
 
 #[test]
 fn composer_separates_default_requested_and_reported_model() {
-    use zeal_protocol::{ModelIdentity, ModelReport};
+    use zeal_protocol::{
+        AdvertisedModel, ModelCatalog, ModelIdentity, ModelReport, ProviderModels,
+    };
 
     let mut state = session_state();
     state.active_backend = BackendKind::Claude;
     state.model = None;
+    state.provider_models = vec![ProviderModels {
+        backend: BackendKind::Claude,
+        catalog: ModelCatalog::Live {
+            models: vec![
+                AdvertisedModel {
+                    id: "claude-sonnet-4-6".to_string(),
+                    display_name: "Claude Sonnet 4.6".to_string(),
+                    description: String::new(),
+                    is_default: false,
+                    reasoning_efforts: vec![
+                        "low".to_string(),
+                        "medium".to_string(),
+                        "high".to_string(),
+                    ],
+                    default_reasoning_effort: None,
+                    input_modalities: Vec::new(),
+                },
+                AdvertisedModel {
+                    id: "claude-opus-4-6".to_string(),
+                    display_name: "Claude Opus 4.6".to_string(),
+                    description: String::new(),
+                    is_default: false,
+                    reasoning_efforts: vec![
+                        "low".to_string(),
+                        "medium".to_string(),
+                        "high".to_string(),
+                        "xhigh".to_string(),
+                    ],
+                    default_reasoning_effort: None,
+                    input_modalities: Vec::new(),
+                },
+            ],
+        },
+    }];
 
     // 1. Default (no report)
     assert_eq!(state.model_identity(), ModelIdentity::Default);

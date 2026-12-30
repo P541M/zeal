@@ -8,8 +8,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::login::{
     LoginContext, LoginOutcome, LoginProgress, ModelListError, parse_claude_auth_status,
-    parse_codex_account_read_result, probe_cli, run_codex_login_protocol, run_codex_probe_protocol,
-    sign_in, sign_out, terminal_command, url_host, validate_login_url,
+    parse_codex_account_read_result, probe_cli, run_claude_models_protocol,
+    run_codex_login_protocol, run_codex_probe_protocol, sign_in, sign_out, terminal_command,
+    url_host, validate_login_url,
 };
 use zeal_protocol::{
     BackendKind, CliAuthMethod, CliSignIn, ProviderLoginFailure, ProviderLoginMethod,
@@ -482,12 +483,113 @@ async fn slow_model_list_does_not_hold_back_the_sign_in_state() {
 }
 
 #[tokio::test]
+async fn claude_model_list_fixture_and_error_cases() {
+    // Sanitized initialize fixture with preceding system hook line.
+    {
+        let (mut server_out, client_in) = tokio::io::duplex(16384);
+        let (client_out, server_in) = tokio::io::duplex(16384);
+        let fixture = include_str!("fixtures/claude_initialize.ndjson");
+        server_out.write_all(fixture.as_bytes()).await.unwrap();
+        drop(server_out);
+
+        let models = run_claude_models_protocol(
+            BufReader::new(client_in),
+            client_out,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("fixture models");
+
+        assert_eq!(models.len(), 4);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["default", "opus", "sonnet[1m]", "claude-future-9"]
+        );
+        assert_eq!(models[0].display_name, "Default (recommended)");
+        assert!(models[0].is_default);
+        assert_eq!(
+            models[0].reasoning_efforts,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(models[1].display_name, "Opus 9");
+        assert!(!models[1].is_default);
+        assert_eq!(models[1].reasoning_efforts, vec!["low", "high"]);
+        assert_eq!(models[2].display_name, "Sonnet 9 (1M)");
+        assert!(!models[2].is_default);
+        assert!(models[2].reasoning_efforts.is_empty());
+        assert_eq!(models[3].display_name, "Future 9");
+        assert!(!models[3].is_default);
+
+        // Verify exactly one line was written, it is the initialize request, and no user prompt.
+        let mut lines = BufReader::new(server_in).lines();
+        let mut sent = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if !line.trim().is_empty() {
+                sent.push(serde_json::from_str::<serde_json::Value>(&line).expect("json"));
+            }
+        }
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["type"], "control_request");
+        assert_eq!(sent[0]["request_id"], "zeal-models");
+        assert_eq!(sent[0]["request"]["subtype"], "initialize");
+        assert!(sent.iter().all(|m| m["type"] != "user"));
+    }
+
+    let cases: &[(&str, &str, Result<usize, ModelListError>)] = &[
+        (
+            "success without models array is Unsupported",
+            "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"zeal-models\",\"response\":{\"commands\":[]}}}\n",
+            Err(ModelListError::Unsupported),
+        ),
+        (
+            "unsupported_request error_code is Unsupported",
+            "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"zeal-models\",\"error\":\"Unsupported control request subtype: initialize\",\"error_code\":\"unsupported_request\"}}\n",
+            Err(ModelListError::Unsupported),
+        ),
+        (
+            "other error is Failed",
+            "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"zeal-models\",\"error\":\"internal failure\"}}\n",
+            Err(ModelListError::Failed),
+        ),
+        ("end of stream is Failed", "", Err(ModelListError::Failed)),
+        (
+            "empty models array is Ok(empty)",
+            "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"zeal-models\",\"response\":{\"models\":[]}}}\n",
+            Ok(0),
+        ),
+        (
+            "other request_id is skipped before matching reply",
+            "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"other-id\",\"error\":\"ignore\"}}\n\
+             {\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"zeal-models\",\"response\":{\"models\":[{\"value\":\"opus\",\"displayName\":\"Opus\"}]}}}\n",
+            Ok(1),
+        ),
+    ];
+
+    for (name, script, expected) in cases {
+        let (mut server_out, client_in) = tokio::io::duplex(8192);
+        let (client_out, _server_in) = tokio::io::duplex(8192);
+        server_out.write_all(script.as_bytes()).await.unwrap();
+        drop(server_out);
+
+        let res = run_claude_models_protocol(
+            BufReader::new(client_in),
+            client_out,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(res.map(|v| v.len()), *expected, "case: {name}");
+    }
+}
+
+#[tokio::test]
 async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let ws = dir.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     let log = dir.path().join("log.jsonl");
     let state = dir.path().join("state.txt");
+    let models_file = dir.path().join("models.json");
 
     let ctx = LoginContext {
         excluded_roots: vec![ws],
@@ -496,28 +598,99 @@ async fn fake_cli_claude_exit_1_with_and_without_json_and_sign_out() {
         on_exit: None,
     };
 
-    // Exit 1 WITH valid JSON (`loggedIn: false`) => SignedOut.
+    // Exit 1 WITH valid JSON (`loggedIn: false`) => SignedOut, models None, no model process spawned.
     std::fs::write(&state, "signed_out").unwrap();
     let prog = fake_login::claude_program(
         "claude_signed_out",
         &log,
         &[("state", state.display().to_string())],
     );
-    assert_eq!(
-        probe_cli(BackendKind::Claude, &prog, &ctx, |_| {})
-            .await
-            .sign_in,
-        CliSignIn::SignedOut
+    let signed_out_probe = probe_cli(BackendKind::Claude, &prog, &ctx, |_| {}).await;
+    assert_eq!(signed_out_probe.sign_in, CliSignIn::SignedOut);
+    assert_eq!(signed_out_probe.models, None);
+    assert!(
+        !fake_login::read_log(&log)
+            .iter()
+            .any(|e| e["is_claude_models"] == true),
+        "signed-out probe must not spawn the model process"
     );
 
-    // Exit 1 WITHOUT valid JSON => Unknown.
+    // Exit 1 WITHOUT valid JSON => Unknown, models Failed.
     std::fs::write(&state, "unknown").unwrap();
-    assert_eq!(
-        probe_cli(BackendKind::Claude, &prog, &ctx, |_| {})
-            .await
-            .sign_in,
-        CliSignIn::Unknown
+    let unknown_probe = probe_cli(BackendKind::Claude, &prog, &ctx, |_| {}).await;
+    assert_eq!(unknown_probe.sign_in, CliSignIn::Unknown);
+    assert_eq!(unknown_probe.models, Some(Err(ModelListError::Failed)));
+
+    // Signed in: models arrive, account hash is set, and changing loginExpiresAt keeps the hash.
+    std::fs::write(&state, "signed_in").unwrap();
+    std::fs::write(
+        &models_file,
+        json!({
+            "email": fake_login::FAKE_EMAIL,
+            "loginExpiresAt": "2026-12-30T01:00:00Z",
+            "models": [
+                { "value": "default", "displayName": "Default", "supportedEffortLevels": ["low", "high"] },
+                { "value": "opus", "displayName": "Opus 9", "supportedEffortLevels": ["low", "high"] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let signed_in_prog = fake_login::claude_program(
+        "claude_ok",
+        &log,
+        &[
+            ("state", state.display().to_string()),
+            ("models", models_file.display().to_string()),
+        ],
     );
+    let probe_a = probe_cli(BackendKind::Claude, &signed_in_prog, &ctx, |_| {}).await;
+    assert_eq!(
+        probe_a.sign_in,
+        CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription
+        }
+    );
+    assert!(probe_a.account.is_some());
+    let models_a = probe_a
+        .models
+        .expect("models requested")
+        .expect("models ok");
+    assert_eq!(models_a.len(), 2);
+    assert_eq!(models_a[1].id, "opus");
+
+    std::fs::write(
+        &models_file,
+        json!({
+            "email": fake_login::FAKE_EMAIL,
+            "loginExpiresAt": "2026-12-31T23:59:59Z",
+            "models": [
+                { "value": "opus", "displayName": "Opus 9" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let probe_b = probe_cli(BackendKind::Claude, &signed_in_prog, &ctx, |_| {}).await;
+    assert_eq!(
+        probe_b.account, probe_a.account,
+        "changing only loginExpiresAt must not change the account hash"
+    );
+
+    // Older CLI rejecting `--safe-mode` => Unsupported.
+    let old_prog = fake_login::claude_program(
+        "claude_old",
+        &log,
+        &[("state", state.display().to_string())],
+    );
+    let old_probe = probe_cli(BackendKind::Claude, &old_prog, &ctx, |_| {}).await;
+    assert_eq!(
+        old_probe.sign_in,
+        CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription
+        }
+    );
+    assert_eq!(old_probe.models, Some(Err(ModelListError::Unsupported)));
 
     // DeviceCode on Claude => Unsupported without spawning.
     let (tx, _rx) = mpsc::channel(4);

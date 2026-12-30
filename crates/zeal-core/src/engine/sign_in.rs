@@ -467,8 +467,7 @@ impl SignInService {
                         None => CliProbe {
                             sign_in: CliSignIn::Unknown,
                             account: None,
-                            models: (backend == BackendKind::Codex)
-                                .then_some(Err(ModelListError::Failed)),
+                            models: Some(Err(ModelListError::Failed)),
                         },
                     }
                 } => res,
@@ -604,10 +603,10 @@ impl SignInService {
             };
             let _ = progress_task.await;
 
-            let (final_status, notify_change, reprobe_codex) = {
+            let (final_status, notify_change, reprobe) = {
                 let mut guard = service.lock_state();
                 let mut notify_change = false;
-                let mut reprobe_codex = false;
+                let mut reprobe = false;
                 guard.bump(backend);
                 let final_phase = match outcome {
                     LoginOutcome::Succeeded(state) => {
@@ -615,13 +614,13 @@ impl SignInService {
                         guard.models.remove(&backend);
                         service.send_models(&guard);
                         notify_change = true;
-                        reprobe_codex = backend == BackendKind::Codex;
+                        reprobe = true;
                         ProviderLoginPhase::Succeeded
                     }
                     LoginOutcome::Unconfirmed => {
                         guard.models.remove(&backend);
                         service.send_models(&guard);
-                        reprobe_codex = backend == BackendKind::Codex;
+                        reprobe = true;
                         ProviderLoginPhase::Unconfirmed
                     }
                     LoginOutcome::Cancelled => ProviderLoginPhase::Cancelled,
@@ -640,7 +639,7 @@ impl SignInService {
                     }
                     None => None,
                 };
-                (final_status, notify_change, reprobe_codex)
+                (final_status, notify_change, reprobe)
             };
 
             if let Some(final_status) = final_status {
@@ -651,8 +650,8 @@ impl SignInService {
                     .broadcast_sign_in_changed(settings_change.clone())
                     .await;
             }
-            if reprobe_codex {
-                service.spawn_probe(BackendKind::Codex, settings_change);
+            if reprobe {
+                service.spawn_probe(backend, settings_change);
             }
         });
         self.record_task(handle);
@@ -720,10 +719,10 @@ impl SignInService {
                 Some(ctx) => sign_out(backend, &program, &ctx).await,
                 None => LoginOutcome::Failed(ProviderLoginFailure::CliFailed),
             };
-            let (final_status, notify_change, reprobe_codex) = {
+            let (final_status, notify_change, reprobe) = {
                 let mut guard = service.lock_state();
                 let mut notify_change = false;
-                let mut reprobe_codex = false;
+                let mut reprobe = false;
                 guard.bump(backend);
                 let final_phase = match outcome {
                     LoginOutcome::Succeeded(state) => {
@@ -731,13 +730,13 @@ impl SignInService {
                         guard.models.remove(&backend);
                         service.send_models(&guard);
                         notify_change = true;
-                        reprobe_codex = backend == BackendKind::Codex;
+                        reprobe = true;
                         ProviderLoginPhase::Succeeded
                     }
                     LoginOutcome::Unconfirmed => {
                         guard.models.remove(&backend);
                         service.send_models(&guard);
-                        reprobe_codex = backend == BackendKind::Codex;
+                        reprobe = true;
                         ProviderLoginPhase::Unconfirmed
                     }
                     LoginOutcome::Cancelled => ProviderLoginPhase::Cancelled,
@@ -756,7 +755,7 @@ impl SignInService {
                     }
                     None => None,
                 };
-                (final_status, notify_change, reprobe_codex)
+                (final_status, notify_change, reprobe)
             };
 
             if let Some(final_status) = final_status {
@@ -767,8 +766,8 @@ impl SignInService {
                     .broadcast_sign_in_changed(settings_change.clone())
                     .await;
             }
-            if reprobe_codex {
-                service.spawn_probe(BackendKind::Codex, settings_change);
+            if reprobe {
+                service.spawn_probe(backend, settings_change);
             }
         });
         self.record_task(handle);

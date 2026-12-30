@@ -1005,3 +1005,173 @@ async fn codex_model_discovery_account_switch_and_settings_invalidation() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn claude_model_discovery_follows_the_account() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let claude_state = dir.path().join("claude.state");
+    let models_file = dir.path().join("models.json");
+    std::fs::write(&claude_state, "signed_in").unwrap();
+    std::fs::write(
+        &models_file,
+        serde_json::json!({
+            "email": FAKE_EMAIL,
+            "models": [
+                {
+                    "value": "default",
+                    "displayName": "Default (A)",
+                    "description": "Account A default",
+                    "supportedEffortLevels": ["low", "high"]
+                },
+                {
+                    "value": "claude-account-a",
+                    "displayName": "Claude Account A",
+                    "description": "Only on A",
+                    "supportedEffortLevels": ["high"]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let engine = build_test_engine(
+        &dir,
+        claude_program(
+            "claude_ok",
+            &log,
+            &[
+                ("state", claude_state.display().to_string()),
+                ("models", models_file.display().to_string()),
+            ],
+        ),
+        codex_program("codex_signed_out", &log, &[]),
+        BackendRegistry::new(),
+    );
+
+    let mut rx = engine.subscribe_broadcast();
+    let caller = engine.register_caller();
+    let mut broadcasts = Vec::new();
+
+    // 1) CheckProviderHealth -> Live catalog for account A.
+    let _ = engine
+        .handle_command_from_caller(ClientCommand::CheckProviderHealth, true, caller.id())
+        .await
+        .expect("check health");
+
+    let live_a = recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if providers.iter().any(|p| {
+                    p.backend == BackendKind::Claude
+                        && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "claude-account-a"))
+                })
+        )
+    })
+    .await;
+    assert!(live_a.event.is_privileged());
+
+    // 2) Switch fake CLI to account B and sign in -> first cleared, then Live for B without A's models.
+    std::fs::write(
+        &models_file,
+        serde_json::json!({
+            "email": "other@example.test",
+            "models": [
+                {
+                    "value": "claude-account-b",
+                    "displayName": "Claude Account B",
+                    "description": "Only on B",
+                    "supportedEffortLevels": ["low"]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let _ = engine
+        .handle_command_from_caller(
+            ClientCommand::StartProviderLogin {
+                backend: BackendKind::Claude,
+                method: ProviderLoginMethod::Browser,
+                session_id: None,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("start claude login");
+
+    recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if !providers.iter().any(|p| p.backend == BackendKind::Claude)
+        )
+    })
+    .await;
+
+    let live_b = recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if providers.iter().any(|p| {
+                    p.backend == BackendKind::Claude
+                        && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "claude-account-b"))
+                })
+        )
+    })
+    .await;
+    let ServerEvent::ProviderModelsUpdated { providers } = live_b.event else {
+        unreachable!();
+    };
+    let claude_b = providers
+        .iter()
+        .find(|p| p.backend == BackendKind::Claude)
+        .expect("claude entry");
+    let ModelCatalog::Live { models } = &claude_b.catalog else {
+        panic!("expected Live catalog, got {:?}", claude_b.catalog);
+    };
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "claude-account-b");
+
+    // 3) Sign out -> clears the Claude entry.
+    let _ = engine
+        .handle_command_from_caller(
+            ClientCommand::SignOutProvider {
+                backend: BackendKind::Claude,
+                session_id: None,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("sign out claude");
+
+    recv_until(&mut rx, |env| {
+        broadcasts.push(serde_json::to_string(env).unwrap());
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if !providers.iter().any(|p| p.backend == BackendKind::Claude)
+        )
+    })
+    .await;
+
+    let all_broadcasts = broadcasts.join("\n");
+    assert!(
+        !all_broadcasts.contains(FAKE_EMAIL),
+        "FAKE_EMAIL leaked into broadcast!"
+    );
+    assert!(
+        !all_broadcasts.contains("other@example.test"),
+        "account B email leaked into broadcast!"
+    );
+
+    engine.shutdown().await;
+}

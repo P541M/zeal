@@ -47,32 +47,14 @@ pub fn parse_model_list_page(result: &Value) -> Option<(Vec<AdvertisedModel>, Op
             .filter(|s| !s.is_empty())
             .or_else(|| item.get("id").and_then(Value::as_str))
             .unwrap_or("");
-        if raw_id.is_empty() || raw_id.len() > 200 || raw_id.chars().any(char::is_control) {
+        let Some(mut model) = crate::advertised_model(raw_id, item) else {
             continue;
-        }
-        let raw_display = item
-            .get("displayName")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(raw_id);
-        let display_name = {
-            let truncated = crate::truncate_single_line(raw_display, 120);
-            if truncated.is_empty() {
-                crate::truncate_single_line(raw_id, 120)
-            } else {
-                truncated
-            }
         };
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .map(|s| crate::truncate_single_line(s, 200))
-            .unwrap_or_default();
-        let is_default = item
+        model.is_default = item
             .get("isDefault")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let reasoning_efforts = item
+        model.reasoning_efforts = item
             .get("supportedReasoningEfforts")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -86,12 +68,12 @@ pub fn parse_model_list_page(result: &Value) -> Option<(Vec<AdvertisedModel>, Op
                     .collect()
             })
             .unwrap_or_default();
-        let default_reasoning_effort = item
+        model.default_reasoning_effort = item
             .get("defaultReasoningEffort")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let input_modalities = item
+        model.input_modalities = item
             .get("inputModalities")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -100,15 +82,7 @@ pub fn parse_model_list_page(result: &Value) -> Option<(Vec<AdvertisedModel>, Op
                     .collect()
             })
             .unwrap_or_default();
-        models.push(AdvertisedModel {
-            id: raw_id.to_string(),
-            display_name,
-            description,
-            is_default,
-            reasoning_efforts,
-            default_reasoning_effort,
-            input_modalities,
-        });
+        models.push(model);
     }
     let next_cursor = result
         .get("nextCursor")
