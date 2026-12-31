@@ -9,6 +9,7 @@ use crate::state::ActivityStatusKind;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::activity;
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
+use crate::zeal_mark::ZealMark;
 use gpui::{
     Context, Decorations, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     Styled, Window, WindowControlArea, canvas, div, prelude::*, px, rgba,
@@ -215,6 +216,17 @@ pub(crate) fn render_titlebar(
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.toggle_left_pane(cx);
                                 })),
+                        )
+                        .child(
+                            div()
+                                .px_1()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .window_control_area(WindowControlArea::Drag)
+                                .child(ZealMark::rest(17.0).foreground(tokens)),
                         )
                         .child(
                             title_icon_btn("nav-back", Icon::ArrowLeft, can_back, tokens)

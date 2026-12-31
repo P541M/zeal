@@ -380,15 +380,7 @@ pub(crate) fn render_composer(
         n => format!("{n} messages wait for this turn."),
     });
 
-    let text_display = if state.composer_text.is_empty() {
-        if running {
-            "Add a follow-up for after this turn…".to_string()
-        } else {
-            "Ask Zeal anything, @ to mention…".to_string()
-        }
-    } else {
-        state.composer_text.clone()
-    };
+    let text_display = composer_text_display(state);
 
     let compact = state.appearance.density.is_compact();
     if state.attached_files.is_empty()
@@ -2913,6 +2905,31 @@ fn format_model_selector_tooltip(display_name: &str, reasoning: Option<Reasoning
     }
 }
 
+const COMPOSER_INVITATION: &str = "Ask Zeal anything, @ to mention…";
+
+fn composer_text_display(state: &crate::state::GuiState) -> String {
+    if !state.composer_text.is_empty() {
+        return state.composer_text.clone();
+    }
+    let has_pending_submission = state.pending_submission.as_ref().is_some_and(|p| {
+        !p.restored && state.active_session_id.as_deref() == Some(p.session_id.as_str())
+    });
+    let has_pending_worktree_prompt = state
+        .pending_worktree_prompt
+        .as_ref()
+        .is_some_and(|p| state.active_session_id.as_deref() == Some(p.session_id.as_str()));
+    let show_invitation = state.is_launchpad()
+        && !state.replaying
+        && !state.streaming
+        && !has_pending_submission
+        && !has_pending_worktree_prompt;
+    if show_invitation {
+        COMPOSER_INVITATION.to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn format_branch_tooltip(execution_dir: &str, branch_label: &str) -> String {
     let dir = sanitize_single_line(execution_dir);
     let branch = sanitize_single_line(branch_label);
@@ -3283,5 +3300,150 @@ mod tests {
         assert!(short.max_list_h < 176.0);
         assert!(short.max_list_h >= 56.0);
         assert!(short.max_list_h + 38.0 + 78.0 + 96.0 <= short.max_popover_h);
+    }
+
+    #[test]
+    fn composer_invitation_only_shows_on_idle_empty_launchpad() {
+        use crate::state::{GuiState, PendingWorktreePrompt};
+        use zeal_protocol::{EventEnvelope, ServerEvent};
+
+        let env = |session_id: &str, seq, event| EventEnvelope {
+            session_id: session_id.to_string(),
+            seq,
+            event,
+        };
+
+        let replay_empty = |state: &mut GuiState, id: &str| {
+            state.select_session(id.to_string());
+            assert!(state.replaying);
+            assert_eq!(composer_text_display(state), "");
+            state.apply_event(env(
+                id,
+                0,
+                ServerEvent::ReplayComplete {
+                    session_id: id.to_string(),
+                    last_seq: 0,
+                },
+            ));
+        };
+        let mut state = GuiState::new(r"C:\repo".to_string());
+        assert_eq!(composer_text_display(&state), COMPOSER_INVITATION);
+        replay_empty(&mut state, "s1");
+        assert_eq!(composer_text_display(&state), COMPOSER_INVITATION);
+
+        // Draft text is preserved verbatim.
+        state.composer_text = "draft @file".to_string();
+        assert_eq!(composer_text_display(&state), "draft @file");
+
+        // First send clears composer before UserMessage echoes back: no flash.
+        state.track_submission("s1".to_string(), "hi".to_string(), "hi".to_string());
+        state.clear_composer();
+        assert!(state.is_launchpad());
+        assert_eq!(
+            composer_text_display(&state),
+            "",
+            "no invitation flash between submit and UserMessage"
+        );
+
+        // Switching to a different empty session ignores s1's pending submission.
+        replay_empty(&mut state, "s2");
+        assert_eq!(composer_text_display(&state), COMPOSER_INVITATION);
+
+        // Worktree-pending first send also suppresses invitation flash.
+        state.queue_worktree_prompt(PendingWorktreePrompt {
+            session_id: "s2".to_string(),
+            content: "hi".to_string(),
+            raw_input: "hi".to_string(),
+            attached_files: Vec::new(),
+        });
+        assert_eq!(
+            composer_text_display(&state),
+            "",
+            "no invitation flash while awaiting worktree creation"
+        );
+        state.pending_worktree_prompt = None;
+        state.worktree_pending = false;
+        assert_eq!(composer_text_display(&state), COMPOSER_INVITATION);
+
+        // Switching back to s1 with an unconfirmed text submission restores its draft.
+        replay_empty(&mut state, "s1");
+        assert_eq!(composer_text_display(&state), "hi");
+        state.clear_composer();
+        assert_eq!(composer_text_display(&state), COMPOSER_INVITATION);
+
+        // Rejected empty submission marks pending as restored and returns the invitation.
+        state.track_submission("s1".to_string(), "[attachment]".to_string(), String::new());
+        assert_eq!(composer_text_display(&state), "");
+        state.apply_event(env(
+            "s1",
+            0,
+            ServerEvent::CommandRejected {
+                reason: "rejected".to_string(),
+            },
+        ));
+        assert_eq!(composer_text_display(&state), COMPOSER_INVITATION);
+
+        // Streaming before UserMessage stays blank.
+        state.apply_event(env(
+            "s1",
+            1,
+            ServerEvent::AgentStateChanged {
+                state: "streaming".to_string(),
+            },
+        ));
+        assert_eq!(composer_text_display(&state), "");
+
+        // Established chat stays blank through streaming, completion, cancellation, and failure.
+        state.apply_event(env(
+            "s1",
+            2,
+            ServerEvent::UserMessage {
+                content: "First question".to_string(),
+            },
+        ));
+        assert!(!state.is_launchpad());
+        assert_eq!(composer_text_display(&state), "");
+
+        state.apply_event(env("s1", 3, ServerEvent::TurnCompleted));
+        assert_eq!(composer_text_display(&state), "");
+
+        state.apply_event(env("s1", 4, ServerEvent::TurnCancelled));
+        assert_eq!(composer_text_display(&state), "");
+
+        state.apply_event(env(
+            "s1",
+            5,
+            ServerEvent::Error {
+                message: "boom".to_string(),
+            },
+        ));
+        assert_eq!(composer_text_display(&state), "");
+
+        // Draft and clear inside an established chat never restore the invitation.
+        state.composer_text = "follow-up".to_string();
+        assert_eq!(composer_text_display(&state), "follow-up");
+        state.clear_composer();
+        assert_eq!(composer_text_display(&state), "");
+
+        // Switching to an existing chat suppresses the invitation during replay.
+        state.select_session("s3".to_string());
+        assert!(state.replaying);
+        assert_eq!(composer_text_display(&state), "");
+        state.apply_event(env(
+            "s3",
+            1,
+            ServerEvent::UserMessage {
+                content: "Earlier".to_string(),
+            },
+        ));
+        state.apply_event(env(
+            "s3",
+            1,
+            ServerEvent::ReplayComplete {
+                session_id: "s3".to_string(),
+                last_seq: 1,
+            },
+        ));
+        assert_eq!(composer_text_display(&state), "");
     }
 }

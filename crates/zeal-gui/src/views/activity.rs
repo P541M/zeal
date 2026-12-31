@@ -45,6 +45,44 @@ pub(crate) fn status_icon(kind: ActivityStatusKind) -> Icon {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckoutDisplay {
+    project: String,
+    branch: Option<String>,
+    mode_label: String,
+    elided_path: String,
+    project_tooltip: String,
+}
+
+fn build_checkout_display(
+    project_name: &str,
+    branch: Option<&str>,
+    mode_label: &str,
+    full_path: &str,
+    popover_width_px: f32,
+) -> CheckoutDisplay {
+    let project = sanitize_single_line(project_name);
+    let branch = branch
+        .map(sanitize_single_line)
+        .filter(|b| !b.trim().is_empty());
+    let clean_path = sanitize_single_line(full_path);
+    let elided_path = elide_activity_path(&clean_path, popover_width_px);
+    let project_tooltip = if clean_path.is_empty() {
+        project.clone()
+    } else if project.is_empty() {
+        clean_path.clone()
+    } else {
+        format!("{project}\n{clean_path}")
+    };
+    CheckoutDisplay {
+        project,
+        branch,
+        mode_label: sanitize_single_line(mode_label),
+        elided_path,
+        project_tooltip,
+    }
+}
+
 /// Middle-elides a checkout path to fit cleanly inside an Activity popover of
 /// `popover_width_px`, preserving the root prefix and leaf folder name.
 pub(crate) fn elide_activity_path(path: &str, popover_width_px: f32) -> String {
@@ -329,74 +367,101 @@ fn render_activity_row(
             let project_name = app
                 .state
                 .shown_project(&app.state.workspace_root, &project_name);
-            let elided_path = elide_activity_path(&full_path, popover_width);
-            let full_heading = match branch {
-                Some(ref b) if !b.is_empty() => format!(
-                    "{} / {}",
-                    sanitize_single_line(&project_name),
-                    sanitize_single_line(b)
-                ),
-                _ => sanitize_single_line(&project_name),
-            };
-            let heading = middle_elide(&full_heading, 24);
-            let checkout_tip = if heading != full_heading {
-                format!("{full_heading}\n{full_path}")
-            } else {
-                full_path
-            };
+            let checkout = build_checkout_display(
+                &project_name,
+                branch.as_deref(),
+                &mode_label,
+                &full_path,
+                popover_width,
+            );
             div()
                 .id(("activity-checkout", idx))
                 .flex()
                 .flex_col()
-                .gap(px(1.0))
+                .gap(px(space::XS))
                 .px(px(space::SM))
                 .py(px(ROW_PAD_Y_PX))
                 .rounded(px(radius::ROW))
-                .tooltip(text_tooltip(checkout_tip, tokens))
                 .child(
                     div()
+                        .id(("activity-checkout-project", idx))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::SM))
+                        .flex_col()
+                        .gap(px(1.0))
+                        .tooltip(text_tooltip(checkout.project_tooltip, tokens))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
+                                .justify_between()
                                 .gap(px(space::SM))
-                                .min_w_0()
-                                .flex_1()
-                                .overflow_hidden()
-                                .child(row_icon_slot(Icon::GitBranch, tokens.text_secondary))
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(space::SM))
                                         .min_w_0()
                                         .flex_1()
                                         .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_size(px(font_size::TRIGGER))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text_primary))
-                                        .child(heading),
-                                ),
+                                        .child(row_icon_slot(Icon::Folder, tokens.text_secondary))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .text_size(px(font_size::TRIGGER))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                                .child(checkout.project),
+                                        ),
+                                )
+                                .when(!checkout.mode_label.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(font_size::CAPTION))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(checkout.mode_label),
+                                    )
+                                }),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(font_size::CAPTION))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(mode_label),
-                        ),
+                        .when(!checkout.elided_path.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .pl(px(ROW_SECONDARY_INDENT_PX))
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .truncate()
+                                    .child(checkout.elided_path),
+                            )
+                        }),
                 )
-                .child(
-                    div()
-                        .pl(px(ROW_SECONDARY_INDENT_PX))
-                        .text_size(px(font_size::CAPTION))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .truncate()
-                        .child(elided_path),
-                )
+                .when_some(checkout.branch, |col, branch_name| {
+                    col.child(
+                        div()
+                            .id(("activity-checkout-branch", idx))
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .tooltip(text_tooltip(branch_name.clone(), tokens))
+                            .child(row_icon_slot(Icon::GitBranch, tokens.text_secondary))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(font_size::CAPTION))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(branch_name),
+                            ),
+                    )
+                })
                 .into_any_element()
         }
         ActivityRow::Changes {
@@ -1087,5 +1152,51 @@ mod tests {
         assert!(elided.starts_with(r"C:\Users\"));
         assert!(elided.ends_with("activity-toggle"));
         assert!(elided.chars().count() < long.chars().count());
+    }
+
+    #[test]
+    fn checkout_display_separates_project_and_branch_without_splitting_slashes() {
+        let local = build_checkout_display(
+            "zeal",
+            Some("feature/nested/activity-rows"),
+            "Local",
+            r"C:\dev\zeal",
+            ACTIVITY_PREFERRED_WIDTH_PX,
+        );
+        assert_eq!(local.project, "zeal");
+        assert_eq!(
+            local.branch.as_deref(),
+            Some("feature/nested/activity-rows")
+        );
+        assert_eq!(local.mode_label, "Local");
+        assert_eq!(local.elided_path, r"C:\dev\zeal");
+        assert_eq!(local.project_tooltip, "zeal\nC:\\dev\\zeal");
+
+        let long_path =
+            r"C:\Users\developer\workspaces\organization\zeal-worktrees\feat-activity-toggle";
+        let worktree = build_checkout_display(
+            "zeal-very-long-project-name",
+            Some("feat/wt\r\n\u{202E}-branch"),
+            "Worktree",
+            long_path,
+            ACTIVITY_PREFERRED_WIDTH_PX,
+        );
+        assert_eq!(worktree.mode_label, "Worktree");
+        assert_eq!(worktree.branch.as_deref(), Some("feat/wt  -branch"));
+        assert!(worktree.elided_path.contains('…'));
+        assert!(worktree.project_tooltip.contains(long_path));
+
+        for missing in [None, Some(""), Some("   ")] {
+            let no_repo = build_checkout_display(
+                "sandbox",
+                missing,
+                "Local",
+                r"C:\temp\sandbox",
+                ACTIVITY_PREFERRED_WIDTH_PX,
+            );
+            assert_eq!(no_repo.project, "sandbox");
+            assert_eq!(no_repo.branch, None);
+            assert!(!no_repo.project.contains('/'));
+        }
     }
 }
