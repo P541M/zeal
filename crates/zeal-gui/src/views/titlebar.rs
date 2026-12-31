@@ -101,6 +101,46 @@ fn compute_chrome_layout(
     }
 }
 
+pub(crate) fn render_settings_exit_titlebar(
+    window: &Window,
+    density_compact: bool,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let bar_height = if density_compact { 34.0 } else { 38.0 };
+    let is_maximized = window.is_maximized();
+    let chrome = compute_chrome_layout(
+        cfg!(target_os = "macos"),
+        cfg!(target_os = "windows"),
+        is_maximized,
+        window.is_fullscreen(),
+        matches!(window.window_decorations(), Decorations::Client { .. }),
+    );
+    div()
+        .flex()
+        .items_center()
+        .h(px(bar_height))
+        .pt(px(chrome.top_resize_inset_px))
+        .pl(px(chrome.left_padding_px.max(12.)))
+        .pr(px(chrome.right_padding_px))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(px(radius::CONTROL))
+                .text_size(px(font_size::BASE))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(lucide_icon(Icon::ArrowLeft, 14., tokens.text_secondary))
+                .child("Back to chats"),
+        )
+        .child(div().flex_1().h_full())
+        .when(chrome.show_window_controls, |el| {
+            el.child(render_window_controls(is_maximized, tokens))
+        })
+}
+
 pub(crate) fn render_titlebar(
     app: &ZealGuiApp,
     window: &Window,

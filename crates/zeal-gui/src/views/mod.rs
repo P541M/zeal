@@ -28,8 +28,8 @@ use crate::actions::{
 };
 use crate::anim::{
     CARET_BLINK_INTERVAL, CONTEXT_RING_DURATION, PANE_SLIDE_DURATION, POPUP_ENTER_DURATION,
-    REASONING_THUMB_DURATION, SmoothValue, THERMAL_SHIMMER_PERIOD_SECS, caret_is_visible,
-    nearest_stop_index, slider_fraction_from_x, stop_fraction,
+    REASONING_THUMB_DURATION, SETTINGS_EXIT_DURATION, SmoothValue, THERMAL_SHIMMER_PERIOD_SECS,
+    caret_is_visible, nearest_stop_index, slider_fraction_from_x, stop_fraction,
 };
 use crate::bridge::{BridgeEvent, GuiBridge};
 use crate::connections::{HubConfirmation, HubFocus, HubOrigin};
@@ -385,6 +385,9 @@ pub struct ZealGuiApp {
     right_pane_anim: SmoothValue,
     activity_anim: SmoothValue,
     tool_chooser_anim: SmoothValue,
+    settings_fade: SmoothValue,
+    pending_settings_focus_restore: bool,
+    closing_settings: Option<ClosingSettingsSnapshot>,
     pub(crate) right_pane_trigger_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) right_pane_plus_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     last_tool_chooser_layout: Option<(crate::right_pane::ToolChooserLayout, bool)>,
@@ -637,6 +640,9 @@ impl ZealGuiApp {
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             activity_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
             tool_chooser_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            settings_fade: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
+            pending_settings_focus_restore: false,
+            closing_settings: None,
             right_pane_trigger_bounds: Rc::new(RefCell::new(None)),
             right_pane_plus_bounds: Rc::new(RefCell::new(None)),
             last_tool_chooser_layout: None,
@@ -1534,8 +1540,11 @@ impl ZealGuiApp {
             return;
         }
         if self.state.can_reuse_active_blank_session(&workspace_root) {
+            if self.state.settings.open && !self.try_close_settings() {
+                cx.notify();
+                return;
+            }
             self.state.focus_composer();
-            self.state.settings.open = false;
             cx.notify();
             return;
         }
@@ -3149,9 +3158,50 @@ impl ZealGuiApp {
         }
     }
 
-    pub(crate) fn request_close_settings(&mut self, cx: &mut Context<Self>) {
+    fn capture_closing_settings(&mut self) {
+        self.closing_settings = Some(ClosingSettingsSnapshot {
+            raw_editor_open: self.state.settings.raw_editor_open,
+            feedback_message: self.state.settings.feedback_message.clone(),
+            feedback_is_error: self.state.settings.feedback_is_error,
+        });
+    }
+
+    pub(crate) fn try_close_settings(&mut self) -> bool {
         self.dismiss_settings_menus();
-        let _ = self.state.request_close_settings();
+        let was_open = self.state.settings.open;
+        if was_open {
+            self.capture_closing_settings();
+        }
+        if !self.state.request_close_settings() {
+            self.closing_settings = None;
+            return false;
+        }
+        if was_open {
+            self.state.focus_composer();
+            self.pending_settings_focus_restore = true;
+        }
+        true
+    }
+
+    fn sync_settings_fade(&mut self, now: Instant, reduced_motion: bool) {
+        let open = self.state.settings.open;
+        let (target, duration) = if open {
+            self.pending_settings_focus_restore = false;
+            self.closing_settings = None;
+            (1.0, POPUP_ENTER_DURATION)
+        } else {
+            (0.0, SETTINGS_EXIT_DURATION)
+        };
+        self.settings_fade
+            .set_target_with_duration_at(target, duration, now, reduced_motion);
+        self.settings_fade.settle_if_done(now);
+        if !open && !self.settings_fade.is_animating(now) {
+            self.closing_settings = None;
+        }
+    }
+
+    pub(crate) fn request_close_settings(&mut self, cx: &mut Context<Self>) {
+        let _ = self.try_close_settings();
         cx.notify();
     }
 
@@ -4256,6 +4306,13 @@ impl ZealGuiApp {
             self.state.pending_confirmation,
             Some(PendingConfirmation::CloseWindowWithUnsavedSettings)
         );
+        let discarding_settings = matches!(
+            self.state.pending_confirmation,
+            Some(PendingConfirmation::DiscardSettingsChanges)
+        );
+        if discarding_settings {
+            self.capture_closing_settings();
+        }
         // Like archiving one chat, taking a project out of the sidebar leaves its chats.
         let next_session = match &self.state.pending_confirmation {
             Some(PendingConfirmation::HideProject { session_ids, .. })
@@ -4274,6 +4331,10 @@ impl ZealGuiApp {
             _ => None,
         };
         let commands = self.state.confirm_pending_action();
+        if discarding_settings && !self.state.settings.open {
+            self.state.focus_composer();
+            self.pending_settings_focus_restore = true;
+        }
         if !self.send_commands(commands) {
             self.state.in_flight = None;
         }
@@ -6384,6 +6445,7 @@ impl Render for ZealGuiApp {
             self.state.highlighted_source_seq = None;
             self.state.highlighted_source_at = None;
         }
+        self.sync_settings_fade(now, reduced_motion);
         let any_animating = self.left_pane_anim.is_animating(now)
             || self.right_pane_anim.is_animating(now)
             || self.activity_anim.is_animating(now)
@@ -6391,6 +6453,7 @@ impl Render for ZealGuiApp {
             || self.onboarding_anim.is_animating(now)
             || self.context_gauge_anim.is_animating(now)
             || self.reasoning_thumb_anim.is_animating(now)
+            || self.settings_fade.is_animating(now)
             || composer_dock_animating
             || wave_active
             || any_project_anim
@@ -6496,7 +6559,24 @@ impl Render for ZealGuiApp {
                 .child(onboarding::render_onboarding(self, &tokens, cx))
                 .into_any_element();
         }
-        if self.state.settings.open {
+        let settings_open = self.state.settings.open;
+        let settings_opacity = self.settings_fade.value_at(now).clamp(0.0, 1.0);
+        let settings_exiting = !settings_open && settings_opacity > 0.005;
+        let settings_entering = settings_open && settings_opacity < 0.999;
+
+        if !settings_open && self.pending_settings_focus_restore {
+            self.pending_settings_focus_restore = false;
+            if self.state.pending_confirmation.is_none()
+                && !self.state.setup.open
+                && !self.state.new_project_modal.open
+                && !self.state.connections.open
+                && !self.state.palette.is_open()
+            {
+                self.focus_handle.focus(window);
+            }
+        }
+
+        if settings_open {
             let settings = &self.state.settings;
             let searching = !settings.section_search.trim().is_empty();
             let index = if searching || settings.focus == SettingsFocus::SectionSearch {
@@ -6543,16 +6623,16 @@ impl Render for ZealGuiApp {
                 })
                 .detach();
             }
-            return div()
-                .id("zeal-root")
-                .relative()
-                .size_full()
+            let settings_layer = div()
+                .id("settings-layer")
                 .flex()
                 .flex_col()
-                .when_some(ui_font_family, |el, family| el.font_family(family))
+                .size_full()
                 .bg(ThemeTokens::color(tokens.surface_chrome))
                 .text_color(ThemeTokens::color(tokens.text_primary))
-                .on_key_down(cx.listener(Self::handle_key_down))
+                .when(settings_entering, |el| {
+                    el.absolute().inset_0().occlude().opacity(settings_opacity)
+                })
                 .child(titlebar::render_titlebar(self, window, 0., &tokens, cx))
                 .child(
                     div()
@@ -6566,7 +6646,47 @@ impl Render for ZealGuiApp {
                             &tokens,
                             cx,
                         )),
-                )
+                );
+            let mut root = div()
+                .id("zeal-root")
+                .relative()
+                .size_full()
+                .when_some(ui_font_family, |el, family| el.font_family(family))
+                .bg(ThemeTokens::color(tokens.surface_chrome))
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .on_key_down(cx.listener(Self::handle_key_down));
+            if settings_entering {
+                let body = self.render_workspace_body(
+                    conversation_w,
+                    conversation_h,
+                    reduced_motion,
+                    &tokens,
+                    cx,
+                );
+                let underlay = self.render_workspace_chrome(
+                    window,
+                    chat_left_offset_px,
+                    left_visible,
+                    rendered_left_w,
+                    left_progress,
+                    right_visible,
+                    rendered_right_w,
+                    right_progress,
+                    conversation_w,
+                    conversation_h,
+                    activity_progress,
+                    resizing_left,
+                    resizing_right,
+                    reduced_motion,
+                    body,
+                    false,
+                    &tokens,
+                    cx,
+                );
+                root = root.child(underlay);
+            }
+            return root
+                .child(settings_layer)
                 .when_some(
                     palette_modal::render_new_project_modal(self, &tokens, cx),
                     |el, modal| el.child(modal),
@@ -6587,29 +6707,30 @@ impl Render for ZealGuiApp {
         }
         self.settings_nav_position = None;
         self.settings_target = None;
-        let body = if self.state.disconnected.is_none()
-            && self.state.active_session_id.is_none()
-            && self.state.awaiting_initial_workspace
-            && !self.state.has_workspace()
-        {
-            div()
-                .size_full()
-                .flex()
-                .justify_center()
-                .items_center()
-                .child(Loading::new(
-                    "Loading workspace…",
-                    74.,
-                    &tokens,
-                    reduced_motion,
-                ))
-                .into_any_element()
-        } else if !self.state.has_workspace() {
-            launchpad::render_project_picker(self, &tokens, cx).into_any_element()
-        } else {
-            chat::render_chat_canvas(self, conversation_w, conversation_h, &tokens, cx)
-                .into_any_element()
-        };
+        let outgoing_settings = settings_exiting
+            .then(|| self.render_outgoing_settings_layer(f32::from(vp.width), window, &tokens, cx));
+        let body =
+            self.render_workspace_body(conversation_w, conversation_h, reduced_motion, &tokens, cx);
+        let workspace_chrome = self.render_workspace_chrome(
+            window,
+            chat_left_offset_px,
+            left_visible,
+            rendered_left_w,
+            left_progress,
+            right_visible,
+            rendered_right_w,
+            right_progress,
+            conversation_w,
+            conversation_h,
+            activity_progress,
+            resizing_left,
+            resizing_right,
+            reduced_motion,
+            body,
+            true,
+            &tokens,
+            cx,
+        );
 
         div()
             .id("zeal-root")
@@ -6799,18 +6920,161 @@ impl Render for ZealGuiApp {
             .size_full()
             .bg(ThemeTokens::color(tokens.surface_chrome))
             .text_color(ThemeTokens::color(tokens.text_primary))
+            .when_some(outgoing_settings, |el, outgoing| el.child(outgoing))
+            .child(workspace_chrome.when(settings_exiting, |el| {
+                el.absolute()
+                    .inset_0()
+                    .occlude()
+                    .opacity(1.0 - settings_opacity)
+            }))
+            .when_some(
+                left_pane::render_thread_menu_overlay(
+                    self,
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    &tokens,
+                    cx,
+                ),
+                |el, menu| el.child(menu),
+            )
+            .when_some(
+                left_pane::render_project_drag_ghost(self, &tokens),
+                |el, ghost| el.child(ghost),
+            )
+            .when_some(
+                left_pane::render_project_menu_overlay(
+                    self,
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    &tokens,
+                    cx,
+                ),
+                |el, menu| el.child(menu),
+            )
+            .when_some(
+                tool_chooser_layout.and_then(|(layout, show_badges)| {
+                    right_pane::render_right_tool_chooser(
+                        self,
+                        layout,
+                        tool_chooser_progress,
+                        show_badges,
+                        &tokens,
+                        cx,
+                    )
+                }),
+                |el, chooser| el.child(chooser),
+            )
+            .when(self.state.palette.is_open(), |el| {
+                palette_modal::sync_palette_scroll(&mut self.state.palette, &self.palette_scroll);
+                el.child(palette_modal::render_palette_modal(
+                    self,
+                    &self.palette_scroll,
+                    &tokens,
+                    cx,
+                ))
+            })
+            .when_some(
+                palette_modal::render_new_project_modal(self, &tokens, cx),
+                |el, modal| el.child(modal),
+            )
+            .when_some(
+                connections::render_connections_modal(self, f32::from(vp.height), &tokens, cx),
+                |el, modal| el.child(modal),
+            )
+            .when_some(
+                permission_modal::render_permission_modal(self, &tokens, cx),
+                |el, modal| el.child(modal),
+            )
+            .when_some(
+                palette_modal::render_confirmation_modal(self, &tokens, cx),
+                |el, modal| el.child(modal),
+            )
+            .into_any_element()
+    }
+}
+
+impl ZealGuiApp {
+    fn render_workspace_body(
+        &mut self,
+        conversation_w: f32,
+        conversation_h: f32,
+        reduced_motion: bool,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if self.state.disconnected.is_none()
+            && self.state.active_session_id.is_none()
+            && self.state.awaiting_initial_workspace
+            && !self.state.has_workspace()
+        {
+            div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .child(Loading::new(
+                    "Loading workspace…",
+                    74.,
+                    tokens,
+                    reduced_motion,
+                ))
+                .into_any_element()
+        } else if !self.state.has_workspace() {
+            launchpad::render_project_picker(self, tokens, cx).into_any_element()
+        } else {
+            chat::render_chat_canvas(self, conversation_w, conversation_h, tokens, cx)
+                .into_any_element()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_workspace_chrome(
+        &mut self,
+        window: &Window,
+        chat_left_offset_px: f32,
+        left_visible: bool,
+        rendered_left_w: f32,
+        left_progress: f32,
+        right_visible: bool,
+        rendered_right_w: f32,
+        right_progress: f32,
+        conversation_w: f32,
+        conversation_h: f32,
+        activity_progress: f32,
+        resizing_left: bool,
+        resizing_right: bool,
+        reduced_motion: bool,
+        body: gpui::AnyElement,
+        track_focus: bool,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let vp = window.viewport_size();
+        let (full_left_w, full_right_w) = compute_pane_widths_with_overrides(
+            f32::from(vp.width),
+            left_visible,
+            right_visible,
+            self.left_pane_width_override,
+            self.right_pane_width_override,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(ThemeTokens::color(tokens.surface_chrome))
+            .text_color(ThemeTokens::color(tokens.text_primary))
             .child(titlebar::render_titlebar(
                 self,
                 window,
                 chat_left_offset_px,
-                &tokens,
+                tokens,
                 cx,
             ))
             .child(
                 div()
                     .id("zeal-body")
                     .relative()
-                    .track_focus(&self.focus_handle)
+                    .when(track_focus, |el| el.track_focus(&self.focus_handle))
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -6842,7 +7106,7 @@ impl Render for ZealGuiApp {
                                     row.child(Loading::new(
                                         "Reconnecting…",
                                         18.,
-                                        &tokens,
+                                        tokens,
                                         reduced_motion,
                                     ))
                                 })
@@ -6927,7 +7191,7 @@ impl Render for ZealGuiApp {
                                             self,
                                             full_left_w,
                                             f32::from(vp.height),
-                                            &tokens,
+                                            tokens,
                                             cx,
                                         )),
                                 )
@@ -6999,7 +7263,7 @@ impl Render for ZealGuiApp {
                                             conversation_w,
                                             conversation_h,
                                             activity_progress,
-                                            &tokens,
+                                            tokens,
                                             cx,
                                         ),
                                         |el, popover| el.child(popover),
@@ -7069,7 +7333,7 @@ impl Render for ZealGuiApp {
                                         .child(right_pane::render_right_pane(
                                             self,
                                             full_right_w,
-                                            &tokens,
+                                            tokens,
                                             cx,
                                         )),
                                 )
@@ -7144,70 +7408,61 @@ impl Render for ZealGuiApp {
                         )
                     }),
             )
-            .when_some(
-                left_pane::render_thread_menu_overlay(
-                    self,
-                    f32::from(vp.width),
-                    f32::from(vp.height),
-                    &tokens,
-                    cx,
-                ),
-                |el, menu| el.child(menu),
-            )
-            .when_some(
-                left_pane::render_project_drag_ghost(self, &tokens),
-                |el, ghost| el.child(ghost),
-            )
-            .when_some(
-                left_pane::render_project_menu_overlay(
-                    self,
-                    f32::from(vp.width),
-                    f32::from(vp.height),
-                    &tokens,
-                    cx,
-                ),
-                |el, menu| el.child(menu),
-            )
-            .when_some(
-                tool_chooser_layout.and_then(|(layout, show_badges)| {
-                    right_pane::render_right_tool_chooser(
-                        self,
-                        layout,
-                        tool_chooser_progress,
-                        show_badges,
-                        &tokens,
-                        cx,
-                    )
-                }),
-                |el, chooser| el.child(chooser),
-            )
-            .when(self.state.palette.is_open(), |el| {
-                palette_modal::sync_palette_scroll(&mut self.state.palette, &self.palette_scroll);
-                el.child(palette_modal::render_palette_modal(
-                    self,
-                    &self.palette_scroll,
-                    &tokens,
-                    cx,
-                ))
-            })
-            .when_some(
-                palette_modal::render_new_project_modal(self, &tokens, cx),
-                |el, modal| el.child(modal),
-            )
-            .when_some(
-                connections::render_connections_modal(self, f32::from(vp.height), &tokens, cx),
-                |el, modal| el.child(modal),
-            )
-            .when_some(
-                permission_modal::render_permission_modal(self, &tokens, cx),
-                |el, modal| el.child(modal),
-            )
-            .when_some(
-                palette_modal::render_confirmation_modal(self, &tokens, cx),
-                |el, modal| el.child(modal),
-            )
-            .into_any_element()
     }
+
+    fn render_outgoing_settings_layer(
+        &mut self,
+        vp_width: f32,
+        window: &Window,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (show_raw, feedback) = match &self.closing_settings {
+            Some(snapshot) => (
+                snapshot.raw_editor_open,
+                snapshot
+                    .feedback_message
+                    .clone()
+                    .map(|msg| (msg, snapshot.feedback_is_error)),
+            ),
+            None => (false, None),
+        };
+        let backup = (show_raw || feedback.is_some())
+            .then(|| self.state.settings.apply_exit_preview(show_raw, feedback));
+        let layer = div()
+            .id("settings-exit-layer")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .bg(ThemeTokens::color(tokens.surface_chrome))
+            .text_color(ThemeTokens::color(tokens.text_primary))
+            .child(titlebar::render_settings_exit_titlebar(
+                window,
+                self.state.appearance.density.is_compact(),
+                tokens,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(settings::render_settings_workspace(
+                        vp_width, self, tokens, cx,
+                    )),
+            )
+            .into_any_element();
+        if let Some(backup) = backup {
+            self.state.settings.restore_exit_preview(backup);
+        }
+        layer
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ClosingSettingsSnapshot {
+    raw_editor_open: bool,
+    feedback_message: Option<String>,
+    feedback_is_error: bool,
 }
 
 pub(crate) const STREAMING_MODEL_SWITCH_NOTICE: &str =

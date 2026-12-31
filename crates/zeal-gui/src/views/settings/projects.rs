@@ -73,7 +73,7 @@ impl ZealGuiApp {
 
     /// Leaves Settings for the latest chat of a project, or for a new one.
     fn open_project(&mut self, root: String, session: Option<String>, cx: &mut Context<Self>) {
-        if !self.state.request_close_settings() {
+        if !self.try_close_settings() {
             cx.notify();
             return;
         }
@@ -84,7 +84,7 @@ impl ZealGuiApp {
     }
 
     fn restore_and_open(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.state.request_close_settings() {
+        if !self.try_close_settings() {
             cx.notify();
             return;
         }
