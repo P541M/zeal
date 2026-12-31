@@ -13,8 +13,8 @@ use crate::right_pane::{
     FILES_MIN_TREE_PX, FILES_MIN_VIEWER_PX, FileRow, FileTreeRow, MAX_LISTED_ENTRIES,
     MAX_SIDE_COMBINED_CHARS, MAX_SIDE_QUOTE_CHARS, ReviewListMode, ReviewNoteTone, ReviewRow,
     ReviewRows, RightPaneTab, RightPaneTabEntry, SPLIT_GUTTER_PX, SplitMenuAction,
-    anchored_review_scroll_index, files_shows_tree_and_code, has_inline_diff, split_cell_widths,
-    tab_strip_viewport_width,
+    anchored_review_scroll_index, files_shows_tree_and_code, has_inline_diff,
+    should_highlight_diff_line, split_cell_widths, tab_strip_viewport_width,
 };
 use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::{TermColor, TerminalCell};
@@ -33,13 +33,15 @@ use gpui::{
 use zeal_protocol::PullChecksState;
 use zeal_protocol::{
     ChangeAttribution, ChangeFileKind, ChangeUnavailableReason, CheckoutMode, CheckpointKind,
-    ClientCommand, DiffLineKind, FileDiffStatus, ReviewFinding, ReviewSeverity,
+    ClientCommand, DiffLineKind, FileDiffStatus, ReviewSeverity,
 };
 
 /// Space at the left and right of code, and the border of the pane.
 const CODE_ROW_PADDING: f32 = 17.0;
 /// Horizontal padding/margins reserved around diff code lines when wrapping.
 const DIFF_ROW_PADDING: f32 = 24.0;
+/// Horizontal padding plus breathing room added to `widest_diff_cols * cell` when unwrapped.
+const DIFF_LINE_HORIZONTAL_PADDING: f32 = 16.0;
 const LINE_NUMBER_WIDTH: f32 = 44.0;
 
 struct RightPaneOptionMeta {
@@ -1951,7 +1953,7 @@ fn short_branch_ref(full: &str) -> &str {
 }
 
 /// Opens or closes one file of the Review list, and asks for its diff.
-fn toggle_change_file(app: &mut ZealGuiApp, tab_id: u64, branch_mode: bool, path: &str) {
+pub(super) fn toggle_change_file(app: &mut ZealGuiApp, tab_id: u64, branch_mode: bool, path: &str) {
     let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) else {
         return;
     };
@@ -2216,22 +2218,12 @@ fn apply_block_edge(el: gpui::Div, edge: DiffBlockEdge) -> gpui::Div {
         .when(edge.last, |el| el.rounded_b(px(radius::ROW)))
 }
 
-fn finding_label_and_color(
-    finding: &ReviewFinding,
-    place: &str,
-    tokens: &ThemeTokens,
-) -> (String, u32) {
-    let (tag, color) = match finding.severity {
-        ReviewSeverity::Critical => ("CRITICAL", tokens.danger),
-        ReviewSeverity::Warning => ("WARN", tokens.warning),
-        ReviewSeverity::Info => ("INFO", tokens.accent_text),
-    };
-    let text = format!(
-        "[{tag}] {}{}",
-        sanitize_single_line(place),
-        sanitize_single_line(&finding.comment)
-    );
-    (text, color)
+fn finding_color(severity: ReviewSeverity, tokens: &ThemeTokens) -> u32 {
+    match severity {
+        ReviewSeverity::Critical => tokens.danger,
+        ReviewSeverity::Warning => tokens.warning,
+        ReviewSeverity::Info => tokens.accent_text,
+    }
 }
 
 /// Renders the virtualized flat Review list via `uniform_list`, matching the Files code viewer's
@@ -2255,13 +2247,14 @@ fn render_virtualized_review_list(
             24.0
         },
     );
+    let cell = app.code_cell_width;
     let scroll_key = (tab_id, mode);
     let (scroll_handle, prev_rows) = app
         .review_list_scrolls
         .entry(scroll_key)
         .or_insert_with(|| (gpui::UniformListScrollHandle::new(), None));
 
-    // Anchor vertical scroll when rows change above the viewport (e.g. async diff loads or wrap toggle).
+    // Anchor vertical scroll and keyboard focus when rows change (e.g. async loads or re-wrap).
     if let Some(prev) = prev_rows.as_ref()
         && !std::sync::Arc::ptr_eq(prev, &review_rows)
     {
@@ -2284,24 +2277,53 @@ fn render_virtualized_review_list(
                 }
             }
         }
+        if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+            if let Some(cur) = diffs.focused_row {
+                diffs.focused_row =
+                    anchored_review_scroll_index(&prev.rows, &review_rows.rows, cur);
+            }
+            diffs.clamp_review_focus(&review_rows.rows);
+        }
     }
     *prev_rows = Some(std::sync::Arc::clone(&review_rows));
 
-    let widest_row = (!wrap_lines)
-        .then_some(review_rows.widest_diff_row)
-        .flatten();
-    if widest_row.is_none() {
+    let unwrapped_min_w = (!wrap_lines)
+        .then_some(review_rows.widest_diff_cols)
+        .flatten()
+        .map(|cols| cols as f32 * cell + DIFF_LINE_HORIZONTAL_PADDING);
+    let measure_row = (!wrap_lines)
+        .then_some(review_rows.measure_row)
+        .flatten()
+        .filter(|_| unwrapped_min_w.is_some());
+    {
         let base = scroll_handle.0.borrow().base_handle.clone();
         let offset = base.offset();
-        if offset.x != px(0.0) {
-            base.set_offset(point(px(0.0), offset.y));
+        match unwrapped_min_w {
+            None => {
+                if offset.x != px(0.0) {
+                    base.set_offset(point(px(0.0), offset.y));
+                }
+            }
+            Some(min_w) => {
+                let viewport_w = scroll_handle
+                    .0
+                    .borrow()
+                    .last_item_size
+                    .map(|s| f32::from(s.item.width))
+                    .filter(|w| *w > 0.0)
+                    .unwrap_or(pane_width);
+                let min_x = -(min_w - viewport_w).max(0.0);
+                if f32::from(offset.x) < min_x {
+                    base.set_offset(point(px(min_x), offset.y));
+                }
+            }
         }
     }
 
     let scroll_handle = scroll_handle.clone();
     let scroll_handle_for_items = scroll_handle.clone();
     let row_count = review_rows.rows.len();
-    let can_scroll_x = widest_row.is_some();
+    let can_scroll_x = measure_row.is_some();
     let branch_mode = mode == ReviewListMode::Branch;
     let tokens_copy = *tokens;
     let list_id = match mode {
@@ -2313,11 +2335,17 @@ fn render_virtualized_review_list(
     let list = uniform_list(
         ("review-virtual-list", list_id),
         row_count,
-        cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
+        cx.processor(move |app, range: std::ops::Range<usize>, window, cx| {
             let mono_family = app.state.appearance.mono_font_family();
             let mono_px = app.state.appearance.mono_px();
             let cell = app.code_cell_width;
             let theme_mode = app.state.theme_mode;
+            let list_is_focused = app.review_list_focus.is_focused(window);
+            let focused_row = app
+                .state
+                .right_pane
+                .diffs(tab_id)
+                .and_then(|d| d.focused_row);
             let (scroll_x_shift, viewport_w) = if can_scroll_x {
                 let state = scroll_handle_for_items.0.borrow();
                 let sx = f32::from(state.base_handle.offset().x);
@@ -2341,205 +2369,369 @@ fn render_virtualized_review_list(
 
             range
                 .filter_map(|idx| review_rows.rows.get(idx).map(|row| (idx, row)))
-                .map(|(idx, row)| match row {
-                    ReviewRow::Notice { text, tone } => {
-                        let color = match tone {
-                            ReviewNoteTone::Muted => tokens_copy.text_secondary,
-                            ReviewNoteTone::Warning => tokens_copy.warning,
-                        };
-                        pin_to_viewport(
-                            div()
-                                .h(px(row_height))
-                                .px_2p5()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .id(("review-notice-row", idx))
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(font_size::CAPTION))
-                                        .text_color(ThemeTokens::color(color))
-                                        .tooltip(text_tooltip(text.clone(), &tokens_copy))
-                                        .child(text.clone()),
-                                ),
-                        )
-                        .into_any_element()
-                    }
-                    ReviewRow::FileNote { text, tone, .. } => {
-                        let color = match tone {
-                            ReviewNoteTone::Muted => tokens_copy.text_secondary,
-                            ReviewNoteTone::Warning => tokens_copy.warning,
-                        };
-                        pin_to_viewport(
-                            div()
-                                .h(px(row_height))
-                                .px_2p5()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .id(("review-note-row", idx))
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(font_size::CAPTION))
-                                        .text_color(ThemeTokens::color(color))
-                                        .tooltip(text_tooltip(text.clone(), &tokens_copy))
-                                        .child(text.clone()),
-                                ),
-                        )
-                        .into_any_element()
-                    }
-                    ReviewRow::Finding {
-                        finding,
-                        place,
-                        in_code_block,
-                        edge,
-                        ..
-                    } => {
-                        let (text, color) = finding_label_and_color(finding, place, &tokens_copy);
-                        let inner = div()
-                            .w_full()
-                            .h_full()
-                            .px_2()
-                            .bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
-                            .flex()
-                            .items_center()
-                            .child(
+                .map(|(idx, row)| {
+                    let is_kb_focused = list_is_focused && focused_row == Some(idx);
+                    match row {
+                        ReviewRow::Notice {
+                            full_text,
+                            text,
+                            tone,
+                            ..
+                        } => {
+                            let color = match tone {
+                                ReviewNoteTone::Muted => tokens_copy.text_secondary,
+                                ReviewNoteTone::Warning => tokens_copy.warning,
+                            };
+                            pin_to_viewport(
                                 div()
-                                    .id(("review-finding-row", idx))
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(font_size::CAPTION))
-                                    .text_color(ThemeTokens::color(color))
-                                    .tooltip(text_tooltip(text.clone(), &tokens_copy))
-                                    .child(text),
+                                    .h(px(row_height))
+                                    .px_2p5()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id(("review-notice-row", idx))
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(font_size::CAPTION))
+                                            .text_color(ThemeTokens::color(color))
+                                            .tooltip(text_tooltip(full_text.clone(), &tokens_copy))
+                                            .child(text.clone()),
+                                    ),
+                            )
+                            .into_any_element()
+                        }
+                        ReviewRow::FileNote {
+                            full_text,
+                            text,
+                            tone,
+                            ..
+                        } => {
+                            let color = match tone {
+                                ReviewNoteTone::Muted => tokens_copy.text_secondary,
+                                ReviewNoteTone::Warning => tokens_copy.warning,
+                            };
+                            pin_to_viewport(
+                                div()
+                                    .h(px(row_height))
+                                    .px_2p5()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id(("review-note-row", idx))
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(font_size::CAPTION))
+                                            .text_color(ThemeTokens::color(color))
+                                            .tooltip(text_tooltip(full_text.clone(), &tokens_copy))
+                                            .child(text.clone()),
+                                    ),
+                            )
+                            .into_any_element()
+                        }
+                        ReviewRow::Finding {
+                            finding,
+                            full_text,
+                            text,
+                            edge,
+                            ..
+                        } => {
+                            let color = finding_color(finding.severity, &tokens_copy);
+                            let inner = apply_block_edge(
+                                div()
+                                    .w_full()
+                                    .h_full()
+                                    .px_2()
+                                    .bg(ThemeTokens::color(tokens_copy.bg_surface_elevated))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id(("review-finding-row", idx))
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(font_size::CAPTION))
+                                            .text_color(ThemeTokens::color(color))
+                                            .tooltip(text_tooltip(full_text.clone(), &tokens_copy))
+                                            .child(text.clone()),
+                                    ),
+                                *edge,
                             );
-                        let inner = if *in_code_block {
-                            apply_block_edge(inner, *edge)
-                        } else {
-                            inner.rounded(px(radius::ROW))
-                        };
-                        pin_to_viewport(div().h(px(row_height)).flex().child(inner))
-                            .into_any_element()
-                    }
-                    ReviewRow::ChangeFile {
-                        file_idx,
-                        entry: file,
-                        expanded: is_expanded,
-                    } => {
-                        let can_expand = has_inline_diff(file);
-                        let path = sanitize_single_line(&file.path);
-                        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-                        let (_, status_color) = change_status_meta(file.kind, &tokens_copy);
-                        let status = match file.kind {
-                            ChangeFileKind::Modified => None,
-                            ChangeFileKind::Added => Some("new"),
-                            ChangeFileKind::Deleted => Some("deleted"),
-                            ChangeFileKind::Renamed => Some("renamed"),
-                            ChangeFileKind::Conflicted => Some("conflict"),
-                        };
-                        let mut tip = match &file.old_path {
-                            Some(old) => format!("{} → {path}", sanitize_single_line(old)),
-                            None => path.clone(),
-                        };
-                        if !branch_mode {
-                            tip.push_str(" · ");
-                            tip.push_str(attribution_label(file.attribution));
-                        }
-                        if !can_expand {
-                            tip.push_str(" · No inline diff");
-                        }
-                        let counts = if let Some(reason) = file.unavailable {
-                            small_review_pill(
-                                unavailable_label(reason),
-                                tokens_copy.warning,
-                                &tokens_copy,
-                            )
-                            .into_any_element()
-                        } else {
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .gap_1p5()
-                                .font_family(mono_family)
-                                .text_size(px(font_size::CAPTION))
-                                .when_some(file.added_lines, |el, added| {
-                                    el.child(
-                                        div()
-                                            .text_color(ThemeTokens::color(tokens_copy.success))
-                                            .child(format!("+{added}")),
-                                    )
-                                })
-                                .when_some(file.removed_lines, |el, removed| {
-                                    el.child(
-                                        div()
-                                            .text_color(ThemeTokens::color(tokens_copy.danger))
-                                            .child(format!("−{removed}")),
-                                    )
-                                })
+                            pin_to_viewport(div().h(px(row_height)).flex().child(inner))
                                 .into_any_element()
-                        };
-                        let muted = |text: &'static str| {
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(font_size::CAPTION))
-                                .text_color(ThemeTokens::color(tokens_copy.text_secondary))
-                                .child(text)
-                        };
-                        let path_for_click = file.path.clone();
-                        let row_el = div()
-                            .id(("review-file-row", *file_idx))
-                            .w_full()
-                            .h_full()
-                            .px_1p5()
-                            .rounded(px(radius::ROW))
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .when(*is_expanded, |el| {
-                                el.bg(ThemeTokens::color(tokens_copy.surface_subtle))
-                            })
-                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_row_hover)))
-                            .tooltip(text_tooltip(tip, &tokens_copy))
-                            .when(can_expand, |el| {
-                                el.cursor_pointer()
-                                    .tab_index(0)
-                                    .focus(super::provider_login::focus_style(&tokens_copy))
-                                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                        toggle_change_file(
-                                            app,
-                                            tab_id,
-                                            branch_mode,
-                                            &path_for_click,
-                                        );
-                                        cx.notify();
-                                    }))
-                            })
-                            .child(lucide_icon(Icon::FileText, 13.0, status_color))
-                            .child(
+                        }
+                        ReviewRow::ChangeFile {
+                            file_idx,
+                            entry: file,
+                            expanded: is_expanded,
+                        } => {
+                            let can_expand = has_inline_diff(file);
+                            let path = sanitize_single_line(&file.path);
+                            let (parent, name) =
+                                path.rsplit_once('/').unwrap_or(("", path.as_str()));
+                            let (_, status_color) = change_status_meta(file.kind, &tokens_copy);
+                            let status = match file.kind {
+                                ChangeFileKind::Modified => None,
+                                ChangeFileKind::Added => Some("new"),
+                                ChangeFileKind::Deleted => Some("deleted"),
+                                ChangeFileKind::Renamed => Some("renamed"),
+                                ChangeFileKind::Conflicted => Some("conflict"),
+                            };
+                            let mut tip = match &file.old_path {
+                                Some(old) => format!("{} → {path}", sanitize_single_line(old)),
+                                None => path.clone(),
+                            };
+                            if !branch_mode {
+                                tip.push_str(" · ");
+                                tip.push_str(attribution_label(file.attribution));
+                            }
+                            if !can_expand {
+                                tip.push_str(" · No inline diff");
+                            }
+                            let counts = if let Some(reason) = file.unavailable {
+                                small_review_pill(
+                                    unavailable_label(reason),
+                                    tokens_copy.warning,
+                                    &tokens_copy,
+                                )
+                                .into_any_element()
+                            } else {
                                 div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(font_size::TRIGGER))
-                                    .text_color(ThemeTokens::color(tokens_copy.text_primary))
-                                    .child(middle_elide(name, 34)),
-                            )
-                            .child(
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .gap_1p5()
+                                    .font_family(mono_family)
+                                    .text_size(px(font_size::CAPTION))
+                                    .when_some(file.added_lines, |el, added| {
+                                        el.child(
+                                            div()
+                                                .text_color(ThemeTokens::color(tokens_copy.success))
+                                                .child(format!("+{added}")),
+                                        )
+                                    })
+                                    .when_some(file.removed_lines, |el, removed| {
+                                        el.child(
+                                            div()
+                                                .text_color(ThemeTokens::color(tokens_copy.danger))
+                                                .child(format!("−{removed}")),
+                                        )
+                                    })
+                                    .into_any_element()
+                            };
+                            let muted = |text: &'static str| {
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
+                                    .flex_shrink_0()
                                     .text_size(px(font_size::CAPTION))
                                     .text_color(ThemeTokens::color(tokens_copy.text_secondary))
-                                    .child(parent.to_string()),
-                            )
-                            .children(status.map(muted))
-                            .when(file.index_only, |el| el.child(muted("index only")))
-                            .child(counts)
-                            // Rows without a diff keep the chevron's space, so that counts line up.
-                            .child(div().w(px(12.0)).flex_shrink_0().when(can_expand, |el| {
-                                el.child(lucide_icon(
+                                    .child(text)
+                            };
+                            let path_for_click = file.path.clone();
+                            let row_el = div()
+                                .id(("review-file-row", *file_idx))
+                                .w_full()
+                                .h_full()
+                                .px_1p5()
+                                .rounded(px(radius::ROW))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(*is_expanded, |el| {
+                                    el.bg(ThemeTokens::color(tokens_copy.surface_subtle))
+                                })
+                                .when(is_kb_focused, |el| {
+                                    el.border_1()
+                                        .border_color(ThemeTokens::color(tokens_copy.border_focus))
+                                        .bg(ThemeTokens::color(tokens_copy.bg_pill))
+                                })
+                                .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_row_hover)))
+                                .tooltip(text_tooltip(tip, &tokens_copy))
+                                .when(can_expand, |el| {
+                                    el.cursor_pointer().on_click(cx.listener(
+                                        move |app, _ev, _w, cx| {
+                                            toggle_change_file(
+                                                app,
+                                                tab_id,
+                                                branch_mode,
+                                                &path_for_click,
+                                            );
+                                            cx.notify();
+                                        },
+                                    ))
+                                })
+                                .child(lucide_icon(Icon::FileText, 13.0, status_color))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .text_color(ThemeTokens::color(tokens_copy.text_primary))
+                                        .child(middle_elide(name, 34)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(ThemeTokens::color(tokens_copy.text_secondary))
+                                        .child(parent.to_string()),
+                                )
+                                .children(status.map(muted))
+                                .when(file.index_only, |el| el.child(muted("index only")))
+                                .child(counts)
+                                // Rows without a diff keep the chevron's space, so that counts line up.
+                                .child(div().w(px(12.0)).flex_shrink_0().when(can_expand, |el| {
+                                    el.child(lucide_icon(
+                                        if *is_expanded {
+                                            Icon::ChevronDown
+                                        } else {
+                                            Icon::ChevronRight
+                                        },
+                                        12.0,
+                                        tokens_copy.text_secondary,
+                                    ))
+                                }));
+                            pin_to_viewport(div().h(px(row_height)).flex().child(row_el))
+                                .into_any_element()
+                        }
+                        ReviewRow::WorktreeFile {
+                            file_idx,
+                            path: raw_path,
+                            status: file_status,
+                            added,
+                            removed,
+                            total_hunks,
+                            findings_count,
+                            expanded: is_expanded,
+                        } => {
+                            let path = reveal_hidden_characters(raw_path);
+                            let (parent, name) =
+                                path.rsplit_once('/').unwrap_or(("", path.as_str()));
+                            let (status, status_color) = match file_status {
+                                FileDiffStatus::Added => (Some("new"), tokens_copy.success),
+                                FileDiffStatus::Modified => (None, tokens_copy.accent_text),
+                                FileDiffStatus::Deleted => (Some("deleted"), tokens_copy.danger),
+                            };
+                            let (accepted_hunks, merged_hunks) = app
+                                .state
+                                .right_pane
+                                .diffs(tab_id)
+                                .and_then(|d| {
+                                    d.files.iter().find(|f| f.path == *raw_path).map(|f| {
+                                        let acc = f
+                                            .hunks
+                                            .iter()
+                                            .filter(|h| d.is_hunk_accepted(&h.id))
+                                            .count();
+                                        let mrg = f
+                                            .hunks
+                                            .iter()
+                                            .filter(|h| d.is_hunk_merged(&h.id))
+                                            .count();
+                                        (acc, mrg)
+                                    })
+                                })
+                                .unwrap_or((0, 0));
+                            // Visible while collapsed, because these hunks merge even if the file was never opened.
+                            let selection = (*total_hunks > 0).then(|| {
+                                if merged_hunks == *total_hunks {
+                                    "merged".to_string()
+                                } else {
+                                    format!("{accepted_hunks}/{total_hunks} selected")
+                                }
+                            });
+                            let path_for_click = raw_path.clone();
+                            let row_el = div()
+                                .id(("review-wt-file-row", *file_idx))
+                                .w_full()
+                                .h_full()
+                                .px_1p5()
+                                .rounded(px(radius::ROW))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .when(*is_expanded, |el| {
+                                    el.bg(ThemeTokens::color(tokens_copy.surface_subtle))
+                                })
+                                .when(is_kb_focused, |el| {
+                                    el.border_1()
+                                        .border_color(ThemeTokens::color(tokens_copy.border_focus))
+                                        .bg(ThemeTokens::color(tokens_copy.bg_pill))
+                                })
+                                .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_row_hover)))
+                                .tooltip(text_tooltip(path.clone(), &tokens_copy))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+                                        diffs.toggle_worktree_expand(&path_for_click);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(lucide_icon(Icon::FileText, 13.0, status_color))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .text_color(ThemeTokens::color(tokens_copy.text_primary))
+                                        .child(middle_elide(name, 34)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(ThemeTokens::color(tokens_copy.text_secondary))
+                                        .child(parent.to_string()),
+                                )
+                                .children(status.map(|label| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(ThemeTokens::color(tokens_copy.text_secondary))
+                                        .child(label)
+                                }))
+                                .children(selection.map(|label| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(ThemeTokens::color(tokens_copy.text_secondary))
+                                        .child(label)
+                                }))
+                                .when(*findings_count > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(font_size::CAPTION))
+                                            .text_color(ThemeTokens::color(tokens_copy.warning))
+                                            .child(if *findings_count == 1 {
+                                                "1 finding".to_string()
+                                            } else {
+                                                format!("{findings_count} findings")
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .gap_1p5()
+                                        .font_family(mono_family)
+                                        .text_size(px(font_size::CAPTION))
+                                        .child(
+                                            div()
+                                                .text_color(ThemeTokens::color(tokens_copy.success))
+                                                .child(format!("+{added}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(ThemeTokens::color(tokens_copy.danger))
+                                                .child(format!("−{removed}")),
+                                        ),
+                                )
+                                .child(div().w(px(12.0)).flex_shrink_0().child(lucide_icon(
                                     if *is_expanded {
                                         Icon::ChevronDown
                                     } else {
@@ -2547,422 +2739,322 @@ fn render_virtualized_review_list(
                                     },
                                     12.0,
                                     tokens_copy.text_secondary,
-                                ))
-                            }));
-                        pin_to_viewport(div().h(px(row_height)).flex().child(row_el))
-                            .into_any_element()
-                    }
-                    ReviewRow::WorktreeFile {
-                        file_idx,
-                        path: raw_path,
-                        status: file_status,
-                        added,
-                        removed,
-                        total_hunks,
-                        findings_count,
-                        expanded: is_expanded,
-                    } => {
-                        let path = reveal_hidden_characters(raw_path);
-                        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-                        let (status, status_color) = match file_status {
-                            FileDiffStatus::Added => (Some("new"), tokens_copy.success),
-                            FileDiffStatus::Modified => (None, tokens_copy.accent_text),
-                            FileDiffStatus::Deleted => (Some("deleted"), tokens_copy.danger),
-                        };
-                        let (accepted_hunks, merged_hunks) = app
-                            .state
-                            .right_pane
-                            .diffs(tab_id)
-                            .and_then(|d| {
-                                d.files.iter().find(|f| f.path == *raw_path).map(|f| {
-                                    let acc = f
-                                        .hunks
-                                        .iter()
-                                        .filter(|h| d.is_hunk_accepted(&h.id))
-                                        .count();
-                                    let mrg =
-                                        f.hunks.iter().filter(|h| d.is_hunk_merged(&h.id)).count();
-                                    (acc, mrg)
-                                })
-                            })
-                            .unwrap_or((0, 0));
-                        // Visible while collapsed, because these hunks merge even if the file was never opened.
-                        let selection = (*total_hunks > 0).then(|| {
-                            if merged_hunks == *total_hunks {
-                                "merged".to_string()
-                            } else {
-                                format!("{accepted_hunks}/{total_hunks} selected")
-                            }
-                        });
-                        let path_for_click = raw_path.clone();
-                        let row_el = div()
-                            .id(("review-wt-file-row", *file_idx))
-                            .w_full()
-                            .h_full()
-                            .px_1p5()
-                            .rounded(px(radius::ROW))
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .cursor_pointer()
-                            .tab_index(0)
-                            .focus(super::provider_login::focus_style(&tokens_copy))
-                            .when(*is_expanded, |el| {
-                                el.bg(ThemeTokens::color(tokens_copy.surface_subtle))
-                            })
-                            .hover(|s| s.bg(ThemeTokens::color(tokens_copy.surface_row_hover)))
-                            .tooltip(text_tooltip(path.clone(), &tokens_copy))
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
-                                    diffs.toggle_worktree_expand(&path_for_click);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(lucide_icon(Icon::FileText, 13.0, status_color))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(font_size::TRIGGER))
-                                    .text_color(ThemeTokens::color(tokens_copy.text_primary))
-                                    .child(middle_elide(name, 34)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(font_size::CAPTION))
-                                    .text_color(ThemeTokens::color(tokens_copy.text_secondary))
-                                    .child(parent.to_string()),
-                            )
-                            .children(status.map(|label| {
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(font_size::CAPTION))
-                                    .text_color(ThemeTokens::color(tokens_copy.text_secondary))
-                                    .child(label)
-                            }))
-                            .children(selection.map(|label| {
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(font_size::CAPTION))
-                                    .text_color(ThemeTokens::color(tokens_copy.text_secondary))
-                                    .child(label)
-                            }))
-                            .when(*findings_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(font_size::CAPTION))
-                                        .text_color(ThemeTokens::color(tokens_copy.warning))
-                                        .child(if *findings_count == 1 {
-                                            "1 finding".to_string()
-                                        } else {
-                                            format!("{findings_count} findings")
-                                        }),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .gap_1p5()
-                                    .font_family(mono_family)
-                                    .text_size(px(font_size::CAPTION))
-                                    .child(
-                                        div()
-                                            .text_color(ThemeTokens::color(tokens_copy.success))
-                                            .child(format!("+{added}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(ThemeTokens::color(tokens_copy.danger))
-                                            .child(format!("−{removed}")),
-                                    ),
-                            )
-                            .child(div().w(px(12.0)).flex_shrink_0().child(lucide_icon(
-                                if *is_expanded {
-                                    Icon::ChevronDown
-                                } else {
-                                    Icon::ChevronRight
-                                },
-                                12.0,
-                                tokens_copy.text_secondary,
-                            )));
-                        pin_to_viewport(div().h(px(row_height)).flex().child(row_el))
-                            .into_any_element()
-                    }
-                    ReviewRow::HunkHeader {
-                        file_idx,
-                        hunk_idx,
-                        hunk_id,
-                        text,
-                        interactive,
-                        edge,
-                        ..
-                    } => {
-                        let inner = if *interactive {
-                            let (merged, accepted) = app
-                                .state
-                                .right_pane
-                                .diffs(tab_id)
-                                .map(|d| (d.is_hunk_merged(hunk_id), d.is_hunk_accepted(hunk_id)))
-                                .unwrap_or((false, false));
-                            let (mark, color) = if merged {
-                                ("merged", tokens_copy.success)
-                            } else if accepted {
-                                ("[x]", tokens_copy.accent_text)
-                            } else {
-                                ("[ ]", tokens_copy.text_muted)
-                            };
-                            let hunk_id = hunk_id.clone();
-                            apply_block_edge(
-                                div()
-                                    .w_full()
-                                    .h_full()
-                                    .bg(ThemeTokens::color(tokens_copy.bg_pill))
-                                    .overflow_hidden(),
-                                *edge,
-                            )
-                            .child(
-                                div()
-                                    .id(("review-diff-hunk", (*file_idx << 16) | *hunk_idx))
-                                    .size_full()
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .font_family(mono_family)
-                                    .text_size(px(mono_px))
-                                    .when(!merged, |el| {
-                                        el.cursor_pointer()
-                                            .tab_index(0)
-                                            .focus(super::provider_login::focus_style(&tokens_copy))
-                                            .tooltip(text_tooltip(
-                                                "Toggle hunk for merge",
-                                                &tokens_copy,
-                                            ))
-                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                                if let Some(diffs) =
-                                                    app.state.right_pane.diffs_mut(tab_id)
-                                                {
-                                                    diffs.toggle_hunk(&hunk_id);
-                                                }
-                                                cx.notify();
-                                            }))
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_color(ThemeTokens::color(color))
-                                            .child(mark),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(ThemeTokens::color(
-                                                tokens_copy.text_secondary,
-                                            ))
-                                            .child(text.clone()),
-                                    ),
-                            )
-                        } else {
-                            apply_block_edge(
-                                div()
-                                    .w_full()
-                                    .h_full()
-                                    .px_2()
-                                    .bg(ThemeTokens::color(tokens_copy.bg_code))
-                                    .flex()
-                                    .items_center()
-                                    .font_family(mono_family)
-                                    .text_size(px(mono_px))
-                                    .text_color(ThemeTokens::color(tokens_copy.text_secondary))
-                                    .child(div().min_w_0().truncate().child(text.clone())),
-                                *edge,
-                            )
-                        };
-                        pin_to_viewport(div().h(px(row_height)).flex().child(inner))
-                            .into_any_element()
-                    }
-                    ReviewRow::DiffLine {
-                        file_path,
-                        line_row,
-                        continued,
-                        old_line,
-                        new_line,
-                        kind,
-                        text,
-                        gutter_digits,
-                        edge,
-                        ..
-                    } => {
-                        let (sign, sign_color, tint) = match kind {
-                            DiffLineKind::Add => {
-                                ("+", tokens_copy.success, Some(tokens_copy.success))
-                            }
-                            DiffLineKind::Remove => {
-                                ("−", tokens_copy.danger, Some(tokens_copy.danger))
-                            }
-                            DiffLineKind::Context => (" ", tokens_copy.text_muted, None),
-                        };
-                        let selected =
-                            app.state
-                                .right_pane
-                                .diffs(tab_id)
-                                .is_some_and(|d| match mode {
-                                    ReviewListMode::Branch => {
-                                        d.branch.list.is_line_selected(file_path, *line_row)
-                                    }
-                                    ReviewListMode::WorkingTree => {
-                                        d.changes.is_line_selected(file_path, *line_row)
-                                    }
-                                    ReviewListMode::Worktree => {
-                                        d.is_worktree_line_selected(file_path, *line_row)
-                                    }
-                                });
-                        let gutter_w = (*gutter_digits + 1) as f32 * cell;
-                        let lang = SyntaxLang::from_path(Some(file_path));
-                        let highlights = highlight_code_line(text, lang, theme_mode);
-                        let code_el = {
-                            let base = div()
-                                .map(|el| {
-                                    if wrap_lines {
-                                        el.flex_1().min_w_0().overflow_hidden()
-                                    } else {
-                                        el.flex_shrink_0()
-                                    }
-                                })
-                                .text_color(ThemeTokens::color(tokens_copy.text_primary))
-                                .whitespace_nowrap();
-                            if highlights.is_empty() {
-                                base.child(text.clone()).into_any_element()
-                            } else {
-                                base.child(
-                                    StyledText::new(text.clone()).with_highlights(highlights),
-                                )
+                                )));
+                            pin_to_viewport(div().h(px(row_height)).flex().child(row_el))
                                 .into_any_element()
-                            }
-                        };
-                        let path_for_click = file_path.clone();
-                        let target_row = *line_row;
-                        let line_div = div()
-                            .id(("review-diff-line", idx))
-                            .cursor_pointer()
-                            .w_full()
-                            .h_full()
-                            .px_1()
-                            .flex()
-                            .items_center()
-                            .font_family(mono_family)
-                            .text_size(px(mono_px))
-                            .when_some(tint, |el, color| {
-                                el.bg(ThemeTokens::color(diff_tint(color)))
-                            })
-                            .when(selected, |el| {
-                                el.bg(ThemeTokens::color(tokens_copy.accent_soft))
-                            })
-                            .on_click(cx.listener(move |app, ev: &gpui::ClickEvent, _w, cx| {
-                                if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
-                                    match mode {
-                                        ReviewListMode::Branch => {
-                                            diffs.branch.list.select_line(
-                                                &path_for_click,
-                                                target_row,
-                                                ev.modifiers().shift,
-                                            );
-                                        }
-                                        ReviewListMode::WorkingTree => {
-                                            diffs.changes.select_line(
-                                                &path_for_click,
-                                                target_row,
-                                                ev.modifiers().shift,
-                                            );
-                                        }
-                                        ReviewListMode::Worktree => {
-                                            diffs.select_worktree_line(
-                                                &path_for_click,
-                                                target_row,
-                                                ev.modifiers().shift,
-                                            );
-                                        }
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                            .when(line_numbers, |el| {
-                                let old_str = if *continued {
-                                    String::new()
+                        }
+                        ReviewRow::HunkHeader {
+                            file_idx,
+                            hunk_idx,
+                            hunk_id,
+                            text,
+                            interactive,
+                            edge,
+                            ..
+                        } => {
+                            let inner = if *interactive {
+                                let (merged, accepted) = app
+                                    .state
+                                    .right_pane
+                                    .diffs(tab_id)
+                                    .map(|d| {
+                                        (d.is_hunk_merged(hunk_id), d.is_hunk_accepted(hunk_id))
+                                    })
+                                    .unwrap_or((false, false));
+                                let (mark, color) = if merged {
+                                    ("merged", tokens_copy.success)
+                                } else if accepted {
+                                    ("[x]", tokens_copy.accent_text)
                                 } else {
-                                    old_line.map(|n| n.to_string()).unwrap_or_default()
+                                    ("[ ]", tokens_copy.text_muted)
                                 };
-                                let new_str = if *continued {
-                                    String::new()
-                                } else {
-                                    new_line.map(|n| n.to_string()).unwrap_or_default()
-                                };
-                                el.child(
+                                let hunk_id = hunk_id.clone();
+                                apply_block_edge(
                                     div()
-                                        .w(px(gutter_w))
-                                        .flex_none()
-                                        .text_right()
-                                        .pr(px(cell * 0.75))
-                                        .text_color(ThemeTokens::color(tokens_copy.text_muted))
-                                        .child(old_str),
+                                        .w_full()
+                                        .h_full()
+                                        .bg(ThemeTokens::color(tokens_copy.bg_pill))
+                                        .overflow_hidden(),
+                                    *edge,
                                 )
                                 .child(
                                     div()
-                                        .w(px(gutter_w))
-                                        .flex_none()
-                                        .text_right()
-                                        .pr(px(cell * 0.75))
-                                        .text_color(ThemeTokens::color(tokens_copy.text_muted))
-                                        .child(new_str),
+                                        .id(("review-diff-hunk", (*file_idx << 16) | *hunk_idx))
+                                        .size_full()
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .font_family(mono_family)
+                                        .text_size(px(mono_px))
+                                        .when(!merged, |el| {
+                                            el.cursor_pointer()
+                                                .when(is_kb_focused, |el| {
+                                                    el.border_1().border_color(ThemeTokens::color(
+                                                        tokens_copy.border_focus,
+                                                    ))
+                                                })
+                                                .tooltip(text_tooltip(
+                                                    "Toggle hunk for merge",
+                                                    &tokens_copy,
+                                                ))
+                                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                    if let Some(diffs) =
+                                                        app.state.right_pane.diffs_mut(tab_id)
+                                                    {
+                                                        diffs.toggle_hunk(&hunk_id);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(ThemeTokens::color(color))
+                                                .child(mark),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(ThemeTokens::color(
+                                                    tokens_copy.text_secondary,
+                                                ))
+                                                .child(text.clone()),
+                                        ),
                                 )
-                            })
-                            .child(
+                            } else {
+                                apply_block_edge(
+                                    div()
+                                        .w_full()
+                                        .h_full()
+                                        .px_2()
+                                        .bg(ThemeTokens::color(tokens_copy.bg_code))
+                                        .flex()
+                                        .items_center()
+                                        .font_family(mono_family)
+                                        .text_size(px(mono_px))
+                                        .text_color(ThemeTokens::color(tokens_copy.text_secondary))
+                                        .child(div().min_w_0().truncate().child(text.clone())),
+                                    *edge,
+                                )
+                            };
+                            // Used as `with_width_from_item` in horizontal-scroll mode: the outer
+                            // container carries `min_w(unwrapped_min_w)` so GPUI measures exact scroll
+                            // width from this tiny row without shaping huge diff lines, while the
+                            // absolutely positioned child stays pinned to the visible viewport.
+                            if let Some(min_w) = unwrapped_min_w {
                                 div()
-                                    .w(px(2.0 * cell))
-                                    .flex_none()
-                                    .text_color(ThemeTokens::color(sign_color))
-                                    .child(if *continued { " " } else { sign }),
-                            )
-                            .child(code_el);
-
-                        let surface = apply_block_edge(
-                            div()
-                                .flex_1()
+                                    .relative()
+                                    .h(px(row_height))
+                                    .min_w(px(min_w))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(scroll_x_shift))
+                                            .w(px(viewport_w))
+                                            .h_full()
+                                            .flex()
+                                            .child(inner),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .h(px(row_height))
+                                    .flex()
+                                    .child(inner)
+                                    .into_any_element()
+                            }
+                        }
+                        ReviewRow::DiffLine {
+                            file_path,
+                            line_row,
+                            part,
+                            old_line,
+                            new_line,
+                            kind,
+                            text,
+                            gutter_digits,
+                            edge,
+                            ..
+                        } => {
+                            let continued = *part > 0;
+                            let (sign, sign_color, tint) = match kind {
+                                DiffLineKind::Add => {
+                                    ("+", tokens_copy.success, Some(tokens_copy.success))
+                                }
+                                DiffLineKind::Remove => {
+                                    ("−", tokens_copy.danger, Some(tokens_copy.danger))
+                                }
+                                DiffLineKind::Context => (" ", tokens_copy.text_muted, None),
+                            };
+                            let selected =
+                                app.state
+                                    .right_pane
+                                    .diffs(tab_id)
+                                    .is_some_and(|d| match mode {
+                                        ReviewListMode::Branch => {
+                                            d.branch.list.is_line_selected(file_path, *line_row)
+                                        }
+                                        ReviewListMode::WorkingTree => {
+                                            d.changes.is_line_selected(file_path, *line_row)
+                                        }
+                                        ReviewListMode::Worktree => {
+                                            d.is_worktree_line_selected(file_path, *line_row)
+                                        }
+                                    });
+                            let gutter_w = (*gutter_digits + 1) as f32 * cell;
+                            let lang = SyntaxLang::from_path(Some(file_path));
+                            let highlights = if should_highlight_diff_line(text) {
+                                highlight_code_line(text, lang, theme_mode)
+                            } else {
+                                Vec::new()
+                            };
+                            let code_el = {
+                                let base = div()
+                                    .map(|el| {
+                                        if wrap_lines {
+                                            el.flex_1().min_w_0().overflow_hidden()
+                                        } else {
+                                            el.flex_shrink_0()
+                                        }
+                                    })
+                                    .text_color(ThemeTokens::color(tokens_copy.text_primary))
+                                    .whitespace_nowrap();
+                                if highlights.is_empty() {
+                                    base.child(text.clone()).into_any_element()
+                                } else {
+                                    base.child(
+                                        StyledText::new(text.clone()).with_highlights(highlights),
+                                    )
+                                    .into_any_element()
+                                }
+                            };
+                            let path_for_click = file_path.clone();
+                            let target_row = *line_row;
+                            let line_div = div()
+                                .id(("review-diff-line", idx))
+                                .cursor_pointer()
+                                .w_full()
                                 .h_full()
-                                .bg(ThemeTokens::color(tokens_copy.bg_code))
-                                .when(wrap_lines, |el| el.overflow_hidden()),
-                            *edge,
-                        )
-                        .child(line_div);
+                                .px_1()
+                                .flex()
+                                .items_center()
+                                .font_family(mono_family)
+                                .text_size(px(mono_px))
+                                .when_some(tint, |el, color| {
+                                    el.bg(ThemeTokens::color(diff_tint(color)))
+                                })
+                                .when(selected, |el| {
+                                    el.bg(ThemeTokens::color(tokens_copy.accent_soft))
+                                })
+                                .on_click(cx.listener(move |app, ev: &gpui::ClickEvent, _w, cx| {
+                                    if let Some(diffs) = app.state.right_pane.diffs_mut(tab_id) {
+                                        match mode {
+                                            ReviewListMode::Branch => {
+                                                diffs.branch.list.select_line(
+                                                    &path_for_click,
+                                                    target_row,
+                                                    ev.modifiers().shift,
+                                                );
+                                            }
+                                            ReviewListMode::WorkingTree => {
+                                                diffs.changes.select_line(
+                                                    &path_for_click,
+                                                    target_row,
+                                                    ev.modifiers().shift,
+                                                );
+                                            }
+                                            ReviewListMode::Worktree => {
+                                                diffs.select_worktree_line(
+                                                    &path_for_click,
+                                                    target_row,
+                                                    ev.modifiers().shift,
+                                                );
+                                            }
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                                .when(line_numbers, |el| {
+                                    let old_str = if continued {
+                                        String::new()
+                                    } else {
+                                        old_line.map(|n| n.to_string()).unwrap_or_default()
+                                    };
+                                    let new_str = if continued {
+                                        String::new()
+                                    } else {
+                                        new_line.map(|n| n.to_string()).unwrap_or_default()
+                                    };
+                                    el.child(
+                                        div()
+                                            .w(px(gutter_w))
+                                            .flex_none()
+                                            .text_right()
+                                            .pr(px(cell * 0.75))
+                                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
+                                            .child(old_str),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(gutter_w))
+                                            .flex_none()
+                                            .text_right()
+                                            .pr(px(cell * 0.75))
+                                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
+                                            .child(new_str),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .w(px(2.0 * cell))
+                                        .flex_none()
+                                        .text_color(ThemeTokens::color(sign_color))
+                                        .child(if continued { " " } else { sign }),
+                                )
+                                .child(code_el);
 
-                        div()
-                            .w_full()
-                            .h(px(row_height))
-                            .flex()
-                            .child(surface)
-                            .into_any_element()
+                            let surface = apply_block_edge(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .bg(ThemeTokens::color(tokens_copy.bg_code))
+                                    .when(wrap_lines, |el| el.overflow_hidden()),
+                                *edge,
+                            )
+                            .child(line_div);
+
+                            div()
+                                .w_full()
+                                .when_some(unwrapped_min_w, |el, min_w| el.min_w(px(min_w)))
+                                .h(px(row_height))
+                                .flex()
+                                .child(surface)
+                                .into_any_element()
+                        }
                     }
                 })
                 .collect()
         }),
     )
     .track_scroll(scroll_handle)
-    .when_some(widest_row, |list, widest| {
+    .when_some(measure_row, |list, row_idx| {
         list.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-            .with_width_from_item(Some(widest))
+            .with_width_from_item(Some(row_idx))
     })
     .flex_1()
     .min_h_0()
     .w_full()
     .py_1();
 
+    let is_active_review_tab = app.state.right_pane.active_diffs_tab_id() == Some(tab_id);
     div()
+        .when(is_active_review_tab, |el| {
+            el.track_focus(&app.review_list_focus)
+        })
         .flex_1()
         .min_h_0()
         .w_full()

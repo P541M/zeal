@@ -202,6 +202,8 @@ pub struct ZealGuiApp {
     pub(crate) sign_out_cancel_focus: FocusHandle,
     /// Keyboard focus handle for the composer context-window ring trigger.
     pub(crate) context_ring_focus: FocusHandle,
+    /// Single tab-stop focus handle for keyboard navigation across the virtualized Review list.
+    pub(crate) review_list_focus: FocusHandle,
     /// Enter or Space went down on a focused button. Its release clicks that button, which
     /// must not happen for a release that follows Enter on a confirmation dialog.
     pub(crate) button_key_down: bool,
@@ -338,6 +340,17 @@ impl ZealGuiApp {
         focus_handle.focus(window);
         let sign_out_cancel_focus = cx.focus_handle().tab_index(0).tab_stop(true);
         let context_ring_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        let review_list_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        cx.on_blur(&review_list_focus, window, |app, _window, cx| {
+            let mut cleared = false;
+            for diffs in app.state.right_pane.iter_diffs_mut() {
+                cleared |= diffs.focused_row.take().is_some();
+            }
+            if cleared {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.on_focus(&context_ring_focus, window, |app, _window, cx| {
             if app.state.set_context_ring_focused(true) {
                 cx.notify();
@@ -442,6 +455,7 @@ impl ZealGuiApp {
             focus_handle,
             sign_out_cancel_focus,
             context_ring_focus,
+            review_list_focus,
             button_key_down: false,
             hovered_link: None,
             pinned_link: None,
@@ -4521,6 +4535,7 @@ impl ZealGuiApp {
                 "tab" => {
                     if !ks.modifiers.shift && self.review_takes_tab() {
                         window.focus_next();
+                        self.sync_review_list_focus_entry(window, true);
                     } else {
                         self.focus_handle.focus(window);
                     }
@@ -4530,6 +4545,12 @@ impl ZealGuiApp {
                 }
                 _ => {}
             }
+        }
+        if self.review_list_focus.is_focused(window)
+            && !modified
+            && self.handle_review_list_focus_key(event, window, cx)
+        {
+            return true;
         }
         let settings = &self.state.settings;
         let button_focused = window
@@ -4554,8 +4575,14 @@ impl ZealGuiApp {
             tab_cycles,
             button_focused,
         ) {
-            Some(FocusKey::Next) => window.focus_next(),
-            Some(FocusKey::Previous) => window.focus_prev(),
+            Some(FocusKey::Next) => {
+                window.focus_next();
+                self.sync_review_list_focus_entry(window, true);
+            }
+            Some(FocusKey::Previous) => {
+                window.focus_prev();
+                self.sync_review_list_focus_entry(window, false);
+            }
             Some(FocusKey::Activate) => self.button_key_down = true,
             Some(FocusKey::Release) => {
                 self.focus_handle.focus(window);
@@ -4566,6 +4593,177 @@ impl ZealGuiApp {
         }
         cx.notify();
         true
+    }
+
+    /// Initializes `focused_row` and reveals it when Tab/Shift+Tab lands on the Review list.
+    fn sync_review_list_focus_entry(&mut self, window: &mut Window, forward: bool) {
+        if !self.review_list_focus.is_focused(window) {
+            return;
+        }
+        let Some(tab_id) = self.state.right_pane.active_diffs_tab_id() else {
+            return;
+        };
+        let Some(mode) = self
+            .state
+            .right_pane
+            .diffs(tab_id)
+            .map(|d| d.active_review_mode())
+        else {
+            return;
+        };
+        let Some((scroll_handle, Some(rows))) = self
+            .review_list_scrolls
+            .get(&(tab_id, mode))
+            .map(|(h, r)| (h.clone(), r.clone()))
+        else {
+            if forward {
+                window.focus_next();
+            } else {
+                window.focus_prev();
+            }
+            return;
+        };
+        let next = self.state.right_pane.diffs_mut(tab_id).and_then(|d| {
+            if d.focused_row.is_none() {
+                d.step_review_focus(&rows.rows, forward)
+            } else {
+                d.focused_row
+            }
+        });
+        if let Some(idx) = next {
+            scroll_handle.scroll_to_item(idx, gpui::ScrollStrategy::Center);
+        } else if forward {
+            window.focus_next();
+        } else {
+            window.focus_prev();
+        }
+    }
+
+    /// Handles keyboard navigation and activation inside the virtualized Review list.
+    fn handle_review_list_focus_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ks = &event.keystroke;
+        let Some(tab_id) = self.state.right_pane.active_diffs_tab_id() else {
+            self.focus_handle.focus(window);
+            cx.notify();
+            return true;
+        };
+        let Some(mode) = self
+            .state
+            .right_pane
+            .diffs(tab_id)
+            .map(|d| d.active_review_mode())
+        else {
+            return false;
+        };
+        let rows_and_handle = self
+            .review_list_scrolls
+            .get(&(tab_id, mode))
+            .and_then(|(h, r)| r.clone().map(|rows| (h.clone(), rows)));
+
+        match ks.key.as_str() {
+            "escape" => {
+                if let Some(diffs) = self.state.right_pane.diffs_mut(tab_id) {
+                    diffs.focused_row = None;
+                }
+                self.focus_handle.focus(window);
+                cx.notify();
+                true
+            }
+            "tab" => {
+                let forward = !ks.modifiers.shift;
+                let moved = rows_and_handle.as_ref().and_then(|(handle, rows)| {
+                    let next = self
+                        .state
+                        .right_pane
+                        .diffs_mut(tab_id)?
+                        .step_review_focus(&rows.rows, forward)?;
+                    handle.scroll_to_item(next, gpui::ScrollStrategy::Center);
+                    Some(next)
+                });
+                if moved.is_none() {
+                    if forward {
+                        window.focus_next();
+                    } else {
+                        window.focus_prev();
+                    }
+                }
+                cx.notify();
+                true
+            }
+            "down" | "up" => {
+                let down = ks.key == "down";
+                if let Some((handle, rows)) = rows_and_handle
+                    && let Some(next) = self
+                        .state
+                        .right_pane
+                        .diffs_mut(tab_id)
+                        .and_then(|d| d.move_review_focus_arrow(&rows.rows, down))
+                {
+                    handle.scroll_to_item(next, gpui::ScrollStrategy::Center);
+                }
+                cx.notify();
+                true
+            }
+            "home" | "end" => {
+                let first = ks.key == "home";
+                if let Some((handle, rows)) = rows_and_handle
+                    && let Some(next) = self
+                        .state
+                        .right_pane
+                        .diffs_mut(tab_id)
+                        .and_then(|d| d.focus_review_edge(&rows.rows, first))
+                {
+                    handle.scroll_to_item(next, gpui::ScrollStrategy::Center);
+                }
+                cx.notify();
+                true
+            }
+            "enter" | "space" => {
+                if !event.is_held
+                    && let Some((_, rows)) = rows_and_handle
+                    && let Some(focused) = self
+                        .state
+                        .right_pane
+                        .diffs(tab_id)
+                        .and_then(|d| d.focused_row)
+                    && let Some(row) = rows.rows.get(focused)
+                {
+                    match row {
+                        crate::right_pane::ReviewRow::ChangeFile { entry, .. } => {
+                            right_pane::toggle_change_file(
+                                self,
+                                tab_id,
+                                mode == crate::right_pane::ReviewListMode::Branch,
+                                &entry.path,
+                            );
+                        }
+                        crate::right_pane::ReviewRow::WorktreeFile { path, .. } => {
+                            if let Some(diffs) = self.state.right_pane.diffs_mut(tab_id) {
+                                diffs.toggle_worktree_expand(path);
+                            }
+                        }
+                        crate::right_pane::ReviewRow::HunkHeader {
+                            interactive: true,
+                            hunk_id,
+                            ..
+                        } => {
+                            if let Some(diffs) = self.state.right_pane.diffs_mut(tab_id) {
+                                diffs.toggle_hunk(hunk_id);
+                            }
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Closes the overflow menu of every Review tab. Returns `true` if one was open.
@@ -5319,6 +5517,7 @@ impl ZealGuiApp {
             }
             if !self.state.is_launchpad() && self.review_takes_tab() {
                 window.focus_next();
+                self.sync_review_list_focus_entry(window, true);
                 cx.notify();
                 return;
             }
