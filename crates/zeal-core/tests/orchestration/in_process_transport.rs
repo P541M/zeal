@@ -5,11 +5,18 @@ use zeal_core::{CommandOutcome, CoreEngine, EventStore, InProcessClient, ZealCon
 use zeal_protocol::{ClientCommand, EventEnvelope, ServerEvent};
 
 async fn recv_next(client: &mut InProcessClient) -> EventEnvelope {
-    tokio::time::timeout(Duration::from_secs(5), client.recv_event())
-        .await
-        .expect("timed out waiting for event")
-        .expect("recv_event failed")
-        .expect("transport closed unexpectedly")
+    loop {
+        let env = tokio::time::timeout(Duration::from_secs(5), client.recv_event())
+            .await
+            .expect("timed out waiting for event")
+            .expect("recv_event failed")
+            .expect("transport closed unexpectedly");
+        if !matches!(env.event, ServerEvent::SessionActivityChanged { .. }) {
+            return env;
+        }
+        assert!(env.session_id.is_empty());
+        assert_eq!(env.seq, 0);
+    }
 }
 
 #[tokio::test]

@@ -47,10 +47,21 @@ async fn recv_with_timeout(client: &mut DaemonClient) -> EventEnvelope {
         .expect("unexpected EOF on daemon stream")
 }
 
+async fn recv_without_activity(client: &mut DaemonClient) -> EventEnvelope {
+    loop {
+        let env = recv_with_timeout(client).await;
+        if !matches!(env.event, ServerEvent::SessionActivityChanged { .. }) {
+            return env;
+        }
+        assert!(env.session_id.is_empty());
+        assert_eq!(env.seq, 0);
+    }
+}
+
 async fn collect_until_idle(client: &mut DaemonClient) -> Vec<EventEnvelope> {
     let mut events = Vec::new();
     loop {
-        let env = recv_with_timeout(client).await;
+        let env = recv_without_activity(client).await;
         if matches!(env.event, ServerEvent::ReplayComplete { .. }) {
             continue;
         }
@@ -1159,7 +1170,7 @@ async fn terminal_events_reach_only_subscribed_privileged_clients_never_descenda
         .send_command(ClientCommand::ListSessions)
         .await
         .expect("list sessions on unsub");
-    let unsub_resp = recv_with_timeout(&mut priv_unsub).await;
+    let unsub_resp = recv_without_activity(&mut priv_unsub).await;
     assert!(
         matches!(unsub_resp.event, ServerEvent::SessionList { .. }),
         "unsubscribed client received unexpected event before SessionList: {:?}",
