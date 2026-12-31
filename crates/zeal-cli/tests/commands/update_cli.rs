@@ -76,6 +76,10 @@ fn a_build_without_a_key_says_so_and_exits_1() {
     );
     let home = Home::new();
     for args in [&["update"][..], &["update", "--check"]] {
+        // A `-cli` build for macOS or Linux refuses to install before it looks for a key.
+        if args.len() == 1 && cfg!(all(not(windows), not(feature = "gui"))) {
+            continue;
+        }
         let output = home.run(args);
         assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
         assert!(
