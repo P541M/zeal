@@ -62,6 +62,10 @@ pub fn claude_program(scenario: &str, log: &Path, extra: &[(&str, String)]) -> C
     }
 }
 
+/// How long the fake waits for a test to release it. Only ends an orphaned process: a
+/// shorter limit lets a slow test miss what the fake does after it.
+const HELD: Duration = Duration::from_secs(120);
+
 #[allow(dead_code)]
 pub fn read_log(log: &Path) -> Vec<Value> {
     let Ok(text) = std::fs::read_to_string(log) else {
@@ -118,7 +122,7 @@ fn serve() {
     if scenario == "hold_output" {
         let release = gate_path.expect("release file");
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(30) && Path::new(&release).exists() {
+        while start.elapsed() < HELD && Path::new(&release).exists() {
             std::thread::sleep(Duration::from_millis(20));
         }
         std::process::exit(0);
@@ -299,7 +303,7 @@ fn run_fake_installer(
     );
     if let Some(gate) = gate_path {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(15) && !Path::new(gate).exists() {
+        while start.elapsed() < HELD && !Path::new(gate).exists() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -464,7 +468,7 @@ fn run_fake_claude_login(
     if let Some(gp) = gate_path {
         let gate = Path::new(gp);
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(15) && !gate.exists() {
+        while start.elapsed() < HELD && !gate.exists() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -600,7 +604,7 @@ fn run_fake_codex(
                                 std::process::id().to_string(),
                             );
                             let start = Instant::now();
-                            while start.elapsed() < Duration::from_secs(15) && hold.exists() {
+                            while start.elapsed() < HELD && hold.exists() {
                                 std::thread::sleep(Duration::from_millis(20));
                             }
                         }
@@ -708,7 +712,7 @@ fn run_fake_codex(
                 if let Some(gp) = gate_path {
                     let gate = Path::new(gp);
                     let start = Instant::now();
-                    while start.elapsed() < Duration::from_secs(15) {
+                    while start.elapsed() < HELD {
                         if gate.exists() {
                             break;
                         }

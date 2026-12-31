@@ -38,7 +38,8 @@ use zeal_protocol::{
     WorkspaceTrustState,
 };
 
-const WAIT: Duration = Duration::from_secs(30);
+/// Only ends a hung test. A busy machine needs many seconds to start the fake servers.
+const WAIT: Duration = Duration::from_secs(90);
 
 /// What the scripted model does with one request.
 struct Step {

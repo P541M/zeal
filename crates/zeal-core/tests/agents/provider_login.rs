@@ -89,6 +89,9 @@ impl AgentBackend for EffortBackend {
     }
 }
 
+/// Only ends a hung test. A busy machine needs many seconds to start a fake CLI.
+const HANG_GUARD: Duration = Duration::from_secs(90);
+
 /// A dead loopback port, so no test lists models from a real provider.
 const DEAD_LLM: &str = "[llm]\nopenai_base_url = \"http://127.0.0.1:1\"\n";
 
@@ -139,7 +142,7 @@ async fn recv_until<F>(rx: &mut broadcast::Receiver<EventEnvelope>, mut pred: F)
 where
     F: FnMut(&EventEnvelope) -> bool,
 {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             match rx.recv().await {
                 Ok(env) => {
@@ -206,7 +209,7 @@ async fn login_success_phases_health_settings_and_no_secret_leaks() {
     let mut codex_phases = Vec::new();
     let mut saw_codex_health = false;
     let mut saw_settings_reloaded = false;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_GUARD, async {
         while !(codex_phases.contains(&ProviderLoginPhase::Succeeded)
             && saw_codex_health
             && saw_settings_reloaded)
@@ -264,7 +267,7 @@ async fn login_success_phases_health_settings_and_no_secret_leaks() {
 
     let mut claude_phases = Vec::new();
     let mut saw_claude_health = false;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_GUARD, async {
         while !(claude_phases.contains(&ProviderLoginPhase::Succeeded) && saw_claude_health) {
             let env = rx.recv().await.expect("recv");
             observed_broadcasts.push(serde_json::to_string(&env).unwrap());
@@ -924,7 +927,7 @@ async fn health_check_reports_when_each_cli_check_ends() {
     for round in 0..2 {
         // The last round's probe may still be listing models, and a running probe is not
         // started again. So ask until one reply shows both checks running.
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(HANG_GUARD, async {
             loop {
                 let CommandOutcome::Direct(ServerEvent::ProviderHealthUpdated { providers }) =
                     engine
@@ -1360,7 +1363,7 @@ async fn claude_model_discovery_follows_the_account() {
         )
         .await
         .unwrap();
-    let sent = tokio::time::timeout(Duration::from_secs(20), efforts.recv())
+    let sent = tokio::time::timeout(HANG_GUARD, efforts.recv())
         .await
         .expect("turn started");
     assert_eq!(sent, Some(None));
@@ -1985,7 +1988,7 @@ async fn the_registry_is_asked_only_on_request_and_a_failed_check_keeps_the_answ
     // Claude's answer can be broadcast before Codex has been asked.
     let mut asked = Vec::new();
     for _ in 0..2 {
-        let path = tokio::time::timeout(std::time::Duration::from_secs(10), requests.recv()).await;
+        let path = tokio::time::timeout(HANG_GUARD, requests.recv()).await;
         asked.push(path.expect("request in time").expect("request"));
     }
     assert_eq!(
@@ -2438,7 +2441,7 @@ async fn stale_discovery_dropped_when_account_removed_and_readded() {
         .await
         .expect("check health");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     while !ready_file.exists() {
         assert!(
             tokio::time::Instant::now() < deadline,
