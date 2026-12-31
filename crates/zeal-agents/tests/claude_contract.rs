@@ -2,11 +2,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeal_agents::claude::{ClaudeCodeBackend, ClaudeCodeConfig, run_stdio_protocol};
 use zeal_agents::process::{ManagedChild, scrubbed_child_env};
 use zeal_agents::{
     AgentError, BackendEvent, BackendPermissionQuery, BackendPermissionReply, BackendTurnRequest,
+    PermissionCallback,
 };
 
 const STREAMING_FIXTURE: &str = include_str!("fixtures/claude_streaming_turn.ndjson");
@@ -1105,4 +1107,293 @@ fn build_args_forwards_model_unchanged_or_omits_when_empty() {
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn claude_bounds_startup_without_timing_out_active_work_or_permission() {
+    use zeal_agents::claude::run_stdio_protocol_with_timeouts;
+
+    let startup_timeout = Duration::from_millis(120);
+
+    // 1. Silent before first output line times out cleanly.
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, _server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    let (ev_tx, _ev_rx) = mpsc::channel(8);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let err = run_stdio_protocol_with_timeouts(
+        BufReader::new(client_read),
+        client_write,
+        "hello".to_string(),
+        ev_tx,
+        on_perm,
+        zeal_agents::claude::DEFAULT_PERMISSION_TIMEOUT,
+        startup_timeout,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("silent Claude startup must time out");
+    mock.abort();
+    assert!(
+        err.to_string().contains("timed out during startup"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Once first line arrives, long active work pause and long permission wait succeed.
+    let (client_io2, server_io2) = tokio::io::duplex(32 * 1024);
+    let (server_read2, mut server_write2) = tokio::io::split(server_io2);
+    let (client_read2, client_write2) = tokio::io::split(client_io2);
+    let mock2 = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read2);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await;
+        server_write2
+            .write_all(b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}\n")
+            .await
+            .unwrap();
+        // Long active work pause (60s >> 120ms startup_timeout).
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        server_write2
+            .write_all(b"{\"type\":\"control_request\",\"request_id\":\"perm-1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"cargo test\"}}}\n")
+            .await
+            .unwrap();
+        line.clear();
+        let _ = reader.read_line(&mut line).await;
+        server_write2
+            .write_all(b"{\"type\":\"result\",\"subtype\":\"success\"}\n")
+            .await
+            .unwrap();
+    });
+    let on_perm2: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            BackendPermissionReply::Allow {
+                updated_input: None,
+            }
+        })
+    });
+    let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+    run_stdio_protocol_with_timeouts(
+        BufReader::new(client_read2),
+        client_write2,
+        "hello".to_string(),
+        ev_tx2,
+        on_perm2,
+        zeal_agents::claude::DEFAULT_PERMISSION_TIMEOUT,
+        startup_timeout,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("active work and permission wait must not hit startup timeout");
+    mock2.await.expect("mock2");
+}
+
+#[tokio::test]
+async fn claude_cancels_on_blocked_prompt_write_and_recovers_from_silent_or_lingering_child() {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+    use zeal_agents::AgentBackend;
+    use zeal_agents::claude::run_stdio_protocol_with_timeouts;
+
+    struct PendingWriter(Option<CancellationToken>);
+    impl AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(cancel) = &self.0 {
+                cancel.cancel();
+            }
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    // 1. Blocked prompt write cancels promptly.
+    let (_client_io, server_io) = tokio::io::duplex(1024);
+    let cancel = CancellationToken::new();
+    let (ev_tx, _ev_rx) = mpsc::channel(8);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let t0 = tokio::time::Instant::now();
+    let err = run_stdio_protocol_with_timeouts(
+        BufReader::new(server_io),
+        PendingWriter(Some(cancel.clone())),
+        "hello".to_string(),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        cancel,
+    )
+    .await
+    .expect_err("expected cancel on blocked write");
+    assert!(matches!(err, AgentError::Cancelled), "got {err:?}");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // 2. Blocked prompt write without cancel times out instead of hanging.
+    let (_client_io2, server_io2) = tokio::io::duplex(1024);
+    let (ev_tx2, _ev_rx2) = mpsc::channel(8);
+    let on_perm2: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let err2 = run_stdio_protocol_with_timeouts(
+        BufReader::new(server_io2),
+        PendingWriter(None),
+        "hello".to_string(),
+        ev_tx2,
+        on_perm2,
+        Duration::from_secs(5),
+        Duration::from_millis(80),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("expected prompt write timeout");
+    assert!(
+        err2.to_string().contains("timed out writing prompt"),
+        "got {err2}"
+    );
+
+    // 3. Controlled silent child process times out and cleans up promptly.
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    #[cfg(windows)]
+    let silent_script = {
+        let p = dir.path().join("silent_claude.cmd");
+        std::fs::write(&p, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").expect("write");
+        p
+    };
+    #[cfg(not(windows))]
+    let silent_script = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.path().join("silent_claude.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 30\n").expect("write");
+        let mut perms = std::fs::metadata(&p).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).expect("chmod");
+        p
+    };
+    let req = BackendTurnRequest {
+        session_id: "s-silent".to_string(),
+        workspace_root: dir.path().to_path_buf(),
+        prompt: "hi".to_string(),
+        external_session_id: None,
+        model: None,
+        effort: None,
+        project_config_trusted: true,
+        after_tool: None,
+        sandbox_policy: None,
+        protected_globs: Vec::new(),
+        turn_seq: 1,
+        allow_auto_compact: false,
+        external_tools: None,
+        attachments: Vec::new(),
+        bridge_endpoint: None,
+    };
+    let backend = ClaudeCodeBackend::new(ClaudeCodeConfig {
+        binary: silent_script,
+        startup_timeout: Duration::from_millis(150),
+        ..ClaudeCodeConfig::default()
+    });
+    let (ev_tx3, _ev_rx3) = mpsc::channel(8);
+    let on_perm3: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let t1 = tokio::time::Instant::now();
+    let err3 = backend
+        .run_turn(
+            req.clone(),
+            ev_tx3,
+            on_perm3,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("silent Claude child must time out");
+    assert!(
+        err3.to_string().contains("timed out during startup"),
+        "got {err3}"
+    );
+    assert!(t1.elapsed() < Duration::from_secs(5));
+
+    // 4. Child emits result then lingers forever: wait is bounded and returns Ok(()).
+    #[cfg(windows)]
+    let linger_script = {
+        let p = dir.path().join("linger_claude.cmd");
+        std::fs::write(
+            &p,
+            "@echo off\r\necho {\"type\":\"result\",\"subtype\":\"success\"}\r\nping -n 30 127.0.0.1 >nul\r\n",
+        )
+        .expect("write");
+        p
+    };
+    #[cfg(not(windows))]
+    let linger_script = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.path().join("linger_claude.sh");
+        std::fs::write(
+            &p,
+            "#!/bin/sh\necho '{\"type\":\"result\",\"subtype\":\"success\"}'\nsleep 30\n",
+        )
+        .expect("write");
+        let mut perms = std::fs::metadata(&p).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).expect("chmod");
+        p
+    };
+    let linger_backend = ClaudeCodeBackend::new(ClaudeCodeConfig {
+        binary: linger_script,
+        startup_timeout: Duration::from_secs(5),
+        ..ClaudeCodeConfig::default()
+    });
+    let (ev_tx4, _ev_rx4) = mpsc::channel(8);
+    let on_perm4: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let t2 = tokio::time::Instant::now();
+    linger_backend
+        .run_turn(req, ev_tx4, on_perm4, None, CancellationToken::new())
+        .await
+        .expect("lingering child after result must return Ok cleanly");
+    assert!(
+        t2.elapsed() < Duration::from_secs(6),
+        "lingering child wait took {:?}",
+        t2.elapsed()
+    );
 }

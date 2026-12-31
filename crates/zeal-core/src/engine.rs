@@ -6697,6 +6697,7 @@ async fn run_until_verified(
         match run_res {
             Ok(()) => {}
             Err(AgentError::Cancelled) => return TurnEnd::Cancelled,
+            Err(_) if scope.cancel.is_cancelled() => return TurnEnd::Cancelled,
             Err(err) => return TurnEnd::Failed(err.to_string()),
         }
 

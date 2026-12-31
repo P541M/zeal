@@ -862,18 +862,27 @@ pub(crate) fn render_composer(
                                     )
                                 })
                                 .when(running, |row| {
+                                    let is_cancelling = state.is_cancelling();
                                     row.child(
                                         div()
                                             .id("stop-turn-btn")
-                                            .when(!state.cancelling, |el| el.cursor_pointer())
                                             .flex_shrink_0()
                                             .size(px(28.0))
                                             .rounded_full()
                                             .border_1()
                                             .border_color(ThemeTokens::color(tokens.border_subtle))
                                             .bg(ThemeTokens::color(tokens.surface_subtle))
-                                            .hover(|s| {
-                                                s.bg(ThemeTokens::color(tokens.surface_active_item))
+                                            .when(is_cancelling, |el| el.opacity(0.55))
+                                            .when(!is_cancelling, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(ThemeTokens::color(
+                                                            tokens.surface_active_item,
+                                                        ))
+                                                    })
+                                                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                                                        app.stop_turn(cx);
+                                                    }))
                                             })
                                             .flex()
                                             .items_center()
@@ -881,14 +890,14 @@ pub(crate) fn render_composer(
                                             .child(lucide_icon(
                                                 Icon::Square,
                                                 12.0,
-                                                if state.cancelling {
+                                                if is_cancelling {
                                                     tokens.text_muted
                                                 } else {
                                                     tokens.text_primary
                                                 },
                                             ))
                                             .tooltip(text_tooltip(
-                                                if state.cancelling {
+                                                if is_cancelling {
                                                     "Stopping…"
                                                 } else if waiting > 0 {
                                                     "Stop this turn and the waiting messages (Esc)"
@@ -896,10 +905,7 @@ pub(crate) fn render_composer(
                                                     "Stop this turn (Esc)"
                                                 },
                                                 tokens,
-                                            ))
-                                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                                app.stop_turn(cx);
-                                            })),
+                                            )),
                                     )
                                 }),
                         ),

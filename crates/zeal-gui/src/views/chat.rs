@@ -404,6 +404,64 @@ pub(crate) fn render_chat_canvas(
         ));
     }
 
+    if app.state.streaming && app.state.is_cancelling() {
+        column = column.child(
+            div()
+                .id("turn-stopping-cue")
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(
+                    ZealMark::rest(21.0)
+                        .foreground(tokens)
+                        .reduced_motion(app.state.appearance.reduced_motion),
+                )
+                .child("Stopping…"),
+        );
+    } else if app.state.waiting_for_first_event() {
+        let elapsed = app.state.turn_started_at.map(|t| t.elapsed());
+        let show_breathe = elapsed.is_some_and(|d| d.as_millis() >= 180);
+        let elapsed_secs = elapsed.map(|d| d.as_secs());
+        let show_timer =
+            !app.state.appearance.reduced_motion && elapsed_secs.is_some_and(|secs| secs >= 2);
+        column = column.child(
+            div()
+                .id("turn-waiting-cue")
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(
+                    ZealMark::breathe_when(show_breathe, app.state.turn_started_at)
+                        .size_px(21.0)
+                        .foreground(tokens)
+                        .reduced_motion(app.state.appearance.reduced_motion),
+                )
+                .child("Waiting for response…")
+                .when(show_timer, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono_family)
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!("{}s", elapsed_secs.unwrap_or(0))),
+                    )
+                }),
+        );
+    }
+
     let active_approval = app.state.active_pending_approval();
     let starter_actions = if app.state.is_launchpad() {
         super::launchpad::render_starter_actions(app, tokens, cx)

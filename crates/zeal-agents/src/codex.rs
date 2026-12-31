@@ -13,9 +13,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +22,9 @@ use zeal_protocol::{AdvertisedModel, BackendKind};
 
 /// Wait for an answer or cancellation unless the caller sets a finite timeout.
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::MAX;
+
+/// Maximum wait for Codex startup handshake (`initialize`, `thread/start|resume`, `turn/start`).
+pub const DEFAULT_STARTUP_TIMEOUT: Duration = crate::DEFAULT_STARTUP_TIMEOUT;
 
 /// Provider credentials intentionally inherited by the Codex CLI on the default account.
 pub(crate) const ALLOWED_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "AZURE_OPENAI_API_KEY"];
@@ -121,6 +122,8 @@ pub struct CodexConfig {
     pub binary: PathBuf,
     pub extra_args: Vec<String>,
     pub permission_timeout: Duration,
+    /// Maximum time allowed for the `initialize` → `thread/start|resume` → `turn/start` handshake.
+    pub startup_timeout: Duration,
     /// Named account directory (`CODEX_HOME`), or `None` for the default account.
     pub config_dir: Option<PathBuf>,
 }
@@ -131,6 +134,7 @@ impl Default for CodexConfig {
             binary: PathBuf::from("codex"),
             extra_args: Vec::new(),
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             config_dir: None,
         }
     }
@@ -252,7 +256,8 @@ impl AgentBackend for CodexBackend {
                 })?;
             let mut stderr_pipe = managed.child_mut().stderr.take();
 
-            let stderr_task = tokio::spawn(async move {
+            let spawn_started = tokio::time::Instant::now();
+            let mut stderr_task = tokio::spawn(async move {
                 let mut buf = String::new();
                 if let Some(ref mut stderr) = stderr_pipe {
                     let _ = stderr.read_to_string(&mut buf).await;
@@ -260,20 +265,27 @@ impl AgentBackend for CodexBackend {
                 buf
             });
 
-            let proto_res = run_jsonrpc_protocol(
+            let proto_res = run_jsonrpc_protocol_with_timeouts(
                 BufReader::new(stdout),
                 stdin,
                 req,
                 event_tx,
                 on_permission,
                 self.config.permission_timeout,
+                self.config.startup_timeout,
                 cancel.clone(),
             )
             .await;
 
-            managed.kill_tree();
-            let _ = managed.wait().await;
-            let stderr_text = stderr_task.await.unwrap_or_default();
+            let cleanup_started = tokio::time::Instant::now();
+            let stderr_text =
+                crate::kill_wait_and_drain_stderr(&mut managed, &mut stderr_task, "Codex").await;
+            debug!(
+                total_ms = spawn_started.elapsed().as_millis() as u64,
+                cleanup_ms = cleanup_started.elapsed().as_millis() as u64,
+                ok = proto_res.is_ok(),
+                "codex turn cleanup complete"
+            );
 
             if let Err(err) = proto_res {
                 return Err(crate::with_redacted_stderr(err, &stderr_text));
@@ -286,8 +298,8 @@ impl AgentBackend for CodexBackend {
 /// Runs the bidirectional `codex app-server` JSON-RPC 2.0 protocol over generic
 /// async streams (used both in production and in recorded-transcript contract tests).
 pub async fn run_jsonrpc_protocol<R, W>(
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     req: BackendTurnRequest,
     event_tx: mpsc::Sender<BackendEvent>,
     on_permission: PermissionCallback,
@@ -298,6 +310,46 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    run_jsonrpc_protocol_with_timeouts(
+        reader,
+        writer,
+        req,
+        event_tx,
+        on_permission,
+        permission_timeout,
+        DEFAULT_STARTUP_TIMEOUT,
+        cancel,
+    )
+    .await
+}
+
+/// Runs the Codex JSON-RPC 2.0 protocol with an explicit startup handshake timeout.
+///
+/// The startup deadline covers `initialize`, `thread/start|resume`, and `turn/start`.
+/// Once `turn/start` is acknowledged, reads are unbounded so active model work and
+/// tool runs never time out prematurely; permission waits respect `permission_timeout`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_jsonrpc_protocol_with_timeouts<R, W>(
+    mut reader: R,
+    mut writer: W,
+    req: BackendTurnRequest,
+    event_tx: mpsc::Sender<BackendEvent>,
+    on_permission: PermissionCallback,
+    permission_timeout: Duration,
+    startup_timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(), AgentError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let proto_started = tokio::time::Instant::now();
+    let startup_deadline = if startup_timeout == Duration::MAX {
+        None
+    } else {
+        proto_started.checked_add(startup_timeout)
+    };
+
     let init_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -309,13 +361,22 @@ where
             }
         }
     });
-    write_jsonrpc(&mut writer, &init_req).await?;
+    crate::write_json_line_cancellable(
+        &mut writer,
+        &init_req,
+        crate::remaining_deadline_timeout(startup_deadline),
+        &cancel,
+        "Codex",
+        "initialize",
+    )
+    .await?;
 
     let mut stage = ProtocolStage::AwaitingInit;
     let mut active_thread_id: Option<String> = None;
     let mut active_turn_id: Option<String> = None;
     let mut effective_model: Option<String> = None;
     let mut announced_model: Option<String> = None;
+    let mut saw_first_event = false;
     let mut file_change_paths: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     let mut saw_completed = false;
@@ -323,17 +384,59 @@ where
 
     loop {
         line.clear();
-        let read_res = tokio::select! {
-            () = cancel.cancelled() => {
-                if let Some(tid) = active_thread_id.as_deref() {
-                    let _ = send_turn_interrupt(&mut writer, tid, active_turn_id.as_deref()).await;
+        let read_res = if stage != ProtocolStage::Streaming
+            && let Some(deadline) = startup_deadline
+        {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    if let Some(tid) = active_thread_id.as_deref() {
+                        best_effort_interrupt(&mut writer, tid, active_turn_id.as_deref()).await;
+                    }
+                    debug!(
+                        stage = stage.label(),
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "codex turn cancelled during startup"
+                    );
+                    return Err(AgentError::Cancelled);
                 }
-                return Err(AgentError::Cancelled);
+                () = tokio::time::sleep_until(deadline) => {
+                    debug!(
+                        stage = stage.label(),
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "codex startup timed out"
+                    );
+                    return Err(AgentError::Protocol(format!(
+                        "Codex timed out during startup waiting for {} response after {}",
+                        stage.label(),
+                        crate::format_timeout_duration(startup_timeout),
+                    )));
+                }
+                res = reader.read_line(&mut line) => res,
             }
-            res = reader.read_line(&mut line) => res,
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    if let Some(tid) = active_thread_id.as_deref() {
+                        best_effort_interrupt(&mut writer, tid, active_turn_id.as_deref()).await;
+                    }
+                    debug!(
+                        stage = stage.label(),
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "codex turn cancelled"
+                    );
+                    return Err(AgentError::Cancelled);
+                }
+                res = reader.read_line(&mut line) => res,
+            }
         };
 
-        let bytes = read_res?;
+        let bytes = match read_res {
+            Ok(n) => n,
+            Err(_) if cancel.is_cancelled() => return Err(AgentError::Cancelled),
+            Err(err) => return Err(AgentError::Io(err)),
+        };
         if bytes == 0 {
             break;
         }
@@ -358,24 +461,51 @@ where
             && let Some(resp_id) = id
         {
             if let Some(err_obj) = msg.get("error") {
+                let raw = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err_obj.to_string());
+                let detail = zeal_protocol::redact_secrets(&raw);
                 return Err(AgentError::Protocol(format!(
-                    "Codex RPC error on id {resp_id}: {err_obj}"
+                    "Codex {} error: {detail}",
+                    stage.label()
                 )));
             }
             let result = msg.get("result").unwrap_or(&Value::Null);
             match (stage, resp_id.as_i64()) {
                 (ProtocolStage::AwaitingInit, Some(1)) => {
-                    write_jsonrpc(
+                    debug!(
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "codex initialize acknowledged"
+                    );
+                    crate::write_json_line_cancellable(
                         &mut writer,
                         &json!({ "jsonrpc": "2.0", "method": "initialized" }),
+                        crate::remaining_deadline_timeout(startup_deadline),
+                        &cancel,
+                        "Codex",
+                        "initialized",
                     )
                     .await?;
 
                     let thread_req = build_thread_request(&req);
-                    write_jsonrpc(&mut writer, &thread_req).await?;
+                    crate::write_json_line_cancellable(
+                        &mut writer,
+                        &thread_req,
+                        crate::remaining_deadline_timeout(startup_deadline),
+                        &cancel,
+                        "Codex",
+                        "thread",
+                    )
+                    .await?;
                     stage = ProtocolStage::AwaitingThread;
                 }
                 (ProtocolStage::AwaitingThread, Some(2)) => {
+                    debug!(
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "codex thread acknowledged"
+                    );
                     let tid = result
                         .pointer("/thread/id")
                         .and_then(Value::as_str)
@@ -399,13 +529,25 @@ where
                         return Err(AgentError::Cancelled);
                     }
                     let turn_req = build_turn_start_request(&tid, &req);
-                    write_jsonrpc(&mut writer, &turn_req).await?;
+                    crate::write_json_line_cancellable(
+                        &mut writer,
+                        &turn_req,
+                        crate::remaining_deadline_timeout(startup_deadline),
+                        &cancel,
+                        "Codex",
+                        "turn/start",
+                    )
+                    .await?;
                     stage = ProtocolStage::AwaitingTurnStart;
                 }
                 (ProtocolStage::AwaitingTurnStart, Some(3)) => {
                     if let Some(turn_id) = result.pointer("/turn/id").and_then(Value::as_str) {
                         active_turn_id = Some(turn_id.to_string());
                     }
+                    debug!(
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "codex turn/start acknowledged"
+                    );
                     stage = ProtocolStage::Streaming;
                 }
                 _ => {
@@ -475,28 +617,26 @@ where
                         "id": req_id,
                         "result": { "decision": "decline" },
                     });
-                    write_jsonrpc(&mut writer, &decline).await?;
+                    crate::write_json_line_cancellable(
+                        &mut writer,
+                        &decline,
+                        crate::WRITE_TIMEOUT,
+                        &cancel,
+                        "Codex",
+                        "decline unknown request",
+                    )
+                    .await?;
                     continue;
                 }
             };
 
             let reply_fut = on_permission(query);
             let reply = tokio::select! {
+                biased;
                 () = cancel.cancelled() => {
-                    let decline = json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": { "decision": "decline" },
-                    });
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        write_jsonrpc(&mut writer, &decline),
-                    ).await;
+                    best_effort_decline(&mut writer, req_id).await;
                     if let Some(tid) = active_thread_id.as_deref() {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(250),
-                            send_turn_interrupt(&mut writer, tid, active_turn_id.as_deref()),
-                        ).await;
+                        best_effort_interrupt(&mut writer, tid, active_turn_id.as_deref()).await;
                     }
                     return Err(AgentError::Cancelled);
                 }
@@ -504,15 +644,7 @@ where
                     match timed {
                         Ok(reply) => reply,
                         Err(_) => {
-                            let decline = json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": { "decision": "decline" },
-                            });
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(250),
-                                write_jsonrpc(&mut writer, &decline),
-                            ).await;
+                            best_effort_decline(&mut writer, req_id).await;
                             return Err(AgentError::PermissionTimeout);
                         }
                     }
@@ -528,7 +660,15 @@ where
                 "id": req_id,
                 "result": { "decision": decision },
             });
-            write_jsonrpc(&mut writer, &response).await?;
+            crate::write_json_line_cancellable(
+                &mut writer,
+                &response,
+                crate::WRITE_TIMEOUT,
+                &cancel,
+                "Codex",
+                "approval response",
+            )
+            .await?;
             continue;
         }
 
@@ -567,7 +707,10 @@ where
                             .or_else(|| Some(v.to_string()))
                     })
                     .unwrap_or_else(|| "turn failed".to_string());
-                return Err(AgentError::Protocol(format!("Codex turn failed: {detail}")));
+                return Err(AgentError::Protocol(format!(
+                    "Codex turn failed: {}",
+                    zeal_protocol::redact_secrets(&detail)
+                )));
             }
             for ev in map_notification(m, params) {
                 let proves_output = matches!(
@@ -577,18 +720,26 @@ where
                         | BackendEvent::ToolCallStarted { .. }
                         | BackendEvent::UsageUpdated { .. }
                 );
-                if proves_output
-                    && let Some(model) = effective_model.as_deref()
-                    && announced_model.as_deref() != Some(model)
-                {
-                    if event_tx
-                        .send(BackendEvent::ModelReported(model.to_string()))
-                        .await
-                        .is_err()
-                    {
-                        return Err(AgentError::Cancelled);
+                if proves_output {
+                    if !saw_first_event {
+                        saw_first_event = true;
+                        debug!(
+                            elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                            "codex first output event"
+                        );
                     }
-                    announced_model = Some(model.to_string());
+                    if let Some(model) = effective_model.as_deref()
+                        && announced_model.as_deref() != Some(model)
+                    {
+                        if event_tx
+                            .send(BackendEvent::ModelReported(model.to_string()))
+                            .await
+                            .is_err()
+                        {
+                            return Err(AgentError::Cancelled);
+                        }
+                        announced_model = Some(model.to_string());
+                    }
                 }
                 if ev == BackendEvent::TurnCompleted {
                     saw_completed = true;
@@ -603,11 +754,15 @@ where
         }
     }
 
-    let _ = writer.shutdown().await;
+    crate::best_effort_shutdown(&mut writer).await;
     if !saw_completed {
-        return Err(AgentError::Protocol(
-            "Codex stream ended before turn/completed".to_string(),
-        ));
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        return Err(AgentError::Protocol(format!(
+            "Codex stream ended before turn/completed (stage: {})",
+            stage.label()
+        )));
     }
     Ok(())
 }
@@ -620,6 +775,17 @@ enum ProtocolStage {
     Streaming,
 }
 
+impl ProtocolStage {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::AwaitingInit => "initialize",
+            Self::AwaitingThread => "thread/start",
+            Self::AwaitingTurnStart => "turn/start",
+            Self::Streaming => "streaming",
+        }
+    }
+}
+
 fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
     match method {
         "item/agentMessage/delta" => params
@@ -629,7 +795,7 @@ fn map_notification(method: &str, params: &Value) -> Vec<BackendEvent> {
             .map(|s| vec![BackendEvent::TokenDelta(s.to_string())])
             .unwrap_or_default(),
 
-        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => params
+        "item/reasoning/summaryTextDelta" => params
             .get("delta")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -990,16 +1156,16 @@ fn format_change_detail(changes: &Value) -> Option<String> {
     }
 }
 
-async fn send_turn_interrupt<W: AsyncWrite + Unpin>(
+async fn best_effort_interrupt<W: AsyncWrite + Unpin>(
     writer: &mut W,
     thread_id: &str,
     turn_id: Option<&str>,
-) -> Result<(), AgentError> {
+) {
     let mut params = json!({ "threadId": thread_id });
     if let Some(tid) = turn_id {
         params["turnId"] = json!(tid);
     }
-    write_jsonrpc(
+    crate::best_effort_write_json_line(
         writer,
         &json!({
             "jsonrpc": "2.0",
@@ -1007,20 +1173,18 @@ async fn send_turn_interrupt<W: AsyncWrite + Unpin>(
             "method": "turn/interrupt",
             "params": params,
         }),
+        "Codex",
     )
-    .await
+    .await;
 }
 
-async fn write_jsonrpc<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    value: &Value,
-) -> Result<(), AgentError> {
-    let mut encoded = serde_json::to_string(value)
-        .map_err(|err| AgentError::Protocol(format!("failed to encode Codex JSON-RPC: {err}")))?;
-    encoded.push('\n');
-    writer.write_all(encoded.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
+async fn best_effort_decline<W: AsyncWrite + Unpin>(writer: &mut W, req_id: &Value) {
+    let decline = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": { "decision": "decline" },
+    });
+    crate::best_effort_write_json_line(writer, &decline, "Codex").await;
 }
 
 fn is_projects_override(value: &str) -> bool {

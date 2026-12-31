@@ -403,6 +403,145 @@ pub trait AgentBackend: Send + Sync {
     }
 }
 
+/// Maximum wait for an external CLI startup handshake or first output line.
+pub const DEFAULT_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum wait for a normal protocol frame write to flush into a child's stdin pipe.
+pub(crate) const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Best-effort timeout for interrupt, decline, and shutdown writes during cancel or exit.
+pub(crate) const CANCEL_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Maximum wait for a child process to exit after termination or turn result.
+pub(crate) const EXIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Grace period to drain stderr after child termination.
+pub(crate) const STDERR_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+pub(crate) fn format_timeout_duration(duration: std::time::Duration) -> String {
+    if duration >= std::time::Duration::from_secs(1) {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+
+pub(crate) fn remaining_deadline_timeout(
+    deadline: Option<tokio::time::Instant>,
+) -> std::time::Duration {
+    deadline
+        .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+        .unwrap_or(WRITE_TIMEOUT)
+        .min(WRITE_TIMEOUT)
+}
+
+pub(crate) async fn write_json_line<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &serde_json::Value,
+    backend_label: &str,
+) -> Result<(), AgentError> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut encoded = serde_json::to_string(value).map_err(|err| {
+        AgentError::Protocol(format!("failed to encode {backend_label} JSON: {err}"))
+    })?;
+    encoded.push('\n');
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub(crate) async fn write_json_line_cancellable<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &serde_json::Value,
+    timeout: std::time::Duration,
+    cancel: &CancellationToken,
+    backend_label: &str,
+    stage: &str,
+) -> Result<(), AgentError> {
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(AgentError::Cancelled),
+        res = tokio::time::timeout(timeout, write_json_line(writer, value, backend_label)) => {
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Err(AgentError::Protocol(format!(
+                    "{backend_label} timed out writing {stage} after {}",
+                    format_timeout_duration(timeout),
+                ))),
+            }
+        }
+    }
+}
+
+pub(crate) async fn best_effort_write_json_line<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &serde_json::Value,
+    backend_label: &str,
+) {
+    let _ = tokio::time::timeout(
+        CANCEL_IO_TIMEOUT,
+        write_json_line(writer, value, backend_label),
+    )
+    .await;
+}
+
+pub(crate) async fn best_effort_shutdown<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W) {
+    use tokio::io::AsyncWriteExt;
+
+    let _ = tokio::time::timeout(CANCEL_IO_TIMEOUT, writer.shutdown()).await;
+}
+
+pub(crate) async fn wait_child_bounded(
+    managed: &mut SandboxedChild,
+    backend_label: &str,
+) -> Option<Result<std::process::ExitStatus, std::io::Error>> {
+    match tokio::time::timeout(EXIT_WAIT_TIMEOUT, managed.wait()).await {
+        Ok(res) => Some(res),
+        Err(_) => {
+            tracing::warn!(
+                backend = backend_label,
+                timeout_ms = EXIT_WAIT_TIMEOUT.as_millis() as u64,
+                "child did not exit within bounded wait"
+            );
+            None
+        }
+    }
+}
+
+pub(crate) async fn drain_stderr_bounded(
+    stderr_task: &mut tokio::task::JoinHandle<String>,
+    backend_label: &str,
+) -> String {
+    match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut *stderr_task).await {
+        Ok(joined) => joined.unwrap_or_default(),
+        Err(_) => {
+            stderr_task.abort();
+            tracing::debug!(
+                backend = backend_label,
+                timeout_ms = STDERR_DRAIN_TIMEOUT.as_millis() as u64,
+                "stderr drain timed out; aborting drain task"
+            );
+            String::new()
+        }
+    }
+}
+
+pub(crate) async fn kill_wait_and_drain_stderr(
+    managed: &mut SandboxedChild,
+    stderr_task: &mut tokio::task::JoinHandle<String>,
+    backend_label: &str,
+) -> String {
+    managed.kill_tree();
+    if let Some(Err(err)) = wait_child_bounded(managed, backend_label).await {
+        tracing::warn!(
+            backend = backend_label,
+            error = %err,
+            "wait after kill_tree failed"
+        );
+    }
+    drain_stderr_bounded(stderr_task, backend_label).await
+}
+
 async fn wait_for_permission<F: std::future::Future>(
     limit: std::time::Duration,
     reply: F,

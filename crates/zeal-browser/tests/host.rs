@@ -230,8 +230,11 @@ fn is_event(handle: usize, name: &str) -> bool {
     // SAFETY: the name ends in zero.
     let event = unsafe { OpenEventW(EVENT_ALL_ACCESS, 0, name.as_ptr()) };
     assert!(!event.is_null(), "the event does not exist");
+    // `event` can get the number `handle` only if that number was free, so then nothing
+    // was inherited.
     // SAFETY: `event` is open, and an invalid `handle` only makes the call fail.
-    let same = unsafe { CompareObjectHandles(handle as *mut std::ffi::c_void, event) } != 0;
+    let same = event as usize != handle
+        && unsafe { CompareObjectHandles(handle as *mut std::ffi::c_void, event) } != 0;
     // SAFETY: closes the handle that was opened above.
     unsafe { CloseHandle(event) };
     same
