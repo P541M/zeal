@@ -181,6 +181,11 @@ pub(crate) enum PaneResizeSide {
     FileExplorer,
 }
 
+type ReviewScrollSlot = (
+    gpui::UniformListScrollHandle,
+    Option<std::sync::Arc<crate::right_pane::ReviewRows>>,
+);
+
 /// Root GPUI view binding [`GuiState`] to [`GuiBridge`].
 pub struct ZealGuiApp {
     pub(crate) bridge: GuiBridge,
@@ -244,6 +249,10 @@ pub struct ZealGuiApp {
     pub(crate) model_list_scroll: ScrollHandle,
     pub(crate) branch_menu_scroll: ScrollHandle,
     pub(crate) branch_picker_scroll: ScrollHandle,
+    /// Scroll handles and last rendered virtualized row sets for Review tabs,
+    /// keyed by `(tab_id, ReviewListMode)`.
+    pub(crate) review_list_scrolls:
+        HashMap<(u64, crate::right_pane::ReviewListMode), ReviewScrollSlot>,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
@@ -479,6 +488,7 @@ impl ZealGuiApp {
             model_list_scroll: ScrollHandle::new(),
             branch_menu_scroll: ScrollHandle::new(),
             branch_picker_scroll: ScrollHandle::new(),
+            review_list_scrolls: HashMap::new(),
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
             project_expand_anims: HashMap::new(),
@@ -3846,19 +3856,22 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
-        if let Some(removed) = self.state.right_pane.close_tab_id(id)
-            && removed.kind == RightPaneTab::Terminal
-        {
-            self.terminal_areas.remove(&id);
-            if removed.instance > 1
-                && let Some(base_sid) = self.state.active_session_id.as_deref()
-            {
-                let term_key =
-                    crate::right_pane::RightPaneState::terminal_key_for_entry(base_sid, removed);
-                self.state.right_pane.terminals.remove(&term_key);
-                self.send(ClientCommand::CloseTerminal {
-                    session_id: term_key,
-                });
+        if let Some(removed) = self.state.right_pane.close_tab_id(id) {
+            self.review_list_scrolls
+                .retain(|(tab_id, _), _| *tab_id != id);
+            if removed.kind == RightPaneTab::Terminal {
+                self.terminal_areas.remove(&id);
+                if removed.instance > 1
+                    && let Some(base_sid) = self.state.active_session_id.as_deref()
+                {
+                    let term_key = crate::right_pane::RightPaneState::terminal_key_for_entry(
+                        base_sid, removed,
+                    );
+                    self.state.right_pane.terminals.remove(&term_key);
+                    self.send(ClientCommand::CloseTerminal {
+                        session_id: term_key,
+                    });
+                }
             }
         }
         match self.state.right_pane.visible_tab() {

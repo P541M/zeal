@@ -242,7 +242,7 @@ pub(super) fn render_files_diffs_section(
         .child(setting_row(
             app,
             "Word wrap",
-            Some("Wrap long lines instead of scrolling sideways. The Files viewer can override this for one tab."),
+            Some("Wrap long lines instead of scrolling sideways. Files and Review tabs can override this."),
             toggle("word_wrap", files.word_wrap, cx),
             tokens,
         ))
@@ -258,7 +258,7 @@ pub(super) fn render_files_diffs_section(
         .child(setting_row(
             app,
             "Open changed files",
-            Some("Review shows diffs when it first lists files, for up to 10 of them. Open files share 1000 diff lines."),
+            Some("Review shows diffs when it first lists files, for up to 10 of them."),
             toggle("expand_diffs", files.expand_diffs, cx),
             tokens,
         ))
