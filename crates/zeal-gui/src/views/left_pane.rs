@@ -5,7 +5,9 @@ use crate::actions::{InputFocus, PendingConfirmation, sanitize_single_line};
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::icons::{Icon, lucide_icon};
 use crate::right_pane::{
-    DEFAULT_SIDEBAR_TASK_ROWS, LeftPaneState, format_relative_time, is_running, session_activity_ts,
+    DEFAULT_SIDEBAR_TASK_ROWS, LeftPaneState, PROJECT_MENU_WIDTH_PX, archived_list_height,
+    format_relative_time, hit_test_project_header, is_running, project_menu_position,
+    session_activity_ts,
 };
 use crate::shortcuts::ShortcutAction;
 use crate::theme::{ThemeTokens, font_size, radius};
@@ -24,6 +26,7 @@ fn keyed_element_id(prefix: &str, key: &str) -> SharedString {
 pub(crate) fn render_left_pane(
     app: &ZealGuiApp,
     width: f32,
+    window_height: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -72,7 +75,9 @@ pub(crate) fn render_left_pane(
     } else {
         0
     };
-    let archived = state.left_pane.archived_sessions(&state.sessions);
+    let archived = state
+        .left_pane
+        .archived_sessions_oldest_first(&state.sessions);
 
     let open_menu_sid = state.left_pane.thread_menu_session_id.clone();
     let open_proj_ws = state.left_pane.project_menu_workspace.clone();
@@ -95,6 +100,7 @@ pub(crate) fn render_left_pane(
     let active_drag = app.project_drag.as_ref().filter(|d| d.active);
     let project_order_snapshot: Vec<String> = grouped.iter().map(|(ws, _)| ws.clone()).collect();
     app.project_header_bounds.borrow_mut().clear();
+    *app.left_threads_scroll_bounds.borrow_mut() = None;
 
     let has_any_rows = !pinned.is_empty()
         || !unassigned.is_empty()
@@ -168,6 +174,7 @@ pub(crate) fn render_left_pane(
             .cursor_pointer()
             .w_full()
             .h(px(row_h))
+            .flex_shrink_0()
             .px(px(if nested { 8.0 } else { 10.0 }))
             .rounded(px(radius::ROW))
             .flex()
@@ -463,6 +470,7 @@ pub(crate) fn render_left_pane(
                 let grp = format!("ws-hdr-grp-{proj_idx}");
                 let ws_for_plus = ws_root.clone();
                 let ws_for_menu = ws_root.clone();
+                let ws_for_rclick = ws_root.clone();
                 let ws_for_drag = ws_root.clone();
                 let name_for_drag = display_name.clone();
                 let order_for_drag = project_order_snapshot.clone();
@@ -477,6 +485,7 @@ pub(crate) fn render_left_pane(
                     .cursor_pointer()
                     .w_full()
                     .h(px(proj_hdr_h))
+                    .flex_shrink_0()
                     .when(proj_idx > 0, |el| el.mt_1())
                     .px_2()
                     .rounded(px(radius::ROW))
@@ -498,12 +507,28 @@ pub(crate) fn render_left_pane(
                             );
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, ev: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                            app.state.left_pane.open_project_menu(
+                                ws_for_rclick.clone(),
+                                (
+                                    f32::from(ev.position.x).round() as i32,
+                                    f32::from(ev.position.y).round() as i32,
+                                ),
+                            );
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         canvas(
                             move |bounds, _w, _cx| {
                                 bounds_slot.borrow_mut().push((
                                     ws_for_bounds.clone(),
+                                    f32::from(bounds.origin.x),
                                     f32::from(bounds.origin.y),
+                                    f32::from(bounds.size.width),
                                     f32::from(bounds.size.height),
                                 ));
                             },
@@ -608,19 +633,19 @@ pub(crate) fn render_left_pane(
                                     )
                                     .on_click(cx.listener(move |app, ev: &ClickEvent, _w, cx| {
                                         cx.stop_propagation();
-                                        app.state.left_pane.close_thread_menu();
                                         if app.state.left_pane.project_menu_workspace.as_deref()
                                             == Some(ws_for_menu.as_str())
                                         {
                                             app.state.left_pane.close_project_menu();
                                         } else {
                                             let pos = ev.position();
-                                            app.state.left_pane.project_menu_workspace =
-                                                Some(ws_for_menu.clone());
-                                            app.state.left_pane.project_menu_anchor = Some((
-                                                f32::from(pos.x).round() as i32,
-                                                f32::from(pos.y).round() as i32,
-                                            ));
+                                            app.state.left_pane.open_project_menu(
+                                                ws_for_menu.clone(),
+                                                (
+                                                    f32::from(pos.x).round() as i32,
+                                                    f32::from(pos.y).round() as i32,
+                                                ),
+                                            );
                                         }
                                         cx.notify();
                                     })),
@@ -637,6 +662,7 @@ pub(crate) fn render_left_pane(
                 let sessions_col = div()
                     .w_full()
                     .h(px((full_h * expand_progress).round()))
+                    .flex_shrink_0()
                     .overflow_hidden()
                     .opacity(expand_progress)
                     .pl(px(14.0))
@@ -656,47 +682,6 @@ pub(crate) fn render_left_pane(
                             })),
                     );
                 scroll = scroll.child(sessions_col);
-            }
-        }
-
-        if !archived.is_empty() {
-            let expanded = state.left_pane.show_archived;
-            scroll = scroll.child(
-                div()
-                    .id("archived-hdr")
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(row_h))
-                    .px_2p5()
-                    .rounded(px(radius::ROW))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_size(px(font_size::SECTION_HEADER))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(lucide_icon(
-                        if expanded {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        12.0,
-                        tokens.icon_muted(),
-                    ))
-                    .child(lucide_icon(Icon::Archive, 11.0, tokens.icon_muted()))
-                    .child(format!("Archived ({})", archived.len()))
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.state.left_pane.show_archived = !app.state.left_pane.show_archived;
-                        cx.notify();
-                    })),
-            );
-            if expanded {
-                for s in archived {
-                    let uid = row_uid;
-                    row_uid += 1;
-                    scroll = scroll.child(render_session_row(s, uid, false, cx));
-                }
             }
         }
 
@@ -1273,6 +1258,132 @@ pub(crate) fn render_left_pane(
         30.0
     };
 
+    let archived_section = if archived.is_empty() {
+        None
+    } else {
+        let expanded = state.left_pane.show_archived;
+        let archived_count = archived.len();
+        let expand_progress = app.archived_expand_value.clamp(0.0, 1.0);
+        let titlebar_h = if state.appearance.density.is_compact() {
+            34.0
+        } else {
+            38.0
+        };
+        let top_actions_h = 8.0 + 4.0 * action_row_h + 3.0 * 2.0;
+        let settings_h = 4.0 + action_row_h + 8.0;
+        let archived_hdr_h = row_h + 7.0;
+        let tasks_h = if tasks_section.is_some() {
+            if state.left_pane.tasks_section_collapsed {
+                row_h + 16.0
+            } else {
+                row_h + 16.0 + 140.0
+            }
+        } else {
+            0.0
+        };
+        let pane_gaps_h = if tasks_section.is_some() { 24.0 } else { 16.0 };
+        let available_lists_h = (window_height
+            - titlebar_h
+            - 8.0
+            - top_actions_h
+            - tasks_h
+            - archived_hdr_h
+            - settings_h
+            - pane_gaps_h)
+            .max(0.0);
+        let visible_h = archived_list_height(archived_count, row_h, available_lists_h);
+        let mut section = div()
+            .id("archived-section")
+            .flex_shrink_0()
+            .pt_1()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        if expand_progress > 0.005 {
+            let list_rows = archived
+                .into_iter()
+                .map(|s| {
+                    let uid = row_uid;
+                    row_uid += 1;
+                    render_session_row(s, uid, true, cx)
+                })
+                .collect::<Vec<_>>();
+            section = section.child(
+                div()
+                    .id("archived-expand-clip")
+                    .w_full()
+                    .h(px((visible_h * expand_progress).round()))
+                    .overflow_hidden()
+                    .opacity(expand_progress)
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("archived-scroll")
+                            .flex_shrink_0()
+                            .relative()
+                            .w_full()
+                            .h(px(visible_h))
+                            .overflow_y_scroll()
+                            .track_scroll(&app.archived_scroll)
+                            .pl(px(14.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .pl(px(8.0))
+                                    .pb(px(2.0))
+                                    .border_l_1()
+                                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .children(list_rows),
+                            ),
+                    ),
+            );
+        }
+
+        section = section.child(
+            div()
+                .id("archived-hdr")
+                .cursor_pointer()
+                .w_full()
+                .h(px(row_h))
+                .px_2p5()
+                .rounded(px(radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(font_size::SECTION_HEADER))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .tooltip(text_tooltip("Toggle archived chats", tokens))
+                .child(lucide_icon(
+                    if expanded {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    12.0,
+                    tokens.icon_muted(),
+                ))
+                .child(lucide_icon(Icon::Archive, 11.0, tokens.icon_muted()))
+                .child(format!("Archived ({archived_count})"))
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    let next = !app.state.left_pane.show_archived;
+                    app.state.left_pane.show_archived = next;
+                    if next {
+                        app.archived_scroll.scroll_to_bottom();
+                    }
+                    cx.notify();
+                })),
+        );
+
+        Some(section.into_any_element())
+    };
+
     div()
         .id("left-pane")
         .w(px(width))
@@ -1424,54 +1535,85 @@ pub(crate) fn render_left_pane(
         )
         .child(
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .px_2()
                 .flex()
                 .flex_col()
-                .child(threads_section),
+                .child(threads_section)
+                .child(
+                    canvas(
+                        {
+                            let slot = app.left_threads_scroll_bounds.clone();
+                            move |bounds, _w, _cx| {
+                                *slot.borrow_mut() = Some((
+                                    f32::from(bounds.origin.x),
+                                    f32::from(bounds.origin.y),
+                                    f32::from(bounds.size.width),
+                                    f32::from(bounds.size.height),
+                                ));
+                            }
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                ),
         )
         // Tasks & Subagents (omitted completely when empty so sessions reclaim vertical space)
         .when_some(tasks_section, |pane, section| pane.child(section))
-        // Clean, unboxed bottom Settings footer row flush with sidebar padding
+        // Stationary bottom Archived disclosure + Settings footer flush with sidebar padding
         .child(
-            div().px_2().pb_2().pt_1().child(
-                div()
-                    .id("left-settings-btn")
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(action_row_h))
-                    .px_2p5()
-                    .rounded(px(radius::ROW))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(lucide_icon(Icon::Settings, 14.0, tokens.text_secondary))
-                            .child(
-                                div()
-                                    .text_size(px(font_size::BASE))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.text_primary))
-                                    .child("Settings"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(font_size::CAPTION))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(state.shortcuts.label(ShortcutAction::Settings)),
-                    )
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        let section = app.state.settings.section;
-                        app.open_settings(section, cx);
-                    })),
-            ),
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .pb_2()
+                .pt_1()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .when_some(archived_section, |footer, section| footer.child(section))
+                .child(
+                    div()
+                        .id("left-settings-btn")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(action_row_h))
+                        .px_2p5()
+                        .rounded(px(radius::ROW))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(lucide_icon(Icon::Settings, 14.0, tokens.text_secondary))
+                                .child(
+                                    div()
+                                        .text_size(px(font_size::BASE))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .child("Settings"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(font_size::CAPTION))
+                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                .child(state.shortcuts.label(ShortcutAction::Settings)),
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            let section = app.state.settings.section;
+                            app.open_settings(section, cx);
+                        })),
+                ),
         )
 }
 
@@ -1858,17 +2000,11 @@ pub(crate) fn render_project_menu_overlay(
         .state
         .left_pane
         .project_menu_anchor
-        .map(|(x, y)| (x as f32, y as f32))
-        .unwrap_or((180.0, 120.0));
+        .unwrap_or((180, 120));
 
-    let menu_w = 186.0_f32;
-    let menu_h = 166.0_f32;
-    let left_px = (anchor_x + 8.0)
-        .min((window_width - menu_w - 12.0).max(8.0))
-        .max(8.0);
-    let top_px = (anchor_y - 8.0)
-        .min((window_height - menu_h - 12.0).max(48.0))
-        .max(48.0);
+    let menu_w = PROJECT_MENU_WIDTH_PX;
+    let (left_px, top_px) =
+        project_menu_position((anchor_x, anchor_y), window_width, window_height);
 
     let pin_ws = ws_root.clone();
     let rename_ws = ws_root.clone();
@@ -1886,10 +2022,34 @@ pub(crate) fn render_project_menu_overlay(
             .top_0()
             .left_0()
             .size_full()
-            .on_click(cx.listener(|app, _ev, _w, cx| {
+            .on_click(cx.listener(|app, _ev, window, cx| {
                 app.state.left_pane.close_project_menu();
+                app.focus_handle.focus(window);
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|app, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let px_x = f32::from(ev.position.x);
+                    let px_y = f32::from(ev.position.y);
+                    let headers = app.project_header_bounds.borrow();
+                    let clip = *app.left_threads_scroll_bounds.borrow();
+                    if let Some(target_ws) = hit_test_project_header(&headers, clip, px_x, px_y) {
+                        let target_ws = target_ws.to_string();
+                        drop(headers);
+                        app.state.left_pane.open_project_menu(
+                            target_ws,
+                            (px_x.round() as i32, px_y.round() as i32),
+                        );
+                    } else {
+                        drop(headers);
+                        app.state.left_pane.close_project_menu();
+                        app.focus_handle.focus(window);
+                    }
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .id("project-menu-popover")
@@ -1907,6 +2067,12 @@ pub(crate) fn render_project_menu_overlay(
                     .flex()
                     .flex_col()
                     .gap_0p5()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_click(cx.listener(|_app, _ev, _w, cx| {
                         cx.stop_propagation();
                     }))
