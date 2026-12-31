@@ -2,7 +2,7 @@
 
 use crate::actions::sanitize_single_line;
 use crate::anim::{ease_out_cubic, popup_duration};
-use crate::branch_picker::BranchPicker;
+use crate::branch_picker::{BranchPicker, BranchRowTarget};
 use crate::icons::{Icon, lucide_icon};
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
@@ -11,26 +11,36 @@ use gpui::{
     MouseDownEvent, ParentElement, Styled, div, point, prelude::*, px, rgba,
 };
 
-const PICKER_W_PX: f32 = 300.0;
-const LIST_MAX_H_PX: f32 = 208.0;
-const NAME_CHARS: usize = 36;
+const PICKER_W_PX: f32 = 272.0;
+const LIST_MAX_H_PX: f32 = 196.0;
+const HEADER_REPO_CHARS: usize = 16;
+const HEADER_BRANCH_CHARS: usize = 16;
+const NAME_CHARS: usize = 34;
 /// Leaves room for "in a worktree".
-const BUSY_NAME_CHARS: usize = 23;
+const BUSY_NAME_CHARS: usize = 20;
+/// Outer horizontal inset matching `px_1p5` (6px) wrapper + `px_2` (8px) row padding.
+const CONTENT_INSET_X_PX: f32 = 14.0;
 
-/// gpui cuts overflowing text without a mark, and both ends of a branch name tell it apart.
+/// gpui cuts overflowing text without a mark, so keep a shorter prefix and preserve
+/// the distinguishing suffix of long branch names.
 fn elide_middle(name: &str, max: usize) -> String {
     let count = name.chars().count();
     if count <= max {
         return name.to_string();
     }
-    let head: String = name.chars().take(max / 2).collect();
-    let tail: String = name.chars().skip(count - (max - max / 2 - 1)).collect();
+    if max <= 1 {
+        return "…".to_string();
+    }
+    let head_len = (max * 2 / 5).max(1);
+    let tail_len = max.saturating_sub(head_len + 1);
+    let head: String = name.chars().take(head_len).collect();
+    let tail: String = name.chars().skip(count - tail_len).collect();
     format!("{head}…{tail}")
 }
 
 fn note(text: String, color: u32) -> gpui::Div {
     div()
-        .px_3()
+        .px(px(CONTENT_INSET_X_PX))
         .py_1()
         .text_size(px(font_size::CAPTION))
         .text_color(ThemeTokens::color(color))
@@ -44,17 +54,37 @@ pub(super) fn render_branch_picker(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let list = picker.list.as_ref();
+    let scope = picker.scope.clone();
     let unavailable = list.and_then(|list| list.unavailable.clone());
-    let head = list.and_then(|list| {
-        list.current
-            .as_ref()
-            .map(|name| format!("on {}", sanitize_single_line(name)))
-            .or_else(|| {
-                list.detached_at
-                    .as_ref()
-                    .map(|commit| format!("Detached at {commit}"))
-            })
-    });
+    let project = list.map_or_else(
+        || "Branches".to_string(),
+        |list| sanitize_single_line(&list.project),
+    );
+    let project_label = if list.is_some() {
+        elide_middle(&project, HEADER_REPO_CHARS)
+    } else {
+        project.clone()
+    };
+    let (head, head_tooltip) = match list {
+        Some(list) => {
+            if let Some(name) = list.current.as_ref() {
+                let clean = sanitize_single_line(name);
+                (
+                    Some(format!("on {}", elide_middle(&clean, HEADER_BRANCH_CHARS))),
+                    Some(format!("{project} on {clean}")),
+                )
+            } else if let Some(commit) = list.detached_at.as_ref() {
+                let clean = sanitize_single_line(commit);
+                (
+                    Some(format!("Detached at {clean}")),
+                    Some(format!("{project} · Detached at {clean}")),
+                )
+            } else {
+                (None, Some(project.clone()))
+            }
+        }
+        None => (None, None),
+    };
 
     let mut card = div()
         .id("branch-picker")
@@ -80,29 +110,37 @@ pub(super) fn render_branch_picker(
         .gap(px(2.0))
         .child(
             div()
-                .px_3()
+                .id("branch-picker-header")
+                .w_full()
+                .min_w_0()
+                .px(px(CONTENT_INSET_X_PX))
                 .py_0p5()
                 .flex()
                 .items_baseline()
-                .gap_2()
+                .gap_1p5()
+                .overflow_hidden()
                 .text_size(px(font_size::TRIGGER))
+                .when_some(head_tooltip, |row, tip| {
+                    row.tooltip(text_tooltip(tip, tokens))
+                })
                 .child(
                     div()
                         .min_w_0()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(list.map_or_else(
-                            || "Branches".to_string(),
-                            |list| sanitize_single_line(&list.project),
-                        )),
+                        .child(project_label),
                 )
                 .when_some(head, |row, head| {
                     row.child(
                         div()
+                            .flex_1()
                             .min_w_0()
+                            .whitespace_nowrap()
                             .truncate()
-                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(head),
                     )
                 }),
@@ -118,33 +156,69 @@ pub(super) fn render_branch_picker(
 
     let query = sanitize_single_line(&picker.query);
     card = card.child(
-        div().px_1p5().child(
+        div().w_full().min_w_0().px_1p5().child(
             div()
+                .w_full()
+                .min_w_0()
                 .px_2()
                 .py_1()
                 .rounded(px(radius::CONTROL))
+                .border_1()
+                .border_color(ThemeTokens::color(tokens.border_subtle))
                 .bg(ThemeTokens::color(tokens.surface_input_subtle))
                 .flex()
                 .items_center()
                 .gap_1p5()
+                .overflow_hidden()
                 .text_size(px(font_size::TRIGGER))
-                .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted))
+                .child(
+                    div()
+                        .w(px(12.0))
+                        .h(px(12.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(lucide_icon(Icon::Search, 12.0, tokens.text_muted)),
+                )
                 .when(query.is_empty(), |row| {
-                    row.child(caret_bar(app.caret_visible, 12.5, tokens)).child(
+                    row.child(
                         div()
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("Search branches…"),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(caret_bar(app.caret_visible, 12.5, tokens))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child("Search branches…"),
+                            ),
                     )
                 })
                 .when(!query.is_empty(), |row| {
                     row.child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_color(ThemeTokens::color(tokens.text_primary))
-                            .child(query.clone()),
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
+                                    .child(query.clone()),
+                            )
+                            .child(caret_bar(app.caret_visible, 12.5, tokens)),
                     )
-                    .child(caret_bar(app.caret_visible, 12.5, tokens))
                 }),
         ),
     );
@@ -178,6 +252,8 @@ pub(super) fn render_branch_picker(
     let mut rows = div()
         .id("branch-picker-list")
         .track_scroll(&app.branch_picker_scroll)
+        .w_full()
+        .min_w_0()
         .max_h(px(LIST_MAX_H_PX))
         .overflow_y_scroll()
         .px_1p5()
@@ -192,14 +268,18 @@ pub(super) fn render_branch_picker(
         } else {
             NAME_CHARS
         };
+        let clean_name = sanitize_single_line(&branch.name);
         let full_name = elsewhere
             .is_none()
-            .then(|| sanitize_single_line(&branch.name))
+            .then(|| clean_name.clone())
             .filter(|name| name.chars().count() > room);
+        let row_scope = scope.clone();
+        let row_name = branch.name.clone();
         rows = rows.child(
             div()
                 .id(("branch-row", idx))
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .cursor_pointer()
                 .px_2()
@@ -208,6 +288,7 @@ pub(super) fn render_branch_picker(
                 .flex()
                 .items_center()
                 .gap_1p5()
+                .overflow_hidden()
                 .text_size(px(font_size::TRIGGER))
                 .text_color(ThemeTokens::color(tokens.text_primary))
                 .when(idx == picker.selected, |el| {
@@ -216,28 +297,38 @@ pub(super) fn render_branch_picker(
                 .when(idx != picker.selected, |el| {
                     el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                 })
-                .child(div().w(px(12.0)).flex_shrink_0().when(current, |slot| {
-                    slot.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
-                }))
+                .child(
+                    div()
+                        .w(px(12.0))
+                        .h(px(12.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(current, |slot| {
+                            slot.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
+                        }),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .whitespace_nowrap()
                         .truncate()
-                        .child(elide_middle(&sanitize_single_line(&branch.name), room)),
+                        .child(elide_middle(&clean_name, room)),
                 )
                 .when_some(elsewhere, |el, path| {
                     el.child(
                         div()
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_size(px(font_size::CAPTION))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child("in a worktree"),
                     )
                     .tooltip(text_tooltip(
                         format!(
-                            "{} is checked out in {}",
-                            sanitize_single_line(&branch.name),
+                            "{clean_name} is checked out in {}",
                             app.state.shown_name(&sanitize_single_line(&path))
                         ),
                         tokens,
@@ -246,7 +337,11 @@ pub(super) fn render_branch_picker(
                 .when_some(full_name, |el, name| el.tooltip(text_tooltip(name, tokens)))
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     cx.stop_propagation();
-                    app.activate_branch_row(idx, cx);
+                    app.activate_branch_target(
+                        &row_scope,
+                        BranchRowTarget::Branch(row_name.clone()),
+                        cx,
+                    );
                 })),
         );
     }
@@ -257,7 +352,7 @@ pub(super) fn render_branch_picker(
         _ => None,
     };
     if let Some(text) = empty {
-        card = card.child(note(text.to_string(), tokens.text_muted));
+        card = card.child(note(text.to_string(), tokens.text_secondary));
     } else {
         card = card.child(rows);
     }
@@ -268,53 +363,78 @@ pub(super) fn render_branch_picker(
         ));
     }
 
-    if list.is_some() {
-        let action = matches.len();
-        let blocked = list.is_some_and(|list| list.worktree_blocked.is_some());
-        let color = if blocked {
-            tokens.text_muted
-        } else {
-            tokens.text_primary
-        };
-        let (icon, label) = if picker.new_worktree {
-            (Icon::ArrowLeft, "Back to branches")
-        } else {
-            (Icon::Plus, "Work in a New Worktree")
-        };
-        card = card.child(
-            div()
-                .mt_1()
-                .pt_1()
-                .px_1p5()
-                .border_t_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .child(
-                    div()
-                        .id("branch-picker-worktree")
-                        .cursor_pointer()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(radius::ROW))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_size(px(font_size::TRIGGER))
-                        .text_color(ThemeTokens::color(color))
-                        .when(action == picker.selected, |el| {
-                            el.bg(ThemeTokens::color(tokens.surface_active_item))
-                        })
-                        .when(action != picker.selected, |el| {
-                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        })
-                        .child(lucide_icon(icon, 12.0, color))
-                        .child(label)
-                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                            cx.stop_propagation();
-                            app.activate_branch_row(action, cx);
-                        })),
-                ),
-        );
-    }
+    let action = matches.len();
+    let ready = list.is_some();
+    let blocked = list.is_some_and(|list| list.worktree_blocked.is_some());
+    let color = if !ready || blocked {
+        tokens.text_muted
+    } else {
+        tokens.text_primary
+    };
+    let (icon, label) = if picker.new_worktree {
+        (Icon::ArrowLeft, "Back to branches")
+    } else {
+        (Icon::Plus, "Work in a New Worktree")
+    };
+    let action_scope = scope;
+    card = card.child(
+        div()
+            .mt_1()
+            .pt_1()
+            .px_1p5()
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .child(
+                div()
+                    .id("branch-picker-worktree")
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(radius::ROW))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(ThemeTokens::color(color))
+                    .when(ready && action == picker.selected, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_active_item))
+                    })
+                    .when(ready, |el| {
+                        el.cursor_pointer()
+                            .when(action != picker.selected, |el| {
+                                el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                            })
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                app.activate_branch_target(
+                                    &action_scope,
+                                    BranchRowTarget::WorktreeAction,
+                                    cx,
+                                );
+                            }))
+                    })
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(lucide_icon(icon, 12.0, color)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(label),
+                    ),
+            ),
+    );
 
     finish(app, card)
 }

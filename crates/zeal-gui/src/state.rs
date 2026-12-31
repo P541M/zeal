@@ -2342,6 +2342,7 @@ pub struct GuiState {
     pub active_worktree_branch: Option<String>,
     /// The open branch and worktree picker.
     pub branch_picker: Option<crate::branch_picker::BranchPicker>,
+    pub(crate) branch_picker_cache: crate::branch_picker::BranchPickerCache,
     pub worktree_pending: bool,
     pub pending_worktree_prompt: Option<PendingWorktreePrompt>,
     pub blocks: Vec<ChatBlock>,
@@ -2574,6 +2575,7 @@ impl GuiState {
             active_worktree_path: None,
             active_worktree_branch: None,
             branch_picker: None,
+            branch_picker_cache: crate::branch_picker::BranchPickerCache::default(),
             worktree_pending: false,
             pending_worktree_prompt: None,
             blocks: Vec::new(),
@@ -4812,6 +4814,7 @@ impl GuiState {
         self.mention_query_session_id = None;
         self.pending_mention_queries.clear();
         self.update_check_pending = false;
+        self.clear_branch_picker_cache();
         self.invalidate_changes();
         self.invalidate_pulls_generation();
         self.clear_active_review_for_disconnect();
@@ -7973,7 +7976,9 @@ impl GuiState {
                 self.left_pane.forget_project(workspace_root);
                 for session_id in session_ids {
                     self.discard_session_draft(session_id);
+                    self.forget_branch_picker_session(session_id);
                 }
+                self.forget_branch_picker_workspace(workspace_root);
                 if let Some(active_id) = self.active_session_id.as_deref()
                     && session_ids.iter().any(|id| id == active_id)
                 {
@@ -9489,6 +9494,29 @@ impl GuiState {
             self.pending_cancels.remove(&envelope.session_id);
         }
 
+        if !envelope.session_id.is_empty()
+            && matches!(
+                &envelope.event,
+                ServerEvent::TurnCompleted
+                    | ServerEvent::TurnCancelled
+                    | ServerEvent::TurnSummary { .. }
+            )
+        {
+            let ws = self
+                .sessions
+                .iter()
+                .find(|s| s.session_id == envelope.session_id)
+                .map(|s| s.workspace_root.clone())
+                .or_else(|| {
+                    (self.active_session_id.as_deref() == Some(envelope.session_id.as_str()))
+                        .then(|| self.workspace_root.clone())
+                });
+            self.invalidate_branch_picker_session(&envelope.session_id);
+            if let Some(ws) = ws {
+                self.invalidate_branch_picker_workspace(&ws);
+            }
+        }
+
         if !is_global
             && !envelope.session_id.is_empty()
             && self.active_session_id.as_deref() != Some(envelope.session_id.as_str())
@@ -9638,6 +9666,7 @@ impl GuiState {
                     .collect();
                 for removed_id in removed_ids {
                     self.discard_session_draft(&removed_id);
+                    self.forget_branch_picker_session(&removed_id);
                 }
                 self.session_drafts
                     .retain(|sid, _| sessions.iter().any(|s| s.session_id == *sid));
@@ -9650,6 +9679,8 @@ impl GuiState {
                         self.workspace_root.clone_from(&s.workspace_root);
                         self.workspace_info = None;
                         self.trust_banner = None;
+                        self.branch_picker_cache.invalidate_session(active);
+                        self.branch_picker = None;
                     }
                     self.session_title = s.title.clone();
                     self.autonomy_mode = s.autonomy_mode;
@@ -10276,10 +10307,20 @@ impl GuiState {
                 {
                     self.in_flight = None;
                 }
+                let wt_workspace = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == worktree.session_id)
+                    .map(|s| s.workspace_root.clone());
+                self.invalidate_branch_picker_session(&worktree.session_id);
+                if let Some(ws) = wt_workspace {
+                    self.invalidate_branch_picker_workspace(&ws);
+                }
                 // The event does not say who asked, and the user can have left that session.
                 if self.active_session_id.as_deref() != Some(worktree.session_id.as_str()) {
                     return;
                 }
+                self.invalidate_branch_picker_workspace(&self.workspace_root.clone());
                 self.worktree_pending = false;
                 if worktree.status == WorktreeStatus::Active {
                     self.active_worktree_id = Some(worktree.id);
@@ -10287,12 +10328,14 @@ impl GuiState {
                     self.active_worktree_branch = Some(worktree.branch);
                     self.checkout_mode = CheckoutMode::Worktree;
                     self.finish_branch_worktree();
+                    self.sync_branch_picker_scope();
                 } else {
                     if self.active_worktree_id.as_deref() == Some(worktree.id.as_str()) {
                         self.active_worktree_id = None;
                         self.active_worktree_path = None;
                         self.active_worktree_branch = None;
                         self.checkout_mode = CheckoutMode::Local;
+                        self.sync_branch_picker_scope();
                     }
                     if self
                         .pending_worktree_prompt
@@ -10320,6 +10363,7 @@ impl GuiState {
                 if !worktrees.is_empty() && !worktrees.iter().any(of_session) {
                     return;
                 }
+                let prev_wt = self.active_worktree_id.clone();
                 if let Some(wt) = worktrees
                     .iter()
                     .find(|w| of_session(w) && w.status == WorktreeStatus::Active)
@@ -10336,6 +10380,12 @@ impl GuiState {
                     if !self.worktree_pending {
                         self.checkout_mode = CheckoutMode::Local;
                     }
+                }
+                if self.active_worktree_id != prev_wt {
+                    if let Some(active) = self.active_session_id.clone() {
+                        self.invalidate_branch_picker_session(&active);
+                    }
+                    self.sync_branch_picker_scope();
                 }
                 let active_wt = self.active_worktree_id.clone();
                 for diffs in self.right_pane.iter_diffs_mut() {
@@ -10415,22 +10465,35 @@ impl GuiState {
                 is_git_repo,
             } => {
                 if same_workspace(&workspace_root, &self.workspace_root) {
+                    let changed = self.workspace_info.as_ref().is_some_and(|prev| {
+                        prev.git_branch != git_branch || prev.is_git_repo != is_git_repo
+                    });
                     self.workspace_info = Some(WorkspaceInfoState {
-                        workspace_root,
+                        workspace_root: workspace_root.clone(),
                         hostname,
                         git_branch,
                         is_git_repo,
                     });
+                    if changed {
+                        self.invalidate_branch_picker_workspace(&workspace_root);
+                    }
                 }
             }
             ServerEvent::CheckoutBranches { session_id, list } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.apply_checkout_branches(list);
-                }
+                self.apply_checkout_branches(session_id, list);
             }
             ServerEvent::CheckoutSwitched { session_id, branch } => {
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.apply_checkout_switched(branch);
+                } else if let Some(ws) = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == session_id)
+                    .map(|s| s.workspace_root.clone())
+                {
+                    self.invalidate_branch_picker_workspace(&ws);
+                } else {
+                    self.invalidate_branch_picker_session(&session_id);
                 }
             }
             ServerEvent::CheckpointList {
@@ -10475,6 +10538,7 @@ impl GuiState {
                     deleted_files,
                     &skipped,
                 );
+                self.invalidate_branch_picker_workspace(&self.workspace_root.clone());
                 self.blocks.push(ChatBlock::SystemNotice(format!(
                     "Rewound to {checkpoint_id} ({restored_files} restored, {deleted_files} deleted)"
                 )));
@@ -10631,6 +10695,7 @@ impl GuiState {
                     "Merged {applied_hunks} hunk(s) across {} file(s)",
                     applied_files.len()
                 ));
+                self.invalidate_branch_picker_workspace(&self.workspace_root.clone());
             }
             ServerEvent::CrossReviewCompleted { review } => {
                 if self.active_session_id.as_deref() == Some(review.session_id.as_str()) {
@@ -11472,15 +11537,17 @@ fn append_bounded(buf: &mut String, chunk: &str, max_bytes: usize) {
     buf.push_str("\n…[output truncated]");
 }
 
-fn same_workspace(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_string();
-    let na = norm(a);
-    let nb = norm(b);
+pub(crate) fn workspace_cache_key(path: &str) -> String {
+    let norm = path.replace('\\', "/").trim_end_matches('/').to_string();
     if cfg!(windows) {
-        na.eq_ignore_ascii_case(&nb)
+        norm.to_ascii_lowercase()
     } else {
-        na == nb
+        norm
     }
+}
+
+fn same_workspace(a: &str, b: &str) -> bool {
+    workspace_cache_key(a) == workspace_cache_key(b)
 }
 
 /// Finds a trailing `@query` token at the end of `input`, rejecting email-like

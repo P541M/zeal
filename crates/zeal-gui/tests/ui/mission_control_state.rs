@@ -5473,6 +5473,8 @@ fn branch_picker_filters_explains_and_refreshes_after_a_switch() {
     // Escape leaves the choice of a base first, then closes.
     state.escape_branch_picker();
     assert!(state.branch_picker.is_some());
+    state.escape_branch_picker();
+    assert!(state.open_branch_picker().is_some());
     state.apply_event(list_event(zeal_protocol::CheckoutBranchList {
         switch_blocked: None,
         ..listed
@@ -5496,6 +5498,336 @@ fn branch_picker_filters_explains_and_refreshes_after_a_switch() {
             .take_git_commands()
             .iter()
             .any(|c| matches!(c, ClientCommand::GetSessionChanges { .. }))
+    );
+}
+
+#[test]
+fn branch_picker_reuses_cache_coalesces_reads_and_preserves_state_on_refresh() {
+    let branch = |name: &str, worktree: Option<&str>| zeal_protocol::CheckoutBranch {
+        name: name.to_string(),
+        worktree_path: worktree.map(str::to_string),
+    };
+    let list_event = |sid: &str, list: zeal_protocol::CheckoutBranchList| {
+        env(
+            sid,
+            0,
+            ServerEvent::CheckoutBranches {
+                session_id: sid.to_string(),
+                list,
+            },
+        )
+    };
+    let initial = zeal_protocol::CheckoutBranchList {
+        project: "repo-a".to_string(),
+        current: Some("main".to_string()),
+        branches: vec![branch("main", None), branch("topic/b", None)],
+        ..Default::default()
+    };
+
+    let mut state = session_state();
+    // Cold open + close + reopen coalesces into one in-flight read while keeping the shell open.
+    assert!(matches!(
+        state.open_branch_picker(),
+        Some(ClientCommand::ListCheckoutBranches { session_id }) if session_id == "s1"
+    ));
+    assert!(
+        state
+            .branch_picker
+            .as_ref()
+            .is_some_and(|p| p.refreshing && p.list.is_none())
+    );
+    state.branch_picker = None;
+    assert_eq!(state.open_branch_picker(), None);
+    assert!(
+        state
+            .branch_picker
+            .as_ref()
+            .is_some_and(|p| p.refreshing && p.list.is_none())
+    );
+
+    // Reply populates both open picker and transient cache.
+    state.apply_event(list_event("s1", initial.clone()));
+    let picker = state.branch_picker.as_ref().expect("picker open");
+    assert!(!picker.refreshing);
+    assert_eq!(picker.list.as_ref(), Some(&initial));
+    assert_eq!(picker.selected, 0);
+
+    // Warm reopen paints cached rows immediately and coalesces close/reopen during refresh.
+    state.branch_picker = None;
+    assert!(matches!(
+        state.open_branch_picker(),
+        Some(ClientCommand::ListCheckoutBranches { session_id }) if session_id == "s1"
+    ));
+    let picker = state.branch_picker.as_ref().expect("warm picker open");
+    assert!(picker.refreshing);
+    assert_eq!(picker.list.as_ref(), Some(&initial));
+    state.branch_picker = None;
+    assert_eq!(state.open_branch_picker(), None);
+    assert!(
+        state
+            .branch_picker
+            .as_ref()
+            .is_some_and(|p| p.refreshing && p.list.as_ref() == Some(&initial))
+    );
+
+    // Typing during refresh keeps query and selected branch name even when rows shift.
+    state.set_branch_query("topic");
+    let picker = state.branch_picker.as_mut().expect("picker open");
+    assert_eq!(picker.selected, 0); // topic/b
+    let shifted = zeal_protocol::CheckoutBranchList {
+        branches: vec![
+            branch("main", None),
+            branch("topic/a", None),
+            branch("topic/b", None),
+        ],
+        ..initial.clone()
+    };
+    state.apply_event(list_event("s1", shifted.clone()));
+    let picker = state.branch_picker.as_ref().expect("picker open");
+    assert!(!picker.refreshing);
+    assert_eq!(picker.query, "topic");
+    assert_eq!(picker.matches()[picker.selected].name, "topic/b");
+
+    // Selecting the pinned action stays on the pinned action when new rows arrive.
+    state.branch_picker = None;
+    assert!(state.open_branch_picker().is_some());
+    let pinned_idx = state.branch_picker.as_ref().expect("open").matches().len();
+    state.branch_picker.as_mut().expect("open").selected = pinned_idx;
+    let grown = zeal_protocol::CheckoutBranchList {
+        branches: vec![
+            branch("alpha", None),
+            branch("main", None),
+            branch("topic/a", None),
+            branch("topic/b", None),
+        ],
+        ..initial.clone()
+    };
+    state.apply_event(list_event("s1", grown.clone()));
+    let picker = state.branch_picker.as_ref().expect("open");
+    assert_eq!(picker.selected, picker.matches().len());
+
+    // External branch removal clamps selection to a valid branch instead of jumping to pinned action.
+    state.branch_picker = None;
+    assert!(state.open_branch_picker().is_some());
+    state.branch_picker.as_mut().expect("open").selected = 3; // topic/b
+    let removed = zeal_protocol::CheckoutBranchList {
+        branches: vec![branch("alpha", None), branch("main", None)],
+        ..initial.clone()
+    };
+    state.apply_event(list_event("s1", removed.clone()));
+    let picker = state.branch_picker.as_ref().expect("open");
+    assert_eq!(picker.selected, 1);
+    assert_eq!(picker.matches()[picker.selected].name, "main");
+
+    // Failed refresh keeps cached rows visible, clears refreshing, and allows retry.
+    state.branch_picker = None;
+    assert!(state.open_branch_picker().is_some());
+    state.apply_event(global_env(ServerEvent::CommandRejected {
+        reason: "refresh failed".to_string(),
+    }));
+    let picker = state.branch_picker.as_ref().expect("open");
+    assert!(!picker.refreshing);
+    assert_eq!(picker.list.as_ref(), Some(&removed));
+    assert_eq!(picker.error.as_deref(), Some("refresh failed"));
+    state.branch_picker = None;
+    assert!(state.open_branch_picker().is_some());
+    state.fail_branch_list_send("s1");
+    assert!(
+        state
+            .branch_picker
+            .as_ref()
+            .is_some_and(|p| !p.refreshing && p.error.is_some())
+    );
+    state.branch_picker = None;
+    assert!(state.open_branch_picker().is_some());
+
+    // Refresh reporting a non-Git folder replaces stale rows and clears worktree base mode.
+    state.branch_picker.as_mut().expect("open").new_worktree = true;
+    let non_git = zeal_protocol::CheckoutBranchList {
+        project: "repo-a".to_string(),
+        unavailable: Some("This folder is not in a Git repository.".to_string()),
+        ..Default::default()
+    };
+    state.apply_event(list_event("s1", non_git.clone()));
+    let picker = state.branch_picker.as_ref().expect("open");
+    assert!(!picker.new_worktree);
+    assert_eq!(picker.list.as_ref(), Some(&non_git));
+    assert_eq!(state.activate_branch_row(0), None);
+}
+
+#[test]
+fn branch_picker_isolates_repos_invalidates_mutations_and_guards_stale_actions() {
+    let branch = |name: &str| zeal_protocol::CheckoutBranch {
+        name: name.to_string(),
+        worktree_path: None,
+    };
+    let list_event = |sid: &str, list: zeal_protocol::CheckoutBranchList| {
+        env(
+            sid,
+            0,
+            ServerEvent::CheckoutBranches {
+                session_id: sid.to_string(),
+                list,
+            },
+        )
+    };
+    let make_session = |sid: &str, root: &str| zeal_protocol::SessionSummary {
+        session_id: sid.to_string(),
+        title: sid.to_string(),
+        workspace_root: root.to_string(),
+        active_backend: BackendKind::Echo,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: None,
+        account: None,
+        autonomy_mode: AutonomyMode::Supervised,
+        pinned: false,
+        archived: false,
+        last_message_at: 0,
+        created_at: 0,
+    };
+    let repo_a = zeal_protocol::CheckoutBranchList {
+        project: "repo-a".to_string(),
+        current: Some("main-a".to_string()),
+        branches: vec![branch("main-a"), branch("topic-a")],
+        ..Default::default()
+    };
+    let repo_b = zeal_protocol::CheckoutBranchList {
+        project: "repo-b".to_string(),
+        current: Some("main-b".to_string()),
+        branches: vec![branch("main-b"), branch("topic-b")],
+        ..Default::default()
+    };
+
+    let mut state = session_state();
+    state.apply_event(global_env(ServerEvent::SessionList {
+        sessions: vec![
+            make_session("s1", "E:\\repo-a"),
+            make_session("s2", "E:\\repo-b"),
+        ],
+    }));
+    state.select_session("s1".to_string());
+    assert!(state.open_branch_picker().is_some());
+    state.apply_event(list_event("s1", repo_a.clone()));
+    let scope_s1 = state.branch_picker.as_ref().expect("picker").scope.clone();
+
+    // Reopen s1 so a read is in flight, then switch to s2 (repo B).
+    state.branch_picker = None;
+    assert!(state.open_branch_picker().is_some());
+    state.select_session("s2".to_string());
+    assert!(state.open_branch_picker().is_some());
+    let picker_s2 = state.branch_picker.as_ref().expect("s2 picker");
+    assert!(picker_s2.list.is_none());
+
+    // Late reply for s1 must not populate s2's picker or cache.
+    state.apply_event(list_event("s1", repo_a.clone()));
+    assert!(
+        state
+            .branch_picker
+            .as_ref()
+            .expect("s2 picker")
+            .list
+            .is_none()
+    );
+    state.apply_event(list_event("s2", repo_b.clone()));
+    assert_eq!(
+        state.branch_picker.as_ref().and_then(|p| p.list.as_ref()),
+        Some(&repo_b)
+    );
+
+    // Clicking with a stale scope from s1 cannot act on s2.
+    assert_eq!(
+        state.activate_branch_target(
+            &scope_s1,
+            zeal_gui::branch_picker::BranchRowTarget::Branch("topic-a".to_string()),
+        ),
+        None
+    );
+
+    // Clicking a stale branch name that disappeared on refresh does nothing instead of switching another row.
+    let scope_s2 = state.branch_picker.as_ref().expect("s2").scope.clone();
+    assert_eq!(
+        state.activate_branch_target(
+            &scope_s2,
+            zeal_gui::branch_picker::BranchRowTarget::Branch("removed-branch".to_string()),
+        ),
+        None
+    );
+
+    // Switching back to s1 shows cached repo-a rows immediately.
+    state.select_session("s1".to_string());
+    assert!(state.open_branch_picker().is_some());
+    assert_eq!(
+        state.branch_picker.as_ref().and_then(|p| p.list.as_ref()),
+        Some(&repo_a)
+    );
+
+    // A mutation during an in-flight read invalidates cache, drops the stale reply, and queues a fresh read.
+    state.apply_event(env("s1", 1, ServerEvent::TurnCompleted));
+    state.apply_event(list_event(
+        "s1",
+        zeal_protocol::CheckoutBranchList {
+            branches: vec![branch("stale-only")],
+            ..repo_a.clone()
+        },
+    ));
+    assert!(state.take_git_commands().iter().any(
+        |c| matches!(c, ClientCommand::ListCheckoutBranches { session_id } if session_id == "s1")
+    ));
+    assert!(state.branch_picker.as_ref().is_some_and(|p| p.refreshing));
+    let fresh_a = zeal_protocol::CheckoutBranchList {
+        branches: vec![branch("main-a"), branch("fresh-a")],
+        ..repo_a.clone()
+    };
+    state.apply_event(list_event("s1", fresh_a.clone()));
+    assert_eq!(
+        state.branch_picker.as_ref().and_then(|p| p.list.as_ref()),
+        Some(&fresh_a)
+    );
+
+    // Refresh that blocks worktrees leaves new_worktree base mode.
+    state.escape_branch_picker();
+    assert!(state.open_branch_picker().is_some());
+    state.branch_picker.as_mut().expect("open").new_worktree = true;
+    state.apply_event(list_event(
+        "s1",
+        zeal_protocol::CheckoutBranchList {
+            worktree_blocked: Some("Worktree blocked.".to_string()),
+            ..fresh_a.clone()
+        },
+    ));
+    assert!(!state.branch_picker.as_ref().expect("open").new_worktree);
+
+    // Moving the active session to a new workspace closes the stale picker and clears its cache.
+    state.apply_event(global_env(ServerEvent::SessionList {
+        sessions: vec![
+            make_session("s1", "E:\\repo-c"),
+            make_session("s2", "E:\\repo-b"),
+        ],
+    }));
+    assert!(state.branch_picker.is_none());
+    assert!(state.open_branch_picker().is_some());
+    assert!(
+        state
+            .branch_picker
+            .as_ref()
+            .expect("s1 moved")
+            .list
+            .is_none()
+    );
+
+    // Disconnecting clears cache and in-flight state.
+    state.apply_event(list_event("s1", repo_a));
+    state.disconnect("lost".to_string());
+    state.connection_restored();
+    assert!(state.open_branch_picker().is_some());
+    assert!(
+        state
+            .branch_picker
+            .as_ref()
+            .expect("after disconnect")
+            .list
+            .is_none()
     );
 }
 
