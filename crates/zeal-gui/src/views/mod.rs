@@ -4840,10 +4840,49 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
-        if self.state.right_pane.split_menu_open && key == "escape" {
-            self.state.right_pane.close_split_menu();
-            cx.notify();
-            return;
+        if self.state.right_pane.split_menu_open {
+            let right_w = compute_pane_widths_with_overrides(
+                f32::from(window.viewport_size().width),
+                self.state.left_pane_open,
+                self.state.right_pane_open,
+                self.left_pane_width_override,
+                self.right_pane_width_override,
+            )
+            .1;
+            match key {
+                "escape" => {
+                    self.state.right_pane.close_split_menu();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.state.right_pane.move_split_menu_selection(-1, right_w);
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.state.right_pane.move_split_menu_selection(1, right_w);
+                    cx.notify();
+                    return;
+                }
+                "home" => {
+                    self.state.right_pane.select_split_menu_first(right_w);
+                    cx.notify();
+                    return;
+                }
+                "end" => {
+                    self.state.right_pane.select_split_menu_last(right_w);
+                    cx.notify();
+                    return;
+                }
+                "enter" | "space" if !event.is_held => {
+                    if self.state.right_pane.activate_split_menu_selection(right_w) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         if self.state.right_pane.browser.overflow_open && key == "escape" {
             self.state.right_pane.browser.overflow_open = false;
