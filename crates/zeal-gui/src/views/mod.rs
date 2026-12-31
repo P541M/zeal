@@ -277,6 +277,7 @@ pub struct ZealGuiApp {
     reasoning_wave_epoch: Instant,
     pub(crate) model_selected_provider: Option<ProviderBrand>,
     pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) last_viewport_height: f32,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
     pub(crate) file_explorer_width_override: Option<f32>,
@@ -511,6 +512,7 @@ impl ZealGuiApp {
             reasoning_wave_epoch: Instant::now(),
             model_selected_provider: None,
             reasoning_slider_bounds: Rc::new(RefCell::new(None)),
+            last_viewport_height: 0.0,
             left_pane_width_override: None,
             right_pane_width_override: None,
             file_explorer_width_override: None,
@@ -766,6 +768,9 @@ impl ZealGuiApp {
         for cmd in self.state.take_git_commands() {
             self.send(cmd);
         }
+        for cmd in self.state.take_backend_commands() {
+            self.send(cmd);
+        }
         for cmd in self.state.take_connection_commands() {
             if !self.send(cmd) {
                 self.state.connections.apply_send_failure();
@@ -784,15 +789,29 @@ impl ZealGuiApp {
                     },
                 });
                 self.state.awaiting_session_create = true;
+                let (backend, model, acp_agent) = if self.state.pending_draft_backend_sync {
+                    self.state.pending_draft_backend_sync = false;
+                    (
+                        Some(self.state.active_backend),
+                        self.state.model.clone(),
+                        self.state.acp_agent.clone(),
+                    )
+                } else {
+                    (
+                        self.launch_backend,
+                        self.launch_model.clone(),
+                        self.launch_acp_agent.clone(),
+                    )
+                };
                 self.send(ClientCommand::CreateSession {
                     account: None,
                     workspace_root: ws,
                     title: None,
-                    backend: self.launch_backend,
-                    model: self.launch_model.clone(),
+                    backend,
+                    model,
                     autonomy_mode: self.launch_mode,
-                    acp_agent: self.launch_acp_agent.clone(),
-                    reasoning_effort: None,
+                    acp_agent,
+                    reasoning_effort: self.state.reasoning_effort.clone(),
                 });
             }
         }
@@ -1667,6 +1686,8 @@ impl ZealGuiApp {
                     reasoning_effort: wire_effort,
                 });
             }
+        } else {
+            self.state.mark_draft_backend_dirty();
         }
         cx.notify();
     }
@@ -1676,6 +1697,12 @@ impl ZealGuiApp {
         level: Option<ReasoningLevel>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(lvl) = level {
+            let spec = self.picker_spec();
+            if spec.supported_reasoning.len() < 2 || !spec.supported_reasoning.contains(&lvl) {
+                return;
+            }
+        }
         if let Some(tab_id) = self.side_model_menu_tab {
             self.state.set_side_reasoning(tab_id, level);
             cx.notify();
@@ -1699,6 +1726,8 @@ impl ZealGuiApp {
                 acp_agent: self.state.acp_agent.clone(),
                 reasoning_effort: wire_effort,
             });
+        } else {
+            self.state.mark_draft_backend_dirty();
         }
         cx.notify();
     }
@@ -5770,6 +5799,7 @@ impl Render for ZealGuiApp {
 
         let tokens = self.state.resolved_theme_tokens();
         let vp = window.viewport_size();
+        self.last_viewport_height = f32::from(vp.height);
         let left_visible = left_progress > 0.005;
         let right_visible = right_progress > 0.005;
         let (full_left_w, full_right_w) = compute_pane_widths_with_overrides(
@@ -6858,6 +6888,7 @@ mod model_picker_tests {
             unset_display_reasoning: Some(ReasoningLevel::Medium),
             context_window_tokens: 128_000,
             tag: None,
+            is_default: false,
         }
     }
 
