@@ -39,13 +39,34 @@ pub(crate) enum SlashInput {
     ProviderLogin {
         backend: BackendKind,
         method: ProviderLoginMethod,
+        /// Account name, or `None` for the default account.
+        account: Option<String>,
     },
     ProviderLoginCancel,
     ProviderLogout {
         backend: BackendKind,
+        account: Option<String>,
     },
+    Account(AccountCommand),
     Usage(&'static str),
     NotACommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AccountCommand {
+    List,
+    /// An account name, or `default`.
+    Switch(String),
+    Add {
+        backend: BackendKind,
+        name: String,
+        /// Empty uses the suggested folder.
+        folder: String,
+    },
+    Remove {
+        backend: BackendKind,
+        name: String,
+    },
 }
 
 /// Returns which extension list section `input` requests, if it is `/mcp`, `/plugins`, or `/skills`.
@@ -360,45 +381,90 @@ pub(crate) fn parse(input: &str, session_id: &str, backend: BackendKind) -> Slas
         "/backend" => parse_backend(rest),
         "/login" => parse_login(rest),
         "/logout" => parse_logout(rest),
+        "/account" => parse_account(rest),
         _ => SlashInput::NotACommand,
     }
 }
 
 fn parse_login(rest: &str) -> SlashInput {
-    const USAGE: &str = "usage: /login <claude|codex> [device] | /login cancel";
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    match tokens.as_slice() {
-        [single] if single.eq_ignore_ascii_case("cancel") => SlashInput::ProviderLoginCancel,
-        [provider] => match parse_login_backend(provider) {
+    const USAGE: &str = "usage: /login <claude|codex> [account] [device] | /login cancel";
+    let mut tokens: Vec<&str> = rest.split_whitespace().collect();
+    if matches!(tokens.as_slice(), [single] if single.eq_ignore_ascii_case("cancel")) {
+        return SlashInput::ProviderLoginCancel;
+    }
+    let mut method = ProviderLoginMethod::Browser;
+    if tokens.len() > 1
+        && tokens
+            .last()
+            .is_some_and(|t| t.eq_ignore_ascii_case("device"))
+    {
+        tokens.pop();
+        method = ProviderLoginMethod::DeviceCode;
+    }
+    match tokens.split_first() {
+        Some((provider, name)) => match parse_login_backend(provider) {
             Some(backend) => SlashInput::ProviderLogin {
                 backend,
-                method: ProviderLoginMethod::Browser,
+                method,
+                account: (!name.is_empty()).then(|| name.join(" ")),
             },
             None => SlashInput::Usage(USAGE),
         },
-        [provider, mode] if mode.eq_ignore_ascii_case("device") => {
-            match parse_login_backend(provider) {
-                Some(backend) => SlashInput::ProviderLogin {
-                    backend,
-                    method: ProviderLoginMethod::DeviceCode,
-                },
-                None => SlashInput::Usage(USAGE),
-            }
-        }
-        _ => SlashInput::Usage(USAGE),
+        None => SlashInput::Usage(USAGE),
     }
 }
 
 fn parse_logout(rest: &str) -> SlashInput {
-    const USAGE: &str = "usage: /logout <claude|codex>";
+    const USAGE: &str = "usage: /logout <claude|codex> [account]";
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    match tokens.as_slice() {
-        [provider] => match parse_login_backend(provider) {
-            Some(backend) => SlashInput::ProviderLogout { backend },
+    match tokens.split_first() {
+        Some((provider, name)) => match parse_login_backend(provider) {
+            Some(backend) => SlashInput::ProviderLogout {
+                backend,
+                account: (!name.is_empty()).then(|| name.join(" ")),
+            },
             None => SlashInput::Usage(USAGE),
         },
-        _ => SlashInput::Usage(USAGE),
+        None => SlashInput::Usage(USAGE),
     }
+}
+
+/// `/account add` takes a one-word name, so that the rest can be a folder with spaces.
+fn parse_account(rest: &str) -> SlashInput {
+    const USAGE: &str = "usage: /account [<name>|default] | /account add <claude|codex> <name> [folder] | /account remove <claude|codex> <name>";
+    let word = |text: &str| {
+        let (first, tail) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        (first.to_string(), tail.trim().to_string())
+    };
+    let (sub, tail) = word(rest);
+    let command = match sub.as_str() {
+        "" => AccountCommand::List,
+        "add" | "remove" => {
+            let (provider, tail) = word(&tail);
+            let Some(backend) = parse_login_backend(&provider) else {
+                return SlashInput::Usage(USAGE);
+            };
+            let (name, folder) = if sub == "add" {
+                word(&tail)
+            } else {
+                (tail, String::new())
+            };
+            if name.is_empty() {
+                return SlashInput::Usage(USAGE);
+            }
+            if sub == "add" {
+                AccountCommand::Add {
+                    backend,
+                    name,
+                    folder,
+                }
+            } else {
+                AccountCommand::Remove { backend, name }
+            }
+        }
+        _ => AccountCommand::Switch(rest.to_string()),
+    };
+    SlashInput::Account(command)
 }
 
 fn parse_login_backend(name: &str) -> Option<BackendKind> {

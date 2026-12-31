@@ -5,6 +5,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use zeal_protocol::permission::escape_untrusted;
 use zeal_protocol::{
     BackendKind, ClientCommand, ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod,
     ProviderLoginPhase, ProviderLoginStatus, SecretText,
@@ -23,6 +24,8 @@ pub(crate) struct ProviderLoginModalState {
     pub host: Option<String>,
     pub user_code: Option<SecretText>,
     pub confirm_sign_out: Option<BackendKind>,
+    /// Folder and name of the account of the flow on screen. `None` is the default.
+    pub account: Option<(String, String)>,
     pub pending_open_url: Option<SecretText>,
 }
 
@@ -57,7 +60,10 @@ impl ProviderLoginModalState {
         backend: BackendKind,
         method: ProviderLoginMethod,
         session_id: Option<String>,
+        account: Option<(String, String)>,
     ) -> ClientCommand {
+        let folder = account.as_ref().map(|(dir, _)| dir.clone());
+        self.account = account;
         self.backend = Some(backend);
         self.method = method.into();
         self.status = None;
@@ -73,11 +79,16 @@ impl ProviderLoginModalState {
             backend,
             method,
             session_id,
-            account: None,
+            account: folder,
         }
     }
 
-    pub(crate) fn begin_sign_out_confirm(&mut self, backend: BackendKind) {
+    pub(crate) fn begin_sign_out_confirm(
+        &mut self,
+        backend: BackendKind,
+        account: Option<(String, String)>,
+    ) {
+        self.account = account;
         self.confirm_sign_out = Some(backend);
         self.open_failed = false;
         self.pending_open_url = None;
@@ -94,7 +105,7 @@ impl ProviderLoginModalState {
         Some(ClientCommand::SignOutProvider {
             backend,
             session_id,
-            account: None,
+            account: self.account.as_ref().map(|(dir, _)| dir.clone()),
         })
     }
 
@@ -214,7 +225,19 @@ impl ProviderLoginModalState {
         }
         let backend = status.backend;
         let method = status.method;
-        Some(self.begin_login(backend, method, session_id))
+        let account = status.account.as_ref().map(|dir| {
+            let name = self.account_name(dir);
+            (dir.clone(), name)
+        });
+        Some(self.begin_login(backend, method, session_id, account))
+    }
+
+    /// The name of the account folder `dir`, or the folder if this view does not know it.
+    fn account_name(&self, dir: &str) -> String {
+        match &self.account {
+            Some((known, name)) if known == dir => name.clone(),
+            _ => escape_untrusted(dir).to_string(),
+        }
     }
 
     pub(crate) fn take_pending_open_url(&mut self) -> Option<SecretText> {
@@ -235,7 +258,7 @@ impl ProviderLoginModalState {
 
         if let Some(backend) = self.confirm_sign_out {
             let name = provider_name(backend);
-            let lines = vec![
+            let mut lines = vec![
                 Line::from(Span::styled(
                     format!("Sign out of {name} on this computer?"),
                     theme.warning_bold(),
@@ -253,6 +276,11 @@ impl ProviderLoginModalState {
                     theme.accent_bold(),
                 )),
             ];
+            if let Some((_, account)) = &self.account {
+                lines[2] = Line::from(format!(
+                    "Account \"{account}\" only. Apps that use its folder are signed out too."
+                ));
+            }
             let modal = Paragraph::new(lines)
                 .block(
                     Block::default()
@@ -267,6 +295,16 @@ impl ProviderLoginModalState {
 
         let mut lines: Vec<Line<'static>> = Vec::new();
         let mut keys: Vec<&'static str> = Vec::new();
+        let folder = match &self.status {
+            Some(status) => status.account.as_deref(),
+            None => self.account.as_ref().map(|(dir, _)| dir.as_str()),
+        };
+        if let Some(folder) = folder {
+            lines.push(Line::from(format!(
+                "Account: {}",
+                self.account_name(folder)
+            )));
+        }
 
         match &self.status {
             None => {

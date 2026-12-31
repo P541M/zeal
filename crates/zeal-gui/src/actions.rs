@@ -123,6 +123,10 @@ pub enum PendingConfirmation {
     DeleteProviderApiKey {
         provider: LlmProviderKind,
     },
+    RemoveAccount {
+        backend: BackendKind,
+        name: String,
+    },
     CleanupOrphanWorktrees {
         workspace_root: String,
     },
@@ -178,6 +182,7 @@ impl PendingConfirmation {
             Self::RestartTerminal { .. } => "Restart Terminal",
             Self::StopAgent { .. } => "Stop Subagent",
             Self::DeleteProviderApiKey { .. } => "Delete API Key",
+            Self::RemoveAccount { .. } => "Remove Account?",
             Self::CleanupOrphanWorktrees { .. } => "Clean Up Orphan Worktrees",
             Self::DeleteMemory { .. } => "Delete Memory",
             Self::EnableAutoMode { .. } => "Enable Auto Workspace Mode?",
@@ -197,6 +202,7 @@ impl PendingConfirmation {
         match self {
             Self::EnableAutoMode { .. } => "I Understand, Enable Auto",
             Self::DisableProvider { .. } => "Turn Off",
+            Self::RemoveAccount { .. } => "Remove Account",
             Self::DeleteProject { .. } => "Delete Project",
             Self::HideProject { .. } => "Archive Chats",
             Self::RelocateProject { .. } => "Move Chats",
@@ -253,6 +259,12 @@ impl PendingConfirmation {
                 "Permanently delete this persisted memory entry.".to_string()
             }
             Self::EnableAutoMode { .. } => "In Auto mode, Zeal can edit workspace files and run allowlisted commands automatically without asking for approval each time. Only enable this in trusted repositories where you can review or revert changes with Git.\n\nYou only need to confirm this once for all current and future chats.".to_string(),
+            Self::RemoveAccount { name, .. } => {
+                let name = sanitize_single_line(name);
+                format!(
+                    "Zeal forgets \"{name}\". Its folder, sign-in and chats stay. Chats that use it cannot continue until you add the folder again or switch them. To sign out too, cancel and sign out first."
+                )
+            }
             Self::DisableProvider { provider, notes } => {
                 let name = sanitize_single_line(&provider.label());
                 let mut text = format!(
@@ -444,7 +456,7 @@ impl PendingConfirmation {
                 question_seq: Some(question_seq),
             },
             // The save needs the loaded settings; `confirm_pending_action` builds it.
-            Self::DisableProvider { .. } => return Vec::new(),
+            Self::DisableProvider { .. } | Self::RemoveAccount { .. } => return Vec::new(),
             Self::DiscardSettingsChanges => return Vec::new(),
         };
         vec![command]

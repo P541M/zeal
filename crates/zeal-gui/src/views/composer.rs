@@ -464,16 +464,9 @@ pub(crate) fn render_composer(
                     ),
             )
         })
-        .when_some(state.account_label(), |column, account| {
-            column.child(
-                div()
-                    .id("account-note")
-                    .px_2()
-                    .truncate()
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(format!("Account: {account}")),
-            )
+        .map(|column| match render_account_picker(app, tokens, cx) {
+            Some(picker) => column.child(picker),
+            None => column,
         })
         .when_some(queue_note, |column, note| {
             column.child(
@@ -979,6 +972,7 @@ pub(crate) fn render_composer(
                                         app.state.autonomy_menu_open =
                                             !app.state.autonomy_menu_open;
                                         if app.state.autonomy_menu_open {
+                                            app.state.account_menu_open = false;
                                             app.dismiss_model_picker(false);
                                             app.state.slash_open = false;
                                             app.state.mention_suggestions.clear();
@@ -1227,6 +1221,151 @@ pub(crate) fn render_composer(
         .when(state.autonomy_menu_open, |el| {
             el.child(render_autonomy_popover(app, tokens, cx))
         })
+}
+
+/// The chat's CLI account, and the menu that moves the chat to another one.
+fn render_account_picker(
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> Option<gpui::Div> {
+    let state = &app.state;
+    let choices = state.account_choices();
+    let label = state.account_label();
+    if choices.is_empty() && label.is_none() {
+        return None;
+    }
+    let missing = state.account_missing();
+    let mut label = format!(
+        "Account: {}",
+        label.unwrap_or_else(|| "Default".to_string())
+    );
+    if missing {
+        label.push_str(" (not set up)");
+    }
+    let secondary = ThemeTokens::color(tokens.text_secondary);
+    let trigger = div()
+        .id("account-note")
+        .tab_index(0)
+        .focus(super::provider_login::focus_style(tokens))
+        .cursor_pointer()
+        .max_w_full()
+        .px_2()
+        .rounded(px(radius::TRIGGER))
+        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+        .truncate()
+        .text_xs()
+        .text_color(if missing {
+            ThemeTokens::color(tokens.warning)
+        } else {
+            secondary
+        })
+        .child(label)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| cx.stop_propagation()),
+        )
+        .on_click(cx.listener(|app, _ev, _w, cx| {
+            app.state.account_menu_open = !app.state.account_menu_open;
+            app.state.autonomy_menu_open = false;
+            app.dismiss_model_picker(false);
+            cx.notify();
+        }));
+    let row = div().relative().flex().min_w_0().child(trigger);
+    if !state.account_menu_open || choices.is_empty() {
+        return Some(row);
+    }
+
+    let mut menu = div()
+        .id("account-menu")
+        .occlude()
+        .w(px(256.0))
+        .p_1()
+        .rounded(px(radius::POPOVER))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .bg(ThemeTokens::color(tokens.popover_bg()))
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .text_size(px(font_size::TRIGGER))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| cx.stop_propagation()),
+        );
+    for (idx, (dir, name, current)) in choices.into_iter().enumerate() {
+        menu = menu.child(
+            div()
+                .id(("account-option", idx))
+                .tab_index(0)
+                .focus(super::provider_login::focus_style(tokens))
+                .when(!state.streaming, |el| el.cursor_pointer())
+                .when(state.streaming, |el| el.opacity(0.55))
+                .px_2()
+                .py_1()
+                .rounded(px(radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_color(ThemeTokens::color(tokens.text_primary))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(sanitize_single_line(&name)),
+                )
+                .when(current, |el| {
+                    el.child(lucide_icon(Icon::Check, 12.0, tokens.text_primary))
+                })
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.state.account_menu_open = false;
+                    if let Some(cmd) = app.state.switch_account_command(dir.clone()) {
+                        app.send(cmd);
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    let note = if state.streaming {
+        "Stop the reply before switching accounts."
+    } else {
+        "Switching continues this chat on the other account with a summary. The current account's session stays in its folder."
+    };
+    menu = menu
+        .child(div().px_2().py_1().text_color(secondary).child(note))
+        .child(
+            div()
+                .id("account-manage")
+                .tab_index(0)
+                .focus(super::provider_login::focus_style(tokens))
+                .cursor_pointer()
+                .px_2()
+                .py_1()
+                .rounded(px(radius::ROW))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                .text_color(secondary)
+                .child("Manage accounts in Settings")
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    app.state.account_menu_open = false;
+                    app.open_settings(SettingsSection::Models, cx);
+                })),
+        );
+    Some(
+        row.child(
+            div().absolute().left_0().bottom(px(20.0)).child(
+                deferred(
+                    anchored()
+                        .anchor(Corner::BottomLeft)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(menu),
+                )
+                .with_priority(2),
+            ),
+        ),
+    )
 }
 
 pub(crate) fn render_model_popover_anchored(

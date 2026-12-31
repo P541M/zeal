@@ -1021,6 +1021,7 @@ impl ZealGuiApp {
         self.model_picker_notice = None;
         self.state.model_search_query.clear();
         self.state.autonomy_menu_open = false;
+        self.state.account_menu_open = false;
         self.state.slash_open = false;
         self.state.mention_suggestions.clear();
         let _ = self.state.dismiss_transient_activity();
@@ -3011,6 +3012,15 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    pub(crate) fn submit_account_form(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.state.settings.build_add_account_command()
+            && !self.send(cmd)
+        {
+            self.state.settings.saving_config = false;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn save_raw_settings_editor(&mut self, cx: &mut Context<Self>) {
         if let Some(cmd) = self.state.settings.build_save_raw_editor_command()
             && !self.send(cmd)
@@ -4144,6 +4154,8 @@ impl ZealGuiApp {
             SettingsFocus::None => {}
             SettingsFocus::RawToml | SettingsFocus::SkillEditor | SettingsFocus::NewSkillBody => {}
             SettingsFocus::ApiKey(_) => self.state.settings.edit_api_key(edit),
+            SettingsFocus::AccountName => edit(&mut self.state.settings.account_form.name),
+            SettingsFocus::AccountFolder => edit(&mut self.state.settings.account_form.folder),
             SettingsFocus::NewSkillName => edit(&mut self.state.settings.new_skill_form.name),
             SettingsFocus::NewSkillDescription => {
                 edit(&mut self.state.settings.new_skill_form.description)
@@ -4331,6 +4343,11 @@ impl ZealGuiApp {
                     cx.notify();
                     return;
                 }
+                if self.state.settings.account_form.backend.is_some() {
+                    self.state.settings.cancel_account_form();
+                    cx.notify();
+                    return;
+                }
                 let search = match self.state.settings.focus {
                     SettingsFocus::ProjectSearch => Some(&mut self.state.projects_page.search),
                     SettingsFocus::ArchiveSearch => {
@@ -4354,6 +4371,9 @@ impl ZealGuiApp {
             }),
             "enter" => match self.state.settings.focus {
                 SettingsFocus::ApiKey(_) => self.submit_api_key(cx),
+                SettingsFocus::AccountName | SettingsFocus::AccountFolder => {
+                    self.submit_account_form(cx)
+                }
                 SettingsFocus::AccentHex => self.apply_accent_input(cx),
                 SettingsFocus::DefaultModel => self.apply_default_model_input(cx),
                 SettingsFocus::AllowedOrigin => self.add_origin(OriginList::Allowed, cx),
@@ -4370,6 +4390,20 @@ impl ZealGuiApp {
                 }
                 _ => {}
             },
+            "tab"
+                if matches!(
+                    self.state.settings.focus,
+                    SettingsFocus::AccountName | SettingsFocus::AccountFolder
+                ) =>
+            {
+                let focus = &mut self.state.settings.focus;
+                *focus = if *focus == SettingsFocus::AccountName {
+                    SettingsFocus::AccountFolder
+                } else {
+                    SettingsFocus::AccountName
+                };
+                cx.notify();
+            }
             "space" => self.edit_text(KeyTarget::Settings, cx, |input| input.push(' ')),
             _ => {
                 if let Some(text) = ks.key_char.as_deref() {
@@ -4499,6 +4533,13 @@ impl ZealGuiApp {
         if self.state.autonomy_menu_open {
             self.state.autonomy_menu_open = false;
             cx.notify();
+        }
+        if self.state.account_menu_open {
+            self.state.account_menu_open = false;
+            cx.notify();
+            if key == "escape" {
+                return;
+            }
         }
         if !self.state.settings.open
             && (self.state.model_menu_open || self.side_model_menu_tab.is_some())
@@ -6073,6 +6114,10 @@ impl Render for ZealGuiApp {
                     }
                     if app.state.autonomy_menu_open {
                         app.state.autonomy_menu_open = false;
+                        changed = true;
+                    }
+                    if app.state.account_menu_open {
+                        app.state.account_menu_open = false;
                         changed = true;
                     }
                     if app.state.model_menu_open || app.side_model_menu_tab.is_some() {

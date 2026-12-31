@@ -964,4 +964,22 @@ fn accounts_config_checks_form_only_and_set_account_toml_preserves_comments() {
     assert!(removed.contains("# top comment\r\n"), "{removed}");
     let parsed = ZealConfig::parse(std::path::Path::new("config.toml"), &removed).expect("parse");
     assert!(parsed.accounts.codex.is_empty());
+
+    // Adding never moves an existing name to another folder, and suggests one.
+    use zeal_core::{account_folder, add_account_toml};
+    let home = dirs::home_dir().expect("home");
+    assert_eq!(
+        account_folder(BackendKind::Claude, "My Work", " "),
+        Some(home.join(".claude-my-work"))
+    );
+    assert_eq!(
+        account_folder(BackendKind::Codex, "Work", "~/codex-alt"),
+        Some(home.join("codex-alt"))
+    );
+    let err = add_account_toml(&added, BackendKind::Codex, " Work ", "").expect_err("taken");
+    assert!(err.contains("already exists"), "{err}");
+    // `/login` would read these names as the default account or as a sign-in method.
+    for name in ["Default", "device", "Work Device"] {
+        assert!(add_account_toml("", BackendKind::Codex, name, "").is_err());
+    }
 }

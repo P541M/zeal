@@ -3581,7 +3581,7 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
 
     // 1) Owner window starts browser login -> fetches prompt once and queues open URL once.
     let mut owner = ProviderLoginState::default();
-    owner.start_login(BackendKind::Codex, ProviderLoginMethod::Browser, None);
+    owner.start_login(BackendKind::Codex, ProviderLoginMethod::Browser, None, None);
     let cmds = owner.take_commands();
     assert_eq!(cmds.len(), 1);
     assert!(matches!(
@@ -3646,7 +3646,12 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
 
     // 3) Device code login fetches code without auto-opening browser and clears code on finish.
     let mut dev = ProviderLoginState::default();
-    dev.start_login(BackendKind::Codex, ProviderLoginMethod::DeviceCode, None);
+    dev.start_login(
+        BackendKind::Codex,
+        ProviderLoginMethod::DeviceCode,
+        None,
+        None,
+    );
     let _ = dev.take_commands();
     dev.apply_status(ProviderLoginStatus {
         login_id: "login-dev".to_string(),
@@ -3689,11 +3694,11 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
     // 4) Sign-out requires explicit confirmation; confirm without opening does nothing.
     dev.confirm_sign_out(BackendKind::Codex, None);
     assert!(dev.take_commands().is_empty());
-    dev.request_sign_out_confirm(BackendKind::Codex);
+    dev.request_sign_out_confirm(BackendKind::Codex, None);
     assert!(dev.codex.confirm_sign_out);
     assert!(dev.dismiss_sign_out_confirmation());
     assert!(!dev.codex.confirm_sign_out);
-    dev.request_sign_out_confirm(BackendKind::Codex);
+    dev.request_sign_out_confirm(BackendKind::Codex, None);
     dev.confirm_sign_out(BackendKind::Codex, None);
     assert_eq!(
         dev.take_commands(),
@@ -3703,6 +3708,24 @@ fn provider_login_reducer_opens_once_in_owner_window_clears_code_and_confirms_si
             account: None,
         }]
     );
+
+    // A named account keeps its folder through sign-out and a second sign-in.
+    let folder = Some("work-folder".to_string());
+    dev.request_sign_out_confirm(BackendKind::Codex, folder.clone());
+    dev.confirm_sign_out(BackendKind::Codex, None);
+    dev.start_login(
+        BackendKind::Codex,
+        ProviderLoginMethod::Browser,
+        None,
+        folder.clone(),
+    );
+    assert!(matches!(
+        dev.take_commands().as_slice(),
+        [
+            ClientCommand::SignOutProvider { account: first, .. },
+            ClientCommand::StartProviderLogin { account: second, .. },
+        ] if *first == folder && *second == folder
+    ));
 
     // 5) Row labels reflect sign-in states accurately.
     let make_entry = |sign_in| ProviderHealthEntry {
@@ -3783,7 +3806,7 @@ fn provider_login_keyboard_focus_stale_end_and_disconnect() {
     let mut state = GuiState::new("C:\\repo".to_string());
     state
         .provider_login
-        .start_login(BackendKind::Codex, ProviderLoginMethod::Browser, None);
+        .start_login(BackendKind::Codex, ProviderLoginMethod::Browser, None, None);
     state
         .provider_login
         .apply_status(status("new", ProviderLoginPhase::Starting));

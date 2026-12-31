@@ -7,13 +7,16 @@ use crate::right_pane::normalize_workspace_key;
 use crate::text_cursor::TextCursor;
 use std::fmt;
 use zeal_core::config::{ReviewComparison, ReviewDefaults};
-use zeal_core::{DEFAULT_NEW_TAB_URL, ProviderId, ZealConfig, set_provider_enabled_toml};
+use zeal_core::{
+    DEFAULT_NEW_TAB_URL, ProviderId, ZealConfig, add_account_toml, set_account_toml,
+    set_provider_enabled_toml,
+};
 use zeal_protocol::{
-    ApiKeySource, AuditLogEntry, BrowserHistoryEntry, ClientCommand, DailyActivityBucket,
-    DetectedBrowser, DetectedShell, DiskUsageReport, ExtensionScope, GitHubAccountSummary,
-    KeptWorktree, LlmProviderKind, McpServerInfo, MemoryEntry, PluginInfo, ProfileStats,
-    ProviderKeyStatus, PullDiscoveryPolicy, RepoPullDiscovery, SandboxSupport, SecretText,
-    SkillInfo, SkillState, UsageRow, WorktreeLocation, redact_secrets,
+    ApiKeySource, AuditLogEntry, BackendKind, BrowserHistoryEntry, ClientCommand,
+    DailyActivityBucket, DetectedBrowser, DetectedShell, DiskUsageReport, ExtensionScope,
+    GitHubAccountSummary, KeptWorktree, LlmProviderKind, McpServerInfo, MemoryEntry, PluginInfo,
+    ProfileStats, ProviderKeyStatus, PullDiscoveryPolicy, RepoPullDiscovery, SandboxSupport,
+    SecretText, SkillInfo, SkillState, UsageRow, WorktreeLocation, redact_secrets,
 };
 
 /// Longest time that the daemon reports usage for.
@@ -488,6 +491,8 @@ pub enum SettingsFocus {
     SectionSearch,
     RawToml,
     ApiKey(LlmProviderKind),
+    AccountName,
+    AccountFolder,
     SkillEditor,
     NewSkillName,
     NewSkillDescription,
@@ -672,6 +677,15 @@ impl ApiKeyEntry {
     pub fn into_secret(mut self) -> String {
         self.value.take()
     }
+}
+
+/// The open "Add account" form of Claude Code or Codex.
+#[derive(Debug, Clone, Default)]
+pub struct AccountForm {
+    pub backend: Option<BackendKind>,
+    pub name: String,
+    /// Empty uses the suggested folder.
+    pub folder: String,
 }
 
 /// Calendar-aligned 7-row (Mon–Sun) × N-week (at least 13) token activity grid.
@@ -1661,6 +1675,7 @@ pub struct SettingsViewState {
 
     // Masked API key entry
     pub api_key_entry: Option<ApiKeyEntry>,
+    pub account_form: AccountForm,
 
     // Skills Hub, Plugins, MCP
     pub skills: Vec<SkillInfo>,
@@ -1793,6 +1808,7 @@ impl Default for SettingsViewState {
             host_sent: None,
             sandbox_support: None,
             api_key_entry: None,
+            account_form: AccountForm::default(),
             skills: Vec::new(),
             plugins: Vec::new(),
             mcp_servers: Vec::new(),
@@ -1932,6 +1948,7 @@ impl SettingsViewState {
         self.open = false;
         self.focus = SettingsFocus::None;
         self.api_key_entry = None;
+        self.account_form = AccountForm::default();
         self.raw_editor_open = false;
         self.raw_editor_text.clear();
         self.raw_editor_dirty = false;
@@ -2008,6 +2025,7 @@ impl SettingsViewState {
         self.section_search.clear();
         self.search_index = 0;
         self.api_key_entry = None;
+        self.account_form = AccountForm::default();
         self.github_read_token_draft.as_mut_string().clear();
         self.github_write_token_draft.as_mut_string().clear();
         self.github_repo_draft.clear();
@@ -2798,6 +2816,74 @@ impl SettingsViewState {
         ]
     }
 
+    /// Opens the "Add account" form of `backend`.
+    pub fn begin_account_form(&mut self, backend: BackendKind) {
+        self.account_form = AccountForm {
+            backend: Some(backend),
+            ..AccountForm::default()
+        };
+        self.focus = SettingsFocus::AccountName;
+        self.feedback_message = None;
+        self.feedback_is_error = false;
+    }
+
+    pub fn cancel_account_form(&mut self) {
+        self.account_form = AccountForm::default();
+        if matches!(
+            self.focus,
+            SettingsFocus::AccountName | SettingsFocus::AccountFolder
+        ) {
+            self.focus = SettingsFocus::None;
+        }
+    }
+
+    /// Saves the account in the form. The form stays until the saved settings list it.
+    pub fn build_add_account_command(&mut self) -> Option<ClientCommand> {
+        let backend = self.account_form.backend?;
+        if !self.can_save_config() {
+            return None;
+        }
+        let updated = add_account_toml(
+            self.config_toml.expose(),
+            backend,
+            &self.account_form.name,
+            &self.account_form.folder,
+        );
+        self.save_account_edit(updated)
+    }
+
+    /// Forgets one account. Its folder, sign-in and chats stay.
+    pub fn build_remove_account_command(
+        &mut self,
+        backend: BackendKind,
+        name: &str,
+    ) -> Option<ClientCommand> {
+        if !self.can_save_config() {
+            return None;
+        }
+        let updated = set_account_toml(self.config_toml.expose(), backend, name, None);
+        self.save_account_edit(updated)
+    }
+
+    fn save_account_edit(&mut self, updated: Result<String, String>) -> Option<ClientCommand> {
+        match updated {
+            Ok(updated) => {
+                self.saving_config = true;
+                self.feedback_message = None;
+                self.feedback_is_error = false;
+                Some(ClientCommand::UpdateSettings {
+                    raw_toml: SecretText::new(updated),
+                    expected_sha256: (!self.config_sha256.is_empty())
+                        .then(|| self.config_sha256.clone()),
+                })
+            }
+            Err(message) => {
+                self.show_error(&message);
+                None
+            }
+        }
+    }
+
     /// Starts masked API key entry for `provider`.
     pub fn begin_api_key_entry(&mut self, provider: LlmProviderKind) {
         self.api_key_entry = Some(ApiKeyEntry::new(provider));
@@ -2950,6 +3036,14 @@ impl SettingsViewState {
         self.config_problem = problem;
         if let Some(cfg) = &parsed {
             self.parsed_config = cfg.clone();
+            if let Some(backend) = self.account_form.backend
+                && cfg
+                    .accounts
+                    .dir_for_name(backend, self.account_form.name.trim())
+                    .is_some()
+            {
+                self.cancel_account_form();
+            }
             if self.focus != SettingsFocus::AccentHex {
                 self.accent_input = cfg.appearance.accent_color.clone();
             }
