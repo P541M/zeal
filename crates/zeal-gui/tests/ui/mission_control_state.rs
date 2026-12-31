@@ -5705,3 +5705,148 @@ fn worktree_review_collapsible_rows_and_diff_line_copy_mention() {
     assert!(!diffs.is_worktree_expanded("src/my file.rs"));
     assert!(diffs.is_worktree_expanded("src/new.rs"));
 }
+
+#[test]
+fn draft_reasoning_effort_survives_catalog_arrival_and_session_creation() {
+    use zeal_gui::models::ReasoningLevel;
+    use zeal_protocol::{
+        AdvertisedModel, BackendAvailability, ModelCatalog, ProviderModels, SessionSummary,
+    };
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_backend = BackendKind::Codex;
+    state.available_backends = vec![BackendAvailability {
+        backend: BackendKind::Codex,
+        acp_agent: None,
+        available: true,
+    }];
+
+    // 1. Cold start before discovery: Codex (default) supports >= 2 stops from curated fallback,
+    // and unset effort preserves provider default (None).
+    assert!(state.active_model_spec().supported_reasoning.len() >= 2);
+    assert_eq!(state.reasoning_effort, None);
+    assert!(matches!(
+        state.new_session_command("C:\\repo".to_string()),
+        ClientCommand::CreateSession {
+            reasoning_effort: None,
+            ..
+        }
+    ));
+
+    // 2. Late catalog arrival while picker is open (includes a non-reasoning model alongside
+    // the capable default): slider stops must remain available without sending a message first.
+    state.model_menu_open = true;
+    state.apply_event(global_env(ServerEvent::ProviderModelsUpdated {
+        providers: vec![ProviderModels {
+            backend: BackendKind::Codex,
+            llm_provider: None,
+            account: None,
+            catalog: ModelCatalog::Live {
+                models: vec![
+                    AdvertisedModel {
+                        id: "gpt-5.4".to_string(),
+                        display_name: "GPT-5.4".to_string(),
+                        description: "Default".to_string(),
+                        is_default: true,
+                        reasoning_efforts: vec![
+                            "low".to_string(),
+                            "medium".to_string(),
+                            "high".to_string(),
+                            "xhigh".to_string(),
+                        ],
+                        default_reasoning_effort: Some("medium".to_string()),
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                    AdvertisedModel {
+                        id: "gpt-plain".to_string(),
+                        display_name: "GPT Plain".to_string(),
+                        description: "No reasoning".to_string(),
+                        is_default: false,
+                        reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                ],
+            },
+        }],
+    }));
+    assert_eq!(
+        state.active_model_spec().supported_reasoning,
+        vec![
+            ReasoningLevel::Low,
+            ReasoningLevel::Medium,
+            ReasoningLevel::High,
+            ReasoningLevel::XHigh,
+        ]
+    );
+    assert_eq!(state.active_reasoning_level(), None);
+
+    // 3. Selecting an effort before session creation is carried by new_session_command.
+    state.reasoning_effort = Some("high".to_string());
+    assert_eq!(state.active_reasoning_level(), Some(ReasoningLevel::High));
+    assert!(matches!(
+        state.new_session_command("C:\\repo".to_string()),
+        ClientCommand::CreateSession {
+            reasoning_effort: Some(ref effort),
+            ..
+        } if effort == "high"
+    ));
+
+    // 4. Draft selection made while CreateSession is in flight is synced to the created session
+    // and not clobbered by a stale SessionList arriving before SessionUpdated.
+    state.begin_new_session();
+    state.snapshot_backend();
+    state.reasoning_effort = Some("xhigh".to_string());
+    state.mark_draft_backend_dirty();
+
+    state.apply_event(global_env(ServerEvent::SessionCreated {
+        session_id: "s-draft".to_string(),
+        title: "New chat".to_string(),
+    }));
+    let pending = state.take_backend_commands();
+    assert_eq!(
+        pending,
+        vec![ClientCommand::SetSessionBackend {
+            session_id: "s-draft".to_string(),
+            backend: BackendKind::Codex,
+            model: None,
+            acp_agent: None,
+            reasoning_effort: Some("xhigh".to_string()),
+        }]
+    );
+
+    // Stale SessionList from before SetSessionBackend took effect must not wipe out "xhigh".
+    state.apply_event(global_env(ServerEvent::SessionList {
+        sessions: vec![SessionSummary {
+            session_id: "s-draft".to_string(),
+            title: "New chat".to_string(),
+            workspace_root: "C:\\repo".to_string(),
+            active_backend: BackendKind::Codex,
+            model: None,
+            acp_agent: None,
+            reasoning_effort: None,
+            account: None,
+            autonomy_mode: AutonomyMode::Supervised,
+            pinned: false,
+            archived: false,
+            created_at: 0,
+            last_message_at: 0,
+        }],
+    }));
+    assert_eq!(state.reasoning_effort.as_deref(), Some("xhigh"));
+
+    // Authoritative SessionUpdated settles the backend state.
+    state.apply_event(global_env(ServerEvent::SessionUpdated {
+        session_id: "s-draft".to_string(),
+        autonomy_mode: AutonomyMode::Supervised,
+        active_backend: BackendKind::Codex,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: Some("xhigh".to_string()),
+        account: None,
+    }));
+    assert_eq!(state.reasoning_effort.as_deref(), Some("xhigh"));
+    assert!(state.backend_before_change.is_none());
+}
