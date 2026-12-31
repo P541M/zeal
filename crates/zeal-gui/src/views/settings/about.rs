@@ -101,12 +101,12 @@ pub(super) fn render_about_section(
             tokens,
         ));
     }
-    if let Some((name, command)) = &build.package_manager {
+    if let Some((name, step)) = &build.package_manager {
         identity_card = identity_card.child(row_divider(tokens)).child(setting_row(
             app,
             format!("Installed with {name}"),
             Some(&format!(
-                "Zeal does not replace itself here. Upgrade with `{command}`."
+                "Zeal does not replace itself here. {step} to upgrade."
             )),
             div(),
             tokens,

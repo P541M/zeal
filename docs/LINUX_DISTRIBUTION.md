@@ -8,7 +8,7 @@ Zeal ships prebuilt Linux `x86_64` packages built by `.github/workflows/release.
 | :--- | :--- | :--- |
 | `zeal-<version>-x86_64-unknown-linux-gnu` | Standalone full desktop binary (`zeal gui`, `zeal`, `zeal run`, daemon) | Yes (verified via `release.json` + `release.json.sig` when writable) |
 | `zeal-<version>-x86_64-unknown-linux-gnu.tar.gz` | Full desktop archive (`zeal`, `zeal.desktop`, `zeal.png`, `install.sh`, `uninstall.sh`, licenses, `README-LINUX.txt`) | Yes (per-user install into `~/.local/bin/zeal`) |
-| `zeal-<version>-x86_64-unknown-linux-gnu-cli.tar.gz` | Lightweight `--no-default-features` CLI/TUI/daemon archive (zero X11/Wayland/Vulkan/GPUI deps) | No (do not run `zeal update` to avoid replacing it with a full desktop binary if you need a GUI-free binary; reinstall the `-cli` tarball) |
+| `zeal-<version>-x86_64-unknown-linux-gnu-cli.tar.gz` | Lightweight `--no-default-features` CLI/TUI/daemon archive (zero X11/Wayland/Vulkan/GPUI deps) | No (`zeal update` refuses, so it is never replaced with the full desktop binary; reinstall the newer `-cli` tarball) |
 | `zeal_<version>_amd64.deb` | System-wide Debian/Ubuntu package (`/usr/bin/zeal`, `/usr/share/applications/zeal.desktop`, hicolor icon) | No (`/usr/bin/zeal` is root-owned; upgrade via `apt`/`dpkg`) |
 | `SHA256SUMS` | Combined lowercase SHA-256 checksums for all release artifacts | — |
 

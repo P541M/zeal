@@ -30,7 +30,7 @@ pub struct BuildInfo {
     pub commit: Option<String>,
     pub date: Option<String>,
     pub target: String,
-    /// Name and upgrade command of the package manager that owns the program.
+    /// Name and upgrade step of an install that must not replace itself.
     pub package_manager: Option<(String, String)>,
 }
 

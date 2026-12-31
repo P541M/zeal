@@ -116,9 +116,9 @@ The cask:
 
 ## Upgrading & Uninstalling
 
-- **Homebrew:** Stop any active daemon (`zeal daemon stop`), then run `brew upgrade --cask zeal`. Do not run `zeal update` against a signed `Zeal.app` bundle, as mutating `Contents/MacOS/zeal` in place invalidates the app signature.
+- **Homebrew:** Stop any active daemon (`zeal daemon stop`), then run `brew upgrade --cask zeal`. `zeal update` refuses to replace a program inside a `Zeal.app` bundle, as mutating `Contents/MacOS/zeal` in place invalidates the app signature.
 - **DMG / `Zeal.app`:** Stop the daemon (`zeal daemon stop`), download the newer `.dmg`, and replace `/Applications/Zeal.app`.
-- **Standalone CLI binary:** Standalone `zeal-<version>-aarch64-apple-darwin` installs can self-update with `zeal update` (verified via Ed25519 signature and SHA-256).
+- **Standalone CLI binary:** Standalone `zeal-<version>-aarch64-apple-darwin` installs can self-update with `zeal update` (verified via Ed25519 signature and SHA-256). The `-cli` tarball cannot: `zeal update` refuses, so reinstall the newer tarball.
 - **Uninstall (DMG):** Run `zeal daemon stop`, remove `/Applications/Zeal.app`, and run `./packaging/macos/install-cli.sh --uninstall`. Your config (`~/.config/zeal`), sessions (`~/.local/state/zeal`), and macOS Keychain entries (`service: zeal`) are kept unless you explicitly delete them.
 
 ## Building & Verifying Locally on macOS

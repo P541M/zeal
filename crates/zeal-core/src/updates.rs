@@ -24,7 +24,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(3600);
 const SETTING_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest time one check may take, however slowly the server answers.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
-const SELF_UPDATE: &str = "zeal update";
+const SELF_UPDATE: &str = "Run `zeal update`";
 const STATE_FILE: &str = "update.json";
 const MAX_STATE_BYTES: u64 = 4096;
 /// Longest text of a check that is shown to the user.
@@ -34,8 +34,8 @@ const MAX_TEXT_CHARS: usize = 300;
 pub trait UpdateCheck: Send + Sync {
     fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = UpdateOutcome> + Send + 'a>>;
 
-    /// What the user runs to install a newer version.
-    fn upgrade_command(&self) -> &str {
+    /// What the user does to install a newer version, as a sentence without its period.
+    fn upgrade_step(&self) -> &str {
         SELF_UPDATE
     }
 }
@@ -56,7 +56,7 @@ pub struct ReleaseCheck {
     /// `None` in a build without a key, which then makes no request.
     key: Option<ReleaseKey>,
     /// Set when a package manager owns the program.
-    package_manager_command: Option<&'static str>,
+    managed_step: Option<&'static str>,
 }
 
 impl ReleaseCheck {
@@ -65,14 +65,14 @@ impl ReleaseCheck {
         Self {
             source: Box::new(source),
             key,
-            package_manager_command: None,
+            managed_step: None,
         }
     }
 
     /// For a program that a package manager installed, and so must upgrade.
     #[must_use]
-    pub fn managed_by(mut self, upgrade_command: Option<&'static str>) -> Self {
-        self.package_manager_command = upgrade_command;
+    pub fn managed_by(mut self, upgrade_step: Option<&'static str>) -> Self {
+        self.managed_step = upgrade_step;
         self
     }
 
@@ -84,8 +84,8 @@ impl ReleaseCheck {
 }
 
 impl UpdateCheck for ReleaseCheck {
-    fn upgrade_command(&self) -> &str {
-        self.package_manager_command.unwrap_or(SELF_UPDATE)
+    fn upgrade_step(&self) -> &str {
+        self.managed_step.unwrap_or(SELF_UPDATE)
     }
 
     fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = UpdateOutcome> + Send + 'a>> {
@@ -164,13 +164,13 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-fn stored(outcome: UpdateOutcome, upgrade_command: &str) -> Stored {
+fn stored(outcome: UpdateOutcome, upgrade_step: &str) -> Stored {
     let mut failure = None;
     let (latest_version, message) = match outcome {
         UpdateOutcome::UpToDate => (None, format!("Zeal {CURRENT_VERSION} is up to date.")),
         UpdateOutcome::Available(version) => {
             let version = clean(&version);
-            let message = format!("Zeal {version} is available. Run `{upgrade_command}`.");
+            let message = format!("Zeal {version} is available. {upgrade_step}.");
             (Some(version), message)
         }
         UpdateOutcome::Unavailable(state, reason) => {
@@ -217,7 +217,7 @@ impl Updates {
                 )
             });
         let failed = matches!(outcome, UpdateOutcome::Unavailable(..));
-        let result = stored(outcome, self.checker.upgrade_command());
+        let result = stored(outcome, self.checker.upgrade_step());
         if failed {
             return (result.event(), RETRY_INTERVAL);
         }
@@ -444,7 +444,10 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         write_stored(
             &dir,
-            &stored(UpdateOutcome::Available("9.9.9".to_string()), "zeal update"),
+            &stored(
+                UpdateOutcome::Available("9.9.9".to_string()),
+                "Run `zeal update`",
+            ),
         );
         let checker = Arc::new(Counting {
             calls: mpsc::unbounded_channel().0,
@@ -522,7 +525,10 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         write_stored(
             &dir,
-            &stored(UpdateOutcome::Available("9.9.9".to_string()), "zeal update"),
+            &stored(
+                UpdateOutcome::Available("9.9.9".to_string()),
+                "Run `zeal update`",
+            ),
         );
         let (engine, mut calls) = engine(&dir, UpdateChannel::Stable, UpdateOutcome::UpToDate);
         let mut others = engine.subscribe_broadcast();
@@ -545,7 +551,12 @@ mod tests {
 
     #[tokio::test]
     async fn get_settings_tells_nothing_about_other_stored_results() {
-        let newer = || stored(UpdateOutcome::Available("9.9.9".to_string()), "zeal update");
+        let newer = || {
+            stored(
+                UpdateOutcome::Available("9.9.9".to_string()),
+                "Run `zeal update`",
+            )
+        };
         let mut old = newer();
         old.checked_at -= INTERVAL.as_secs();
         let mut other_program = newer();
@@ -553,7 +564,7 @@ mod tests {
         for result in [
             old,
             other_program,
-            stored(UpdateOutcome::UpToDate, "zeal update"),
+            stored(UpdateOutcome::UpToDate, "Run `zeal update`"),
         ] {
             let dir = TempDir::new().expect("tempdir");
             write_stored(&dir, &result);
@@ -573,7 +584,7 @@ mod tests {
             UpdateState::Failed,
             format!("bad\u{1b}]0;x\u{7}\n\u{202e}{}", "a".repeat(1000)),
         );
-        let result = stored(outcome, "zeal update");
+        let result = stored(outcome, "Run `zeal update`");
         assert!(
             result.message.starts_with("bad]0;xaaa"),
             "{}",
@@ -634,11 +645,11 @@ mod tests {
     }
 
     #[test]
-    fn a_managed_install_is_told_its_package_managers_command() {
-        let command = "winget upgrade P541M.Zeal";
-        let check = ReleaseCheck::github().managed_by(Some(command));
-        assert_eq!(check.upgrade_command(), command);
-        let result = stored(UpdateOutcome::Available("9.9.9".to_string()), command);
+    fn a_managed_install_is_told_how_to_upgrade() {
+        let step = "Run `winget upgrade P541M.Zeal`";
+        let check = ReleaseCheck::github().managed_by(Some(step));
+        assert_eq!(check.upgrade_step(), step);
+        let result = stored(UpdateOutcome::Available("9.9.9".to_string()), step);
         assert_eq!(
             result.message,
             "Zeal 9.9.9 is available. Run `winget upgrade P541M.Zeal`."

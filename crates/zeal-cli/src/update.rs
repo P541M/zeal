@@ -20,28 +20,40 @@ const INSTALL_SOURCE_FILE: &str = ".install-source";
 /// Maximum bytes read from `.install-source`.
 const MAX_INSTALL_SOURCE_BYTES: u64 = 64;
 
-/// External package manager that owns the installed executable.
+/// Built without the desktop app for macOS or Linux, which is what the `-cli` tarballs hold.
+/// Releases publish only the full program, so replacing such a build would add the desktop app.
+const HEADLESS: bool = cfg!(all(not(windows), not(feature = "gui")));
+
+/// How an install that must not replace itself got here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackageManager {
+pub enum InstallSource {
     Winget,
     Scoop,
     Homebrew,
+    /// A signed `Zeal.app`, whose signature a replaced program would break.
+    MacApp,
+    CliTarball,
 }
 
-impl PackageManager {
+impl InstallSource {
     pub fn name(self) -> &'static str {
         match self {
             Self::Winget => "winget",
             Self::Scoop => "scoop",
             Self::Homebrew => "Homebrew",
+            Self::MacApp => "the macOS .dmg",
+            Self::CliTarball => "the -cli tarball",
         }
     }
 
-    pub fn upgrade_command(self) -> &'static str {
+    /// What the user does to install a newer version.
+    pub fn upgrade_step(self) -> &'static str {
         match self {
-            Self::Winget => "winget upgrade P541M.Zeal",
-            Self::Scoop => "scoop update zeal",
-            Self::Homebrew => "brew upgrade --cask zeal",
+            Self::Winget => "Run `winget upgrade P541M.Zeal`",
+            Self::Scoop => "Run `scoop update zeal`",
+            Self::Homebrew => "Run `brew upgrade --cask zeal`",
+            Self::MacApp => "Download the new .dmg and replace Zeal.app",
+            Self::CliTarball => "Reinstall from the newer -cli tarball",
         }
     }
 
@@ -55,35 +67,36 @@ impl PackageManager {
     }
 }
 
-/// Detects whether `exe` is managed by an external package manager using the explicit
-/// `.install-source` marker file beside the executable. Portable and direct manual installs
-/// return `None`.
-pub fn detect_package_manager(exe: &Path) -> Option<PackageManager> {
-    read_install_source_file(exe.parent()?)
-}
-
-/// Detects whether `exe` is managed by an external package manager.
+/// Returns why `exe` must not replace itself, or `None` for portable and direct installs.
 ///
-/// Checks `exe.parent()/.install-source` first (Windows Winget/Scoop and non-bundle installs).
-/// For macOS `.app` bundles (`*.app/Contents/MacOS/<exe>`), where writing inside the signed
-/// bundle is avoided, also checks `state_dir/.install-source` for `homebrew`/`brew`.
-pub fn detect_package_manager_with_state(
+/// An `.install-source` marker beside the program wins (winget, scoop). A program in a macOS
+/// `.app` bundle never replaces itself; Homebrew marks it in `state_dir`, because writing
+/// inside the signed bundle is avoided. `headless` is true for a `-cli` tarball build.
+pub fn detect_install_source(
     exe: &Path,
     state_dir: Option<&Path>,
-) -> Option<PackageManager> {
-    if let Some(pm) = detect_package_manager(exe) {
-        return Some(pm);
+    headless: bool,
+) -> Option<InstallSource> {
+    if let Some(source) = exe.parent().and_then(read_install_source_file) {
+        return Some(source);
     }
-    if is_macos_app_bundle(exe)
-        && let Some(state_dir) = state_dir
-        && let Some(pm @ PackageManager::Homebrew) = read_install_source_file(state_dir)
-    {
-        return Some(pm);
+    // macOS reports the path of the symlink that `zeal` was started through.
+    let real = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    if is_macos_app_bundle(&real) {
+        return match state_dir.and_then(read_install_source_file) {
+            Some(InstallSource::Homebrew) => Some(InstallSource::Homebrew),
+            _ => Some(InstallSource::MacApp),
+        };
     }
-    None
+    headless.then_some(InstallSource::CliTarball)
 }
 
-fn read_install_source_file(dir: &Path) -> Option<PackageManager> {
+/// [`detect_install_source`] for this build.
+pub fn install_source(exe: &Path, state_dir: &Path) -> Option<InstallSource> {
+    detect_install_source(exe, Some(state_dir), HEADLESS)
+}
+
+fn read_install_source_file(dir: &Path) -> Option<InstallSource> {
     use std::io::Read;
 
     let path = dir.join(INSTALL_SOURCE_FILE);
@@ -92,7 +105,7 @@ fn read_install_source_file(dir: &Path) -> Option<PackageManager> {
     file.take(MAX_INSTALL_SOURCE_BYTES)
         .read_to_string(&mut raw)
         .ok()?;
-    PackageManager::from_marker(&raw)
+    InstallSource::from_marker(&raw)
 }
 
 fn is_macos_app_bundle(exe: &Path) -> bool {
@@ -125,6 +138,8 @@ pub struct Update<'a> {
     pub exe: &'a Path,
     /// Zeal state directory, consulted for macOS `.app` bundle Homebrew markers.
     pub state_dir: Option<&'a Path>,
+    /// The program is a `-cli` tarball build.
+    pub headless: bool,
     pub current: &'a Version,
     pub check_only: bool,
     pub force: bool,
@@ -178,14 +193,14 @@ where
     Stop: FnOnce(bool) -> StopDone,
     StopDone: Future<Output = Result<StopOutcome, DaemonError>>,
 {
-    let managed = detect_package_manager_with_state(update.exe, update.state_dir);
+    let managed = detect_install_source(update.exe, update.state_dir, update.headless);
     if !update.check_only
-        && let Some(pm) = managed
+        && let Some(source) = managed
     {
         return console.fail(&format!(
-            "Zeal is managed by {}; built-in self-update is disabled to avoid conflicts. Run `{}` to upgrade.",
-            pm.name(),
-            pm.upgrade_command()
+            "Zeal was installed with {}; built-in self-update is disabled for this install. {} to upgrade.",
+            source.name(),
+            source.upgrade_step()
         ));
     }
 
@@ -197,12 +212,11 @@ where
     let (version, artifact) = match zeal_update::check(update.source, &key, update.current).await {
         Ok(Some(newer)) => newer,
         Ok(None) => {
-            if let Some(pm) = managed {
+            if let Some(source) = managed {
                 console.say(&format!(
-                    "Zeal {} is up to date. Upgrades are managed by {} (`{}`).",
+                    "Zeal {} is up to date. To upgrade later: {}.",
                     update.current,
-                    pm.name(),
-                    pm.upgrade_command()
+                    source.upgrade_step()
                 ));
             } else {
                 console.say(&format!("Zeal {} is up to date.", update.current));
@@ -216,11 +230,11 @@ where
         Err(err) => return console.fail(&err.to_string()),
     };
     if update.check_only {
-        if let Some(pm) = managed {
+        if let Some(source) = managed {
             console.say(&format!(
-                "Zeal {version} is available. Upgrades are managed by {}; run `{}`.",
-                pm.name(),
-                pm.upgrade_command()
+                "Zeal {version} is available. Installed with {}. {}.",
+                source.name(),
+                source.upgrade_step()
             ));
         } else {
             console.say(&format!("Zeal {version} is available. Run `zeal update`."));
@@ -278,6 +292,7 @@ pub async fn update(paths: &ZealPaths, check_only: bool, force: bool) -> anyhow:
             source: &zeal_update::GithubReleases,
             exe: &exe,
             state_dir: Some(&paths.state_dir),
+            headless: HEADLESS,
             current: &current,
             check_only,
             force,
@@ -421,6 +436,7 @@ mod tests {
                     source: &release.fake,
                     exe: &release.exe,
                     state_dir: None,
+                    headless: false,
                     current: &current,
                     check_only,
                     force,
@@ -629,7 +645,7 @@ mod tests {
             if let Some(value) = marker {
                 write_install_source(&release, value);
             }
-            assert_eq!(detect_package_manager(&release.exe), None);
+            assert_eq!(detect_install_source(&release.exe, None, false), None);
             let ran = run(&release, false, true, Ok(StopOutcome::Stopped), Ok(())).await;
             assert_eq!(ran.code, 0, "marker={marker:?} err={}", ran.err);
             assert_eq!(std::fs::read(&release.exe).expect("program"), NEW);
@@ -637,27 +653,36 @@ mod tests {
     }
 
     #[test]
-    fn homebrew_state_dir_marker_applies_only_to_macos_app_bundles() {
+    fn app_bundles_and_cli_tarballs_do_not_replace_themselves() {
         let state = TempDir::new().expect("state dir");
-        std::fs::write(state.path().join(INSTALL_SOURCE_FILE), "homebrew\n").expect("marker");
+        let marker = state.path().join(INSTALL_SOURCE_FILE);
+        let app = Path::new("/Applications/Zeal.app/Contents/MacOS/zeal");
+        let standalone = Path::new("/usr/local/bin/zeal");
+        let detect = |exe, headless| detect_install_source(exe, Some(state.path()), headless);
 
-        let app_exe = Path::new("/Applications/Zeal.app/Contents/MacOS/zeal");
-        assert_eq!(
-            detect_package_manager_with_state(app_exe, Some(state.path())),
-            Some(PackageManager::Homebrew)
-        );
+        // Only a Homebrew marker in the state directory changes who upgrades the bundle.
+        assert_eq!(detect(app, false), Some(InstallSource::MacApp));
+        std::fs::write(&marker, "winget\n").expect("marker");
+        assert_eq!(detect(app, false), Some(InstallSource::MacApp));
+        std::fs::write(&marker, "homebrew\n").expect("marker");
+        assert_eq!(detect(app, false), Some(InstallSource::Homebrew));
 
-        let standalone_exe = Path::new("/usr/local/bin/zeal");
-        assert_eq!(
-            detect_package_manager_with_state(standalone_exe, Some(state.path())),
-            None
-        );
+        assert_eq!(detect(standalone, false), None);
+        assert_eq!(detect(standalone, true), Some(InstallSource::CliTarball));
+    }
 
-        // Non-Homebrew markers in state_dir must never trigger for a macOS bundle.
-        std::fs::write(state.path().join(INSTALL_SOURCE_FILE), "winget\n").expect("marker");
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_into_an_app_bundle_does_not_replace_itself() {
+        let dir = TempDir::new().expect("tempdir");
+        let bundle = dir.path().join("Zeal.app/Contents/MacOS");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("zeal"), OLD).expect("program");
+        let link = dir.path().join("zeal");
+        std::os::unix::fs::symlink(bundle.join("zeal"), &link).expect("symlink");
         assert_eq!(
-            detect_package_manager_with_state(app_exe, Some(state.path())),
-            None
+            detect_install_source(&link, None, false),
+            Some(InstallSource::MacApp)
         );
     }
 }
