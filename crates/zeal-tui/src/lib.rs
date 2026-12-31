@@ -4401,4 +4401,147 @@ mod tests {
         assert_eq!(action, UiAction::None);
         assert_eq!(app.active_modal(), &ActiveModal::None);
     }
+
+    #[test]
+    fn provider_login_footer_matches_dialog_available_keys_across_phases() {
+        use zeal_protocol::{
+            ProviderLoginAction, ProviderLoginFailure, ProviderLoginMethod, ProviderLoginPhase,
+            ProviderLoginStatus,
+        };
+
+        let mut app = TuiApp::with_theme(
+            ConnectionMode::Daemon,
+            Some("s1".to_string()),
+            Theme::monochrome(),
+        );
+        let _ = app.start_provider_login(BackendKind::Claude, ProviderLoginMethod::Browser, None);
+
+        let push_status =
+            |app: &mut TuiApp, action: ProviderLoginAction, phase: ProviderLoginPhase| {
+                app.apply_event(EventEnvelope {
+                    session_id: String::new(),
+                    seq: 0,
+                    event: ServerEvent::ProviderLoginUpdated {
+                        status: ProviderLoginStatus {
+                            login_id: "lid-keys".to_string(),
+                            backend: BackendKind::Claude,
+                            account: None,
+                            action,
+                            method: ProviderLoginMethod::Browser,
+                            phase,
+                            terminal_command: String::new(),
+                        },
+                    },
+                });
+                let _ = app.take_commands();
+            };
+
+        let footer_line = |rendered: &str| -> String {
+            rendered
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+
+        // WaitingForBrowser with prompt ready: open + cancel + hide, no retry.
+        push_status(
+            &mut app,
+            ProviderLoginAction::SignIn,
+            ProviderLoginPhase::WaitingForBrowser { prompt_ready: true },
+        );
+        let waiting = draw_app(&app, 80, 24);
+        assert!(
+            waiting.contains("o: open browser | c: cancel login | Esc: hide"),
+            "{waiting}"
+        );
+        assert_eq!(
+            footer_line(&waiting),
+            "o: open browser | c: cancel login | Esc: hide | Ctrl+C: detach"
+        );
+        let waiting_compact = draw_app(&app, 48, 14);
+        assert_eq!(
+            footer_line(&waiting_compact),
+            "o:open | c:cancel | Esc:hide | ^C:detach"
+        );
+
+        // WaitingForBrowser before prompt is ready: no open, no retry.
+        push_status(
+            &mut app,
+            ProviderLoginAction::SignIn,
+            ProviderLoginPhase::WaitingForBrowser {
+                prompt_ready: false,
+            },
+        );
+        let waiting_unready = draw_app(&app, 80, 24);
+        assert!(
+            waiting_unready.contains("c: cancel login | Esc: hide"),
+            "{waiting_unready}"
+        );
+        assert_eq!(
+            footer_line(&waiting_unready),
+            "c: cancel login | Esc: hide | Ctrl+C: detach"
+        );
+
+        // After successful sign-in: both dialog and footer offer only Esc: close (plus detach in footer).
+        push_status(
+            &mut app,
+            ProviderLoginAction::SignIn,
+            ProviderLoginPhase::Succeeded,
+        );
+        for (w, h) in [(80, 24), (48, 14)] {
+            let rendered = draw_app(&app, w, h);
+            let footer = footer_line(&rendered);
+            assert!(
+                rendered.contains("Signed in. No restart needed."),
+                "{w}x{h}:\n{rendered}"
+            );
+            assert!(rendered.contains("Esc: close"), "{w}x{h}:\n{rendered}");
+            assert_eq!(footer, "Esc: close | Ctrl+C: detach", "{w}x{h}");
+        }
+        // Pressing o, c, or r after success does nothing.
+        for key in ['o', 'c', 'r'] {
+            assert_eq!(
+                handle_terminal_event(&mut app, press(KeyCode::Char(key), KeyModifiers::NONE)),
+                UiAction::None,
+                "key `{key}` should be a no-op after sign-in succeeded"
+            );
+        }
+
+        // Failed sign-in: offers retry + Esc: close, no open or cancel.
+        push_status(
+            &mut app,
+            ProviderLoginAction::SignIn,
+            ProviderLoginPhase::Failed {
+                reason: ProviderLoginFailure::TimedOut,
+            },
+        );
+        let failed = draw_app(&app, 80, 24);
+        assert!(failed.contains("r: try again | Esc: close"), "{failed}");
+        assert_eq!(
+            footer_line(&failed),
+            "r: try again | Esc: close | Ctrl+C: detach"
+        );
+
+        // Failed sign-out: no retry, no open, no cancel.
+        push_status(
+            &mut app,
+            ProviderLoginAction::SignOut,
+            ProviderLoginPhase::Failed {
+                reason: ProviderLoginFailure::CliFailed,
+            },
+        );
+        let signout_failed = draw_app(&app, 80, 24);
+        assert!(signout_failed.contains("Esc: close"), "{signout_failed}");
+        assert!(!signout_failed.contains("r: try again"), "{signout_failed}");
+        assert_eq!(footer_line(&signout_failed), "Esc: close | Ctrl+C: detach");
+
+        // Sign-out confirmation footer matches the confirmation keys.
+        app.open_provider_logout_confirm(BackendKind::Claude, None);
+        assert_eq!(
+            footer_line(&draw_app(&app, 80, 24)),
+            "y: sign out | n/Esc: cancel | Ctrl+C: detach"
+        );
+    }
 }
