@@ -8,7 +8,11 @@ use crate::settings_model::{
     NewTabChoice, OriginList, SettingsFocus, SettingsSection, format_bytes, next_zoom,
 };
 use crate::theme::{ThemeTokens, font_size, radius};
-use crate::views::{ZealGuiApp, caret_bar};
+use crate::views::palette_modal::editable_text_window;
+use crate::views::{
+    SINGLE_LINE_FIELD_HEIGHT_PX, SINGLE_LINE_FIELD_INSET_X_PX, SingleLineContent, ZealGuiApp,
+    single_line_field,
+};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_core::config::{BrowserViewport, LinkTarget, SearchProvider};
 use zeal_protocol::ClientCommand;
@@ -160,7 +164,8 @@ fn wrapping_row(
         .child(div().flex_shrink_0().child(control))
 }
 
-/// A one-line text field of the settings.
+/// A one-line text field of the browser settings, sharing rendering metrics
+/// and caret baseline with the Add Project modal.
 fn text_field(
     app: &ZealGuiApp,
     id: &'static str,
@@ -171,45 +176,37 @@ fn text_field(
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::Stateful<gpui::Div> {
     let focused = app.state.settings.focus == focus;
-    let empty = text.is_empty();
-    div()
-        .id(id)
-        .cursor_text()
-        .flex_1()
-        .min_w_0()
-        .h(px(30.0))
-        .px_2p5()
-        .rounded(px(radius::CONTROL))
-        .when(focused, |field| {
-            field
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_focus))
-        })
-        .bg(ThemeTokens::color(tokens.surface_canvas))
-        .flex()
-        .items_center()
-        .overflow_hidden()
-        .text_xs()
-        .text_color(ThemeTokens::color(if empty {
-            tokens.text_muted
-        } else {
-            tokens.text_primary
-        }))
-        .when(focused && empty, |row| {
-            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-        })
-        .child(if empty {
-            placeholder.to_string()
-        } else {
-            sanitize_single_line(text)
-        })
-        .when(focused && !empty, |row| {
-            row.child(caret_bar(app.caret_visible, 13.0, tokens))
-        })
-        .on_click(cx.listener(move |app, _ev, _w, cx| {
+    let sanitized = sanitize_single_line(text);
+    let content = if sanitized.is_empty() {
+        SingleLineContent::Placeholder(placeholder.to_string())
+    } else if focused {
+        let win = editable_text_window(&sanitized, sanitized.len(), 64);
+        SingleLineContent::FocusedWindow {
+            before: win.before,
+            after: win.after,
+        }
+    } else {
+        SingleLineContent::Text(sanitized)
+    };
+    single_line_field(id, content, focused, false, app.caret_visible, tokens).on_click(cx.listener(
+        move |app, _ev, _w, cx| {
             app.state.settings.focus = focus;
             cx.notify();
-        }))
+        },
+    ))
+}
+
+fn aligned_field_button(
+    id: (&'static str, usize),
+    label: &'static str,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    option_pill(id, label, false, tokens)
+        .h(px(SINGLE_LINE_FIELD_HEIGHT_PX))
+        .px(px(SINGLE_LINE_FIELD_INSET_X_PX))
+        .flex()
+        .items_center()
+        .justify_center()
 }
 
 fn zoom_row(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGuiApp>) -> gpui::Div {
@@ -343,7 +340,7 @@ fn browsing_card(
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(text_field(
+                .child(div().flex_1().min_w_0().child(text_field(
                     app,
                     "br-newtab-input",
                     settings.new_tab_input(),
@@ -351,9 +348,9 @@ fn browsing_card(
                     SettingsFocus::NewTabUrl,
                     tokens,
                     cx,
-                ))
+                )))
                 .child(
-                    option_pill(("br-newtab-save", 0), "Save", false, tokens)
+                    aligned_field_button(("br-newtab-save", 0), "Save", tokens)
                         .on_click(cx.listener(|app, _ev, _w, cx| app.save_new_tab_url(cx))),
                 ),
         );
@@ -407,15 +404,15 @@ fn origin_card(
 
     card.child(
         div()
-            .px_4()
+            .px(px(11.0))
             .py_3()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .child(field)
+            .child(div().flex_1().min_w_0().child(field))
             .child(
-                option_pill((add_id, 0), "Add", false, tokens)
+                aligned_field_button((add_id, 0), "Add", tokens)
                     .on_click(cx.listener(move |app, _ev, _w, cx| app.add_origin(list, cx))),
             ),
     )

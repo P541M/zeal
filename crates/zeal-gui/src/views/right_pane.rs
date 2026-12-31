@@ -201,32 +201,32 @@ pub(crate) fn render_right_pane(
                 div()
                     .id(("right-tab", tab_id))
                     .group(tab_grp.clone())
+                    .tab_index(0)
                     .cursor_pointer()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .overflow_hidden()
                     .min_w(px(strip_viewport.clamp(76.0, 100.0)))
                     .max_w(px(152.0))
                     .h(px(28.0))
-                    .px_2p5()
+                    .px_2()
                     .rounded(px(radius::ROW))
+                    .border_1()
+                    .border_color(ThemeTokens::color(0x0000_0000))
+                    .focus(|s| s.border_color(ThemeTokens::color(tokens.border_focus)))
                     .tooltip(text_tooltip(full_tip, tokens))
                     .when(is_active, |el| {
-                        el.bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_b_2()
-                            .border_color(ThemeTokens::color(tokens.accent))
+                        el.bg(ThemeTokens::color(tokens.surface_active_item))
                     })
                     .when(is_partner, |el| {
-                        el.bg(ThemeTokens::color(tokens.surface_row_hover))
-                            .border_b_2()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                        el.bg(ThemeTokens::color(tokens.surface_subtle))
                     })
                     .when(!is_active && !is_partner, |el| {
                         el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                     })
-                    .text_color(ThemeTokens::color(if is_active {
+                    .text_color(ThemeTokens::color(if is_active || is_partner {
                         tokens.text_primary
                     } else {
                         tokens.text_secondary
@@ -240,19 +240,23 @@ pub(crate) fn render_right_pane(
                             .gap_1p5()
                             .child(
                                 div()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
+                                    .justify_center()
                                     .child(lucide_icon(meta.icon, 13.0, icon_color)),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .whitespace_nowrap()
                                     .truncate()
                                     .text_size(px(font_size::TRIGGER))
                                     .font_weight(if is_active {
-                                        FontWeight::MEDIUM
+                                        FontWeight::SEMIBOLD
                                     } else {
                                         FontWeight::NORMAL
                                     })
@@ -262,19 +266,36 @@ pub(crate) fn render_right_pane(
                     .child(
                         div()
                             .id(("right-tab-close", tab_id))
+                            .tab_index(0)
                             .cursor_pointer()
                             .w(px(18.0))
                             .h(px(18.0))
                             .flex_shrink_0()
                             .rounded_full()
+                            .border_1()
+                            .border_color(ThemeTokens::color(0x0000_0000))
                             .flex()
                             .items_center()
                             .justify_center()
                             .opacity(if is_active { 1.0 } else { 0.0 })
                             .group_hover(tab_grp, |s| s.opacity(1.0))
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
+                            .focus(|s| {
+                                s.opacity(1.0)
+                                    .border_color(ThemeTokens::color(tokens.border_focus))
+                            })
+                            .hover(|s| {
+                                s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover))
+                            })
                             .tooltip(text_tooltip("Close tab", tokens))
-                            .child(lucide_icon(Icon::X, 11.0, tokens.text_muted))
+                            .child(lucide_icon(
+                                Icon::X,
+                                11.0,
+                                if is_active {
+                                    tokens.text_secondary
+                                } else {
+                                    tokens.text_muted
+                                },
+                            ))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 cx.stop_propagation();
                                 app.close_right_tab_id(tab_id, cx);
@@ -1941,7 +1962,7 @@ fn small_review_pill(label: &'static str, fg: u32, tokens: &ThemeTokens) -> impl
         .py(px(1.0))
         .rounded(px(radius::TRIGGER))
         .bg(ThemeTokens::color(tokens.surface_subtle))
-        .text_size(px(font_size::CAPTION))
+        .text_size(px(font_size::TRIGGER))
         .text_color(ThemeTokens::color(fg))
         .child(label)
 }
@@ -2145,7 +2166,7 @@ fn render_review_selection_bar(
                     .id(("review-selection-summary", tab_id))
                     .min_w_0()
                     .truncate()
-                    .text_size(px(font_size::CAPTION))
+                    .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .tooltip(text_tooltip(clean_path, tokens))
                     .child(summary),
@@ -2167,7 +2188,7 @@ fn render_review_selection_bar(
                             .rounded(px(radius::TRIGGER))
                             .bg(ThemeTokens::color(tokens.surface_raised))
                             .hover(|s| s.bg(ThemeTokens::color(tokens.surface_active_item)))
-                            .text_size(px(11.0))
+                            .text_size(px(font_size::TRIGGER))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .tooltip(text_tooltip("Copy selected lines (Ctrl+C)", tokens))
@@ -2242,9 +2263,9 @@ fn render_virtualized_review_list(
 ) -> gpui::AnyElement {
     let row_height = app.state.appearance.mono_row_height_px().max(
         if app.state.appearance.density.is_compact() {
-            22.0
-        } else {
             24.0
+        } else {
+            26.0
         },
     );
     let cell = app.code_cell_width;
@@ -2393,7 +2414,7 @@ fn render_virtualized_review_list(
                                             .id(("review-notice-row", idx))
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(font_size::CAPTION))
+                                            .text_size(px(font_size::TRIGGER))
                                             .text_color(ThemeTokens::color(color))
                                             .tooltip(text_tooltip(full_text.clone(), &tokens_copy))
                                             .child(text.clone()),
@@ -2422,7 +2443,7 @@ fn render_virtualized_review_list(
                                             .id(("review-note-row", idx))
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(font_size::CAPTION))
+                                            .text_size(px(font_size::TRIGGER))
                                             .text_color(ThemeTokens::color(color))
                                             .tooltip(text_tooltip(full_text.clone(), &tokens_copy))
                                             .child(text.clone()),
@@ -2451,7 +2472,7 @@ fn render_virtualized_review_list(
                                             .id(("review-finding-row", idx))
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(font_size::CAPTION))
+                                            .text_size(px(font_size::TRIGGER))
                                             .text_color(ThemeTokens::color(color))
                                             .tooltip(text_tooltip(full_text.clone(), &tokens_copy))
                                             .child(text.clone()),
@@ -2502,7 +2523,7 @@ fn render_virtualized_review_list(
                                     .flex()
                                     .gap_1p5()
                                     .font_family(mono_family)
-                                    .text_size(px(font_size::CAPTION))
+                                    .text_size(px(font_size::TRIGGER))
                                     .when_some(file.added_lines, |el, added| {
                                         el.child(
                                             div()
@@ -2522,7 +2543,7 @@ fn render_virtualized_review_list(
                             let muted = |text: &'static str| {
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(font_size::CAPTION))
+                                    .text_size(px(font_size::TRIGGER))
                                     .text_color(ThemeTokens::color(tokens_copy.text_secondary))
                                     .child(text)
                             };
@@ -2564,7 +2585,8 @@ fn render_virtualized_review_list(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(font_size::TRIGGER))
+                                        .text_size(px(font_size::BASE))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens_copy.text_primary))
                                         .child(middle_elide(name, 34)),
                                 )
@@ -2573,7 +2595,7 @@ fn render_virtualized_review_list(
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(font_size::CAPTION))
+                                        .text_size(px(font_size::TRIGGER))
                                         .text_color(ThemeTokens::color(tokens_copy.text_secondary))
                                         .child(parent.to_string()),
                                 )
@@ -2673,7 +2695,8 @@ fn render_virtualized_review_list(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(font_size::TRIGGER))
+                                        .text_size(px(font_size::BASE))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens_copy.text_primary))
                                         .child(middle_elide(name, 34)),
                                 )
@@ -2682,21 +2705,21 @@ fn render_virtualized_review_list(
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(font_size::CAPTION))
+                                        .text_size(px(font_size::TRIGGER))
                                         .text_color(ThemeTokens::color(tokens_copy.text_secondary))
                                         .child(parent.to_string()),
                                 )
                                 .children(status.map(|label| {
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(font_size::CAPTION))
+                                        .text_size(px(font_size::TRIGGER))
                                         .text_color(ThemeTokens::color(tokens_copy.text_secondary))
                                         .child(label)
                                 }))
                                 .children(selection.map(|label| {
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(font_size::CAPTION))
+                                        .text_size(px(font_size::TRIGGER))
                                         .text_color(ThemeTokens::color(tokens_copy.text_secondary))
                                         .child(label)
                                 }))
@@ -2704,7 +2727,7 @@ fn render_virtualized_review_list(
                                     el.child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(font_size::CAPTION))
+                                            .text_size(px(font_size::TRIGGER))
                                             .text_color(ThemeTokens::color(tokens_copy.warning))
                                             .child(if *findings_count == 1 {
                                                 "1 finding".to_string()
@@ -2719,7 +2742,7 @@ fn render_virtualized_review_list(
                                         .flex()
                                         .gap_1p5()
                                         .font_family(mono_family)
-                                        .text_size(px(font_size::CAPTION))
+                                        .text_size(px(font_size::TRIGGER))
                                         .child(
                                             div()
                                                 .text_color(ThemeTokens::color(tokens_copy.success))
@@ -3389,7 +3412,8 @@ fn render_review_menu(
             .px_2()
             .pt_1()
             .truncate()
-            .text_size(px(font_size::CAPTION))
+            .text_size(px(font_size::TRIGGER))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(ThemeTokens::color(tokens.text_secondary))
             .child(text)
     };
@@ -3448,7 +3472,7 @@ fn render_review_menu(
         div()
             .px_2()
             .pb_1()
-            .text_size(px(font_size::CAPTION))
+            .text_size(px(font_size::TRIGGER))
             .text_color(ThemeTokens::color(color))
             .child(text)
     };
@@ -3729,7 +3753,7 @@ fn render_diffs_tab(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(font_size::TRIGGER))
+                            .text_size(px(font_size::BASE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .child(branch.clone()),
@@ -3737,7 +3761,7 @@ fn render_diffs_tab(
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(font_size::CAPTION))
+                            .text_size(px(font_size::TRIGGER))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(*kind),
                     )
@@ -3942,7 +3966,7 @@ fn render_diffs_tab(
                 div()
                     .px_2()
                     .py_1()
-                    .text_size(px(font_size::CAPTION))
+                    .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child("Showing the first 500 branches."),
             );
@@ -4013,7 +4037,7 @@ fn render_diffs_tab(
                 .border_color(ThemeTokens::color(if active {
                     tokens.border_focus
                 } else {
-                    tokens.border_subtle
+                    0x0000_0000
                 }))
                 .bg(ThemeTokens::color(if active {
                     tokens.surface_active_item
@@ -4088,7 +4112,7 @@ fn render_diffs_tab(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(font_size::CAPTION))
+                                .text_size(px(font_size::TRIGGER))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child("compared with"),
                         )
@@ -4104,7 +4128,7 @@ fn render_diffs_tab(
                 .when_some(branch_menu_el, |el, menu| el.child(menu))
                 .child(
                     div()
-                        .text_size(px(font_size::CAPTION))
+                        .text_size(px(font_size::TRIGGER))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(caption),
                 ),
@@ -4210,7 +4234,7 @@ fn render_diffs_tab(
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .text_size(px(font_size::CAPTION))
+                            .text_size(px(font_size::TRIGGER))
                             .child(
                                 div()
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
@@ -4237,7 +4261,7 @@ fn render_diffs_tab(
                 .when(index_only_count > 0, |bar| {
                     bar.child(
                         div()
-                            .text_size(px(font_size::CAPTION))
+                            .text_size(px(font_size::TRIGGER))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(format!("{index_only_count} index only")),
                     )
@@ -4270,7 +4294,7 @@ fn render_diffs_tab(
                                     .focus(super::provider_login::focus_style(tokens))
                                     .flex()
                                     .items_center()
-                                    .text_size(px(font_size::CAPTION))
+                                    .text_size(px(font_size::TRIGGER))
                                     .text_color(ThemeTokens::color(color))
                                     .tooltip(text_tooltip(
                                         format!(
@@ -4381,7 +4405,7 @@ fn render_diffs_tab(
                 div()
                     .px_2p5()
                     .pt_1p5()
-                    .text_size(px(font_size::CAPTION))
+                    .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child(msg),
             )
@@ -4531,6 +4555,7 @@ fn render_files_tab(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let view = app.state.settings.parsed_config.files.clone();
+    let compact_density = app.state.appearance.density.is_compact();
     let line_numbers = view.line_numbers;
     let number_w = if line_numbers { LINE_NUMBER_WIDTH } else { 0.0 };
     let Some((explorer_open, compact_show_code, wrap_lines, has_open_file)) =
@@ -4667,7 +4692,7 @@ fn render_files_tab(
                                 .id(("file-entry", idx))
                                 .cursor_pointer()
                                 .w_full()
-                                .h(px(26.0))
+                                .h(px(if compact_density { 26.0 } else { 28.0 }))
                                 .pl(px(indent_px))
                                 .pr_2()
                                 .rounded(px(radius::ROW))
@@ -4701,7 +4726,7 @@ fn render_files_tab(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(font_size::TRIGGER))
+                                        .text_size(px(font_size::BASE))
                                         .font_weight(if is_active {
                                             FontWeight::MEDIUM
                                         } else {
@@ -4718,7 +4743,7 @@ fn render_files_tab(
                                 .when(loading, |row| {
                                     row.child(
                                         div()
-                                            .text_size(px(10.0))
+                                            .text_size(px(font_size::TRIGGER))
                                             .text_color(ThemeTokens::color(tokens_copy.text_muted))
                                             .child("…"),
                                     )
@@ -4842,9 +4867,9 @@ fn render_files_tab(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(font_size::SECTION_HEADER))
+                                        .text_size(px(font_size::BUTTON))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .truncate()
                                         .child(root_label),
                                 ),
@@ -4942,7 +4967,7 @@ fn render_files_tab(
                         div()
                             .px_2p5()
                             .py_1()
-                            .text_size(px(10.5))
+                            .text_size(px(font_size::TRIGGER))
                             .text_color(ThemeTokens::color(tokens.warning))
                             .child(format!(
                                 "First {MAX_LISTED_ENTRIES} entries · Ctrl+K for more"
@@ -5079,7 +5104,7 @@ fn render_files_tab(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(font_size::TRIGGER))
+                            .text_size(px(font_size::BASE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_primary))
                             .child(crumb_file),
@@ -5088,8 +5113,8 @@ fn render_files_tab(
                 .when(open_path.is_none(), |row| {
                     row.child(
                         div()
-                            .text_size(px(font_size::TRIGGER))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .text_size(px(font_size::BUTTON))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child("Code viewer"),
                     )
                 }),
@@ -5122,7 +5147,7 @@ fn render_files_tab(
                                 el.bg(ThemeTokens::color(tokens.surface_subtle))
                             })
                             .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                            .text_size(px(font_size::CAPTION))
+                            .text_size(px(font_size::TRIGGER))
                             .text_color(ThemeTokens::color(if wrap_lines {
                                 tokens.text_primary
                             } else {
@@ -5147,8 +5172,9 @@ fn render_files_tab(
                     .child(
                         div()
                             .pl_1()
-                            .text_size(px(font_size::CAPTION))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
+                            .font_family(app.state.appearance.mono_font_family())
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(lines_label),
                     )
                     .when(
@@ -6065,5 +6091,33 @@ mod tests {
                 question_seq: seq_a,
             })
         );
+    }
+
+    #[test]
+    fn right_pane_tab_states_are_distinct_and_readable_across_themes() {
+        use crate::theme::{SurfaceStyle, ThemeMode, contrast_ratio};
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let t = ThemeTokens::for_mode(mode, SurfaceStyle::Solid);
+            // Active, partner, and resting inactive tabs must use distinct flat fills.
+            assert_ne!(t.surface_active_item, t.surface_subtle);
+            assert_ne!(t.surface_active_item, t.surface_canvas);
+            assert_ne!(t.surface_subtle, t.surface_canvas);
+            // Active close-button hover fill must differ from the active tab fill.
+            assert_ne!(t.surface_button_secondary_hover, t.surface_active_item);
+            // Primary and secondary labels meet WCAG 4.5:1 on active and partner fills.
+            for bg in [t.surface_active_item, t.surface_subtle] {
+                let primary = contrast_ratio(t.text_primary, bg, t.surface_canvas);
+                let secondary = contrast_ratio(t.text_secondary, bg, t.surface_canvas);
+                assert!(
+                    primary >= 4.5,
+                    "tab text_primary contrast {primary:.2} on {bg:08X} in {mode:?}"
+                );
+                assert!(
+                    secondary >= 4.5,
+                    "tab text_secondary contrast {secondary:.2} on {bg:08X} in {mode:?}"
+                );
+            }
+        }
     }
 }

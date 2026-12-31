@@ -9,8 +9,11 @@ use crate::palette::{
     build_palette_display_rows, plan_palette_scroll,
 };
 use crate::state::{NewProjectField, NewProjectMode};
-use crate::theme::{ThemeTokens, radius};
-use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
+use crate::theme::{ThemeTokens, font_size, radius};
+use crate::views::{
+    SINGLE_LINE_FIELD_HEIGHT_PX, SINGLE_LINE_FIELD_INSET_X_PX, SingleLineContent, ZealGuiApp,
+    caret_bar, single_line_field, text_tooltip,
+};
 use gpui::{
     Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, Styled, div,
     prelude::*, px, uniform_list,
@@ -844,33 +847,63 @@ pub(crate) fn render_new_project_form_fields(
     let init_git = modal.init_git;
     let error_msg = modal.error.clone();
 
+    let name_content = if name_empty {
+        SingleLineContent::Placeholder(name_placeholder)
+    } else if let Some(win) = name_window {
+        SingleLineContent::FocusedWindow {
+            before: win.before,
+            after: win.after,
+        }
+    } else {
+        SingleLineContent::Text(sanitized_name)
+    };
+    let folder_content = if folder_empty {
+        SingleLineContent::Placeholder(folder_placeholder)
+    } else if let Some(win) = folder_window {
+        SingleLineContent::FocusedWindow {
+            before: win.before,
+            after: win.after,
+        }
+    } else {
+        SingleLineContent::Text(folder_elided.unwrap_or_default())
+    };
+    let has_error = error_msg.is_some();
+
     div()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_3p5()
         // Mode switcher: Open Folder vs Create New
         .child(
             div()
                 .w_full()
-                .p_0p5()
-                .rounded_xl()
-                .bg(ThemeTokens::color(tokens.bg_canvas))
+                .p(px(2.0))
+                .rounded(px(radius::CONTROL))
+                .bg(ThemeTokens::color(tokens.surface_subtle))
                 .flex()
                 .items_center()
-                .gap_0p5()
+                .gap(px(2.0))
                 .child(
                     div()
                         .id("new-project-mode-open")
                         .cursor_pointer()
                         .flex_1()
-                        .py_1p5()
-                        .rounded_lg()
+                        .h(px(30.0))
+                        .rounded(px(radius::TRIGGER))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_xs()
+                        .text_size(px(font_size::BUTTON))
+                        .font_weight(if mode == NewProjectMode::OpenExisting {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .when(mode == NewProjectMode::OpenExisting, |el| {
-                            el.bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                            el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        })
+                        .when(mode != NewProjectMode::OpenExisting, |el| {
+                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                         })
                         .text_color(ThemeTokens::color(
                             if mode == NewProjectMode::OpenExisting {
@@ -894,14 +927,22 @@ pub(crate) fn render_new_project_form_fields(
                         .id("new-project-mode-create")
                         .cursor_pointer()
                         .flex_1()
-                        .py_1p5()
-                        .rounded_lg()
+                        .h(px(30.0))
+                        .rounded(px(radius::TRIGGER))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_xs()
+                        .text_size(px(font_size::BUTTON))
+                        .font_weight(if mode == NewProjectMode::CreateNew {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .when(mode == NewProjectMode::CreateNew, |el| {
-                            el.bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                            el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        })
+                        .when(mode != NewProjectMode::CreateNew, |el| {
+                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
                         })
                         .text_color(ThemeTokens::color(if mode == NewProjectMode::CreateNew {
                             tokens.text_primary
@@ -925,7 +966,8 @@ pub(crate) fn render_new_project_form_fields(
                 .gap_1p5()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(font_size::BUTTON))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(if mode == NewProjectMode::CreateNew {
                             "Project Name"
@@ -934,54 +976,18 @@ pub(crate) fn render_new_project_form_fields(
                         }),
                 )
                 .child(
-                    div()
-                        .id("new-project-name-input")
-                        .cursor_text()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(ThemeTokens::color(if name_focused {
-                            tokens.border_focus
-                        } else {
-                            tokens.border_hairline
-                        }))
-                        .bg(ThemeTokens::color(tokens.bg_canvas))
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .text_xs()
-                        .text_color(ThemeTokens::color(if name_empty {
-                            tokens.text_secondary
-                        } else {
-                            tokens.text_primary
-                        }))
-                        .when_some(name_window, |row, win| {
-                            row.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .min_w_0()
-                                    .whitespace_nowrap()
-                                    .when(!win.before.is_empty(), |el| el.child(win.before))
-                                    .child(caret_bar(app.caret_visible, 13.0, tokens))
-                                    .when(!win.after.is_empty(), |el| el.child(win.after)),
-                            )
-                        })
-                        .when(name_empty, |row| {
-                            row.when(name_focused, |r| {
-                                r.child(caret_bar(app.caret_visible, 13.0, tokens))
-                            })
-                            .child(div().min_w_0().truncate().child(name_placeholder))
-                        })
-                        .when(!name_focused && !name_empty, |row| {
-                            row.child(div().min_w_0().truncate().child(sanitized_name))
-                        })
-                        .on_click(cx.listener(|app, _ev, _w, cx| {
-                            app.state.new_project_modal.set_focus(NewProjectField::Name);
-                            cx.notify();
-                        })),
+                    single_line_field(
+                        "new-project-name-input",
+                        name_content,
+                        name_focused,
+                        has_error && mode == NewProjectMode::CreateNew && name_empty,
+                        app.caret_visible,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.state.new_project_modal.set_focus(NewProjectField::Name);
+                        cx.notify();
+                    })),
                 ),
         )
         // Folder selector row
@@ -992,7 +998,8 @@ pub(crate) fn render_new_project_form_fields(
                 .gap_1p5()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(font_size::BUTTON))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(if mode == NewProjectMode::CreateNew {
                             "Parent Location"
@@ -1006,77 +1013,48 @@ pub(crate) fn render_new_project_form_fields(
                         .items_center()
                         .gap_2()
                         .child(
-                            div()
-                                .id("new-project-folder-input")
-                                .cursor_text()
-                                .flex_1()
-                                .min_w_0()
-                                .px_3()
-                                .py_2()
-                                .rounded_xl()
-                                .border_1()
-                                .border_color(ThemeTokens::color(if folder_focused {
-                                    tokens.border_focus
-                                } else {
-                                    tokens.border_hairline
-                                }))
-                                .bg(ThemeTokens::color(tokens.bg_canvas))
-                                .flex()
-                                .items_center()
-                                .overflow_hidden()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(if folder_empty {
-                                    tokens.text_secondary
-                                } else {
-                                    tokens.text_primary
-                                }))
+                            div().flex_1().min_w_0().child(
+                                single_line_field(
+                                    "new-project-folder-input",
+                                    folder_content,
+                                    folder_focused,
+                                    has_error && folder_empty,
+                                    app.caret_visible,
+                                    tokens,
+                                )
                                 .when_some(folder_tooltip, |el, full| {
                                     el.tooltip(text_tooltip(full, tokens))
                                 })
-                                .when_some(folder_window, |row, win| {
-                                    row.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .min_w_0()
-                                            .whitespace_nowrap()
-                                            .when(!win.before.is_empty(), |el| el.child(win.before))
-                                            .child(caret_bar(app.caret_visible, 13.0, tokens))
-                                            .when(!win.after.is_empty(), |el| el.child(win.after)),
-                                    )
-                                })
-                                .when(folder_empty, |row| {
-                                    row.when(folder_focused, |r| {
-                                        r.child(caret_bar(app.caret_visible, 13.0, tokens))
-                                    })
-                                    .child(div().min_w_0().truncate().child(folder_placeholder))
-                                })
-                                .when_some(folder_elided, |row, display| {
-                                    row.child(div().min_w_0().truncate().child(display))
-                                })
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.state
-                                        .new_project_modal
-                                        .set_focus(NewProjectField::Folder);
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |app, _ev, _w, cx| {
+                                        app.state
+                                            .new_project_modal
+                                            .set_focus(NewProjectField::Folder);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                         )
                         .child(
                             div()
                                 .id("new-project-browse-btn")
                                 .cursor_pointer()
                                 .flex_shrink_0()
-                                .px_3()
-                                .py_2()
-                                .rounded_xl()
-                                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
+                                .h(px(SINGLE_LINE_FIELD_HEIGHT_PX))
+                                .px(px(SINGLE_LINE_FIELD_INSET_X_PX))
+                                .rounded(px(radius::CONTROL))
+                                .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                                .hover(|s| {
+                                    s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover))
+                                })
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .text_xs()
+                                .whitespace_nowrap()
+                                .text_size(px(font_size::BUTTON))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(lucide_icon(Icon::FolderOpen, 13.0, tokens.text_secondary))
+                                .child(lucide_icon(Icon::FolderOpen, 13.5, tokens.text_secondary))
                                 .child("Browse…")
                                 .on_click(cx.listener(|app, _ev, _w, cx| {
                                     app.browse_new_project_folder(cx);
@@ -1089,7 +1067,7 @@ pub(crate) fn render_new_project_form_fields(
                             .id("new-project-target-preview")
                             .w_full()
                             .min_w_0()
-                            .text_xs()
+                            .text_size(px(font_size::TRIGGER))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .tooltip(text_tooltip(full, tokens))
                             .when(!expand_preview, Styled::truncate)
@@ -1106,33 +1084,35 @@ pub(crate) fn render_new_project_form_fields(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded_xl()
-                    .bg(ThemeTokens::color(tokens.bg_canvas))
+                    .h(px(36.0))
+                    .px(px(SINGLE_LINE_FIELD_INSET_X_PX))
+                    .rounded(px(radius::CONTROL))
+                    .bg(ThemeTokens::color(tokens.surface_input_subtle))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(lucide_icon(Icon::GitBranch, 13.0, tokens.text_secondary))
+                            .text_size(px(font_size::BASE))
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(lucide_icon(Icon::GitBranch, 13.5, tokens.text_secondary))
                             .child("Initialize Git repository"),
                     )
                     .child(
                         div()
                             .px_2()
                             .py_0p5()
-                            .rounded_md()
+                            .rounded(px(radius::TRIGGER))
                             .bg(ThemeTokens::color(if init_git {
-                                tokens.accent_soft
+                                tokens.surface_active_item
                             } else {
-                                tokens.bg_pill
+                                tokens.surface_subtle
                             }))
-                            .text_xs()
+                            .text_size(px(font_size::TRIGGER))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(if init_git {
-                                tokens.accent_text
+                                tokens.text_primary
                             } else {
                                 tokens.text_secondary
                             }))
@@ -1149,11 +1129,13 @@ pub(crate) fn render_new_project_form_fields(
         .when_some(error_msg, |dlg, err| {
             dlg.child(
                 div()
-                    .px_3()
+                    .px(px(SINGLE_LINE_FIELD_INSET_X_PX))
                     .py_2()
-                    .rounded_xl()
-                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                    .text_xs()
+                    .rounded(px(radius::CONTROL))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.danger))
+                    .bg(ThemeTokens::color(tokens.status_danger_bg))
+                    .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.danger))
                     .child(app.state.shown(&sanitize_single_line(&err))),
             )
@@ -1255,13 +1237,21 @@ pub(crate) fn render_new_project_modal(
                                 div()
                                     .id("new-project-cancel-btn")
                                     .cursor_pointer()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_xl()
-                                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                                    .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .h(px(SINGLE_LINE_FIELD_HEIGHT_PX))
+                                    .px(px(14.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                                    .hover(|s| {
+                                        s.bg(ThemeTokens::color(
+                                            tokens.surface_button_secondary_hover,
+                                        ))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(font_size::BUTTON))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_primary))
                                     .child("Cancel")
                                     .on_click(cx.listener(|app, _ev, _w, cx| {
                                         app.state.new_project_modal.close();
@@ -1272,11 +1262,14 @@ pub(crate) fn render_new_project_modal(
                                 div()
                                     .id("new-project-submit-btn")
                                     .cursor_pointer()
-                                    .px_3p5()
-                                    .py_1p5()
-                                    .rounded_xl()
+                                    .h(px(SINGLE_LINE_FIELD_HEIGHT_PX))
+                                    .px(px(14.0))
+                                    .rounded(px(radius::CONTROL))
                                     .bg(ThemeTokens::color(tokens.accent))
-                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(font_size::BUTTON))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ThemeTokens::color(tokens.bg_canvas))
                                     .child(if mode == NewProjectMode::CreateNew {
