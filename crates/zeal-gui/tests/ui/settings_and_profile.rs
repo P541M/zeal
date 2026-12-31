@@ -2480,17 +2480,20 @@ fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
         .expect("row");
     assert!(!codex.enabled && codex.ready);
     assert_eq!(codex.account_text, "Signed out");
-    // The empty chat keeps only the entry it is on, and says why.
-    assert_eq!(offers_codex(&state), 1);
+    // Disabled Codex disappears from picker groups while keeping the active chat identity intact.
+    assert_eq!(offers_codex(&state), 0);
+    assert_eq!(state.active_model_spec().backend, BackendKind::Codex);
     assert!(
         state
             .provider_off_notice()
             .expect("notice")
             .contains("Codex is off")
     );
-    // A chat with messages keeps its provider.
+    // Even a chat with messages hides disabled entries from browsing while keeping its route intact.
     state.blocks.push(ChatBlock::User("hi".to_string()));
-    assert_eq!(offers_codex(&state), all);
+    assert_eq!(offers_codex(&state), 0);
+    assert_eq!(state.active_backend, BackendKind::Codex);
+    assert_eq!(state.active_model_spec().backend, BackendKind::Codex);
     assert!(state.provider_off_notice().is_none());
 }
 

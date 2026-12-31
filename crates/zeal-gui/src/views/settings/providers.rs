@@ -61,6 +61,25 @@ fn find_native_health(
         .find(|e| e.backend == BackendKind::Native && e.llm_provider == Some(provider))
 }
 
+fn cli_display_title(id: &ProviderId) -> String {
+    match id {
+        ProviderId::Acp(agent) => crate::models::acp_agent_display_name(agent),
+        other => other.label(),
+    }
+}
+
+fn cli_sort_key(id: &ProviderId) -> (u8, String) {
+    match id {
+        ProviderId::Claude => (0, String::new()),
+        ProviderId::Codex => (1, String::new()),
+        ProviderId::Acp(agent) => {
+            let (rank, name) = crate::models::acp_agent_sort_key(agent);
+            (2 + rank, name)
+        }
+        ProviderId::Native(_) => (9, id.label().to_ascii_lowercase()),
+    }
+}
+
 fn provider_brand(id: &ProviderId) -> ProviderBrand {
     match id {
         ProviderId::Claude => ProviderBrand::ClaudeCode,
@@ -598,7 +617,7 @@ fn render_installed_provider_card(
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::Div {
     let brand = provider_brand(&row.id);
-    let title = sanitize_single_line(&row.id.label());
+    let title = sanitize_single_line(&cli_display_title(&row.id));
     let version = header_version_text(health);
     let login_backend = match row.id {
         ProviderId::Claude => Some(BackendKind::Claude),
@@ -918,11 +937,16 @@ fn render_installed_provider_card(
                 ),
         );
 
-    let acp_detail = if login_backend.is_none() {
-        health
-            .and_then(|h| h.detail.as_deref())
-            .map(|d| app.state.shown(&sanitize_single_line(d)))
-            .map(|path| {
+    let acp_detail = match &row.id {
+        ProviderId::Acp(agent) => {
+            let protocol = crate::models::acp_agent_protocol_detail(agent);
+            let detail_text = match health.and_then(|h| h.detail.as_deref()) {
+                Some(d) if !d.trim().is_empty() => {
+                    format!("{protocol} · {}", app.state.shown(&sanitize_single_line(d)))
+                }
+                _ => protocol.to_string(),
+            };
+            Some(
                 div()
                     .w_full()
                     .min_w_0()
@@ -930,10 +954,10 @@ fn render_installed_provider_card(
                     .pb(px(6.0))
                     .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(path)
-            })
-    } else {
-        None
+                    .child(detail_text),
+            )
+        }
+        _ => None,
     };
 
     let recovery_row = if show_inline_recovery {
@@ -1350,7 +1374,16 @@ fn render_available_agents_list(
             list = list.child(row_divider(tokens));
         }
         let brand = provider_brand(&row.id);
-        let title = sanitize_single_line(&row.id.label());
+        let title = sanitize_single_line(&cli_display_title(&row.id));
+        let subtitle = match &row.id {
+            ProviderId::Acp(agent) => {
+                format!(
+                    "Not installed · {}",
+                    crate::models::acp_agent_protocol_detail(agent)
+                )
+            }
+            _ => "Not installed".to_string(),
+        };
         let entry = find_cli_health(health, &row.id);
         let setup = entry.and_then(|e| e.setup.as_ref());
         let docs_url = setup
@@ -1428,7 +1461,7 @@ fn render_available_agents_list(
                                                 .truncate()
                                                 .text_size(px(font_size::TRIGGER))
                                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                                .child("Not installed"),
+                                                .child(subtitle),
                                         ),
                                 ),
                         )
@@ -1539,6 +1572,8 @@ pub(super) fn render_providers_section(
             available_cli.push((idx, row));
         }
     }
+    installed_cli.sort_by_key(|(_, row)| cli_sort_key(&row.id));
+    available_cli.sort_by_key(|(_, row)| cli_sort_key(&row.id));
 
     let mut installed_cards = div().flex().flex_col().gap(px(16.0));
     for (idx, row) in &installed_cli {

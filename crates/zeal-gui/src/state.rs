@@ -3288,6 +3288,29 @@ impl GuiState {
         )
     }
 
+    /// Returns whether a CLI/ACP backend has at least one usable account (treating
+    /// `Unknown` / unchecked as distinct from `SignedOut` / `Expired`).
+    fn cli_account_usable(&self, backend: BackendKind, acp_agent: Option<&str>) -> bool {
+        let Some(entry) = self.setup.cli_health(backend, acp_agent) else {
+            return true;
+        };
+        if matches!(entry.status, ProviderHealthStatus::Unavailable { .. }) {
+            return false;
+        }
+        let account_ok = |sign_in: Option<CliSignIn>| {
+            !matches!(sign_in, Some(CliSignIn::SignedOut | CliSignIn::Expired))
+        };
+        if backend == BackendKind::Acp {
+            return account_ok(entry.sign_in);
+        }
+        let default_ok = account_ok(entry.sign_in);
+        let any_named_ok = entry
+            .named_accounts
+            .iter()
+            .any(|account| account_ok(account.sign_in));
+        default_ok || any_named_ok
+    }
+
     fn model_groups_for(
         &self,
         backend: BackendKind,
@@ -3295,32 +3318,34 @@ impl GuiState {
         acp_agent: Option<&str>,
     ) -> Vec<ProviderGroup> {
         let config = &self.settings.parsed_config;
-        // A chat with messages keeps offering the provider it already uses.
-        let kept = self
-            .has_user_message()
-            .then(|| self.active_provider())
-            .flatten();
-        let offered = |id: Option<ProviderId>| {
-            id.is_none_or(|id| config.providers.is_enabled(&id) || kept.as_ref() == Some(&id))
-        };
+        let offered = |id: Option<ProviderId>| id.is_none_or(|id| config.providers.is_enabled(&id));
         let keys: Vec<ProviderKeyStatus> = self
             .settings
             .provider_keys
             .iter()
-            .filter(|k| offered(Some(ProviderId::Native(k.provider))))
+            .filter(|k| {
+                k.source != ApiKeySource::None
+                    && offered(Some(ProviderId::Native(k.provider)))
+                    && !matches!(
+                        self.setup.native_health(k.provider).map(|e| &e.status),
+                        Some(ProviderHealthStatus::Unavailable { .. })
+                    )
+            })
             .cloned()
             .collect();
         let backends: Vec<BackendAvailability> = self
             .available_backends
             .iter()
             .filter(|b| {
-                b.backend == BackendKind::Native
-                    || offered(ProviderId::for_route(
+                b.available
+                    && b.backend != BackendKind::Native
+                    && offered(ProviderId::for_route(
                         b.backend,
                         None,
                         b.acp_agent.as_deref(),
                         config,
                     ))
+                    && self.cli_account_usable(b.backend, b.acp_agent.as_deref())
             })
             .cloned()
             .collect();

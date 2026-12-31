@@ -10,7 +10,7 @@ use crate::anim::{
     thermal_color_at_fraction, thermal_matrix_cell, thermal_text_color, with_packed_alpha,
 };
 use crate::icons::{Icon, lucide_icon, provider_logo};
-use crate::models::{ReasoningLevel, filter_provider_groups, has_any_connected_provider};
+use crate::models::{ReasoningLevel, filter_provider_groups};
 use crate::settings_model::SettingsSection;
 use crate::text_cursor::caret_index;
 use crate::theme::{ThemeTokens, font_size, radius};
@@ -400,7 +400,7 @@ pub(crate) fn render_composer(
         left_controls_w,
         right_controls_w,
     );
-    let open_downward = dock_progress < 0.5;
+    let trigger_bounds_slot = app.model_trigger_bounds.clone();
     let mode_icon_color = if is_elevated_mode {
         tokens.warning
     } else {
@@ -1111,6 +1111,7 @@ pub(crate) fn render_composer(
                             );
                             div()
                                 .id("model-selector-btn")
+                                .relative()
                                 .cursor_pointer()
                                 .min_w_0()
                                 .max_w(px(COMPOSER_MODEL_MAX_W_PX))
@@ -1136,6 +1137,17 @@ pub(crate) fn render_composer(
                                 } else {
                                     tokens.text_secondary
                                 }))
+                                .child(
+                                    div().absolute().inset_0().child(
+                                        canvas(
+                                            move |bounds, _window, _cx| {
+                                                *trigger_bounds_slot.borrow_mut() = Some(bounds);
+                                            },
+                                            |_bounds, _, _window, _cx| {},
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
                                 .child(provider_logo(
                                     active_spec.provider,
                                     13.0,
@@ -1208,13 +1220,7 @@ pub(crate) fn render_composer(
             |el| el.child(render_slash_popover(app, tokens, cx)),
         )
         .when(state.model_menu_open, |el| {
-            el.child(render_model_popover_anchored(
-                app,
-                open_downward,
-                true,
-                tokens,
-                cx,
-            ))
+            el.child(render_model_popover_anchored(app, false, true, tokens, cx))
         })
         .when(state.autonomy_menu_open, |el| {
             el.child(render_autonomy_popover(app, tokens, cx))
@@ -1366,6 +1372,62 @@ fn render_account_picker(
     )
 }
 
+pub(crate) const MODEL_POPOVER_WIDTH_PX: f32 = 296.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ModelPopoverPlacement {
+    pub open_downward: bool,
+    pub max_popover_h: f32,
+}
+
+/// Above-first popover placement clamped to the viewport for both composer shapes.
+///
+/// Opens upward whenever there is enough room above the trigger (`>= 160px`) or at
+/// least as much room above as below; flips downward only when cramped near the top.
+pub(crate) fn resolve_model_popover_placement(
+    viewport_h: f32,
+    trigger_y_bounds: Option<(f32, f32)>,
+) -> ModelPopoverPlacement {
+    const WINDOW_MARGIN_H: f32 = 16.0;
+    const TRIGGER_GAP_PX: f32 = 8.0;
+    const MIN_POPOVER_H: f32 = 160.0;
+    const DEFAULT_POPOVER_H: f32 = 552.0;
+
+    let full_h = if viewport_h.is_finite() && viewport_h > 0.0 {
+        (viewport_h - WINDOW_MARGIN_H).max(MIN_POPOVER_H)
+    } else {
+        DEFAULT_POPOVER_H
+    };
+    let Some((trigger_top, trigger_bottom)) = trigger_y_bounds else {
+        return ModelPopoverPlacement {
+            open_downward: false,
+            max_popover_h: full_h,
+        };
+    };
+    if !viewport_h.is_finite()
+        || viewport_h <= 0.0
+        || !trigger_top.is_finite()
+        || !trigger_bottom.is_finite()
+    {
+        return ModelPopoverPlacement {
+            open_downward: false,
+            max_popover_h: full_h,
+        };
+    }
+    let space_above = (trigger_top - TRIGGER_GAP_PX - TRIGGER_GAP_PX).max(0.0);
+    let space_below = (viewport_h - trigger_bottom - TRIGGER_GAP_PX - TRIGGER_GAP_PX).max(0.0);
+    let open_downward = space_above < MIN_POPOVER_H && space_below > space_above;
+    let available_h = if open_downward {
+        space_below
+    } else {
+        space_above
+    };
+    ModelPopoverPlacement {
+        open_downward,
+        max_popover_h: available_h.max(MIN_POPOVER_H).min(full_h),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ModelPopoverBudget {
     pub max_popover_h: f32,
@@ -1373,25 +1435,25 @@ pub(crate) struct ModelPopoverBudget {
 }
 
 /// Bounds the model selector popover and its scrollable model list to the
-/// available window height so the bottom reasoning slider stays visible even
+/// available height so fixed search and reasoning controls stay visible even
 /// with long search results, status notices, and a short window.
 pub(crate) fn compute_model_popover_budget(
-    viewport_h: f32,
+    available_h: f32,
     has_slider: bool,
     notice_blocks: usize,
 ) -> ModelPopoverBudget {
     const WINDOW_MARGIN_H: f32 = 16.0;
     const MIN_POPOVER_H: f32 = 160.0;
-    const DEFAULT_POPOVER_H: f32 = 480.0;
+    const DEFAULT_POPOVER_H: f32 = 552.0;
     const SEARCH_BAR_H: f32 = 38.0;
     const SLIDER_FOOTER_H: f32 = 78.0;
     const EMPTY_FOOTER_H: f32 = 8.0;
     const NOTICE_BLOCK_H: f32 = 48.0;
     const MIN_LIST_H: f32 = 56.0;
-    const DEFAULT_LIST_H: f32 = 176.0;
+    const DEFAULT_LIST_H: f32 = 204.0;
 
-    let max_popover_h = if viewport_h.is_finite() && viewport_h > 0.0 {
-        (viewport_h - WINDOW_MARGIN_H).max(MIN_POPOVER_H)
+    let max_popover_h = if available_h.is_finite() && available_h > 0.0 {
+        (available_h - WINDOW_MARGIN_H).max(MIN_POPOVER_H)
     } else {
         DEFAULT_POPOVER_H
     };
@@ -1412,7 +1474,7 @@ pub(crate) fn compute_model_popover_budget(
 
 pub(crate) fn render_model_popover_anchored(
     app: &ZealGuiApp,
-    open_downward: bool,
+    _open_downward: bool,
     align_right: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -1425,8 +1487,11 @@ pub(crate) fn render_model_popover_anchored(
         MODEL_POPUP_DURATION
     };
     let all_groups = app.picker_groups();
+    let has_usable_connections = !all_groups.is_empty();
     let search_query = state.model_search_query.trim();
-    let visible_groups = if search_query.is_empty() {
+    let visible_groups = if !has_usable_connections {
+        Vec::new()
+    } else if search_query.is_empty() {
         all_groups
     } else {
         filter_provider_groups(&all_groups, search_query)
@@ -1434,27 +1499,37 @@ pub(crate) fn render_model_popover_anchored(
     let active_spec = app.picker_spec();
     let active_reasoning = app.picker_reasoning();
     let display_reasoning = app.reasoning_drag_preview_level.or(active_reasoning);
-    let any_connected =
-        has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
     let streaming = app.picker_locked();
-    let missing = state.missing_providers(app.side_model_menu_tab.is_some());
-    let catalog_notices = app.state.catalog_notices();
+    let catalog_notices = if has_usable_connections {
+        app.state.catalog_notices()
+    } else {
+        Vec::new()
+    };
     let has_status_notice = app.model_picker_notice.is_some() || streaming;
-    let notice_blocks = usize::from(!missing.is_empty())
-        + usize::from(!catalog_notices.is_empty())
-        + usize::from(has_status_notice);
-    let popover_budget = compute_model_popover_budget(
-        app.last_viewport_height,
-        active_spec.supported_reasoning.len() >= 2,
-        notice_blocks,
-    );
+    let notice_blocks = usize::from(!catalog_notices.is_empty()) + usize::from(has_status_notice);
+    let trigger_y = if app.side_model_menu_tab.is_some() {
+        app.side_model_trigger_bounds.borrow().map(|b| {
+            let top = f32::from(b.origin.y);
+            (top, top + f32::from(b.size.height))
+        })
+    } else {
+        app.model_trigger_bounds.borrow().map(|b| {
+            let top = f32::from(b.origin.y);
+            (top, top + f32::from(b.size.height))
+        })
+    };
+    let placement = resolve_model_popover_placement(app.last_viewport_height, trigger_y);
+    let open_downward = placement.open_downward;
+    let has_slider = has_usable_connections && active_spec.supported_reasoning.len() >= 2;
+    let popover_budget =
+        compute_model_popover_budget(placement.max_popover_h + 16.0, has_slider, notice_blocks);
     let popover_bg = tokens.popover_bg();
     let search_focused =
         state.key_target() == KeyTarget::ModelSearch || app.side_model_menu_tab.is_some();
     let total_visible_rows: usize = visible_groups.iter().map(|g| g.models.len()).sum();
     let focused_row_idx = super::clamp_picker_index(app.model_picker_selected, total_visible_rows);
 
-    // Pinned top search input in a soft borderless pill (compact ~80% sizing)
+    // Pinned top search input in a soft borderless pill
     let search_bar = div()
         .w_full()
         .flex_shrink_0()
@@ -1521,7 +1596,7 @@ pub(crate) fn render_model_popover_anchored(
                 }),
         );
 
-    // Compact single-column grouped model list bounded by viewport height so header & reasoning footer never clip
+    // Single-column grouped model list bounded by available height so search & reasoning stay fixed
     let mut model_list = div()
         .id("model-selector-list")
         .track_scroll(&app.model_list_scroll)
@@ -1535,7 +1610,43 @@ pub(crate) fn render_model_popover_anchored(
         .flex_col()
         .gap(px(1.0));
 
-    if visible_groups.is_empty() {
+    if !has_usable_connections {
+        model_list = model_list.child(
+            div()
+                .py_5()
+                .px_3()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("No usable connections"),
+                )
+                .child(
+                    div()
+                        .id("open-providers-empty-btn")
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(radius::CONTROL))
+                        .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child("Open Providers")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.dismiss_model_picker(false);
+                            app.open_settings(SettingsSection::Models, cx);
+                        })),
+                ),
+        );
+    } else if visible_groups.is_empty() {
         model_list = model_list.child(
             div()
                 .py_4()
@@ -1543,7 +1654,7 @@ pub(crate) fn render_model_popover_anchored(
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_1()
+                .gap_1p5()
                 .child(
                     div()
                         .text_size(px(font_size::TRIGGER))
@@ -1556,43 +1667,97 @@ pub(crate) fn render_model_popover_anchored(
                         .text_size(px(font_size::CAPTION))
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child("For an API model, type its full ID, like openai/model-id."),
+                )
+                .child(
+                    div()
+                        .id("clear-model-search-btn")
+                        .cursor_pointer()
+                        .mt_1()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(radius::CONTROL))
+                        .bg(ThemeTokens::color(tokens.surface_button_secondary))
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
+                        .text_size(px(font_size::TRIGGER))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child("Clear search")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.state.model_search_query.clear();
+                            app.model_picker_selected = 0;
+                            app.model_picker_notice = None;
+                            app.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+                            cx.notify();
+                        })),
                 ),
         );
     } else {
         let mut row_uid = 0usize;
-        for (g_idx, group) in visible_groups.iter().enumerate() {
-            model_list = model_list.child(
-                div()
-                    .px_2()
-                    .pt(px(if g_idx == 0 { 2.0 } else { 7.0 }))
-                    .pb_0p5()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(provider_logo(group.brand, 10.5, tokens.text_muted))
-                    .child(
+        let mut emitted_cli_header = false;
+        let mut emitted_any_header = false;
+        for group in &visible_groups {
+            let is_cli = group.brand.is_cli();
+            if is_cli {
+                if !emitted_cli_header {
+                    model_list = model_list.child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(match group.brand.connection_label() {
-                                "" => group.brand.label().to_string(),
-                                how => format!("{} · {how}", group.brand.label()),
-                            }),
-                    )
-                    .when_some(state.group_note(group.brand), |header, note| {
-                        header.child(
+                            .px_2()
+                            .pt(px(if !emitted_any_header { 2.0 } else { 7.0 }))
+                            .pb_0p5()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child("CLI"),
+                            ),
+                    );
+                    emitted_cli_header = true;
+                    emitted_any_header = true;
+                }
+            } else {
+                model_list = model_list.child(
+                    div()
+                        .px_2()
+                        .pt(px(if !emitted_any_header { 2.0 } else { 7.0 }))
+                        .pb_0p5()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(provider_logo(group.brand, 10.5, tokens.text_muted))
+                        .child(
                             div()
-                                .flex_shrink_0()
-                                .text_size(px(10.0))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(note),
+                                .child(format!(
+                                    "{} · {}",
+                                    group.brand.label(),
+                                    group.brand.connection_label()
+                                )),
                         )
-                    }),
-            );
+                        .when_some(state.group_note(group.brand), |header, note| {
+                            header.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child(note),
+                            )
+                        }),
+                );
+                emitted_any_header = true;
+            }
 
             for spec in &group.models {
                 let selected = spec.backend == active_spec.backend
@@ -1640,11 +1805,26 @@ pub(crate) fn render_model_popover_anchored(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(font_size::TRIGGER))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .truncate()
-                                .child(sanitize_single_line(&spec.display_name)),
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(is_cli, |row| {
+                                    row.child(provider_logo(
+                                        spec.provider,
+                                        12.0,
+                                        tokens.text_secondary,
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(font_size::TRIGGER))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text_primary))
+                                        .truncate()
+                                        .child(sanitize_single_line(&spec.display_name)),
+                                ),
                         )
                         .child(
                             div()
@@ -1677,13 +1857,16 @@ pub(crate) fn render_model_popover_anchored(
         }
     }
 
-    let effort_footer =
-        render_thermal_matrix_slider(app, &active_spec, display_reasoning, tokens, cx);
+    let effort_footer = if has_slider {
+        render_thermal_matrix_slider(app, &active_spec, display_reasoning, tokens, cx)
+    } else {
+        div().flex_shrink_0().pb_1p5().into_any_element()
+    };
 
     let popover = div()
         .id("model-selector-popover")
         .occlude()
-        .w(px(256.0))
+        .w(px(MODEL_POPOVER_WIDTH_PX))
         .max_h(px(popover_budget.max_popover_h))
         .rounded(px(radius::POPOVER))
         .border_1()
@@ -1725,74 +1908,6 @@ pub(crate) fn render_model_popover_anchored(
         .flex_col()
         .child(search_bar)
         .child(model_list)
-        .when(!missing.is_empty(), |card| {
-            let text = if any_connected {
-                let names: Vec<&str> = missing.iter().map(|brand| brand.label()).collect();
-                format!("Unavailable: {}", names.join(", "))
-            } else {
-                "No providers connected".to_string()
-            };
-            let api = missing.iter().any(|b| b.connection_label() == "API");
-            let cli = missing.iter().any(|b| b.connection_label() == "CLI");
-            let link = |id: &'static str, label: &'static str, section: SettingsSection| {
-                div()
-                    .id(id)
-                    .cursor_pointer()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(radius::TRIGGER))
-                    .bg(ThemeTokens::color(tokens.surface_button_secondary))
-                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_button_secondary_hover)))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(label)
-                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        cx.stop_propagation();
-                        app.dismiss_model_picker(false);
-                        app.open_settings(section, cx);
-                    }))
-            };
-            card.child(
-                div()
-                    .flex_shrink_0()
-                    .mx_2()
-                    .my_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(radius::CONTROL))
-                    .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(text),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_1p5()
-                            .when(api, |row| {
-                                row.child(link(
-                                    "open-models-settings-btn",
-                                    "Models & Keys",
-                                    SettingsSection::Models,
-                                ))
-                            })
-                            .when(cli, |row| {
-                                row.child(link(
-                                    "open-agents-settings-btn",
-                                    "Agents",
-                                    SettingsSection::Agents,
-                                ))
-                            }),
-                    ),
-            )
-        })
         .when(!catalog_notices.is_empty(), |card| {
             let notices = catalog_notices;
             let checking = app.checking_providers;
@@ -3289,17 +3404,46 @@ mod tests {
 
     #[test]
     fn model_popover_budget_preserves_footer_in_short_window() {
+        assert_eq!(MODEL_POPOVER_WIDTH_PX, 296.0);
         let tall = compute_model_popover_budget(800.0, true, 0);
-        assert_eq!(tall.max_list_h, 176.0);
+        assert_eq!(tall.max_list_h, 204.0);
         assert_eq!(tall.max_popover_h, 784.0);
 
         // Short window with slider + 2 notice blocks shrinks the scrollable list
         // so the reasoning slider footer stays inside the popover bounds.
         let short = compute_model_popover_budget(320.0, true, 2);
         assert_eq!(short.max_popover_h, 304.0);
-        assert!(short.max_list_h < 176.0);
+        assert!(short.max_list_h < 204.0);
         assert!(short.max_list_h >= 56.0);
         assert!(short.max_list_h + 38.0 + 78.0 + 96.0 <= short.max_popover_h);
+    }
+
+    #[test]
+    fn model_popover_placement_prefers_above_and_clamps_both_shapes() {
+        // Unmeasured bounds default to upward clamped to viewport minus margins.
+        let unknown = resolve_model_popover_placement(720.0, None);
+        assert!(!unknown.open_downward);
+        assert_eq!(unknown.max_popover_h, 704.0);
+
+        // Centered launchpad on a tall window opens upward with full room.
+        let launchpad_tall = resolve_model_popover_placement(760.0, Some((420.0, 446.0)));
+        assert!(!launchpad_tall.open_downward);
+        assert_eq!(launchpad_tall.max_popover_h, 404.0);
+
+        // Centered launchpad on a short window still opens upward and clamps height.
+        let launchpad_short = resolve_model_popover_placement(360.0, Some((200.0, 226.0)));
+        assert!(!launchpad_short.open_downward);
+        assert_eq!(launchpad_short.max_popover_h, 184.0);
+
+        // Docked bottom composer on a tall window opens upward.
+        let docked_tall = resolve_model_popover_placement(760.0, Some((700.0, 726.0)));
+        assert!(!docked_tall.open_downward);
+        assert_eq!(docked_tall.max_popover_h, 684.0);
+
+        // Trigger pinned near the very top edge flips downward only when above is cramped.
+        let top_cramped = resolve_model_popover_placement(500.0, Some((90.0, 116.0)));
+        assert!(top_cramped.open_downward);
+        assert_eq!(top_cramped.max_popover_h, 368.0);
     }
 
     #[test]

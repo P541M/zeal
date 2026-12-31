@@ -4334,6 +4334,185 @@ fn a_displayed_codex_default_does_not_become_a_claude_effort() {
 }
 
 #[test]
+fn model_picker_filters_to_usable_connections_and_preserves_session_identity() {
+    use zeal_gui::models::{ProviderBrand, filter_provider_groups};
+    use zeal_protocol::{
+        ApiKeySource, BackendAvailability, BackendKind, CliAccount, CliAuthMethod, CliSignIn,
+        LlmProviderKind, ProviderHealthEntry, ProviderHealthStatus, ProviderKeyStatus,
+    };
+
+    let cli_avail = |backend, acp_agent: Option<&str>, available| BackendAvailability {
+        backend,
+        acp_agent: acp_agent.map(str::to_string),
+        available,
+    };
+    let cli_health =
+        |backend, acp_agent: Option<&str>, status, sign_in, named_accounts: Vec<CliAccount>| {
+            ProviderHealthEntry {
+                backend,
+                acp_agent: acp_agent.map(str::to_string),
+                llm_provider: None,
+                detail: None,
+                status,
+                sign_in,
+                cli_version: None,
+                sign_in_checking: false,
+                setup: None,
+                accounts: Vec::new(),
+                named_accounts,
+                last_checked_at: 1,
+            }
+        };
+    let named = |name: &str, sign_in| CliAccount {
+        name: name.to_string(),
+        dir: format!("C:\\accounts\\{name}"),
+        sign_in,
+        sign_in_checking: false,
+        rate_limited_until: None,
+    };
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.settings.config_loaded = true;
+    state.available_backends = vec![
+        cli_avail(BackendKind::Claude, None, true),
+        cli_avail(BackendKind::Codex, None, true),
+        cli_avail(BackendKind::Acp, Some("agy"), true),
+        cli_avail(BackendKind::Acp, Some("gemini"), true),
+    ];
+    state.settings.provider_keys = vec![
+        ProviderKeyStatus {
+            provider: LlmProviderKind::Anthropic,
+            source: ApiKeySource::None,
+        },
+        ProviderKeyStatus {
+            provider: LlmProviderKind::Gemini,
+            source: ApiKeySource::Keychain,
+        },
+    ];
+    state.active_backend = BackendKind::Claude;
+    state.model = Some("opus".to_string());
+
+    // Signed-out Claude (no siblings) and expired Codex disappear; unknown ACP stays visible.
+    state.setup.provider_health = vec![
+        cli_health(
+            BackendKind::Claude,
+            None,
+            ProviderHealthStatus::Ready,
+            Some(CliSignIn::SignedOut),
+            Vec::new(),
+        ),
+        cli_health(
+            BackendKind::Codex,
+            None,
+            ProviderHealthStatus::Ready,
+            Some(CliSignIn::Expired),
+            Vec::new(),
+        ),
+        cli_health(
+            BackendKind::Acp,
+            Some("agy"),
+            ProviderHealthStatus::ExecutableFound {
+                detail: String::new(),
+            },
+            Some(CliSignIn::Unknown),
+            Vec::new(),
+        ),
+        cli_health(
+            BackendKind::Acp,
+            Some("gemini"),
+            ProviderHealthStatus::Unavailable {
+                reason: "missing".to_string(),
+            },
+            None,
+            Vec::new(),
+        ),
+    ];
+    let groups = state.visible_model_groups();
+    let brands: Vec<_> = groups.iter().map(|g| g.brand).collect();
+    assert_eq!(brands, vec![ProviderBrand::Gemini, ProviderBrand::Acp]);
+    // Unavailable Gemini CLI disappears while Gemini API stays; Antigravity remains.
+    let acp_ids: Vec<_> = groups[1].models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(acp_ids, vec!["agy"]);
+    assert!(filter_provider_groups(&groups, "claude").is_empty());
+    assert!(filter_provider_groups(&groups, "codex").is_empty());
+    assert!(filter_provider_groups(&groups, "anthropic/opus").is_empty());
+    // Active session identity is never silently rerouted.
+    assert_eq!(state.active_backend, BackendKind::Claude);
+    assert_eq!(state.model.as_deref(), Some("opus"));
+    assert_eq!(state.active_model_spec().backend, BackendKind::Claude);
+
+    // Sibling signed-in named account keeps Claude usable when default signs out.
+    state.setup.provider_health[0].named_accounts = vec![named(
+        "work",
+        Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription,
+        }),
+    )];
+    assert!(
+        state
+            .visible_model_groups()
+            .iter()
+            .any(|g| g.brand == ProviderBrand::ClaudeCode)
+    );
+
+    // Unknown sibling account also stays distinct from signed out.
+    state.setup.provider_health[0].named_accounts = vec![named("work", Some(CliSignIn::Unknown))];
+    assert!(
+        state
+            .visible_model_groups()
+            .iter()
+            .any(|g| g.brand == ProviderBrand::ClaudeCode)
+    );
+
+    // When all accounts sign out / expire, Claude disappears again.
+    state.setup.provider_health[0].named_accounts = vec![named("work", Some(CliSignIn::Expired))];
+    assert!(
+        !state
+            .visible_model_groups()
+            .iter()
+            .any(|g| g.brand == ProviderBrand::ClaudeCode)
+    );
+
+    // Zero usable connections yields empty groups (picker shows one quiet setup action),
+    // and live ProviderHealthUpdated refreshes in place without closing the menu.
+    state.settings.provider_keys.clear();
+    state.available_backends = vec![cli_avail(BackendKind::Claude, None, true)];
+    state.model_menu_open = true;
+    state.setup.provider_health = vec![cli_health(
+        BackendKind::Claude,
+        None,
+        ProviderHealthStatus::Ready,
+        Some(CliSignIn::SignedOut),
+        Vec::new(),
+    )];
+    assert!(state.visible_model_groups().is_empty());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::ProviderHealthUpdated {
+            providers: vec![cli_health(
+                BackendKind::Claude,
+                None,
+                ProviderHealthStatus::Ready,
+                Some(CliSignIn::SignedIn {
+                    method: CliAuthMethod::Subscription,
+                }),
+                Vec::new(),
+            )],
+        },
+    ));
+    assert!(state.model_menu_open, "refresh must happen in place");
+    assert_eq!(
+        state
+            .visible_model_groups()
+            .iter()
+            .map(|g| g.brand)
+            .collect::<Vec<_>>(),
+        vec![ProviderBrand::ClaudeCode]
+    );
+}
+
+#[test]
 fn picker_marks_providers_it_cannot_trust_or_use() {
     use zeal_gui::models::{ProviderBrand, ReasoningLevel};
     use zeal_protocol::{

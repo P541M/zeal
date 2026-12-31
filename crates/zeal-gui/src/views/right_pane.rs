@@ -1260,7 +1260,7 @@ fn render_side_chat_tab(
         left_controls_w,
         right_controls_w,
     );
-    let open_downward = dock_progress < 0.5;
+    let side_trigger_bounds_slot = app.side_model_trigger_bounds.clone();
 
     let side_composer = div()
         .relative()
@@ -1654,6 +1654,7 @@ fn render_side_chat_tab(
             div().flex().items_center().justify_between().px_1().child(
                 div()
                     .id(("side-model-selector-btn", tab_id))
+                    .relative()
                     .cursor_pointer()
                     .px_2()
                     .py_1()
@@ -1671,6 +1672,17 @@ fn render_side_chat_tab(
                     } else {
                         tokens.text_secondary
                     }))
+                    .child(
+                        div().absolute().inset_0().child(
+                            gpui::canvas(
+                                move |bounds, _window, _cx| {
+                                    *side_trigger_bounds_slot.borrow_mut() = Some(bounds);
+                                },
+                                |_bounds, _, _window, _cx| {},
+                            )
+                            .size_full(),
+                        ),
+                    )
                     .child(provider_logo(
                         active_spec.provider,
                         13.0,
@@ -1718,11 +1730,7 @@ fn render_side_chat_tab(
         // Reuse the main central composer's compact Model Selector popover
         .when(side_menu_open, |el| {
             el.child(composer::render_model_popover_anchored(
-                app,
-                open_downward,
-                false,
-                tokens,
-                cx,
+                app, false, false, tokens, cx,
             ))
         });
 
