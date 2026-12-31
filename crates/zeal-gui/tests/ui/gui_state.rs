@@ -3813,6 +3813,15 @@ fn provider_login_keyboard_focus_stale_end_and_disconnect() {
     state
         .provider_login
         .apply_status(status("old", ProviderLoginPhase::Cancelled));
+    // A named account's flow leaves the default-only panel once it ends.
+    let mut named = status("named", ProviderLoginPhase::Starting);
+    named.account = Some("work-folder".to_string());
+    let mut reducer = zeal_gui::provider_login::ProviderLoginState::default();
+    reducer.apply_status(named.clone());
+    assert!(reducer.codex.default_panel_status().is_some());
+    named.phase = ProviderLoginPhase::Succeeded;
+    reducer.apply_status(named);
+    assert!(reducer.codex.default_panel_status().is_none());
     assert!(state.provider_login.codex.is_active());
 
     state.disconnect("gone".to_string());

@@ -69,6 +69,8 @@ pub(crate) fn render_provider_login_panel(
     app: &ZealGuiApp,
     backend: BackendKind,
     sign_in: Option<CliSignIn>,
+    // Onboarding has no rows for named accounts, unlike Settings.
+    default_only: bool,
     id_salt: usize,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -83,7 +85,12 @@ pub(crate) fn render_provider_login_panel(
     let mono_family = app.state.appearance.mono_font_family();
     let is_codex = backend == BackendKind::Codex;
     // A flow of a named account says whose it is. `sign_in` is the default account's.
-    let status_account = slot.status.as_ref().and_then(|s| s.account.clone());
+    let flow = if default_only {
+        slot.default_panel_status()
+    } else {
+        slot.status.as_ref()
+    };
+    let status_account = flow.and_then(|s| s.account.clone());
     let account_name = |dir: &str| {
         let accounts = &app.state.settings.parsed_config.accounts;
         app.state
@@ -152,7 +159,7 @@ pub(crate) fn render_provider_login_panel(
 
     // 2) Active or recently completed login status.
     // A success message that the current sign-in state contradicts is stale.
-    let status = slot.status.as_ref().filter(|s| {
+    let status = flow.filter(|s| {
         !s.action.is_setup()
             && !(s.phase == ProviderLoginPhase::Succeeded
                 && s.action == ProviderLoginAction::SignIn

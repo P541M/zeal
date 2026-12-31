@@ -746,7 +746,11 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 target_backend: opt.backend,
                                 target_model: None,
                                 target_acp_agent: opt.acp_agent.map(str::to_string),
-                                target_reasoning_effort: None,
+                                target_reasoning_effort: app.effort_for(
+                                    opt.backend,
+                                    None,
+                                    opt.acp_agent,
+                                ),
                                 reason: Some("manual handoff".to_string()),
                             });
                         }

@@ -574,6 +574,8 @@ pub struct TuiApp {
     provider_models: Vec<ProviderModels>,
     /// CLI account folder of the session, or `None` for the default account.
     account: Option<String>,
+    /// The chat's reasoning effort. Every backend switch has to send it again.
+    reasoning_effort: Option<String>,
     items: Vec<TranscriptItem>,
     streaming_assistant: bool,
     streaming_thinking: bool,
@@ -684,6 +686,7 @@ impl TuiApp {
             provider_health: Vec::new(),
             provider_models: Vec::new(),
             account: None,
+            reasoning_effort: None,
             items: Vec::new(),
             streaming_assistant: false,
             streaming_thinking: false,
@@ -983,6 +986,7 @@ impl TuiApp {
         self.model = None;
         self.acp_agent = None;
         self.account = None;
+        self.reasoning_effort = None;
         if let Some(sid) = self.session_id.as_deref()
             && let Some(summary) = self.sessions.iter().find(|s| s.session_id == sid).cloned()
         {
@@ -990,6 +994,7 @@ impl TuiApp {
             self.model = summary.model;
             self.acp_agent = summary.acp_agent;
             self.account = summary.account;
+            self.reasoning_effort = summary.reasoning_effort;
             self.autonomy_mode = summary.autonomy_mode;
             self.session_backend_known = true;
         }
@@ -1541,8 +1546,7 @@ impl TuiApp {
         }
     }
 
-    /// One row for each listed model. Picking it sends no effort, which is the model's
-    /// own default.
+    /// One row for each listed model.
     fn push_listed_models(
         &self,
         choices: &mut Vec<ModelModeChoice>,
@@ -1668,6 +1672,40 @@ impl TuiApp {
             .filter(|_| backend == self.active_backend)
     }
 
+    /// The chat's reasoning effort, if it still applies on the target: the route the chat
+    /// is already on, or a model that lists it. A switch that sends none clears it.
+    pub(crate) fn effort_for(
+        &self,
+        backend: BackendKind,
+        model: Option<&str>,
+        acp_agent: Option<&str>,
+    ) -> Option<String> {
+        let effort = self.reasoning_effort.as_ref()?;
+        let model = zeal_protocol::explicit_model(model);
+        let same_route = backend == self.active_backend
+            && model == zeal_protocol::explicit_model(self.model.as_deref())
+            && (backend != BackendKind::Acp || acp_agent == self.acp_agent.as_deref());
+        if same_route {
+            return Some(effort.clone());
+        }
+        let native = model
+            .filter(|_| backend == BackendKind::Native)
+            .map(parse_provider_and_model);
+        let provider = native.as_ref().map(|(provider, _)| *provider);
+        let (models, _) = self.listed_models(backend, provider)?;
+        // Without a model, the CLI picks one, so any entry counts, as in the daemon.
+        models
+            .iter()
+            .filter(|listed| match (&native, model) {
+                (Some(native), _) => parse_provider_and_model(&listed.id) == *native,
+                (None, Some(model)) => listed.id == model,
+                (None, None) => true,
+            })
+            .flat_map(|listed| &listed.reasoning_efforts)
+            .any(|level| level.eq_ignore_ascii_case(effort))
+            .then(|| effort.clone())
+    }
+
     /// The name of the chat's account, or its folder if it is no longer set up.
     fn account_label(&self) -> Option<String> {
         let dir = self.account.as_deref()?;
@@ -1751,6 +1789,7 @@ impl TuiApp {
                 acp_agent.as_deref(),
             );
         }
+        let effort = self.effort_for(backend, resolved_model.as_deref(), acp_agent.as_deref());
         if self.has_history() && (backend != self.active_backend || acp_agent != self.acp_agent) {
             // Another provider knows nothing of the conversation without a handoff.
             return Some(ClientCommand::SwitchBackend {
@@ -1758,7 +1797,7 @@ impl TuiApp {
                 target_backend: backend,
                 target_model: resolved_model,
                 target_acp_agent: acp_agent,
-                target_reasoning_effort: None,
+                target_reasoning_effort: effort,
                 reason: Some("manual handoff".to_string()),
                 target_account: None,
             });
@@ -1768,7 +1807,7 @@ impl TuiApp {
             backend,
             model: resolved_model,
             acp_agent,
-            reasoning_effort: None,
+            reasoning_effort: effort,
         })
     }
 
@@ -2133,7 +2172,7 @@ impl TuiApp {
                     target_backend: backend,
                     target_model: self.model.clone(),
                     target_acp_agent: None,
-                    target_reasoning_effort: None,
+                    target_reasoning_effort: self.effort_for(backend, self.model.as_deref(), None),
                     reason: Some("Switched account".to_string()),
                     target_account: dir,
                 })
@@ -2799,9 +2838,10 @@ impl TuiApp {
                 model,
                 acp_agent,
                 account,
-                ..
+                reasoning_effort,
             } => {
                 self.account = account;
+                self.reasoning_effort = reasoning_effort;
                 self.session_id = Some(session_id);
                 self.autonomy_mode = autonomy_mode;
                 self.active_backend = active_backend;
@@ -2826,6 +2866,7 @@ impl TuiApp {
                     self.model = summary.model;
                     self.acp_agent = summary.acp_agent;
                     self.account = summary.account;
+                    self.reasoning_effort = summary.reasoning_effort;
                     self.autonomy_mode = summary.autonomy_mode;
                     self.session_backend_known = true;
                 }
@@ -9832,7 +9873,7 @@ mod tests {
             active_backend: BackendKind::Claude,
             model: None,
             acp_agent: None,
-            reasoning_effort: None,
+            reasoning_effort: Some("high".to_string()),
             account: Some("work-folder".to_string()),
         }));
         assert_eq!(app.status_backend_label(), "claude/default @ work-folder");
@@ -9859,9 +9900,40 @@ mod tests {
         );
         assert!(matches!(
             app.run_account_command(AccountCommand::Switch("Work".to_string())),
-            Some(ClientCommand::SwitchBackend { target_account: Some(dir), .. })
-                if dir == folder
+            Some(ClientCommand::SwitchBackend {
+                target_account: Some(dir),
+                target_reasoning_effort: Some(effort),
+                ..
+            }) if dir == folder && effort == "high"
         ));
+        // Another agent gets the effort only if a model of it lists it.
+        assert_eq!(app.effort_for(BackendKind::Codex, None, None), None);
+        app.provider_models = vec![ProviderModels {
+            backend: BackendKind::Codex,
+            llm_provider: None,
+            account: None,
+            catalog: ModelCatalog::Live {
+                models: vec![AdvertisedModel {
+                    id: "m".to_string(),
+                    display_name: "M".to_string(),
+                    description: String::new(),
+                    is_default: true,
+                    reasoning_efforts: vec!["high".to_string()],
+                    default_reasoning_effort: None,
+                    input_modalities: Vec::new(),
+                    context_window_tokens: None,
+                }],
+            },
+        }];
+        assert!(matches!(
+            app.switch_backend_command(BackendKind::Codex, None, None, false),
+            Some(ClientCommand::SetSessionBackend { reasoning_effort: Some(effort), .. })
+                if effort == "high"
+        ));
+        assert_eq!(
+            app.effort_for(BackendKind::Codex, Some("other"), None),
+            None
+        );
         assert!(matches!(
             app.run_account_command(AccountCommand::Switch("default".to_string())),
             Some(ClientCommand::SwitchBackend {
@@ -9877,6 +9949,14 @@ mod tests {
             Some(ClientCommand::UpdateSettings { raw_toml, .. })
                 if !raw_toml.expose().contains("Work")
         ));
+
+        // Accounts named like a subcommand can still be selected.
+        for name in ["add", "remove"] {
+            assert_eq!(
+                crate::slash::parse(&format!("/account {name}"), "s1", BackendKind::Claude),
+                crate::slash::SlashInput::Account(AccountCommand::Switch(name.to_string()))
+            );
+        }
 
         // A failed sign-in names the chat's account, not the default one.
         app.account = Some(folder.to_string());
