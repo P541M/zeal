@@ -412,8 +412,17 @@ impl ZealGuiApp {
         let app = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             // A window that is already gone has nothing left to stop.
-            let _ = app.update(cx, |app, _cx| app.close_browser_watch());
-            true
+            app.update(cx, |app, cx| {
+                app.dismiss_settings_menus();
+                if app.state.request_window_close() {
+                    app.close_browser_watch();
+                    true
+                } else {
+                    cx.notify();
+                    false
+                }
+            })
+            .unwrap_or(true)
         });
 
         Self {
@@ -3994,7 +4003,11 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    pub(crate) fn confirm_pending_action(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_pending_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let should_close_window = matches!(
+            self.state.pending_confirmation,
+            Some(PendingConfirmation::CloseWindowWithUnsavedSettings)
+        );
         // Like archiving one chat, taking a project out of the sidebar leaves its chats.
         let next_session = match &self.state.pending_confirmation {
             Some(PendingConfirmation::HideProject { session_ids, .. })
@@ -4015,6 +4028,11 @@ impl ZealGuiApp {
         let commands = self.state.confirm_pending_action();
         if !self.send_commands(commands) {
             self.state.in_flight = None;
+        }
+        if should_close_window {
+            self.close_browser_watch();
+            window.remove_window();
+            return;
         }
         if let Some(next_id) = next_session {
             self.switch_to_session(next_id, cx);
@@ -4626,7 +4644,7 @@ impl ZealGuiApp {
                 self.state.cancel_confirmation();
                 cx.notify();
             } else if key == "enter" && !event.is_held {
-                self.confirm_pending_action(cx);
+                self.confirm_pending_action(window, cx);
             }
             return;
         }
@@ -6081,11 +6099,12 @@ impl Render for ZealGuiApp {
                 .when_some(ui_font_family, |el, family| el.font_family(family))
                 .bg(ThemeTokens::color(tokens.surface_chrome))
                 .text_color(ThemeTokens::color(tokens.text_primary))
-                .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::handle_key_down))
                 .child(titlebar::render_titlebar(self, window, 0., &tokens, cx))
                 .child(
                     div()
+                        .id("settings-body")
+                        .track_focus(&self.focus_handle)
                         .flex_1()
                         .min_h_0()
                         .child(settings::render_settings_workspace(
