@@ -307,11 +307,16 @@ async fn process_tree_ends_with_the_server() {
         .expect("on_exit timeout")
         .expect("pid");
 
-    // Verify the grandchild process is no longer alive.
-    assert!(
-        !is_process_alive(child_pid),
-        "grandchild pid {child_pid} should have been terminated with process tree"
-    );
+    // On Unix a killed orphan stays signalable until it is reaped. The deadline is
+    // shorter than the 30 s the grandchild would run if it had not been killed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while is_process_alive(child_pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "grandchild pid {child_pid} should have been terminated with process tree"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     mgr.shutdown().await;
 }
