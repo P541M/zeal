@@ -14,9 +14,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -104,6 +102,8 @@ pub struct ClaudeCodeConfig {
     pub binary: PathBuf,
     pub extra_args: Vec<String>,
     pub permission_timeout: Duration,
+    /// Maximum wait for prompt delivery and the first response line from Claude Code.
+    pub startup_timeout: Duration,
     /// Named account directory (`CLAUDE_CONFIG_DIR`), or `None` for the default account.
     pub config_dir: Option<PathBuf>,
 }
@@ -114,6 +114,7 @@ impl Default for ClaudeCodeConfig {
             binary: PathBuf::from("claude"),
             extra_args: Vec::new(),
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+            startup_timeout: crate::DEFAULT_STARTUP_TIMEOUT,
             config_dir: None,
         }
     }
@@ -389,7 +390,8 @@ impl AgentBackend for ClaudeCodeBackend {
                 })?;
             let mut stderr_pipe = managed.child_mut().stderr.take();
 
-            let stderr_task = tokio::spawn(async move {
+            let spawn_started = tokio::time::Instant::now();
+            let mut stderr_task = tokio::spawn(async move {
                 let mut buf = String::new();
                 if let Some(ref mut stderr) = stderr_pipe {
                     let _ = stderr.read_to_string(&mut buf).await;
@@ -397,38 +399,59 @@ impl AgentBackend for ClaudeCodeBackend {
                 buf
             });
 
-            let proto_res = run_stdio_protocol(
+            let proto_res = run_stdio_protocol_with_timeouts(
                 BufReader::new(stdout),
                 stdin,
                 req.prompt,
                 event_tx,
                 on_permission,
                 self.config.permission_timeout,
+                self.config.startup_timeout,
                 cancel.clone(),
             )
             .await;
 
             if let Err(err) = proto_res {
-                managed.kill_tree();
-                let _ = managed.wait().await;
-                let stderr_text = stderr_task.await.unwrap_or_default();
+                let stderr_text =
+                    crate::kill_wait_and_drain_stderr(&mut managed, &mut stderr_task, "Claude")
+                        .await;
+                debug!(
+                    total_ms = spawn_started.elapsed().as_millis() as u64,
+                    ok = false,
+                    "claude turn cleanup complete"
+                );
                 return Err(crate::with_redacted_stderr(err, &stderr_text));
             }
 
             let status = tokio::select! {
+                biased;
                 () = cancel.cancelled() => {
-                    managed.kill_tree();
-                    let _ = managed.wait().await;
-                    stderr_task.abort();
+                    let _ = crate::kill_wait_and_drain_stderr(&mut managed, &mut stderr_task, "Claude").await;
                     return Err(AgentError::Cancelled);
                 }
-                res = managed.wait() => res?,
+                res = crate::wait_child_bounded(&mut managed, "Claude") => match res {
+                    Some(Ok(status)) => status,
+                    Some(Err(err)) => {
+                        let _ = crate::kill_wait_and_drain_stderr(&mut managed, &mut stderr_task, "Claude").await;
+                        return Err(AgentError::Io(err));
+                    }
+                    None => {
+                        // Result was already delivered; kill any lingering child tree without hanging.
+                        let _ = crate::kill_wait_and_drain_stderr(&mut managed, &mut stderr_task, "Claude").await;
+                        return Ok(());
+                    }
+                },
             };
-            let stderr_text = stderr_task.await.unwrap_or_default();
+            let stderr_text = crate::drain_stderr_bounded(&mut stderr_task, "Claude").await;
+            debug!(
+                total_ms = spawn_started.elapsed().as_millis() as u64,
+                ok = status.success(),
+                "claude turn cleanup complete"
+            );
             if !status.success() {
                 return Err(AgentError::ProcessExited {
                     code: status.code(),
-                    stderr: stderr_text.trim().to_string(),
+                    stderr: zeal_protocol::redact_secrets(stderr_text.trim()),
                 });
             }
 
@@ -753,8 +776,8 @@ fn shared_context_window(result: &Value) -> Option<u64> {
 /// generic async streams (used both in production and in recorded-transcript
 /// contract tests).
 pub async fn run_stdio_protocol<R, W>(
-    mut stdout_reader: R,
-    mut stdin_writer: W,
+    stdout_reader: R,
+    stdin_writer: W,
     prompt: String,
     event_tx: mpsc::Sender<BackendEvent>,
     on_permission: PermissionCallback,
@@ -765,6 +788,45 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    run_stdio_protocol_with_timeouts(
+        stdout_reader,
+        stdin_writer,
+        prompt,
+        event_tx,
+        on_permission,
+        permission_timeout,
+        crate::DEFAULT_STARTUP_TIMEOUT,
+        cancel,
+    )
+    .await
+}
+
+/// Runs the Claude Code `stream-json` stdio state machine with an explicit
+/// startup timeout covering prompt write and the first non-empty output line.
+///
+/// Once the first line arrives, reads are unbounded so long-running thinking
+/// and tool calls never time out; permission waits respect `permission_timeout`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_stdio_protocol_with_timeouts<R, W>(
+    mut stdout_reader: R,
+    mut stdin_writer: W,
+    prompt: String,
+    event_tx: mpsc::Sender<BackendEvent>,
+    on_permission: PermissionCallback,
+    permission_timeout: Duration,
+    startup_timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(), AgentError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let proto_started = tokio::time::Instant::now();
+    let startup_deadline = if startup_timeout == Duration::MAX {
+        None
+    } else {
+        proto_started.checked_add(startup_timeout)
+    };
     let prompt_frame = json!({
         "type": "user",
         "message": {
@@ -772,30 +834,79 @@ where
             "content": prompt,
         }
     });
-    write_ndjson(&mut stdin_writer, &prompt_frame).await?;
+    crate::write_json_line_cancellable(
+        &mut stdin_writer,
+        &prompt_frame,
+        crate::remaining_deadline_timeout(startup_deadline),
+        &cancel,
+        "Claude",
+        "prompt",
+    )
+    .await?;
 
     let mut line = String::new();
+    let mut saw_first_line = false;
     let mut saw_turn_completed = false;
 
     loop {
         line.clear();
-        let read_res = tokio::select! {
-            () = cancel.cancelled() => {
-                return Err(AgentError::Cancelled);
+        let read_res = if !saw_first_line && let Some(deadline) = startup_deadline {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    debug!(
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "claude turn cancelled before first output"
+                    );
+                    return Err(AgentError::Cancelled);
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    debug!(
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "claude startup timed out before first output"
+                    );
+                    return Err(AgentError::Protocol(format!(
+                        "Claude timed out during startup waiting for first response after {}",
+                        crate::format_timeout_duration(startup_timeout),
+                    )));
+                }
+                res = stdout_reader.read_line(&mut line) => res,
             }
-            res = stdout_reader.read_line(&mut line) => res,
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    debug!(
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "claude turn cancelled"
+                    );
+                    return Err(AgentError::Cancelled);
+                }
+                res = stdout_reader.read_line(&mut line) => res,
+            }
         };
 
-        let bytes = read_res?;
+        let bytes = match read_res {
+            Ok(n) => n,
+            Err(_) if cancel.is_cancelled() => return Err(AgentError::Cancelled),
+            Err(err) => return Err(AgentError::Io(err)),
+        };
         if bytes == 0 {
             break;
+        }
+        if !saw_first_line && !line.trim().is_empty() {
+            saw_first_line = true;
+            debug!(
+                elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                "claude first output line received"
+            );
         }
 
         let parsed = match parse_stream_line(&line) {
             Ok(Some(parsed)) => parsed,
             Ok(None) => continue,
             Err(AgentError::Protocol(msg)) if msg.starts_with("Claude turn failed") => {
-                return Err(AgentError::Protocol(msg));
+                return Err(AgentError::Protocol(zeal_protocol::redact_secrets(&msg)));
             }
             Err(err) => {
                 warn!(error = %err, "ignoring malformed Claude NDJSON line");
@@ -831,13 +942,10 @@ where
 
                 let reply_fut = on_permission(query);
                 let reply = tokio::select! {
+                    biased;
                     () = cancel.cancelled() => {
                         let deny = build_deny_control_response(&request_id, "turn cancelled");
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(250),
-                            write_ndjson(&mut stdin_writer, &deny),
-                        )
-                        .await;
+                        crate::best_effort_write_json_line(&mut stdin_writer, &deny, "Claude").await;
                         return Err(AgentError::Cancelled);
                     }
                     timed = crate::wait_for_permission(permission_timeout, reply_fut) => {
@@ -848,11 +956,7 @@ where
                                     &request_id,
                                     "permission request timed out",
                                 );
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(250),
-                                    write_ndjson(&mut stdin_writer, &deny),
-                                )
-                                .await;
+                                crate::best_effort_write_json_line(&mut stdin_writer, &deny, "Claude").await;
                                 return Err(AgentError::PermissionTimeout);
                             }
                         }
@@ -875,13 +979,24 @@ where
                         build_deny_control_response(&request_id, &message)
                     }
                 };
-                write_ndjson(&mut stdin_writer, &response_frame).await?;
+                crate::write_json_line_cancellable(
+                    &mut stdin_writer,
+                    &response_frame,
+                    crate::WRITE_TIMEOUT,
+                    &cancel,
+                    "Claude",
+                    "permission response",
+                )
+                .await?;
             }
         }
     }
 
-    let _ = stdin_writer.shutdown().await;
+    crate::best_effort_shutdown(&mut stdin_writer).await;
     if !saw_turn_completed {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
         return Err(AgentError::Protocol(
             "Claude stream ended before result event".to_string(),
         ));
@@ -901,18 +1016,6 @@ fn build_deny_control_response(request_id: &str, message: &str) -> Value {
             }
         }
     })
-}
-
-async fn write_ndjson<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    value: &Value,
-) -> Result<(), AgentError> {
-    let mut encoded = serde_json::to_string(value)
-        .map_err(|err| AgentError::Protocol(format!("failed to encode Claude JSON: {err}")))?;
-    encoded.push('\n');
-    writer.write_all(encoded.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
 }
 
 fn extract_tool_result_text(content: Option<&Value>) -> (String, String) {

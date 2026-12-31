@@ -2037,3 +2037,208 @@ async fn reported_model_is_stored_apart_from_the_selection() {
     assert_eq!(sess_after.model.as_deref(), Some("req-2"));
     assert_eq!(codex_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn cancel_during_backend_error_yields_single_cancelled_outcome_and_keeps_partial_answer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PartialThenBrokenBackend {
+        started_tx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        attempt: AtomicUsize,
+    }
+
+    impl AgentBackend for PartialThenBrokenBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Codex
+        }
+
+        fn run_turn<'a>(
+            &'a self,
+            _req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: zeal_agents::PermissionCallback,
+            _on_spawn: Option<zeal_agents::ChildPidCallback>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                let n = self.attempt.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let _ = event_tx
+                        .send(BackendEvent::TokenDelta("partial answer ".to_string()))
+                        .await;
+                    if let Some(tx) = self.started_tx.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    cancel.cancelled().await;
+                    // Simulate child dying with a transport error right as Stop landed.
+                    Err(AgentError::Protocol("broken pipe".to_string()))
+                } else {
+                    let _ = event_tx
+                        .send(BackendEvent::TokenDelta("recovered".to_string()))
+                        .await;
+                    let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws tempdir");
+    let state_dir = TempDir::new().expect("state tempdir");
+    let db = state_dir.path().join("zeal.db");
+    let store = Arc::new(EventStore::open(&db).expect("store"));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let backend = Arc::new(PartialThenBrokenBackend {
+        started_tx: tokio::sync::Mutex::new(Some(started_tx)),
+        attempt: AtomicUsize::new(0),
+    });
+    let mut registry = BackendRegistry::new();
+    registry.register(backend);
+    let engine = CoreEngine::with_shared_store(
+        store,
+        ZealConfig::default(),
+        state_dir.path().to_path_buf(),
+        registry,
+        BackendKind::Codex,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    let created = engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                workspace_root: ws.path().to_string_lossy().to_string(),
+                backend: Some(BackendKind::Codex),
+                model: None,
+                acp_agent: None,
+                reasoning_effort: None,
+                account: None,
+                title: Some("cancel-race".to_string()),
+                autonomy_mode: None,
+            },
+            true,
+        )
+        .await
+        .expect("create");
+    let session_id = match created {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("unexpected create outcome: {other:?}"),
+    };
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "first".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send 1");
+
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("delta sent")
+        .expect("channel open");
+
+    // Repeat CancelTurn must still produce exactly one terminal outcome.
+    for _ in 0..2 {
+        engine
+            .handle_command(
+                ClientCommand::CancelTurn {
+                    session_id: session_id.clone(),
+                },
+                true,
+            )
+            .await
+            .expect("cancel");
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                rx.recv().await.expect("recv").event,
+                ServerEvent::AgentStateChanged { state } if state == "idle"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("idle after cancel");
+
+    let events = engine.events_since(&session_id, 0).await.expect("events");
+    assert!(
+        events.iter().any(
+            |e| matches!(&e.event, ServerEvent::TokenDelta { text } if text == "partial answer ")
+        ),
+        "partial answer must be kept"
+    );
+    let summaries: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            ServerEvent::TurnSummary { summary } => Some(summary.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(summaries.len(), 1, "expected exactly one TurnSummary");
+    assert_eq!(summaries[0].outcome, zeal_protocol::TurnOutcome::Cancelled);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.event, ServerEvent::TurnCancelled))
+            .count(),
+        1
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e.event,
+            ServerEvent::TurnCompleted | ServerEvent::Error { .. }
+        )),
+        "cancelled turn must not emit TurnCompleted or Error: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        ServerEvent::TurnInterrupted {
+            kind: zeal_protocol::TurnFailureKind::Interrupted,
+            has_partial_output: true,
+            ..
+        }
+    )));
+
+    // Subsequent send on the same session recovers cleanly.
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: session_id.clone(),
+                content: "second".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send 2");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                rx.recv().await.expect("recv").event,
+                ServerEvent::AgentStateChanged { state } if state == "idle"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("idle after send 2");
+    let events2 = engine.events_since(&session_id, 0).await.expect("events2");
+    assert!(
+        events2
+            .iter()
+            .any(|e| matches!(&e.event, ServerEvent::TokenDelta { text } if text == "recovered"))
+    );
+    assert!(
+        events2
+            .iter()
+            .any(|e| matches!(e.event, ServerEvent::TurnCompleted))
+    );
+}

@@ -556,7 +556,7 @@ fn build_codex_args_uses_app_server_without_bypass() {
 #[test]
 fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutralizes_extra_args() {
     let dir = tempfile::TempDir::new().expect("tempdir");
-    let repo = dir.path().join("O'Brien's repo café");
+    let repo = dir.path().join("O'Brien's repo cafÃ©");
     let mid = repo.join("packages");
     let sub = mid.join("sub dir");
     std::fs::create_dir_all(repo.join(".git")).expect("git");
@@ -1342,5 +1342,621 @@ async fn codex_reports_reroutes_and_never_a_rejected_model() {
             .iter()
             .any(|e| matches!(e, BackendEvent::ModelReported(_))),
         "missing model field must report nothing"
+    );
+}
+
+#[tokio::test]
+async fn codex_emits_only_summary_reasoning_and_streams_delta_before_completion() {
+    use tokio::sync::oneshot;
+
+    // 1. With summaryTextDelta + hidden textDelta: emit summary ONLY, never hidden textDelta.
+    //    Also pause server before turn/completed and prove TokenDelta arrived first.
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (allow_finish_tx, allow_finish_rx) = oneshot::channel::<()>();
+
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u1\"}}}\n")
+            .await
+            .unwrap();
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"item/reasoning/textDelta","params":{"delta":"HIDDEN_CHAIN_OF_THOUGHT"}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/reasoning/summaryTextDelta","params":{"delta":"Visible summary"}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"First chunk"}}"#,
+        ] {
+            server_write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        server_write.flush().await.unwrap();
+        let _ = allow_finish_rx.await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"u1\",\"status\":\"completed\"}}}\n")
+            .await
+            .unwrap();
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(32);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let proto = tokio::spawn(run_jsonrpc_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    ));
+
+    let mut seen_before_finish = Vec::new();
+    let saw_delta = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = ev_rx.recv().await {
+            let is_first_chunk = ev == BackendEvent::TokenDelta("First chunk".to_string());
+            seen_before_finish.push(ev);
+            if is_first_chunk {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("timeout waiting for progressive delta");
+    assert!(saw_delta, "TokenDelta must arrive before turn/completed");
+    assert!(
+        seen_before_finish.contains(&BackendEvent::ThinkingDelta("Visible summary".to_string())),
+        "expected summaryTextDelta: {seen_before_finish:?}"
+    );
+    assert!(
+        !seen_before_finish.iter().any(|e| matches!(
+            e,
+            BackendEvent::ThinkingDelta(text) if text.contains("HIDDEN_CHAIN_OF_THOUGHT")
+        )),
+        "hidden item/reasoning/textDelta must never be emitted: {seen_before_finish:?}"
+    );
+
+    let _ = allow_finish_tx.send(());
+    proto.await.expect("proto join").expect("proto ok");
+    mock.await.expect("mock join");
+
+    // 2. Without any reasoning summary, direct TokenDelta still streams cleanly.
+    let (client_io2, server_io2) = tokio::io::duplex(32 * 1024);
+    let (server_read2, mut server_write2) = tokio::io::split(server_io2);
+    let (client_read2, client_write2) = tokio::io::split(client_io2);
+    let mock2 = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read2);
+        let _ = read_json_line(&mut reader).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t2\"}}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u2\"}}}\n")
+            .await
+            .unwrap();
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"direct\"}}\n")
+            .await
+            .unwrap();
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"u2\",\"status\":\"completed\"}}}\n")
+            .await
+            .unwrap();
+    });
+    let (ev_tx2, mut ev_rx2) = mpsc::channel(16);
+    let on_perm2: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    run_jsonrpc_protocol(
+        BufReader::new(client_read2),
+        client_write2,
+        sample_req(None),
+        ev_tx2,
+        on_perm2,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("direct delta turn ok");
+    mock2.await.expect("mock2");
+    let mut events2 = Vec::new();
+    while let Some(ev) = ev_rx2.recv().await {
+        events2.push(ev);
+    }
+    assert!(events2.contains(&BackendEvent::TokenDelta("direct".to_string())));
+    assert!(
+        !events2
+            .iter()
+            .any(|e| matches!(e, BackendEvent::ThinkingDelta(_)))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_bounds_startup_stages_without_timing_out_active_stream_or_permission() {
+    use zeal_agents::codex::run_jsonrpc_protocol_with_timeouts;
+
+    let startup_timeout = Duration::from_millis(120);
+
+    // 1. Silent during initialize / thread/start / turn/start all time out with stage label.
+    for (respond_up_to, expected_stage) in [
+        (0usize, "initialize"),
+        (1usize, "thread/start"),
+        (2usize, "turn/start"),
+    ] {
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (client_read, client_write) = tokio::io::split(client_io);
+
+        let mock = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let _ = read_json_line(&mut reader).await; // initialize
+            if respond_up_to >= 1 {
+                server_write
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+                    .await
+                    .unwrap();
+                let _ = read_json_line(&mut reader).await; // initialized
+                let _ = read_json_line(&mut reader).await; // thread/start
+            }
+            if respond_up_to >= 2 {
+                server_write
+                    .write_all(
+                        b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}\n",
+                    )
+                    .await
+                    .unwrap();
+                let _ = read_json_line(&mut reader).await; // turn/start
+            }
+            // Stay silent beyond startup_timeout.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let on_perm: PermissionCallback = Arc::new(|_| {
+            Box::pin(async {
+                BackendPermissionReply::Deny {
+                    message: "unused".into(),
+                }
+            })
+        });
+        let err = run_jsonrpc_protocol_with_timeouts(
+            BufReader::new(client_read),
+            client_write,
+            sample_req(None),
+            ev_tx,
+            on_perm,
+            zeal_agents::codex::DEFAULT_PERMISSION_TIMEOUT,
+            startup_timeout,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expected startup timeout");
+        mock.abort();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("timed out during startup") && msg.contains(expected_stage),
+            "expected timeout naming {expected_stage}, got: {msg}"
+        );
+    }
+
+    // 2. Active stream pause and permission wait far beyond startup_timeout MUST succeed.
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u1\"}}}\n")
+            .await
+            .unwrap();
+        // Long active work pause (60s >> 120ms startup_timeout).
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"command\":\"cargo check\"}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"done\"}}\n")
+            .await
+            .unwrap();
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"u1\",\"status\":\"completed\"}}}\n")
+            .await
+            .unwrap();
+    });
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            BackendPermissionReply::Allow {
+                updated_input: None,
+            }
+        })
+    });
+    let (ev_tx, mut ev_rx) = mpsc::channel(16);
+    run_jsonrpc_protocol_with_timeouts(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(None),
+        ev_tx,
+        on_perm,
+        zeal_agents::codex::DEFAULT_PERMISSION_TIMEOUT,
+        startup_timeout,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("active stream and permission wait must not hit startup timeout");
+    mock.await.expect("mock");
+    let mut events = Vec::new();
+    while let Some(ev) = ev_rx.recv().await {
+        events.push(ev);
+    }
+    assert!(events.contains(&BackendEvent::TokenDelta("done".to_string())));
+
+    // 3. Startup RPC error names the stage and redacts secrets.
+    let (client_io3, server_io3) = tokio::io::duplex(32 * 1024);
+    let (server_read3, mut server_write3) = tokio::io::split(server_io3);
+    let (client_read3, client_write3) = tokio::io::split(client_io3);
+    let secret = format!("sk-ant-api03-{}", "x9".repeat(12));
+    let secret_clone = secret.clone();
+    let mock3 = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read3);
+        let _ = read_json_line(&mut reader).await;
+        let err_line = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32000, "message": format!("auth failed using {secret_clone}") }
+        });
+        server_write3
+            .write_all(format!("{err_line}\n").as_bytes())
+            .await
+            .unwrap();
+    });
+    let (ev_tx3, _ev_rx3) = mpsc::channel(16);
+    let on_perm3: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let err3 = run_jsonrpc_protocol_with_timeouts(
+        BufReader::new(client_read3),
+        client_write3,
+        sample_req(None),
+        ev_tx3,
+        on_perm3,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("expected RPC error");
+    mock3.await.expect("mock3");
+    let msg3 = err3.to_string();
+    assert!(msg3.contains("initialize error"), "got: {msg3}");
+    assert!(!msg3.contains(&secret), "secret leaked: {msg3}");
+}
+
+#[tokio::test]
+async fn codex_cancels_promptly_on_blocked_write_and_silent_child() {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+    use zeal_agents::AgentBackend;
+    use zeal_agents::codex::run_jsonrpc_protocol_with_timeouts;
+
+    struct PendingWriter(Option<CancellationToken>);
+    impl AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(cancel) = &self.0 {
+                cancel.cancel();
+            }
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    // 1. Blocked write during initialize cancels promptly.
+    let (_client_io, server_io) = tokio::io::duplex(1024);
+    let cancel = CancellationToken::new();
+    let (ev_tx, _ev_rx) = mpsc::channel(8);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let start = tokio::time::Instant::now();
+    let err = run_jsonrpc_protocol_with_timeouts(
+        BufReader::new(server_io),
+        PendingWriter(Some(cancel.clone())),
+        sample_req(None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        cancel,
+    )
+    .await
+    .expect_err("expected cancelled");
+    assert!(matches!(err, AgentError::Cancelled), "got {err:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "blocked write cancel took {:?}",
+        start.elapsed()
+    );
+
+    // 2. Blocked write during startup without cancel times out instead of hanging.
+    let (_client_io2, server_io2) = tokio::io::duplex(1024);
+    let (ev_tx2, _ev_rx2) = mpsc::channel(8);
+    let on_perm2: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let err2 = run_jsonrpc_protocol_with_timeouts(
+        BufReader::new(server_io2),
+        PendingWriter(None),
+        sample_req(None),
+        ev_tx2,
+        on_perm2,
+        Duration::from_secs(5),
+        Duration::from_millis(80),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("expected write timeout");
+    assert!(
+        err2.to_string().contains("timed out writing initialize"),
+        "got {err2}"
+    );
+
+    // 2b. Cancel during Streaming while turn/interrupt write blocks finishes within ~250ms bound.
+    struct SwitchablePendingWriter {
+        block: Arc<std::sync::atomic::AtomicBool>,
+        inner: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    }
+    impl AsyncWrite for SwitchablePendingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.block.load(std::sync::atomic::Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.block.load(std::sync::atomic::Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (client_io_int, server_io_int) = tokio::io::duplex(32 * 1024);
+    let (server_read_int, mut server_write_int) = tokio::io::split(server_io_int);
+    let (client_read_int, client_write_int) = tokio::io::split(client_io_int);
+    let (streaming_tx, streaming_rx) = tokio::sync::oneshot::channel::<()>();
+    let block_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let block_flag_trig = Arc::clone(&block_flag);
+    let mock_int = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read_int);
+        let _ = read_json_line(&mut reader).await;
+        server_write_int
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        let _ = read_json_line(&mut reader).await;
+        server_write_int
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t-int\"}}}\n",
+            )
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        server_write_int
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"u-int\"}}}\n")
+            .await
+            .unwrap();
+        server_write_int
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"partial\"}}\n")
+            .await
+            .unwrap();
+        let _ = streaming_tx.send(());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    let cancel_int = CancellationToken::new();
+    let cancel_int_trig = cancel_int.clone();
+    tokio::spawn(async move {
+        let _ = streaming_rx.await;
+        block_flag_trig.store(true, std::sync::atomic::Ordering::SeqCst);
+        cancel_int_trig.cancel();
+    });
+    let (ev_tx_int, _ev_rx_int) = mpsc::channel(16);
+    let on_perm_int: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let t_int = tokio::time::Instant::now();
+    let err_int = run_jsonrpc_protocol_with_timeouts(
+        BufReader::new(client_read_int),
+        SwitchablePendingWriter {
+            block: block_flag,
+            inner: client_write_int,
+        },
+        sample_req(None),
+        ev_tx_int,
+        on_perm_int,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        cancel_int,
+    )
+    .await
+    .expect_err("blocked interrupt must cancel promptly");
+    let int_elapsed = t_int.elapsed();
+    mock_int.abort();
+    assert!(matches!(err_int, AgentError::Cancelled), "got {err_int:?}");
+    assert!(
+        int_elapsed < Duration::from_secs(2),
+        "blocked turn/interrupt cancel took {int_elapsed:?}"
+    );
+
+    // 3. Controlled silent child process: startup timeout AND cancel both recover promptly.
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    #[cfg(windows)]
+    let script_path = {
+        let p = dir.path().join("silent_codex.cmd");
+        std::fs::write(&p, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").expect("write script");
+        p
+    };
+    #[cfg(not(windows))]
+    let script_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.path().join("silent_codex.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 30\n").expect("write script");
+        let mut perms = std::fs::metadata(&p).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).expect("chmod");
+        p
+    };
+
+    let backend_timeout = CodexBackend::new(CodexConfig {
+        binary: script_path.clone(),
+        startup_timeout: Duration::from_millis(150),
+        ..CodexConfig::default()
+    });
+    let mut req = sample_req(None);
+    req.workspace_root = dir.path().to_path_buf();
+    let (ev_tx3, _ev_rx3) = mpsc::channel(8);
+    let on_perm3: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let t0 = tokio::time::Instant::now();
+    let err3 = backend_timeout
+        .run_turn(
+            req.clone(),
+            ev_tx3,
+            on_perm3,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("silent child must time out during startup");
+    let timeout_elapsed = t0.elapsed();
+    assert!(
+        err3.to_string().contains("timed out during startup")
+            && err3.to_string().contains("initialize"),
+        "unexpected error: {err3}"
+    );
+    assert!(
+        timeout_elapsed < Duration::from_secs(5),
+        "silent child startup timeout cleanup took {timeout_elapsed:?}"
+    );
+
+    let backend_cancel = CodexBackend::new(CodexConfig {
+        binary: script_path,
+        startup_timeout: Duration::from_secs(30),
+        ..CodexConfig::default()
+    });
+    let cancel_child = CancellationToken::new();
+    let cancel_trigger = cancel_child.clone();
+    let spawned = Arc::new(tokio::sync::Notify::new());
+    let spawned_cb = Arc::clone(&spawned);
+    let on_spawn: zeal_agents::ChildPidCallback = Arc::new(move |_pid| {
+        spawned_cb.notify_one();
+    });
+    tokio::spawn(async move {
+        spawned.notified().await;
+        cancel_trigger.cancel();
+    });
+    let (ev_tx4, _ev_rx4) = mpsc::channel(8);
+    let on_perm4: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let t1 = tokio::time::Instant::now();
+    let err4 = backend_cancel
+        .run_turn(req, ev_tx4, on_perm4, Some(on_spawn), cancel_child)
+        .await
+        .expect_err("silent child must cancel promptly");
+    let cancel_elapsed = t1.elapsed();
+    assert!(matches!(err4, AgentError::Cancelled), "got {err4:?}");
+    assert!(
+        cancel_elapsed < Duration::from_secs(5),
+        "silent child cancel cleanup took {cancel_elapsed:?}"
     );
 }

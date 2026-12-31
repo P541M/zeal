@@ -5221,3 +5221,176 @@ fn provider_models_for_named_accounts_are_ignored_in_default_list() {
         Some("C:\\Users\\me\\.codex-work")
     );
 }
+
+#[test]
+fn stop_turn_is_session_scoped_clears_on_terminal_events_and_keeps_editing() {
+    use zeal_protocol::{
+        BackendKind, SessionSummary, TurnChangesSummary, TurnFailureKind, TurnOutcome, TurnSummary,
+        TurnUsageSummary,
+    };
+
+    let make_session = |id: &str| SessionSummary {
+        account: None,
+        session_id: id.to_string(),
+        title: format!("Session {id}"),
+        workspace_root: "C:\\repo".to_string(),
+        autonomy_mode: zeal_protocol::AutonomyMode::Supervised,
+        active_backend: BackendKind::Codex,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: None,
+        pinned: false,
+        archived: false,
+        last_message_at: 0,
+        created_at: 0,
+    };
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionList {
+            sessions: vec![make_session("A"), make_session("B"), make_session("C")],
+        },
+    ));
+
+    // Session A: UserMessage starts streaming and waiting_for_first_event is true.
+    state.select_session("A".to_string());
+    state.apply_event(env(
+        "A",
+        1,
+        ServerEvent::UserMessage {
+            content: "hello".to_string(),
+        },
+    ));
+    assert!(state.streaming);
+    assert!(state.waiting_for_first_event());
+    assert!(!state.is_cancelling());
+
+    // Stop on A sets pending cancel only for A, suppresses repeat requests, and keeps editing alive.
+    assert_eq!(
+        state.stop_turn(),
+        Some(ClientCommand::CancelTurn {
+            session_id: "A".to_string()
+        })
+    );
+    assert!(state.is_cancelling());
+    assert!(!state.waiting_for_first_event());
+    assert_eq!(state.stop_turn(), None);
+    type_text(&mut state, "draft while stopping");
+    assert_eq!(state.composer_text, "draft while stopping");
+
+    // Switching to streaming session B must NOT show A's pending Stop.
+    state.select_session("B".to_string());
+    state.apply_event(env(
+        "B",
+        1,
+        ServerEvent::UserMessage {
+            content: "other".to_string(),
+        },
+    ));
+    assert!(state.waiting_for_first_event());
+    assert!(!state.is_cancelling());
+    assert!(state.is_session_cancelling("A"));
+
+    // Receiving a real TokenDelta clears waiting_for_first_event without pretending thinking.
+    state.apply_event(env(
+        "B",
+        2,
+        ServerEvent::TokenDelta {
+            text: "hi".to_string(),
+        },
+    ));
+    assert!(!state.waiting_for_first_event());
+    assert_eq!(state.live_thinking_block(), None);
+
+    // Terminal event for A while viewing B clears A's pending cancel.
+    state.apply_event(env("A", 2, ServerEvent::TurnCompleted));
+    assert!(!state.is_session_cancelling("A"));
+
+    // Repeat the check for Error, TurnCancelled, TurnSummary, and AgentStateChanged(idle).
+    for terminal in [
+        ServerEvent::Error {
+            message: "boom".to_string(),
+        },
+        ServerEvent::TurnCancelled,
+        ServerEvent::TurnSummary {
+            summary: Box::new(TurnSummary {
+                turn_seq: 1,
+                outcome: TurnOutcome::Cancelled,
+                reason: None,
+                elapsed_ms: Some(120),
+                usage: TurnUsageSummary::default(),
+                mutating_tool_calls: 0,
+                changes: TurnChangesSummary::empty_turn_delta(),
+                checks: Vec::new(),
+                checkpoint_id: None,
+                pre_shell_checkpoint_ids: Vec::new(),
+                checkpoint_failed: None,
+                pull_requests: Vec::new(),
+                models: Vec::new(),
+            }),
+        },
+        ServerEvent::AgentStateChanged {
+            state: "idle".to_string(),
+        },
+    ] {
+        state.select_session("B".to_string());
+        state.streaming = true;
+        assert!(state.stop_turn().is_some());
+        assert!(state.is_session_cancelling("B"));
+        state.select_session("C".to_string());
+        assert!(!state.is_cancelling());
+        state.apply_event(env("B", 10, terminal));
+        assert!(!state.is_session_cancelling("B"));
+    }
+
+    // Pruning a deleted session drops its pending cancel.
+    state.select_session("C".to_string());
+    state.streaming = true;
+    assert!(state.stop_turn().is_some());
+    assert!(state.is_session_cancelling("C"));
+    state.apply_event(env(
+        "",
+        20,
+        ServerEvent::SessionList {
+            sessions: vec![make_session("A")],
+        },
+    ));
+    assert!(!state.is_session_cancelling("C"));
+
+    // Disconnect clears pending cancels and remains distinct from Interrupted/Cancelled.
+    state.select_session("A".to_string());
+    state.streaming = true;
+    assert!(state.stop_turn().is_some());
+    assert!(state.is_cancelling());
+    state.disconnect("pipe closed".to_string());
+    assert!(!state.is_cancelling());
+    assert!(state.disconnected.is_some());
+    assert!(!matches!(
+        state.turn_outcome,
+        zeal_gui::activity_model::SessionTurnOutcome::Cancelled
+            | zeal_gui::activity_model::SessionTurnOutcome::Interrupted
+    ));
+
+    // TurnInterrupted clears pending cancel as well.
+    state.connection_restored();
+    state.streaming = true;
+    assert!(state.stop_turn().is_some());
+    state.apply_event(env(
+        "A",
+        30,
+        ServerEvent::TurnInterrupted {
+            turn_seq: 1,
+            kind: TurnFailureKind::Interrupted,
+            reason: "You stopped this response.".to_string(),
+            hint: None,
+            reset_at_unix: None,
+            has_partial_output: false,
+            had_side_effects: false,
+            ambiguous_tools: false,
+            affected_tools: Vec::new(),
+        },
+    ));
+    assert!(!state.is_cancelling());
+}
