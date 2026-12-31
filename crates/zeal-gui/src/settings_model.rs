@@ -1953,6 +1953,17 @@ impl SettingsViewState {
             || (self.new_skill_open && self.new_skill_form.has_input())
     }
 
+    /// Returns `true` when closing the window from Settings would discard
+    /// unsaved edits or an in-progress sensitive entry.
+    #[must_use]
+    pub fn has_unsaved_window_close_state(&self) -> bool {
+        self.has_unsaved_changes()
+            || self
+                .api_key_entry
+                .as_ref()
+                .is_some_and(|entry| entry.char_count() > 0)
+    }
+
     /// Whether the open page shows skills, plugins or MCP servers.
     #[must_use]
     pub const fn shows_extensions(&self) -> bool {

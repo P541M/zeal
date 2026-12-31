@@ -277,6 +277,7 @@ pub struct ZealGuiApp {
     reasoning_wave_epoch: Instant,
     pub(crate) model_selected_provider: Option<ProviderBrand>,
     pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) last_viewport_height: f32,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
     pub(crate) file_explorer_width_override: Option<f32>,
@@ -412,8 +413,17 @@ impl ZealGuiApp {
         let app = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             // A window that is already gone has nothing left to stop.
-            let _ = app.update(cx, |app, _cx| app.close_browser_watch());
-            true
+            app.update(cx, |app, cx| {
+                app.dismiss_settings_menus();
+                if app.state.request_window_close() {
+                    app.close_browser_watch();
+                    true
+                } else {
+                    cx.notify();
+                    false
+                }
+            })
+            .unwrap_or(true)
         });
 
         Self {
@@ -502,6 +512,7 @@ impl ZealGuiApp {
             reasoning_wave_epoch: Instant::now(),
             model_selected_provider: None,
             reasoning_slider_bounds: Rc::new(RefCell::new(None)),
+            last_viewport_height: 0.0,
             left_pane_width_override: None,
             right_pane_width_override: None,
             file_explorer_width_override: None,
@@ -757,6 +768,9 @@ impl ZealGuiApp {
         for cmd in self.state.take_git_commands() {
             self.send(cmd);
         }
+        for cmd in self.state.take_backend_commands() {
+            self.send(cmd);
+        }
         for cmd in self.state.take_connection_commands() {
             if !self.send(cmd) {
                 self.state.connections.apply_send_failure();
@@ -775,15 +789,29 @@ impl ZealGuiApp {
                     },
                 });
                 self.state.awaiting_session_create = true;
+                let (backend, model, acp_agent) = if self.state.pending_draft_backend_sync {
+                    self.state.pending_draft_backend_sync = false;
+                    (
+                        Some(self.state.active_backend),
+                        self.state.model.clone(),
+                        self.state.acp_agent.clone(),
+                    )
+                } else {
+                    (
+                        self.launch_backend,
+                        self.launch_model.clone(),
+                        self.launch_acp_agent.clone(),
+                    )
+                };
                 self.send(ClientCommand::CreateSession {
                     account: None,
                     workspace_root: ws,
                     title: None,
-                    backend: self.launch_backend,
-                    model: self.launch_model.clone(),
+                    backend,
+                    model,
                     autonomy_mode: self.launch_mode,
-                    acp_agent: self.launch_acp_agent.clone(),
-                    reasoning_effort: None,
+                    acp_agent,
+                    reasoning_effort: self.state.reasoning_effort.clone(),
                 });
             }
         }
@@ -1658,6 +1686,8 @@ impl ZealGuiApp {
                     reasoning_effort: wire_effort,
                 });
             }
+        } else {
+            self.state.mark_draft_backend_dirty();
         }
         cx.notify();
     }
@@ -1667,6 +1697,12 @@ impl ZealGuiApp {
         level: Option<ReasoningLevel>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(lvl) = level {
+            let spec = self.picker_spec();
+            if spec.supported_reasoning.len() < 2 || !spec.supported_reasoning.contains(&lvl) {
+                return;
+            }
+        }
         if let Some(tab_id) = self.side_model_menu_tab {
             self.state.set_side_reasoning(tab_id, level);
             cx.notify();
@@ -1690,6 +1726,8 @@ impl ZealGuiApp {
                 acp_agent: self.state.acp_agent.clone(),
                 reasoning_effort: wire_effort,
             });
+        } else {
+            self.state.mark_draft_backend_dirty();
         }
         cx.notify();
     }
@@ -3994,7 +4032,11 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    pub(crate) fn confirm_pending_action(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_pending_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let should_close_window = matches!(
+            self.state.pending_confirmation,
+            Some(PendingConfirmation::CloseWindowWithUnsavedSettings)
+        );
         // Like archiving one chat, taking a project out of the sidebar leaves its chats.
         let next_session = match &self.state.pending_confirmation {
             Some(PendingConfirmation::HideProject { session_ids, .. })
@@ -4015,6 +4057,11 @@ impl ZealGuiApp {
         let commands = self.state.confirm_pending_action();
         if !self.send_commands(commands) {
             self.state.in_flight = None;
+        }
+        if should_close_window {
+            self.close_browser_watch();
+            window.remove_window();
+            return;
         }
         if let Some(next_id) = next_session {
             self.switch_to_session(next_id, cx);
@@ -4626,7 +4673,7 @@ impl ZealGuiApp {
                 self.state.cancel_confirmation();
                 cx.notify();
             } else if key == "enter" && !event.is_held {
-                self.confirm_pending_action(cx);
+                self.confirm_pending_action(window, cx);
             }
             return;
         }
@@ -4840,10 +4887,49 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
-        if self.state.right_pane.split_menu_open && key == "escape" {
-            self.state.right_pane.close_split_menu();
-            cx.notify();
-            return;
+        if self.state.right_pane.split_menu_open {
+            let right_w = compute_pane_widths_with_overrides(
+                f32::from(window.viewport_size().width),
+                self.state.left_pane_open,
+                self.state.right_pane_open,
+                self.left_pane_width_override,
+                self.right_pane_width_override,
+            )
+            .1;
+            match key {
+                "escape" => {
+                    self.state.right_pane.close_split_menu();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.state.right_pane.move_split_menu_selection(-1, right_w);
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.state.right_pane.move_split_menu_selection(1, right_w);
+                    cx.notify();
+                    return;
+                }
+                "home" => {
+                    self.state.right_pane.select_split_menu_first(right_w);
+                    cx.notify();
+                    return;
+                }
+                "end" => {
+                    self.state.right_pane.select_split_menu_last(right_w);
+                    cx.notify();
+                    return;
+                }
+                "enter" | "space" if !event.is_held => {
+                    if self.state.right_pane.activate_split_menu_selection(right_w) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         if self.state.right_pane.browser.overflow_open && key == "escape" {
             self.state.right_pane.browser.overflow_open = false;
@@ -5752,6 +5838,7 @@ impl Render for ZealGuiApp {
 
         let tokens = self.state.resolved_theme_tokens();
         let vp = window.viewport_size();
+        self.last_viewport_height = f32::from(vp.height);
         let left_visible = left_progress > 0.005;
         let right_visible = right_progress > 0.005;
         let (full_left_w, full_right_w) = compute_pane_widths_with_overrides(
@@ -6042,11 +6129,12 @@ impl Render for ZealGuiApp {
                 .when_some(ui_font_family, |el, family| el.font_family(family))
                 .bg(ThemeTokens::color(tokens.surface_chrome))
                 .text_color(ThemeTokens::color(tokens.text_primary))
-                .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::handle_key_down))
                 .child(titlebar::render_titlebar(self, window, 0., &tokens, cx))
                 .child(
                     div()
+                        .id("settings-body")
+                        .track_focus(&self.focus_handle)
                         .flex_1()
                         .min_h_0()
                         .child(settings::render_settings_workspace(
@@ -6839,6 +6927,7 @@ mod model_picker_tests {
             unset_display_reasoning: Some(ReasoningLevel::Medium),
             context_window_tokens: 128_000,
             tag: None,
+            is_default: false,
         }
     }
 

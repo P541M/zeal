@@ -12,10 +12,10 @@ use crate::right_pane::{
     BranchMenu, BranchMenuSide, ChangesList, ChangesViewState, DiffPanelState, FILES_DIVIDER_PX,
     FILES_MIN_TREE_PX, FILES_MIN_VIEWER_PX, FileDetail, FileRow, FileTreeRow,
     MAX_INLINE_DIFF_LINES, MAX_LISTED_ENTRIES, MAX_SIDE_COMBINED_CHARS, MAX_SIDE_QUOTE_CHARS,
-    RightPaneTab, RightPaneTabEntry, SPLIT_GUTTER_PX, can_show_split, file_diff_line_counts,
+    RightPaneTab, RightPaneTabEntry, SPLIT_GUTTER_PX, SplitMenuAction, file_diff_line_counts,
     files_shows_tree_and_code, has_inline_diff, inline_diff_text, numbered_lines,
     selected_diff_lines_mention, selected_diff_lines_text, split_cell_widths,
-    tab_strip_viewport_width, take_inline_lines, tool_min_width, whole_diff_text,
+    tab_strip_viewport_width, take_inline_lines, whole_diff_text,
 };
 use crate::syntax::{SyntaxLang, highlight_code_line};
 use crate::terminal_model::{TermColor, TerminalCell};
@@ -132,7 +132,7 @@ pub(crate) fn render_right_pane(
     let (vis_left, vis_right) = app.state.right_pane.visible_pair(width);
     let has_tabs = !tab_entries.is_empty();
     let split_menu_open = app.state.right_pane.split_menu_open;
-    let single_pref = app.state.right_pane.single_view_preference;
+    let split_menu_selected = app.state.right_pane.split_menu_selected;
 
     let tab_bar = if has_tabs {
         let terminal_active = visible_tab == Some(RightPaneTab::Terminal);
@@ -510,27 +510,32 @@ pub(crate) fn render_right_pane(
                 },
             ))
             .tooltip(text_tooltip("Split with…", tokens))
-            .on_click(cx.listener(|app, _ev, _w, cx| {
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
                 cx.stop_propagation();
                 let _ = app.state.dismiss_transient_activity();
-                app.state.right_pane.toggle_split_menu();
+                app.state.right_pane.toggle_split_menu_for_width(width);
                 cx.notify();
             }));
 
         let split_menu = if split_menu_open {
-            let active_entry =
-                active_tab_id.and_then(|id| tab_entries.iter().copied().find(|e| e.id == id));
+            let items = app.state.right_pane.split_menu_items(width);
             let mut menu = div()
                 .id("right-pane-split-menu")
                 .absolute()
                 .top(px(38.0))
                 .right(px(36.0))
-                .w(px(240.0))
+                .w(px(248.0))
                 .p_1p5()
                 .rounded(px(radius::POPOVER))
                 .border_1()
                 .border_color(ThemeTokens::color(tokens.border_subtle))
-                .bg(ThemeTokens::color(tokens.surface_raised))
+                .bg(ThemeTokens::color(tokens.popover_bg()))
                 .shadow(vec![BoxShadow {
                     color: rgba(0x0000_0040).into(),
                     offset: point(px(0.0), px(8.0)),
@@ -540,77 +545,110 @@ pub(crate) fn render_right_pane(
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(
-                    div()
-                        .id("split-mode-toggle")
-                        .cursor_pointer()
-                        .w_full()
-                        .h(px(28.0))
-                        .px_2()
-                        .rounded(px(radius::ROW))
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(font_size::TRIGGER))
-                        .text_color(ThemeTokens::color(tokens.text_primary))
-                        .child(if single_pref {
-                            "Enable automatic split"
-                        } else {
-                            "Single view"
-                        })
-                        .on_click(cx.listener(move |app, _ev, _w, cx| {
-                            app.state.right_pane.set_single_view(!single_pref);
-                            cx.notify();
-                        })),
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_app, _ev: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                    }),
                 );
-            if let Some(active) = active_entry {
-                for entry in tab_entries.iter().copied().filter(|e| e.id != active.id) {
-                    let partner_id = entry.id;
-                    let label = tab_titles(app, entry).0;
-                    let needed =
-                        tool_min_width(active.kind) + tool_min_width(entry.kind) + SPLIT_GUTTER_PX;
-                    let fits = can_show_split(active.kind, entry.kind, width, vis_right.is_some());
-                    let row = div()
-                        .id(("split-partner-row", partner_id))
-                        .w_full()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(radius::ROW))
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .when(fits, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    app.state.right_pane.split_with(partner_id);
-                                    cx.notify();
-                                }))
-                        })
-                        .child(
-                            div()
-                                .text_size(px(font_size::TRIGGER))
-                                .text_color(ThemeTokens::color(if fits {
-                                    tokens.text_primary
-                                } else {
-                                    tokens.text_muted
-                                }))
-                                .child(format!("Split with {label}")),
-                        )
-                        .when(!fits, |el| {
-                            el.child(
+
+            for (idx, item) in items.into_iter().enumerate() {
+                let action = item.action;
+                let is_selected = idx == split_menu_selected && item.enabled;
+                let label = match action {
+                    SplitMenuAction::SingleView => "Single view".to_string(),
+                    SplitMenuAction::SplitWith(partner_id) => {
+                        let partner_label = tab_entries
+                            .iter()
+                            .copied()
+                            .find(|e| e.id == partner_id)
+                            .map(|e| tab_titles(app, e).0)
+                            .unwrap_or_else(|| "Tool".to_string());
+                        format!("Split with {partner_label}")
+                    }
+                };
+                let row_id = match action {
+                    SplitMenuAction::SingleView => ("split-mode-toggle", 0u64),
+                    SplitMenuAction::SplitWith(partner_id) => ("split-partner-row", partner_id),
+                };
+                let row = div()
+                    .id(row_id)
+                    .w_full()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(radius::ROW))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .when(is_selected, |el| {
+                        el.bg(ThemeTokens::color(if item.active {
+                            tokens.surface_active_item
+                        } else {
+                            tokens.surface_row_hover
+                        }))
+                    })
+                    .when(!is_selected && item.active, |el| {
+                        el.bg(ThemeTokens::color(tokens.surface_subtle))
+                    })
+                    .when(item.enabled, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.surface_row_hover)))
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                app.state
+                                    .right_pane
+                                    .activate_split_menu_action(action, width);
+                                cx.notify();
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
                                 div()
-                                    .text_size(px(font_size::CAPTION))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!(
-                                        "Needs {:.0} px wide (currently {:.0} px)",
-                                        needed, width
-                                    )),
+                                    .truncate()
+                                    .text_size(px(font_size::TRIGGER))
+                                    .font_weight(if item.active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(ThemeTokens::color(if item.enabled {
+                                        tokens.text_primary
+                                    } else {
+                                        tokens.text_muted
+                                    }))
+                                    .child(label),
                             )
-                        });
-                    menu = menu.child(row);
-                }
+                            .when_some(item.required_width, |col, needed| {
+                                col.child(
+                                    div()
+                                        .text_size(px(font_size::CAPTION))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(format!(
+                                            "Needs {:.0} px wide (currently {:.0} px)",
+                                            needed, width
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(item.active, |slot| {
+                                slot.child(lucide_icon(Icon::Check, 13.0, tokens.accent_text))
+                            }),
+                    );
+                menu = menu.child(row);
             }
             Some(menu)
         } else {
