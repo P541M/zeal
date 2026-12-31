@@ -9844,9 +9844,15 @@ mod tests {
         assert_eq!(app.account_for(BackendKind::Codex), None);
 
         // `/account` switches only when asked, and resolves names to folders.
-        app.settings_raw_toml = Some(SecretText::new(
-            "[accounts.claude]\nWork = 'C:\\accounts\\work'\n".to_string(),
-        ));
+        // Account folders must be absolute on the platform running the test.
+        let folder = if cfg!(windows) {
+            "C:\\accounts\\work"
+        } else {
+            "/accounts/work"
+        };
+        app.settings_raw_toml = Some(SecretText::new(format!(
+            "[accounts.claude]\nWork = '{folder}'\n"
+        )));
         assert_eq!(
             app.run_account_command(AccountCommand::Switch("Nope".to_string())),
             None
@@ -9854,7 +9860,7 @@ mod tests {
         assert!(matches!(
             app.run_account_command(AccountCommand::Switch("Work".to_string())),
             Some(ClientCommand::SwitchBackend { target_account: Some(dir), .. })
-                if dir == "C:\\accounts\\work"
+                if dir == folder
         ));
         assert!(matches!(
             app.run_account_command(AccountCommand::Switch("default".to_string())),
@@ -9873,7 +9879,7 @@ mod tests {
         ));
 
         // A failed sign-in names the chat's account, not the default one.
-        app.account = Some("C:\\accounts\\work".to_string());
+        app.account = Some(folder.to_string());
         let failed = FailedTurn {
             turn_seq: 1,
             kind: TurnFailureKind::Auth,
