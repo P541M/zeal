@@ -582,6 +582,26 @@ pub struct BrowserChoice {
     pub selected: bool,
 }
 
+/// One entry of the terminal default shell selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellChoice {
+    pub label: String,
+    /// The value saved to `[terminal] shell`; `None` removes the key (system default).
+    pub id: Option<String>,
+    /// Resolved trusted executable path for a detected shell.
+    pub path: Option<String>,
+    pub selected: bool,
+}
+
+fn shell_matches_configured(shell: &DetectedShell, configured: &str) -> bool {
+    shell.id.eq_ignore_ascii_case(configured)
+        || if cfg!(windows) {
+            shell.path.eq_ignore_ascii_case(configured)
+        } else {
+            shell.path == configured
+        }
+}
+
 /// A quick check of a typed origin. The daemon decides what an entry may be.
 pub fn check_origin_entry(text: &str) -> Result<(), String> {
     let entry = text.trim();
@@ -2527,23 +2547,57 @@ impl SettingsViewState {
     /// detected trusted shells list (only once `terminal_info` has loaded).
     #[must_use]
     pub fn unavailable_configured_shell(&self) -> Option<&str> {
-        let configured = self
-            .parsed_config
+        let configured = self.configured_terminal_shell()?;
+        let (detected, _) = self.terminal_info.as_ref()?;
+        let found = detected
+            .iter()
+            .any(|shell| shell_matches_configured(shell, configured));
+        (!found).then_some(configured)
+    }
+
+    fn configured_terminal_shell(&self) -> Option<&str> {
+        self.parsed_config
             .terminal
             .shell
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let (detected, _) = self.terminal_info.as_ref()?;
-        let found = detected.iter().any(|shell| {
-            shell.id.eq_ignore_ascii_case(configured)
-                || if cfg!(windows) {
-                    shell.path.eq_ignore_ascii_case(configured)
-                } else {
-                    shell.path == configured
-                }
-        });
-        (!found).then_some(configured)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// "System default" followed by each trusted detected shell on this machine.
+    #[must_use]
+    pub fn shell_choices(&self) -> Vec<ShellChoice> {
+        let configured = self.configured_terminal_shell();
+        let mut choices = vec![ShellChoice {
+            label: "System default".to_string(),
+            id: None,
+            path: None,
+            selected: configured.is_none(),
+        }];
+        let detected = self.terminal_info.iter().flat_map(|info| &info.0);
+        choices.extend(detected.map(|shell| ShellChoice {
+            label: shell.label.clone(),
+            id: Some(shell.id.clone()),
+            path: Some(shell.path.clone()),
+            selected: configured.is_some_and(|cfg| shell_matches_configured(shell, cfg)),
+        }));
+        choices
+    }
+
+    /// Display label for the currently configured terminal shell trigger.
+    #[must_use]
+    pub fn selected_shell_label(&self) -> String {
+        let Some(configured) = self.configured_terminal_shell() else {
+            return "System default".to_string();
+        };
+        if let Some((detected, _)) = self.terminal_info.as_ref()
+            && let Some(shell) = detected
+                .iter()
+                .find(|shell| shell_matches_configured(shell, configured))
+        {
+            return shell.label.clone();
+        }
+        configured.to_string()
     }
 
     /// "Automatic", the detected browsers, and the configured program if it is none of
