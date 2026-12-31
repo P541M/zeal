@@ -2446,6 +2446,10 @@ pub struct GuiState {
     pub provider_login: ProviderLoginState,
     pending_connection_commands: Vec<ClientCommand>,
     pub(crate) pending_git_commands: Vec<ClientCommand>,
+    pending_backend_commands: Vec<ClientCommand>,
+    /// True when backend, model, or reasoning effort was changed while no session was active
+    /// and must be synced once the in-flight `CreateSession` completes.
+    pub pending_draft_backend_sync: bool,
     pub theme_preference: ThemePreference,
     pub system_dark: bool,
     pub theme_mode: ThemeMode,
@@ -2661,6 +2665,8 @@ impl GuiState {
             provider_login: ProviderLoginState::default(),
             pending_connection_commands: Vec::new(),
             pending_git_commands: Vec::new(),
+            pending_backend_commands: Vec::new(),
+            pending_draft_backend_sync: false,
             theme_preference: ThemePreference::Dark,
             system_dark: true,
             theme_mode: ThemeMode::Dark,
@@ -3070,6 +3076,8 @@ impl GuiState {
         self.unassigned_adopted_by = None;
         self.leave_session();
         self.awaiting_session_create = true;
+        self.pending_draft_backend_sync = false;
+        self.backend_before_change = None;
         self.session_switch_failed = false;
         self.session_title = "New chat".to_string();
         self.blocks.clear();
@@ -3794,7 +3802,7 @@ impl GuiState {
             model: zeal_protocol::explicit_model(self.model.as_deref()).map(ToString::to_string),
             autonomy_mode: Some(self.autonomy_mode),
             acp_agent: self.acp_agent.clone(),
-            reasoning_effort: None,
+            reasoning_effort: self.reasoning_effort.clone(),
         }
     }
 
@@ -6711,6 +6719,17 @@ impl GuiState {
         std::mem::take(&mut self.pending_git_commands)
     }
 
+    /// Marks the local backend/model/effort draft selection as needing a sync once
+    /// an in-flight `CreateSession` confirms its `session_id`.
+    pub fn mark_draft_backend_dirty(&mut self) {
+        self.pending_draft_backend_sync = true;
+    }
+
+    /// Pops any queued backend sync commands (e.g. draft effort selected before `SessionCreated`).
+    pub fn take_backend_commands(&mut self) -> Vec<ClientCommand> {
+        std::mem::take(&mut self.pending_backend_commands)
+    }
+
     /// The page shows the location that is configured, so it asks again after a change.
     fn refresh_git_preferences(&mut self) {
         if self.settings.open && self.settings.section == SettingsSection::GitWorktrees {
@@ -6772,6 +6791,8 @@ impl GuiState {
         }
         self.load_session_composer_draft(&session_id);
         self.active_session_id = Some(session_id);
+        self.pending_draft_backend_sync = false;
+        self.backend_before_change = None;
         self.model_report = None;
         self.reported_window = None;
         self.awaiting_session_create = false;
@@ -9468,7 +9489,19 @@ impl GuiState {
                     if was_unassigned {
                         self.unassigned_adopted_by = Some(session_id.clone());
                     }
-                    self.active_session_id = Some(session_id);
+                    let sync_draft_backend = !matches_active && self.pending_draft_backend_sync;
+                    self.pending_draft_backend_sync = false;
+                    self.active_session_id = Some(session_id.clone());
+                    if sync_draft_backend {
+                        self.pending_backend_commands
+                            .push(ClientCommand::SetSessionBackend {
+                                session_id,
+                                backend: self.active_backend,
+                                model: self.model.clone(),
+                                acp_agent: self.acp_agent.clone(),
+                                reasoning_effort: self.reasoning_effort.clone(),
+                            });
+                    }
                     self.model_report = None;
                     self.reported_window = None;
                     self.awaiting_session_create = false;
@@ -9553,6 +9586,7 @@ impl GuiState {
                 self.acp_agent = acp_agent;
                 self.reasoning_effort = reasoning_effort;
                 self.set_account(account);
+                self.pending_draft_backend_sync = false;
                 self.backend_before_change = None;
                 self.sync_context_window_for_active_model();
                 self.finish_streaming_assistant();
@@ -9580,14 +9614,16 @@ impl GuiState {
                         self.trust_banner = None;
                     }
                     self.session_title = s.title.clone();
-                    self.active_backend = s.active_backend;
-                    self.model = s.model.clone();
-                    self.acp_agent = s.acp_agent.clone();
-                    self.reasoning_effort = s.reasoning_effort.clone();
-                    let account = s.account.clone();
                     self.autonomy_mode = s.autonomy_mode;
-                    self.set_account(account);
-                    self.sync_context_window_for_active_model();
+                    if self.backend_before_change.is_none() && !self.pending_draft_backend_sync {
+                        self.active_backend = s.active_backend;
+                        self.model = s.model.clone();
+                        self.acp_agent = s.acp_agent.clone();
+                        self.reasoning_effort = s.reasoning_effort.clone();
+                        let account = s.account.clone();
+                        self.set_account(account);
+                        self.sync_context_window_for_active_model();
+                    }
                 }
                 self.sessions = sessions;
                 if self.palette.is_open() {
@@ -10122,6 +10158,7 @@ impl GuiState {
                 self.restore_submission();
                 // shortcut: CommandRejected carries no command ID, so a concurrent rejection can restore a sent side draft.
                 self.right_pane.restore_refused_side_question();
+                self.pending_draft_backend_sync = false;
                 if let Some(before) = self.backend_before_change.take() {
                     self.active_backend = before.backend;
                     self.model = before.model;

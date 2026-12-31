@@ -1374,6 +1374,50 @@ fn render_account_picker(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ModelPopoverBudget {
+    pub max_popover_h: f32,
+    pub max_list_h: f32,
+}
+
+/// Bounds the model selector popover and its scrollable model list to the
+/// available window height so the bottom reasoning slider stays visible even
+/// with long search results, status notices, and a short window.
+pub(crate) fn compute_model_popover_budget(
+    viewport_h: f32,
+    has_slider: bool,
+    notice_blocks: usize,
+) -> ModelPopoverBudget {
+    const WINDOW_MARGIN_H: f32 = 16.0;
+    const MIN_POPOVER_H: f32 = 160.0;
+    const DEFAULT_POPOVER_H: f32 = 480.0;
+    const SEARCH_BAR_H: f32 = 38.0;
+    const SLIDER_FOOTER_H: f32 = 78.0;
+    const EMPTY_FOOTER_H: f32 = 8.0;
+    const NOTICE_BLOCK_H: f32 = 48.0;
+    const MIN_LIST_H: f32 = 56.0;
+    const DEFAULT_LIST_H: f32 = 176.0;
+
+    let max_popover_h = if viewport_h.is_finite() && viewport_h > 0.0 {
+        (viewport_h - WINDOW_MARGIN_H).max(MIN_POPOVER_H)
+    } else {
+        DEFAULT_POPOVER_H
+    };
+    let footer_h = if has_slider {
+        SLIDER_FOOTER_H
+    } else {
+        EMPTY_FOOTER_H
+    };
+    let notices_h = (notice_blocks as f32) * NOTICE_BLOCK_H;
+    let max_list_h = (max_popover_h - SEARCH_BAR_H - footer_h - notices_h)
+        .clamp(MIN_LIST_H, DEFAULT_LIST_H)
+        .floor();
+    ModelPopoverBudget {
+        max_popover_h,
+        max_list_h,
+    }
+}
+
 pub(crate) fn render_model_popover_anchored(
     app: &ZealGuiApp,
     open_downward: bool,
@@ -1402,6 +1446,16 @@ pub(crate) fn render_model_popover_anchored(
         has_any_connected_provider(&state.settings.provider_keys, &state.available_backends);
     let streaming = app.picker_locked();
     let missing = state.missing_providers(app.side_model_menu_tab.is_some());
+    let catalog_notices = app.state.catalog_notices();
+    let has_status_notice = app.model_picker_notice.is_some() || streaming;
+    let notice_blocks = usize::from(!missing.is_empty())
+        + usize::from(!catalog_notices.is_empty())
+        + usize::from(has_status_notice);
+    let popover_budget = compute_model_popover_budget(
+        app.last_viewport_height,
+        active_spec.supported_reasoning.len() >= 2,
+        notice_blocks,
+    );
     let popover_bg = tokens.popover_bg();
     let search_focused =
         state.key_target() == KeyTarget::ModelSearch || app.side_model_menu_tab.is_some();
@@ -1475,12 +1529,13 @@ pub(crate) fn render_model_popover_anchored(
                 }),
         );
 
-    // Compact single-column grouped model list (~80% height) so header & reasoning footer never clip
+    // Compact single-column grouped model list bounded by viewport height so header & reasoning footer never clip
     let mut model_list = div()
         .id("model-selector-list")
         .track_scroll(&app.model_list_scroll)
         .w_full()
-        .max_h(px(176.0))
+        .min_h_0()
+        .max_h(px(popover_budget.max_list_h))
         .overflow_y_scroll()
         .px_1p5()
         .py_0p5()
@@ -1636,15 +1691,8 @@ pub(crate) fn render_model_popover_anchored(
     let popover = div()
         .id("model-selector-popover")
         .occlude()
-        .when(!open_downward, |el| {
-            let el = el.absolute().bottom(px(36.0));
-            if align_right {
-                el.right(px(0.0))
-            } else {
-                el.left(px(0.0))
-            }
-        })
         .w(px(256.0))
+        .max_h(px(popover_budget.max_popover_h))
         .rounded(px(radius::POPOVER))
         .border_1()
         .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -1715,6 +1763,7 @@ pub(crate) fn render_model_popover_anchored(
             };
             card.child(
                 div()
+                    .flex_shrink_0()
                     .mx_2()
                     .my_1()
                     .px_2()
@@ -1752,11 +1801,12 @@ pub(crate) fn render_model_popover_anchored(
                     ),
             )
         })
-        .when(!app.state.catalog_notices().is_empty(), |card| {
-            let notices = app.state.catalog_notices();
+        .when(!catalog_notices.is_empty(), |card| {
+            let notices = catalog_notices;
             let checking = app.checking_providers;
             card.child(
                 div()
+                    .flex_shrink_0()
                     .mx_2()
                     .my_1()
                     .px_2()
@@ -1816,6 +1866,7 @@ pub(crate) fn render_model_popover_anchored(
         .when_some(app.model_picker_notice.clone(), |card, notice| {
             card.child(
                 div()
+                    .flex_shrink_0()
                     .mx_2()
                     .mb_1()
                     .px_2()
@@ -1830,6 +1881,7 @@ pub(crate) fn render_model_popover_anchored(
         .when(streaming && app.model_picker_notice.is_none(), |card| {
             card.child(
                 div()
+                    .flex_shrink_0()
                     .mx_2()
                     .mb_1()
                     .px_2()
@@ -1849,31 +1901,37 @@ pub(crate) fn render_model_popover_anchored(
                 if open_downward {
                     el.opacity(delta).mt(px(delta * 6.0))
                 } else {
-                    el.opacity(delta).bottom(px(28.0 + delta * 8.0))
+                    el.opacity(delta).mb(px(delta * 6.0))
                 }
             },
         );
-    if !open_downward {
-        return popover.into_any_element();
-    }
-    // Below a new chat's composer the popup can be taller than the room left, so it
-    // moves up as far as it needs to stay in the window.
-    let anchor = div().absolute().top_full();
+    // Anchor inside the window in a deferred overlay layer so neither launchpad
+    // nor docked mode clips the reasoning footer in short windows.
+    let anchor = if open_downward {
+        div().absolute().top_full()
+    } else {
+        div().absolute().bottom(px(36.0))
+    };
     let anchor = if align_right {
         anchor.right(px(0.0))
     } else {
         anchor.left(px(0.0))
     };
+    let corner = match (open_downward, align_right) {
+        (true, true) => Corner::TopRight,
+        (true, false) => Corner::TopLeft,
+        (false, true) => Corner::BottomRight,
+        (false, false) => Corner::BottomLeft,
+    };
     anchor
         .child(
-            anchored()
-                .anchor(if align_right {
-                    Corner::TopRight
-                } else {
-                    Corner::TopLeft
-                })
-                .snap_to_window_with_margin(px(8.0))
-                .child(popover),
+            deferred(
+                anchored()
+                    .anchor(corner)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(popover),
+            )
+            .with_priority(2),
         )
         .into_any_element()
 }
@@ -3210,5 +3268,20 @@ mod tests {
         );
         assert_eq!(resized_while_scrolled_away.target_y, 0.0);
         assert!(!resized_while_scrolled_away.next_snapshot.caret_visible);
+    }
+
+    #[test]
+    fn model_popover_budget_preserves_footer_in_short_window() {
+        let tall = compute_model_popover_budget(800.0, true, 0);
+        assert_eq!(tall.max_list_h, 176.0);
+        assert_eq!(tall.max_popover_h, 784.0);
+
+        // Short window with slider + 2 notice blocks shrinks the scrollable list
+        // so the reasoning slider footer stays inside the popover bounds.
+        let short = compute_model_popover_budget(320.0, true, 2);
+        assert_eq!(short.max_popover_h, 304.0);
+        assert!(short.max_list_h < 176.0);
+        assert!(short.max_list_h >= 56.0);
+        assert!(short.max_list_h + 38.0 + 78.0 + 96.0 <= short.max_popover_h);
     }
 }
