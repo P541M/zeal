@@ -5019,6 +5019,14 @@ impl CoreEngine {
                 "cannot switch backend while a turn is active; cancel the turn first".to_string(),
             );
         }
+        // A background task runs on the default account and stores its CLI thread in the chat.
+        if account.is_some() && self.queue.runs_session(&session_id).await {
+            return rejected(
+                "cannot switch account while a background task runs in this chat; cancel the task \
+                 first"
+                    .to_string(),
+            );
+        }
 
         if let Some(reason) = self
             .refuse_switch(
@@ -5780,7 +5788,7 @@ fn check_queued_worktree(
 async fn run_single_turn(
     shared: &EngineShared,
     sid_task: &str,
-    queued: QueuedTurn,
+    mut queued: QueuedTurn,
     cancel: CancellationToken,
 ) {
     let store = Arc::clone(&shared.store);
@@ -5815,6 +5823,25 @@ async fn run_single_turn(
         Ok(Ok((session, trust, latest_globs, hooks)))
     })
     .await;
+    // The account may also have been removed or become unsafe while the turn waited.
+    let loaded = match loaded {
+        Ok(Ok(loaded)) => match shared
+            .orchestrator
+            .account_backend(
+                Arc::clone(&queued.backend),
+                loaded.0.account.clone(),
+                Path::new(&loaded.0.workspace_root),
+            )
+            .await
+        {
+            Ok(backend) => {
+                queued.backend = backend;
+                Ok(Ok(loaded))
+            }
+            Err(err) => Ok(Err((Some(loaded.0), err))),
+        },
+        other => other,
+    };
     let (latest, trust, latest_globs, hooks) = match loaded {
         Ok(Ok(loaded)) => loaded,
         Ok(Err((maybe_session, err))) => {

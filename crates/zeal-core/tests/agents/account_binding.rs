@@ -20,6 +20,7 @@ use zeal_core::store::NewCheckpoint;
 use zeal_core::{BackendRegistry, CommandOutcome, CoreEngine, EventStore, ZealConfig};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, EventEnvelope, ServerEvent,
+    TaskIsolation,
 };
 
 #[derive(Debug, Clone)]
@@ -75,7 +76,9 @@ impl AgentBackend for AccountBackend {
         });
         let gate = self.gate.lock().unwrap().clone();
         Box::pin(async move {
+            // Once when the run has started, and once to let it end.
             if let Some(gate) = gate {
+                gate.wait().await;
                 gate.wait().await;
             }
             let thread = thread_of(self.dir.as_deref());
@@ -262,6 +265,76 @@ async fn chats_keep_their_account_across_turns_restarts_and_removal() {
     std::fs::create_dir(&fx.work).unwrap();
     turn(&engine, &work).await;
     assert_eq!(fx.runs()[4].resumed.as_deref(), Some("thread-work"));
+}
+
+#[tokio::test]
+async fn a_queued_turn_does_not_run_once_its_account_is_gone() {
+    let fx = Fixture::new();
+    let engine = fx.engine(&[("Work", &fx.work)]);
+    let id = fx.session(&engine, Some(&fx.work)).await;
+    let gate = Arc::new(Barrier::new(2));
+    *fx.backend.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let mut rx = engine.subscribe_broadcast();
+    engine.handle_command(send(&id), true).await.unwrap();
+    gate.wait().await;
+    let queued = engine.handle_command(send(&id), true).await.unwrap();
+    assert!(
+        matches!(queued, CommandOutcome::Accepted { .. }),
+        "{queued:?}"
+    );
+    std::fs::remove_dir(&fx.work).unwrap();
+    *fx.backend.gate.lock().unwrap() = None;
+    gate.wait().await;
+    finished(&mut rx, 2).await;
+
+    assert_eq!(fx.runs().len(), 1, "the queued turn starts no CLI");
+    let events = engine.events_since(&id, 0).await.unwrap();
+    assert!(events.iter().any(|env| matches!(
+        &env.event,
+        ServerEvent::TurnInterrupted { reason, .. } if reason.contains("missing")
+    )));
+}
+
+/// The task runs on the default account and stores its thread in the chat, which another
+/// account must not resume.
+#[tokio::test]
+async fn a_chat_with_a_running_task_cannot_change_account() {
+    let fx = Fixture::new();
+    let engine = fx.engine(&[("Work", &fx.work)]);
+    let gate = Arc::new(Barrier::new(2));
+    *fx.backend.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let task = ClientCommand::EnqueueTask {
+        workspace_root: dir_string(&fx.root.join("repo")),
+        prompt: "look".to_string(),
+        backend: Some(BackendKind::Claude),
+        model: None,
+        acp_agent: None,
+        isolation: TaskIsolation::Local,
+        autonomy_mode: AutonomyMode::Plan,
+        verification_gate: None,
+    };
+    engine.handle_command(task, true).await.unwrap();
+    engine.start_task_queue().await;
+    tokio::time::timeout(Duration::from_secs(10), gate.wait())
+        .await
+        .expect("the task did not start");
+    let store = EventStore::open(&fx.root.join("zeal.db")).unwrap();
+    let id = store.list_session_summaries().unwrap()[0]
+        .session_id
+        .clone();
+    let switch = ClientCommand::SwitchBackend {
+        session_id: id.clone(),
+        target_backend: BackendKind::Claude,
+        target_model: None,
+        target_acp_agent: None,
+        target_reasoning_effort: None,
+        reason: None,
+        target_account: Some(dir_string(&fx.work)),
+    };
+    let outcome = engine.handle_command(switch, true).await.unwrap();
+    assert!(reason(outcome).contains("background task"));
+    assert_eq!(store.get_session(&id).unwrap().account, None);
+    gate.wait().await;
 }
 
 #[tokio::test]

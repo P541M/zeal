@@ -3094,6 +3094,8 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.context_gauge = ContextGauge::default();
         self.context_ring.reset();
+        // New chats start on the default account.
+        self.set_account(None);
         self.sync_context_window_for_active_model();
         self.load_unassigned_composer_draft();
         self.pending_file_requests.clear();

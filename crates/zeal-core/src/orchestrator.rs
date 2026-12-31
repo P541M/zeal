@@ -660,7 +660,7 @@ impl Orchestrator {
     }
 
     /// The backend that runs as `account`, or why it cannot. Never another account.
-    async fn account_backend(
+    pub(crate) async fn account_backend(
         &self,
         backend: Arc<dyn AgentBackend>,
         account: Option<String>,

@@ -1732,6 +1732,10 @@ impl EventStore {
         {
             let conn = self.lock_conn()?;
             if reset_external {
+                // First, so that a failure in between leaves no thread of the old account.
+                if current.active_backend != backend && current.account.is_some() {
+                    forget_checkpoint_threads(&conn, session_id)?;
+                }
                 conn.execute(
                     "UPDATE sessions
                      SET active_backend = ?1, model = ?2, acp_agent = ?3, reasoning_effort = ?4,
@@ -1746,9 +1750,6 @@ impl EventStore {
                         session_id
                     ],
                 )?;
-                if current.active_backend != backend && current.account.is_some() {
-                    forget_checkpoint_threads(&conn, session_id)?;
-                }
             } else {
                 conn.execute(
                     "UPDATE sessions
