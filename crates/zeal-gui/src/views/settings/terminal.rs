@@ -2,9 +2,10 @@
 //! and live font size, cursor style, and scrollback preferences.
 
 use super::{
-    group_label, grouped_card, icon_pill, option_pill, row_divider, section_heading, segment_pill,
-    segmented_group, setting_row, stepper_pill,
+    PickerOption, group_label, grouped_card, icon_pill, option_pill, row_divider, section_heading,
+    segment_pill, segmented_group, setting_row, settings_picker, stepper_pill,
 };
+use crate::actions::sanitize_single_line;
 use crate::icons::Icon;
 use crate::settings_model::{SettingsSection, step_value};
 use crate::theme::{ThemeTokens, font_size, radius};
@@ -94,52 +95,72 @@ pub(super) fn render_terminal_section(
                 .child(preview_cursor),
         );
 
-    let (detected_shells, default_label) = match settings.terminal_info.as_ref() {
-        Some((shells, default_label)) => (shells.as_slice(), default_label.as_str()),
-        None => (&[][..], "System default"),
-    };
-    let configured_shell = term_cfg
-        .shell
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let default_label = settings
+        .terminal_info
+        .as_ref()
+        .map(|(_, label)| label.as_str())
+        .unwrap_or("System default");
     let unavailable_shell = settings.unavailable_configured_shell().map(str::to_string);
-
-    let mut shell_pills = div()
-        .flex()
-        .flex_wrap()
-        .justify_end()
-        .items_center()
-        .gap_1p5();
-    shell_pills = shell_pills.child(
-        option_pill(
-            ("term-shell-default", 0),
-            "System default",
-            configured_shell.is_none(),
-            tokens,
-        )
-        .on_click(cx.listener(|app, _ev, _w, cx| {
-            app.remove_config_key("terminal", "shell", cx);
-        })),
-    );
-    for (idx, shell) in detected_shells.iter().enumerate() {
-        let active = configured_shell.is_some_and(|cfg| {
-            cfg.eq_ignore_ascii_case(&shell.id)
-                || if cfg!(windows) {
-                    cfg.eq_ignore_ascii_case(&shell.path)
-                } else {
-                    cfg == shell.path
-                }
+    let selected_shell_label = sanitize_single_line(&settings.selected_shell_label());
+    let shell_choices = settings.shell_choices();
+    let trigger_tooltip = shell_choices
+        .iter()
+        .find(|choice| choice.selected)
+        .and_then(|choice| {
+            choice.path.as_deref().map(|path| {
+                format!(
+                    "{} — {}",
+                    sanitize_single_line(&choice.label),
+                    sanitize_single_line(path)
+                )
+            })
+        })
+        .or_else(|| {
+            unavailable_shell.as_deref().map(|missing| {
+                format!(
+                    "Saved shell \"{}\" is unavailable",
+                    sanitize_single_line(missing)
+                )
+            })
         });
-        let literal = toml::Value::String(shell.id.clone()).to_string();
-        shell_pills = shell_pills.child(
-            option_pill(("term-shell", idx + 1), &shell.label, active, tokens).on_click(
-                cx.listener(move |app, _ev, _w, cx| {
-                    app.set_config_value("terminal", "shell", &literal, cx);
-                }),
-            ),
-        );
-    }
+    let shell_options = shell_choices
+        .into_iter()
+        .map(|choice| {
+            let label = sanitize_single_line(&choice.label);
+            let tooltip = choice
+                .path
+                .as_deref()
+                .map(|path| format!("{label} — {}", sanitize_single_line(path)));
+            PickerOption {
+                value: choice.id,
+                label,
+                font: None,
+                swatches: None,
+                tooltip,
+                selected: choice.selected,
+            }
+        })
+        .collect();
+    let shell_picker = settings_picker(
+        app,
+        "terminal_shell",
+        210.0,
+        &selected_shell_label,
+        None,
+        None,
+        unavailable_shell.as_ref().map(|_| tokens.warning),
+        trigger_tooltip,
+        shell_options,
+        |app, shell_id, _window, cx| match shell_id {
+            None => app.remove_config_key("terminal", "shell", cx),
+            Some(id) => {
+                let literal = toml::Value::String(id.clone()).to_string();
+                app.set_config_value("terminal", "shell", &literal, cx);
+            }
+        },
+        tokens,
+        cx,
+    );
 
     let shell_desc = format!(
         "Default: {default_label}. Applies to new terminal tabs; running shells stay open."
@@ -148,15 +169,18 @@ pub(super) fn render_terminal_section(
         app,
         "Default shell",
         Some(&shell_desc),
-        shell_pills,
+        shell_picker,
         tokens,
     ));
     if let Some(missing) = unavailable_shell {
+        let missing = sanitize_single_line(&missing);
         shell_card = shell_card.child(
             div()
                 .w_full()
-                .px_1()
+                .min_w_0()
+                .px(px(11.0))
                 .pt(px(2.0))
+                .pb(px(8.0))
                 .text_size(px(font_size::TRIGGER))
                 .text_color(ThemeTokens::color(tokens.warning))
                 .child(format!(

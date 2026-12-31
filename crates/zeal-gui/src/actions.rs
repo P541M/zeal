@@ -162,6 +162,7 @@ pub enum PendingConfirmation {
         question_seq: u64,
     },
     DiscardSettingsChanges,
+    CloseWindowWithUnsavedSettings,
     RetryTurnWithSideEffects {
         session_id: String,
         turn_seq: u64,
@@ -191,7 +192,9 @@ impl PendingConfirmation {
             Self::HideProject { .. } => "Remove from Sidebar",
             Self::RelocateProject { .. } => "Move Chats to Folder",
             Self::CloseRunningSideChat { .. } => "Close Running Side Chat?",
-            Self::DiscardSettingsChanges => "Discard Unsaved Changes",
+            Self::DiscardSettingsChanges | Self::CloseWindowWithUnsavedSettings => {
+                "Discard Unsaved Changes"
+            }
             Self::RetryTurnWithSideEffects { .. } => "Retry May Repeat Changes",
         }
     }
@@ -207,6 +210,7 @@ impl PendingConfirmation {
             Self::HideProject { .. } => "Archive Chats",
             Self::RelocateProject { .. } => "Move Chats",
             Self::CloseRunningSideChat { .. } => "Cancel & Close",
+            Self::CloseWindowWithUnsavedSettings => "Discard & Close",
             Self::RetryTurnWithSideEffects { .. } => "Retry Anyway",
             _ => "Confirm",
         }
@@ -309,6 +313,9 @@ impl PendingConfirmation {
             }
             Self::DiscardSettingsChanges => {
                 "You have unsaved edits in Settings. Close and discard them?".to_string()
+            }
+            Self::CloseWindowWithUnsavedSettings => {
+                "You have unsaved changes in Settings. Close Zeal and discard them?".to_string()
             }
             Self::RetryTurnWithSideEffects {
                 affected_tools,
@@ -457,7 +464,9 @@ impl PendingConfirmation {
             },
             // The save needs the loaded settings; `confirm_pending_action` builds it.
             Self::DisableProvider { .. } | Self::RemoveAccount { .. } => return Vec::new(),
-            Self::DiscardSettingsChanges => return Vec::new(),
+            Self::DiscardSettingsChanges | Self::CloseWindowWithUnsavedSettings => {
+                return Vec::new();
+            }
         };
         vec![command]
     }

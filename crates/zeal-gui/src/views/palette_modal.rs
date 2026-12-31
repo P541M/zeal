@@ -539,8 +539,8 @@ pub(crate) fn render_confirmation_modal(
                                     .text_xs()
                                     .text_color(ThemeTokens::color(tokens.bg_canvas))
                                     .child(confirm_label)
-                                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                                        app.confirm_pending_action(cx);
+                                    .on_click(cx.listener(|app, _ev, window, cx| {
+                                        app.confirm_pending_action(window, cx);
                                     })),
                             ),
                     )

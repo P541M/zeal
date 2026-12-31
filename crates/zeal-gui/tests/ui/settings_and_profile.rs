@@ -924,6 +924,82 @@ fn settings_key_routing_and_escape_confirmation() {
 }
 
 #[test]
+fn settings_window_close_allows_clean_pages_and_guards_unsaved_or_sensitive_state() {
+    let mut state = GuiState::new("E:\\repo".to_string());
+
+    // Clean General page, another section, and focused search close in one step.
+    let _ = state.open_settings(SettingsSection::General);
+    assert!(state.request_window_close());
+    assert!(state.pending_confirmation.is_none());
+
+    let _ = state.select_settings_section(SettingsSection::Appearance);
+    state.settings.focus = SettingsFocus::SectionSearch;
+    state.settings.section_search = "theme".into();
+    assert!(state.request_window_close());
+    assert!(state.pending_confirmation.is_none());
+
+    // An opened but empty API key entry does not block window close and is cleared.
+    let _ = state.select_settings_section(SettingsSection::Models);
+    state
+        .settings
+        .begin_api_key_entry(zeal_protocol::LlmProviderKind::OpenAi);
+    assert!(state.request_window_close());
+    assert!(state.settings.api_key_entry.is_none());
+    assert!(state.pending_confirmation.is_none());
+
+    // A non-empty API key entry asks for confirmation; cancel keeps it, confirm wipes it once.
+    state
+        .settings
+        .begin_api_key_entry(zeal_protocol::LlmProviderKind::OpenAi);
+    state.settings.edit_api_key(|s| s.push_str("sk-test"));
+    assert!(!state.request_window_close());
+    assert_eq!(
+        state.pending_confirmation,
+        Some(PendingConfirmation::CloseWindowWithUnsavedSettings)
+    );
+    assert_eq!(state.key_target(), KeyTarget::Confirmation);
+    state.cancel_confirmation();
+    assert!(state.settings.open);
+    assert_eq!(
+        state
+            .settings
+            .api_key_entry
+            .as_ref()
+            .map(|e| e.char_count()),
+        Some(7)
+    );
+
+    assert!(!state.request_window_close());
+    let cmds = state.confirm_pending_action();
+    assert!(cmds.is_empty());
+    assert!(!state.settings.open);
+    assert!(state.settings.api_key_entry.is_none());
+    assert!(state.pending_confirmation.is_none());
+    // Re-confirming is a no-op so close completes at most once.
+    assert!(state.confirm_pending_action().is_empty());
+
+    // Unsaved raw config edits ask for confirmation; cancel stays on page, confirm discards.
+    let _ = state.open_settings(SettingsSection::General);
+    state.settings.open_raw_editor();
+    state.settings.focus = SettingsFocus::RawToml;
+    state.settings.edit_raw_editor(|b| b.push_str("x = 1\n"));
+    assert!(!state.request_window_close());
+    assert_eq!(
+        state.pending_confirmation,
+        Some(PendingConfirmation::CloseWindowWithUnsavedSettings)
+    );
+    state.cancel_confirmation();
+    assert!(state.settings.open);
+    assert!(state.settings.has_unsaved_changes());
+
+    assert!(!state.request_window_close());
+    let cmds = state.confirm_pending_action();
+    assert!(cmds.is_empty());
+    assert!(!state.settings.open);
+    assert!(!state.settings.has_unsaved_changes());
+}
+
+#[test]
 fn settings_ignores_stale_events_from_other_sessions_or_workspaces() {
     let mut state = GuiState::new("E:\\repo-a".to_string());
     state.select_session("s1".to_string());
@@ -3100,6 +3176,29 @@ only_when_unfocused = true
         state.settings.unavailable_configured_shell(),
         Some("missing-shell")
     );
+    assert_eq!(state.settings.selected_shell_label(), "missing-shell");
+    let choices = state.settings.shell_choices();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0].label, "System default");
+    assert_eq!(choices[0].id, None);
+    assert!(!choices[0].selected);
+    assert_eq!(choices[1].label, "Windows PowerShell");
+    assert_eq!(choices[1].id.as_deref(), Some("powershell"));
+    assert!(!choices[1].selected);
+
+    state.settings.parsed_config.terminal.shell = None;
+    assert_eq!(state.settings.unavailable_configured_shell(), None);
+    assert_eq!(state.settings.selected_shell_label(), "System default");
+    let choices = state.settings.shell_choices();
+    assert!(choices[0].selected);
+    assert!(!choices[1].selected);
+
+    state.settings.parsed_config.terminal.shell = Some("POWERSHELL".to_string());
+    assert_eq!(state.settings.unavailable_configured_shell(), None);
+    assert_eq!(state.settings.selected_shell_label(), "Windows PowerShell");
+    let choices = state.settings.shell_choices();
+    assert!(!choices[0].selected);
+    assert!(choices[1].selected);
     assert_eq!(
         state.settings.parsed_config.desktop.sidebar_grouping,
         SidebarGrouping::RecentActivity

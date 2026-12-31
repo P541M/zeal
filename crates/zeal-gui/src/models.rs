@@ -177,6 +177,8 @@ pub struct ModelSpec {
     pub context_window_tokens: u64,
     /// Short mark on the row, such as "Default" or "Recommended".
     pub tag: Option<&'static str>,
+    /// True when the provider explicitly advertised this model as its default.
+    pub is_default: bool,
 }
 
 impl ModelSpec {
@@ -205,21 +207,32 @@ impl ModelSpec {
 
 /// Returns the provider-default selectable row for a CLI backend (`Claude` or `Codex`).
 ///
-/// Its `supported_reasoning` is the intersection of stops supported by every
-/// catalog entry of that backend, keeping effort controls usable while leaving
-/// `default_reasoning` and `unset_display_reasoning` unset (`None`).
+/// When the catalog includes an advertised default model (`is_default == true`),
+/// this row inherits its exact `supported_reasoning` stops (never inventing levels
+/// when the default model has zero or one stop). Otherwise, it intersects non-empty
+/// stops across catalog entries of that backend. `default_reasoning` and
+/// `unset_display_reasoning` stay `None` so provider defaults are preserved until
+/// the user explicitly chooses an effort.
 #[must_use]
 pub fn provider_default_spec(backend: BackendKind, catalog: &[ModelSpec]) -> ModelSpec {
-    let mut common_reasoning: Option<Vec<ReasoningLevel>> = None;
-    for entry in catalog.iter().filter(|m| m.backend == backend) {
-        if backend == BackendKind::Claude && entry.supported_reasoning.is_empty() {
-            continue;
+    let supported_reasoning = if let Some(advertised_default) = catalog
+        .iter()
+        .find(|m| m.backend == backend && m.is_default)
+    {
+        advertised_default.supported_reasoning.clone()
+    } else {
+        let mut common_reasoning: Option<Vec<ReasoningLevel>> = None;
+        for entry in catalog.iter().filter(|m| m.backend == backend) {
+            if entry.supported_reasoning.is_empty() {
+                continue;
+            }
+            match &mut common_reasoning {
+                None => common_reasoning = Some(entry.supported_reasoning.clone()),
+                Some(stops) => stops.retain(|lvl| entry.supported_reasoning.contains(lvl)),
+            }
         }
-        match &mut common_reasoning {
-            None => common_reasoning = Some(entry.supported_reasoning.clone()),
-            Some(stops) => stops.retain(|lvl| entry.supported_reasoning.contains(lvl)),
-        }
-    }
+        common_reasoning.unwrap_or_default()
+    };
     let (provider, display_name) = match backend {
         BackendKind::Claude => (ProviderBrand::ClaudeCode, "Claude (default)"),
         BackendKind::Codex => (ProviderBrand::Codex, "Codex (default)"),
@@ -233,11 +246,12 @@ pub fn provider_default_spec(backend: BackendKind, catalog: &[ModelSpec]) -> Mod
         provider,
         backend,
         acp_agent: None,
-        supported_reasoning: common_reasoning.unwrap_or_default(),
+        supported_reasoning,
         default_reasoning: None,
         unset_display_reasoning: None,
         context_window_tokens: 0,
         tag: None,
+        is_default: false,
     }
 }
 
@@ -312,6 +326,7 @@ fn advertised_to_spec(backend: BackendKind, m: &AdvertisedModel) -> ModelSpec {
         context_window_tokens: m.context_window_tokens.unwrap_or(0),
         // Claude's own entry is already named "Default (recommended)".
         tag: (backend == BackendKind::Codex && m.is_default).then_some("Recommended"),
+        is_default: m.is_default,
     }
 }
 
@@ -379,6 +394,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Off),
             context_window_tokens: 200_000,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "anthropic/claude-sonnet-4-6".to_string(),
@@ -392,6 +408,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Off),
             context_window_tokens: 200_000,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "anthropic/claude-haiku-4-5".to_string(),
@@ -405,6 +422,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Off),
             context_window_tokens: 200_000,
             tag: None,
+            is_default: false,
         },
         // Gemini (Direct API — BackendKind::Native)
         ModelSpec {
@@ -419,6 +437,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 1_000_000,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "gemini/gemini-2.5-pro".to_string(),
@@ -432,6 +451,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 1_000_000,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "gemini/gemini-2.5-flash".to_string(),
@@ -445,6 +465,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Low),
             context_window_tokens: 1_000_000,
             tag: None,
+            is_default: false,
         },
         // OpenAI (Direct API — BackendKind::Native)
         ModelSpec {
@@ -459,6 +480,7 @@ pub fn curated_catalog(
             unset_display_reasoning: None,
             context_window_tokens: 200_000,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "openai/gpt-5.3-codex".to_string(),
@@ -472,6 +494,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "openai/o4-mini".to_string(),
@@ -485,6 +508,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 200_000,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "openai/gpt-4o".to_string(),
@@ -498,6 +522,7 @@ pub fn curated_catalog(
             unset_display_reasoning: None,
             context_window_tokens: 128_000,
             tag: None,
+            is_default: false,
         },
         // Claude Code (CLI — BackendKind::Claude)
         ModelSpec {
@@ -512,6 +537,7 @@ pub fn curated_catalog(
             unset_display_reasoning: None,
             context_window_tokens: 0,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "sonnet".to_string(),
@@ -525,6 +551,7 @@ pub fn curated_catalog(
             unset_display_reasoning: None,
             context_window_tokens: 0,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "haiku".to_string(),
@@ -538,6 +565,7 @@ pub fn curated_catalog(
             unset_display_reasoning: None,
             context_window_tokens: 0,
             tag: None,
+            is_default: false,
         },
         // Codex (CLI — BackendKind::Codex)
         ModelSpec {
@@ -552,6 +580,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 0,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "gpt-5.4".to_string(),
@@ -565,6 +594,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 0,
             tag: None,
+            is_default: false,
         },
         ModelSpec {
             id: "o4-mini".to_string(),
@@ -578,6 +608,7 @@ pub fn curated_catalog(
             unset_display_reasoning: Some(R::Medium),
             context_window_tokens: 0,
             tag: None,
+            is_default: false,
         },
     ];
 
@@ -630,6 +661,7 @@ pub fn curated_catalog(
                 unset_display_reasoning: None,
                 context_window_tokens: 0,
                 tag: None,
+                is_default: false,
             });
         }
     }
@@ -778,6 +810,7 @@ fn synthesize_fallback_spec(
         unset_display_reasoning: None,
         context_window_tokens: 0,
         tag: None,
+        is_default: false,
     }
 }
 
@@ -854,6 +887,7 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
                     unset_display_reasoning: None,
                     context_window_tokens: 0,
                     tag: None,
+                    is_default: false,
                 });
             }
             if models.is_empty() {
@@ -1715,5 +1749,153 @@ mod tests {
         ] {
             assert_eq!(rows(&api(catalog), "anthropic/claude-opus-4-6"), suggested);
         }
+    }
+
+    #[test]
+    fn provider_default_preserves_advertised_default_reasoning_before_first_turn() {
+        let clis = vec![
+            cli(BackendKind::Codex, None, true),
+            cli(BackendKind::Claude, None, true),
+        ];
+
+        // Live Codex catalog: capable advertised default alongside a non-reasoning model
+        // and a single-stop model must keep the advertised default's reasoning stops
+        // without inventing a default_reasoning override.
+        let codex_live = vec![ProviderModels {
+            backend: BackendKind::Codex,
+            llm_provider: None,
+            account: None,
+            catalog: ModelCatalog::Live {
+                models: vec![
+                    AdvertisedModel {
+                        id: "gpt-5.4".to_string(),
+                        display_name: "GPT-5.4".to_string(),
+                        description: "Default capable".to_string(),
+                        is_default: true,
+                        reasoning_efforts: vec![
+                            "low".to_string(),
+                            "medium".to_string(),
+                            "high".to_string(),
+                            "xhigh".to_string(),
+                        ],
+                        default_reasoning_effort: Some("medium".to_string()),
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                    AdvertisedModel {
+                        id: "gpt-4.1".to_string(),
+                        display_name: "GPT-4.1".to_string(),
+                        description: "No reasoning".to_string(),
+                        is_default: false,
+                        reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                    AdvertisedModel {
+                        id: "gpt-single".to_string(),
+                        display_name: "GPT Single".to_string(),
+                        description: "Single stop".to_string(),
+                        is_default: false,
+                        reasoning_efforts: vec!["medium".to_string()],
+                        default_reasoning_effort: Some("medium".to_string()),
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                ],
+            },
+        }];
+        let catalog = curated_catalog(&clis, &codex_live);
+        let default_row = provider_default_spec(BackendKind::Codex, &catalog);
+        assert_eq!(
+            default_row.supported_reasoning,
+            vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::XHigh,
+            ]
+        );
+        assert_eq!(default_row.default_reasoning, None);
+        assert_eq!(default_row.unset_display_reasoning, None);
+
+        // When the advertised default itself has 0 or 1 stops, never invent levels.
+        let codex_non_reasoning_default = vec![ProviderModels {
+            backend: BackendKind::Codex,
+            llm_provider: None,
+            account: None,
+            catalog: ModelCatalog::Live {
+                models: vec![
+                    AdvertisedModel {
+                        id: "gpt-plain".to_string(),
+                        display_name: "GPT Plain".to_string(),
+                        description: "Default without reasoning".to_string(),
+                        is_default: true,
+                        reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                    AdvertisedModel {
+                        id: "gpt-5.4".to_string(),
+                        display_name: "GPT-5.4".to_string(),
+                        description: "Capable non-default".to_string(),
+                        is_default: false,
+                        reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+                        default_reasoning_effort: Some("low".to_string()),
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                ],
+            },
+        }];
+        let catalog_plain = curated_catalog(&clis, &codex_non_reasoning_default);
+        let default_plain = provider_default_spec(BackendKind::Codex, &catalog_plain);
+        assert!(default_plain.supported_reasoning.is_empty());
+
+        // When no model is marked is_default, intersect non-empty models (skipping empty).
+        let codex_no_default_flag = vec![ProviderModels {
+            backend: BackendKind::Codex,
+            llm_provider: None,
+            account: None,
+            catalog: ModelCatalog::Live {
+                models: vec![
+                    AdvertisedModel {
+                        id: "gpt-5.4".to_string(),
+                        display_name: "GPT-5.4".to_string(),
+                        description: String::new(),
+                        is_default: false,
+                        reasoning_efforts: vec![
+                            "low".to_string(),
+                            "medium".to_string(),
+                            "high".to_string(),
+                        ],
+                        default_reasoning_effort: Some("medium".to_string()),
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                    AdvertisedModel {
+                        id: "gpt-4.1".to_string(),
+                        display_name: "GPT-4.1".to_string(),
+                        description: String::new(),
+                        is_default: false,
+                        reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                ],
+            },
+        }];
+        let catalog_no_flag = curated_catalog(&clis, &codex_no_default_flag);
+        let default_no_flag = provider_default_spec(BackendKind::Codex, &catalog_no_flag);
+        assert_eq!(
+            default_no_flag.supported_reasoning,
+            vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+            ]
+        );
     }
 }

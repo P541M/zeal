@@ -181,6 +181,11 @@ pub(crate) enum PaneResizeSide {
     FileExplorer,
 }
 
+type ReviewScrollSlot = (
+    gpui::UniformListScrollHandle,
+    Option<std::sync::Arc<crate::right_pane::ReviewRows>>,
+);
+
 /// Root GPUI view binding [`GuiState`] to [`GuiBridge`].
 pub struct ZealGuiApp {
     pub(crate) bridge: GuiBridge,
@@ -197,6 +202,8 @@ pub struct ZealGuiApp {
     pub(crate) sign_out_cancel_focus: FocusHandle,
     /// Keyboard focus handle for the composer context-window ring trigger.
     pub(crate) context_ring_focus: FocusHandle,
+    /// Single tab-stop focus handle for keyboard navigation across the virtualized Review list.
+    pub(crate) review_list_focus: FocusHandle,
     /// Enter or Space went down on a focused button. Its release clicks that button, which
     /// must not happen for a release that follows Enter on a confirmation dialog.
     pub(crate) button_key_down: bool,
@@ -234,7 +241,7 @@ pub struct ZealGuiApp {
     last_applied_theme_mode: ThemeMode,
     last_applied_window_opacity: u8,
     last_applied_rem_size: f32,
-    appearance_menu: Option<&'static str>,
+    settings_menu: Option<&'static str>,
     provider_account_menu: Option<(zeal_core::ProviderId, usize)>,
     /// Side chat tab whose inline model picker popover is open, if any.
     pub(crate) side_model_menu_tab: Option<u64>,
@@ -244,6 +251,10 @@ pub struct ZealGuiApp {
     pub(crate) model_list_scroll: ScrollHandle,
     pub(crate) branch_menu_scroll: ScrollHandle,
     pub(crate) branch_picker_scroll: ScrollHandle,
+    /// Scroll handles and last rendered virtualized row sets for Review tabs,
+    /// keyed by `(tab_id, ReviewListMode)`.
+    pub(crate) review_list_scrolls:
+        HashMap<(u64, crate::right_pane::ReviewListMode), ReviewScrollSlot>,
     pub(crate) opacity_dragging: bool,
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
@@ -277,6 +288,7 @@ pub struct ZealGuiApp {
     reasoning_wave_epoch: Instant,
     pub(crate) model_selected_provider: Option<ProviderBrand>,
     pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) last_viewport_height: f32,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
     pub(crate) file_explorer_width_override: Option<f32>,
@@ -328,6 +340,17 @@ impl ZealGuiApp {
         focus_handle.focus(window);
         let sign_out_cancel_focus = cx.focus_handle().tab_index(0).tab_stop(true);
         let context_ring_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        let review_list_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        cx.on_blur(&review_list_focus, window, |app, _window, cx| {
+            let mut cleared = false;
+            for diffs in app.state.right_pane.iter_diffs_mut() {
+                cleared |= diffs.focused_row.take().is_some();
+            }
+            if cleared {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.on_focus(&context_ring_focus, window, |app, _window, cx| {
             if app.state.set_context_ring_focused(true) {
                 cx.notify();
@@ -412,8 +435,17 @@ impl ZealGuiApp {
         let app = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             // A window that is already gone has nothing left to stop.
-            let _ = app.update(cx, |app, _cx| app.close_browser_watch());
-            true
+            app.update(cx, |app, cx| {
+                app.dismiss_settings_menus();
+                if app.state.request_window_close() {
+                    app.close_browser_watch();
+                    true
+                } else {
+                    cx.notify();
+                    false
+                }
+            })
+            .unwrap_or(true)
         });
 
         Self {
@@ -423,6 +455,7 @@ impl ZealGuiApp {
             focus_handle,
             sign_out_cancel_focus,
             context_ring_focus,
+            review_list_focus,
             button_key_down: false,
             hovered_link: None,
             pinned_link: None,
@@ -460,7 +493,7 @@ impl ZealGuiApp {
             last_applied_theme_mode,
             last_applied_window_opacity,
             last_applied_rem_size,
-            appearance_menu: None,
+            settings_menu: None,
             provider_account_menu: None,
             side_model_menu_tab: None,
             model_picker_selected: 0,
@@ -469,6 +502,7 @@ impl ZealGuiApp {
             model_list_scroll: ScrollHandle::new(),
             branch_menu_scroll: ScrollHandle::new(),
             branch_picker_scroll: ScrollHandle::new(),
+            review_list_scrolls: HashMap::new(),
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
             project_expand_anims: HashMap::new(),
@@ -502,6 +536,7 @@ impl ZealGuiApp {
             reasoning_wave_epoch: Instant::now(),
             model_selected_provider: None,
             reasoning_slider_bounds: Rc::new(RefCell::new(None)),
+            last_viewport_height: 0.0,
             left_pane_width_override: None,
             right_pane_width_override: None,
             file_explorer_width_override: None,
@@ -757,6 +792,9 @@ impl ZealGuiApp {
         for cmd in self.state.take_git_commands() {
             self.send(cmd);
         }
+        for cmd in self.state.take_backend_commands() {
+            self.send(cmd);
+        }
         for cmd in self.state.take_connection_commands() {
             if !self.send(cmd) {
                 self.state.connections.apply_send_failure();
@@ -775,15 +813,29 @@ impl ZealGuiApp {
                     },
                 });
                 self.state.awaiting_session_create = true;
+                let (backend, model, acp_agent) = if self.state.pending_draft_backend_sync {
+                    self.state.pending_draft_backend_sync = false;
+                    (
+                        Some(self.state.active_backend),
+                        self.state.model.clone(),
+                        self.state.acp_agent.clone(),
+                    )
+                } else {
+                    (
+                        self.launch_backend,
+                        self.launch_model.clone(),
+                        self.launch_acp_agent.clone(),
+                    )
+                };
                 self.send(ClientCommand::CreateSession {
                     account: None,
                     workspace_root: ws,
                     title: None,
-                    backend: self.launch_backend,
-                    model: self.launch_model.clone(),
+                    backend,
+                    model,
                     autonomy_mode: self.launch_mode,
-                    acp_agent: self.launch_acp_agent.clone(),
-                    reasoning_effort: None,
+                    acp_agent,
+                    reasoning_effort: self.state.reasoning_effort.clone(),
                 });
             }
         }
@@ -1658,6 +1710,8 @@ impl ZealGuiApp {
                     reasoning_effort: wire_effort,
                 });
             }
+        } else {
+            self.state.mark_draft_backend_dirty();
         }
         cx.notify();
     }
@@ -1667,6 +1721,12 @@ impl ZealGuiApp {
         level: Option<ReasoningLevel>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(lvl) = level {
+            let spec = self.picker_spec();
+            if spec.supported_reasoning.len() < 2 || !spec.supported_reasoning.contains(&lvl) {
+                return;
+            }
+        }
         if let Some(tab_id) = self.side_model_menu_tab {
             self.state.set_side_reasoning(tab_id, level);
             cx.notify();
@@ -1690,6 +1750,8 @@ impl ZealGuiApp {
                 acp_agent: self.state.acp_agent.clone(),
                 reasoning_effort: wire_effort,
             });
+        } else {
+            self.state.mark_draft_backend_dirty();
         }
         cx.notify();
     }
@@ -2862,9 +2924,9 @@ impl ZealGuiApp {
     }
 
     fn dismiss_settings_menus(&mut self) -> bool {
-        let appearance = self.appearance_menu.take().is_some();
+        let picker = self.settings_menu.take().is_some();
         let account = self.provider_account_menu.take().is_some();
-        appearance || account
+        picker || account
     }
 
     pub(crate) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
@@ -3808,19 +3870,22 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
-        if let Some(removed) = self.state.right_pane.close_tab_id(id)
-            && removed.kind == RightPaneTab::Terminal
-        {
-            self.terminal_areas.remove(&id);
-            if removed.instance > 1
-                && let Some(base_sid) = self.state.active_session_id.as_deref()
-            {
-                let term_key =
-                    crate::right_pane::RightPaneState::terminal_key_for_entry(base_sid, removed);
-                self.state.right_pane.terminals.remove(&term_key);
-                self.send(ClientCommand::CloseTerminal {
-                    session_id: term_key,
-                });
+        if let Some(removed) = self.state.right_pane.close_tab_id(id) {
+            self.review_list_scrolls
+                .retain(|(tab_id, _), _| *tab_id != id);
+            if removed.kind == RightPaneTab::Terminal {
+                self.terminal_areas.remove(&id);
+                if removed.instance > 1
+                    && let Some(base_sid) = self.state.active_session_id.as_deref()
+                {
+                    let term_key = crate::right_pane::RightPaneState::terminal_key_for_entry(
+                        base_sid, removed,
+                    );
+                    self.state.right_pane.terminals.remove(&term_key);
+                    self.send(ClientCommand::CloseTerminal {
+                        session_id: term_key,
+                    });
+                }
             }
         }
         match self.state.right_pane.visible_tab() {
@@ -3994,7 +4059,11 @@ impl ZealGuiApp {
         cx.notify();
     }
 
-    pub(crate) fn confirm_pending_action(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_pending_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let should_close_window = matches!(
+            self.state.pending_confirmation,
+            Some(PendingConfirmation::CloseWindowWithUnsavedSettings)
+        );
         // Like archiving one chat, taking a project out of the sidebar leaves its chats.
         let next_session = match &self.state.pending_confirmation {
             Some(PendingConfirmation::HideProject { session_ids, .. })
@@ -4015,6 +4084,11 @@ impl ZealGuiApp {
         let commands = self.state.confirm_pending_action();
         if !self.send_commands(commands) {
             self.state.in_flight = None;
+        }
+        if should_close_window {
+            self.close_browser_watch();
+            window.remove_window();
+            return;
         }
         if let Some(next_id) = next_session {
             self.switch_to_session(next_id, cx);
@@ -4461,6 +4535,7 @@ impl ZealGuiApp {
                 "tab" => {
                     if !ks.modifiers.shift && self.review_takes_tab() {
                         window.focus_next();
+                        self.sync_review_list_focus_entry(window, true);
                     } else {
                         self.focus_handle.focus(window);
                     }
@@ -4470,6 +4545,12 @@ impl ZealGuiApp {
                 }
                 _ => {}
             }
+        }
+        if self.review_list_focus.is_focused(window)
+            && !modified
+            && self.handle_review_list_focus_key(event, window, cx)
+        {
+            return true;
         }
         let settings = &self.state.settings;
         let button_focused = window
@@ -4494,8 +4575,14 @@ impl ZealGuiApp {
             tab_cycles,
             button_focused,
         ) {
-            Some(FocusKey::Next) => window.focus_next(),
-            Some(FocusKey::Previous) => window.focus_prev(),
+            Some(FocusKey::Next) => {
+                window.focus_next();
+                self.sync_review_list_focus_entry(window, true);
+            }
+            Some(FocusKey::Previous) => {
+                window.focus_prev();
+                self.sync_review_list_focus_entry(window, false);
+            }
             Some(FocusKey::Activate) => self.button_key_down = true,
             Some(FocusKey::Release) => {
                 self.focus_handle.focus(window);
@@ -4506,6 +4593,177 @@ impl ZealGuiApp {
         }
         cx.notify();
         true
+    }
+
+    /// Initializes `focused_row` and reveals it when Tab/Shift+Tab lands on the Review list.
+    fn sync_review_list_focus_entry(&mut self, window: &mut Window, forward: bool) {
+        if !self.review_list_focus.is_focused(window) {
+            return;
+        }
+        let Some(tab_id) = self.state.right_pane.active_diffs_tab_id() else {
+            return;
+        };
+        let Some(mode) = self
+            .state
+            .right_pane
+            .diffs(tab_id)
+            .map(|d| d.active_review_mode())
+        else {
+            return;
+        };
+        let Some((scroll_handle, Some(rows))) = self
+            .review_list_scrolls
+            .get(&(tab_id, mode))
+            .map(|(h, r)| (h.clone(), r.clone()))
+        else {
+            if forward {
+                window.focus_next();
+            } else {
+                window.focus_prev();
+            }
+            return;
+        };
+        let next = self.state.right_pane.diffs_mut(tab_id).and_then(|d| {
+            if d.focused_row.is_none() {
+                d.step_review_focus(&rows.rows, forward)
+            } else {
+                d.focused_row
+            }
+        });
+        if let Some(idx) = next {
+            scroll_handle.scroll_to_item(idx, gpui::ScrollStrategy::Center);
+        } else if forward {
+            window.focus_next();
+        } else {
+            window.focus_prev();
+        }
+    }
+
+    /// Handles keyboard navigation and activation inside the virtualized Review list.
+    fn handle_review_list_focus_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ks = &event.keystroke;
+        let Some(tab_id) = self.state.right_pane.active_diffs_tab_id() else {
+            self.focus_handle.focus(window);
+            cx.notify();
+            return true;
+        };
+        let Some(mode) = self
+            .state
+            .right_pane
+            .diffs(tab_id)
+            .map(|d| d.active_review_mode())
+        else {
+            return false;
+        };
+        let rows_and_handle = self
+            .review_list_scrolls
+            .get(&(tab_id, mode))
+            .and_then(|(h, r)| r.clone().map(|rows| (h.clone(), rows)));
+
+        match ks.key.as_str() {
+            "escape" => {
+                if let Some(diffs) = self.state.right_pane.diffs_mut(tab_id) {
+                    diffs.focused_row = None;
+                }
+                self.focus_handle.focus(window);
+                cx.notify();
+                true
+            }
+            "tab" => {
+                let forward = !ks.modifiers.shift;
+                let moved = rows_and_handle.as_ref().and_then(|(handle, rows)| {
+                    let next = self
+                        .state
+                        .right_pane
+                        .diffs_mut(tab_id)?
+                        .step_review_focus(&rows.rows, forward)?;
+                    handle.scroll_to_item(next, gpui::ScrollStrategy::Center);
+                    Some(next)
+                });
+                if moved.is_none() {
+                    if forward {
+                        window.focus_next();
+                    } else {
+                        window.focus_prev();
+                    }
+                }
+                cx.notify();
+                true
+            }
+            "down" | "up" => {
+                let down = ks.key == "down";
+                if let Some((handle, rows)) = rows_and_handle
+                    && let Some(next) = self
+                        .state
+                        .right_pane
+                        .diffs_mut(tab_id)
+                        .and_then(|d| d.move_review_focus_arrow(&rows.rows, down))
+                {
+                    handle.scroll_to_item(next, gpui::ScrollStrategy::Center);
+                }
+                cx.notify();
+                true
+            }
+            "home" | "end" => {
+                let first = ks.key == "home";
+                if let Some((handle, rows)) = rows_and_handle
+                    && let Some(next) = self
+                        .state
+                        .right_pane
+                        .diffs_mut(tab_id)
+                        .and_then(|d| d.focus_review_edge(&rows.rows, first))
+                {
+                    handle.scroll_to_item(next, gpui::ScrollStrategy::Center);
+                }
+                cx.notify();
+                true
+            }
+            "enter" | "space" => {
+                if !event.is_held
+                    && let Some((_, rows)) = rows_and_handle
+                    && let Some(focused) = self
+                        .state
+                        .right_pane
+                        .diffs(tab_id)
+                        .and_then(|d| d.focused_row)
+                    && let Some(row) = rows.rows.get(focused)
+                {
+                    match row {
+                        crate::right_pane::ReviewRow::ChangeFile { entry, .. } => {
+                            right_pane::toggle_change_file(
+                                self,
+                                tab_id,
+                                mode == crate::right_pane::ReviewListMode::Branch,
+                                &entry.path,
+                            );
+                        }
+                        crate::right_pane::ReviewRow::WorktreeFile { path, .. } => {
+                            if let Some(diffs) = self.state.right_pane.diffs_mut(tab_id) {
+                                diffs.toggle_worktree_expand(path);
+                            }
+                        }
+                        crate::right_pane::ReviewRow::HunkHeader {
+                            interactive: true,
+                            hunk_id,
+                            ..
+                        } => {
+                            if let Some(diffs) = self.state.right_pane.diffs_mut(tab_id) {
+                                diffs.toggle_hunk(hunk_id);
+                            }
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Closes the overflow menu of every Review tab. Returns `true` if one was open.
@@ -4626,7 +4884,7 @@ impl ZealGuiApp {
                 self.state.cancel_confirmation();
                 cx.notify();
             } else if key == "enter" && !event.is_held {
-                self.confirm_pending_action(cx);
+                self.confirm_pending_action(window, cx);
             }
             return;
         }
@@ -4840,10 +5098,49 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
-        if self.state.right_pane.split_menu_open && key == "escape" {
-            self.state.right_pane.close_split_menu();
-            cx.notify();
-            return;
+        if self.state.right_pane.split_menu_open {
+            let right_w = compute_pane_widths_with_overrides(
+                f32::from(window.viewport_size().width),
+                self.state.left_pane_open,
+                self.state.right_pane_open,
+                self.left_pane_width_override,
+                self.right_pane_width_override,
+            )
+            .1;
+            match key {
+                "escape" => {
+                    self.state.right_pane.close_split_menu();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.state.right_pane.move_split_menu_selection(-1, right_w);
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.state.right_pane.move_split_menu_selection(1, right_w);
+                    cx.notify();
+                    return;
+                }
+                "home" => {
+                    self.state.right_pane.select_split_menu_first(right_w);
+                    cx.notify();
+                    return;
+                }
+                "end" => {
+                    self.state.right_pane.select_split_menu_last(right_w);
+                    cx.notify();
+                    return;
+                }
+                "enter" | "space" if !event.is_held => {
+                    if self.state.right_pane.activate_split_menu_selection(right_w) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         if self.state.right_pane.browser.overflow_open && key == "escape" {
             self.state.right_pane.browser.overflow_open = false;
@@ -5220,6 +5517,7 @@ impl ZealGuiApp {
             }
             if !self.state.is_launchpad() && self.review_takes_tab() {
                 window.focus_next();
+                self.sync_review_list_focus_entry(window, true);
                 cx.notify();
                 return;
             }
@@ -5752,6 +6050,7 @@ impl Render for ZealGuiApp {
 
         let tokens = self.state.resolved_theme_tokens();
         let vp = window.viewport_size();
+        self.last_viewport_height = f32::from(vp.height);
         let left_visible = left_progress > 0.005;
         let right_visible = right_progress > 0.005;
         let (full_left_w, full_right_w) = compute_pane_widths_with_overrides(
@@ -6042,11 +6341,12 @@ impl Render for ZealGuiApp {
                 .when_some(ui_font_family, |el, family| el.font_family(family))
                 .bg(ThemeTokens::color(tokens.surface_chrome))
                 .text_color(ThemeTokens::color(tokens.text_primary))
-                .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::handle_key_down))
                 .child(titlebar::render_titlebar(self, window, 0., &tokens, cx))
                 .child(
                     div()
+                        .id("settings-body")
+                        .track_focus(&self.focus_handle)
                         .flex_1()
                         .min_h_0()
                         .child(settings::render_settings_workspace(
@@ -6839,6 +7139,7 @@ mod model_picker_tests {
             unset_display_reasoning: Some(ReasoningLevel::Medium),
             context_window_tokens: 128_000,
             tag: None,
+            is_default: false,
         }
     }
 

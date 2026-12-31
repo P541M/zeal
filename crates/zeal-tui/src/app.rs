@@ -4517,15 +4517,7 @@ impl TuiApp {
                     "c:continue r:retry Esc:close".to_string()
                 }
             }
-            ActiveModal::ProviderLogin => {
-                if self.provider_login.confirm_sign_out.is_some() {
-                    "y: sign out | n/Esc: cancel | Ctrl+C: detach".to_string()
-                } else if width >= 60 {
-                    "o: open | c: cancel login | r: retry | Esc: hide | Ctrl+C: detach".to_string()
-                } else {
-                    "o/c/r | Esc:hide".to_string()
-                }
-            }
+            ActiveModal::ProviderLogin => self.provider_login.controls_bar_text(width),
             ActiveModal::Queue => {
                 if width >= 60 {
                     "Enter: open | c: cancel task | Esc: close | Ctrl+C: detach".to_string()

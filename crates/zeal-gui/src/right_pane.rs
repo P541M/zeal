@@ -3,13 +3,14 @@
 use crate::actions::{reveal_with_tabs, sanitize_single_line, wrap_columns};
 use crate::browser_model::BrowserView;
 use crate::terminal_model::TerminalScreen;
+use gpui::SharedString;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use zeal_core::config::FilesConfig;
 use zeal_protocol::{
     BranchComparison, ChangeAttribution, ChangeFileKind, CheckoutMode, CheckpointSummary,
-    ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff,
-    ProviderHealthEntry, ReviewFinding, SessionChangeEntry, SessionChangesStatus,
+    ClientCommand, CrossReviewSummary, DiffHunk, DiffLine, DiffLineKind, FileDiff, FileDiffStatus,
+    ProviderHealthEntry, ReviewFinding, ReviewSeverity, SessionChangeEntry, SessionChangesStatus,
     SessionCheckoutIdentity, SessionSummary, SideChatTarget, SubagentStatus, SubagentSummary,
     TaskStatus, TaskSummary, WorkspaceFileEntry,
 };
@@ -488,20 +489,39 @@ pub struct ChangesList {
     seen: HashSet<String>,
     /// Selected diff lines: path, anchor row and end row.
     selected: Option<(String, usize, usize)>,
+    /// Monotonic counter bumped on structural changes (not selection changes) to invalidate cached rows.
+    revision: u64,
 }
 
 impl ChangesList {
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Clears summary state and any expanded detail.
     pub fn clear(&mut self) {
         self.state = None;
-        self.collapse_all();
+        self.reset_expanded();
     }
 
-    /// Collapses every expanded file.
+    /// Collapses every expanded file while remembering previously seen files
+    /// so a refresh does not immediately re-open them when `expand_diffs` is on.
     pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.selected = None;
+        self.bump();
+    }
+
+    /// Collapses every expanded file and forgets seen files (used on comparison/mode resets).
+    pub(crate) fn reset_expanded(&mut self) {
         self.expanded.clear();
         self.seen.clear();
         self.selected = None;
+        self.bump();
     }
 
     /// Expands `path`. A detail that already arrived stays.
@@ -509,17 +529,22 @@ impl ChangesList {
         self.expanded
             .entry(path.to_string())
             .or_insert(FileDetail::Loading);
+        self.bump();
     }
 
     /// Toggles expansion for `path`. Returns `true` when now expanded and detail should be fetched.
     pub fn toggle_expand(&mut self, path: &str) -> bool {
-        if self.expanded.remove(path).is_some() {
+        let now_open = if self.expanded.remove(path).is_some() {
             self.selected.take_if(|(selected, ..)| selected == path);
             false
         } else {
-            self.focus_path(path);
+            self.expanded
+                .entry(path.to_string())
+                .or_insert(FileDetail::Loading);
             true
-        }
+        };
+        self.bump();
+        now_open
     }
 
     #[must_use]
@@ -533,6 +558,7 @@ impl ChangesList {
         let Some(ChangesViewState::Summary { files, .. }) = &self.state else {
             return;
         };
+        let mut changed = false;
         for file in files {
             if self.seen.insert(file.path.clone())
                 && open
@@ -542,7 +568,11 @@ impl ChangesList {
                 self.expanded
                     .entry(file.path.clone())
                     .or_insert(FileDetail::Loading);
+                changed = true;
             }
+        }
+        if changed {
+            self.bump();
         }
     }
 
@@ -559,6 +589,7 @@ impl ChangesList {
     pub fn fail(&mut self, path: &str, reason: String) {
         if let Some(detail) = self.expanded.get_mut(path) {
             *detail = FileDetail::Failed(reason);
+            self.bump();
         }
     }
 
@@ -575,6 +606,14 @@ impl ChangesList {
             .filter(|(selected, ..)| extend && selected == path)
             .map_or(row, |(_, anchor, _)| *anchor);
         self.selected = Some((path.to_string(), anchor, row));
+    }
+
+    /// Returns `(path, start_row, end_row)` for the active line selection, if any.
+    #[must_use]
+    pub fn selected_info(&self) -> Option<(&str, usize, usize)> {
+        self.selected
+            .as_ref()
+            .map(|(path, a, b)| (path.as_str(), *a.min(b), *a.max(b)))
     }
 
     /// Returns the normalized `(start_row, end_row)` selection if it belongs to `path`.
@@ -642,11 +681,11 @@ impl ChangesList {
         match status {
             SessionChangesStatus::Pending { message } => {
                 self.state = Some(ChangesViewState::Pending { message });
-                self.collapse_all();
+                self.reset_expanded();
             }
             SessionChangesStatus::Unavailable { reason } => {
                 self.state = Some(ChangesViewState::Unavailable { reason });
-                self.collapse_all();
+                self.reset_expanded();
             }
             SessionChangesStatus::Summary { files, partial } => {
                 self.expanded
@@ -655,6 +694,7 @@ impl ChangesList {
                 self.selected
                     .take_if(|(path, ..)| !expanded.contains_key(path));
                 self.state = Some(ChangesViewState::Summary { files, partial });
+                self.bump();
             }
             SessionChangesStatus::Detail {
                 file,
@@ -675,6 +715,7 @@ impl ChangesList {
                         index_only,
                         attribution,
                     }));
+                    self.bump();
                 }
             }
         }
@@ -687,36 +728,391 @@ pub fn has_inline_diff(file: &SessionChangeEntry) -> bool {
     file.unavailable.is_none() && file.kind != ChangeFileKind::Conflicted
 }
 
-/// Diff lines that all open files of a Review list show together.
-// shortcut: open diffs are laid out whole on each frame, virtualize them when 1000 lines are too few.
-pub const MAX_INLINE_DIFF_LINES: usize = 1000;
 /// Files that the preference opens by itself. Each one runs a Git diff.
 pub const MAX_AUTO_EXPANDED_FILES: usize = 10;
-const MAX_INLINE_LINE_CHARS: usize = 500;
 
-/// Takes the lines of `file` from `budget`. Returns how many it shows and how many it hides.
-pub fn take_inline_lines(file: &FileDiff, budget: &mut usize) -> (usize, usize) {
-    let total: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
-    let shown = total.min(*budget);
-    *budget -= shown;
-    (shown, total - shown)
-}
+/// Maximum byte length of a single diff line that receives syntax highlighting.
+// shortcut: skip syntax highlighting above 8 KiB so huge single lines do not stall frame rendering.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 8 * 1024;
 
-/// One diff line as shown: hidden characters written out, and a very long line cut.
+/// Returns `true` when `line` is within the syntax-highlighting byte budget.
 #[must_use]
-pub fn inline_diff_text(content: &str, tab_width: u8) -> String {
-    let line = content.trim_end_matches(['\r', '\n']);
-    match line.char_indices().nth(MAX_INLINE_LINE_CHARS) {
-        Some((end, _)) => format!("{}…", reveal_with_tabs(&line[..end], tab_width)),
-        None => reveal_with_tabs(line, tab_width),
-    }
+pub fn should_highlight_diff_line(line: &str) -> bool {
+    line.len() <= MAX_HIGHLIGHT_LINE_BYTES
 }
 
-/// [`inline_diff_text`] without the cut, for worktree lines that a merge writes.
+/// One diff line as shown in worktree merge review: tabs expanded and hidden characters
+/// (including trailing CR) written out, without cutting long lines.
 #[must_use]
 pub fn whole_diff_text(content: &str, tab_width: u8) -> String {
     // A carriage return left at the end is part of the change, so it is written out.
     reveal_with_tabs(content.strip_suffix('\n').unwrap_or(content), tab_width)
+}
+
+/// One diff line for read-only checkout/branch review: tabs expanded, hidden characters
+/// revealed, and trailing line endings stripped, without cutting long lines.
+#[must_use]
+pub fn review_diff_text(content: &str, tab_width: u8) -> String {
+    reveal_with_tabs(content.trim_end_matches(['\r', '\n']), tab_width)
+}
+
+/// Which Review list is being rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReviewListMode {
+    WorkingTree,
+    Branch,
+    Worktree,
+}
+
+/// Visual tone for a plain-text notice or file note row in the virtualized Review list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewNoteTone {
+    Muted,
+    Warning,
+}
+
+/// Marks the first and/or last row of an expanded file's code block for rounded corners.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffBlockEdge {
+    pub first: bool,
+    pub last: bool,
+}
+
+/// One uniform-height row in the virtualized Review list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewRow {
+    /// Summary-level banner (for example, partial results budget warning), wrapped into rows.
+    Notice {
+        full_text: String,
+        text: String,
+        part: usize,
+        tone: ReviewNoteTone,
+    },
+    /// Cross-review finding (unknown file, file-level, or inline on a diff line), wrapped into rows.
+    Finding {
+        file_path: Option<String>,
+        finding: ReviewFinding,
+        full_text: String,
+        text: String,
+        part: usize,
+        in_code_block: bool,
+        edge: DiffBlockEdge,
+    },
+    /// Collapsible file header row in Working tree or Branch mode.
+    ChangeFile {
+        file_idx: usize,
+        entry: SessionChangeEntry,
+        expanded: bool,
+    },
+    /// Collapsible file header row in managed Worktree mode.
+    WorktreeFile {
+        file_idx: usize,
+        path: String,
+        status: FileDiffStatus,
+        added: u32,
+        removed: u32,
+        total_hunks: usize,
+        findings_count: usize,
+        expanded: bool,
+    },
+    /// Secondary file note (rename origin, attribution, loading, error, or empty diff), wrapped into rows.
+    FileNote {
+        file_path: String,
+        full_text: String,
+        text: String,
+        part: usize,
+        tone: ReviewNoteTone,
+    },
+    /// Hunk header row (`@@ -a,b +c,d @@`), interactive in Worktree mode.
+    HunkHeader {
+        file_idx: usize,
+        file_path: String,
+        hunk_idx: usize,
+        hunk_id: String,
+        text: String,
+        interactive: bool,
+        edge: DiffBlockEdge,
+    },
+    /// One displayed diff line, or a wrapped continuation (`part > 0`) of a diff line.
+    DiffLine {
+        file_idx: usize,
+        file_path: String,
+        /// 0-based source diff line index across all hunks of `file_path`.
+        line_row: usize,
+        /// 0-based wrapped continuation segment (`0` is the first line segment).
+        part: usize,
+        old_line: Option<usize>,
+        new_line: Option<usize>,
+        kind: DiffLineKind,
+        text: SharedString,
+        /// Minimum digit width for old/new line number gutters in this file (at least 3).
+        gutter_digits: usize,
+        edge: DiffBlockEdge,
+    },
+}
+
+/// Stable identity for preserving scroll position across row rebuilds, including wrapped part index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewScrollAnchor {
+    Notice(String, usize),
+    UnknownFinding(String, Option<u32>, String, usize),
+    FileHeader(String),
+    FileNote(String, String, usize),
+    HunkHeader(String, String),
+    DiffLine(String, usize, usize),
+    FileFinding(String, Option<u32>, String, usize),
+}
+
+impl ReviewRow {
+    fn set_edge_first(&mut self) {
+        match self {
+            Self::Finding { edge, .. }
+            | Self::HunkHeader { edge, .. }
+            | Self::DiffLine { edge, .. } => edge.first = true,
+            _ => {}
+        }
+    }
+
+    fn set_edge_last(&mut self) {
+        match self {
+            Self::Finding { edge, .. }
+            | Self::HunkHeader { edge, .. }
+            | Self::DiffLine { edge, .. } => edge.last = true,
+            _ => {}
+        }
+    }
+
+    /// Returns the file path associated with this row, if any.
+    #[must_use]
+    pub fn file_path(&self) -> Option<&str> {
+        match self {
+            Self::Notice { .. } => None,
+            Self::Finding { file_path, .. } => file_path.as_deref(),
+            Self::ChangeFile { entry, .. } => Some(&entry.path),
+            Self::WorktreeFile { path, .. } => Some(path),
+            Self::FileNote { file_path, .. }
+            | Self::HunkHeader { file_path, .. }
+            | Self::DiffLine { file_path, .. } => Some(file_path),
+        }
+    }
+
+    /// Returns a stable anchor used to keep the viewport on the same row across rebuilds.
+    #[must_use]
+    pub fn scroll_anchor(&self) -> ReviewScrollAnchor {
+        match self {
+            Self::Notice {
+                full_text, part, ..
+            } => ReviewScrollAnchor::Notice(full_text.clone(), *part),
+            Self::Finding {
+                file_path: None,
+                finding,
+                part,
+                ..
+            } => ReviewScrollAnchor::UnknownFinding(
+                finding.file.clone(),
+                finding.line,
+                finding.comment.clone(),
+                *part,
+            ),
+            Self::Finding {
+                file_path: Some(path),
+                finding,
+                part,
+                ..
+            } => ReviewScrollAnchor::FileFinding(
+                path.clone(),
+                finding.line,
+                finding.comment.clone(),
+                *part,
+            ),
+            Self::ChangeFile { entry, .. } => ReviewScrollAnchor::FileHeader(entry.path.clone()),
+            Self::WorktreeFile { path, .. } => ReviewScrollAnchor::FileHeader(path.clone()),
+            Self::FileNote {
+                file_path,
+                full_text,
+                part,
+                ..
+            } => ReviewScrollAnchor::FileNote(file_path.clone(), full_text.clone(), *part),
+            Self::HunkHeader {
+                file_path,
+                hunk_id,
+                text,
+                ..
+            } => ReviewScrollAnchor::HunkHeader(
+                file_path.clone(),
+                if hunk_id.is_empty() {
+                    text.clone()
+                } else {
+                    hunk_id.clone()
+                },
+            ),
+            Self::DiffLine {
+                file_path,
+                line_row,
+                part,
+                ..
+            } => ReviewScrollAnchor::DiffLine(file_path.clone(), *line_row, *part),
+        }
+    }
+
+    fn closest_part_match(&self, other: &Self) -> Option<(usize, usize)> {
+        match (self, other) {
+            (
+                Self::DiffLine {
+                    file_path: p1,
+                    line_row: l1,
+                    part: old_part,
+                    ..
+                },
+                Self::DiffLine {
+                    file_path: p2,
+                    line_row: l2,
+                    part: new_part,
+                    ..
+                },
+            ) if p1 == p2 && l1 == l2 => Some((*old_part, *new_part)),
+            (
+                Self::FileNote {
+                    file_path: p1,
+                    full_text: t1,
+                    part: old_part,
+                    ..
+                },
+                Self::FileNote {
+                    file_path: p2,
+                    full_text: t2,
+                    part: new_part,
+                    ..
+                },
+            ) if p1 == p2 && t1 == t2 => Some((*old_part, *new_part)),
+            (
+                Self::Finding {
+                    file_path: p1,
+                    finding: f1,
+                    part: old_part,
+                    ..
+                },
+                Self::Finding {
+                    file_path: p2,
+                    finding: f2,
+                    part: new_part,
+                    ..
+                },
+            ) if p1 == p2
+                && f1.file == f2.file
+                && f1.line == f2.line
+                && f1.comment == f2.comment =>
+            {
+                Some((*old_part, *new_part))
+            }
+            (
+                Self::Notice {
+                    full_text: t1,
+                    part: old_part,
+                    ..
+                },
+                Self::Notice {
+                    full_text: t2,
+                    part: new_part,
+                    ..
+                },
+            ) if t1 == t2 => Some((*old_part, *new_part)),
+            _ => None,
+        }
+    }
+}
+
+/// Cached virtualized rows for the Review list plus precomputed horizontal sizing metadata
+/// (populated only in horizontal-scroll mode).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReviewRows {
+    pub rows: Vec<ReviewRow>,
+    /// Maximum display-column width across unwrapped diff lines (including gutters and sign),
+    /// or `None` when wrapped or no diff lines are open.
+    pub widest_diff_cols: Option<usize>,
+    /// Index of a cheap row (preferring a `HunkHeader`) passed to `with_width_from_item`
+    /// so GPUI measures row height and `min_w` without shaping huge diff lines.
+    pub measure_row: Option<usize>,
+}
+
+/// Finds the new row index corresponding to `old_rows[top_index]` so vertical scroll
+/// stays anchored when rows are inserted/removed above the viewport or re-wrapped.
+///
+/// Matches exact anchor (including wrapped `part`), then falls back to the closest
+/// wrapped `part` of the same item, then falls back to the item's file header row.
+#[must_use]
+pub fn anchored_review_scroll_index(
+    old_rows: &[ReviewRow],
+    new_rows: &[ReviewRow],
+    top_index: usize,
+) -> Option<usize> {
+    let old_row = old_rows.get(top_index)?;
+    let anchor = old_row.scroll_anchor();
+    if let Some(pos) = new_rows.iter().position(|r| r.scroll_anchor() == anchor) {
+        return Some(pos);
+    }
+    if let Some((pos, _)) = new_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            old_row
+                .closest_part_match(r)
+                .map(|(old_p, new_p)| (idx, new_p.abs_diff(old_p)))
+        })
+        .min_by_key(|(_, diff)| *diff)
+    {
+        return Some(pos);
+    }
+    let path = old_row.file_path()?;
+    new_rows.iter().position(|r| {
+        matches!(r, ReviewRow::ChangeFile { entry, .. } if entry.path == path)
+            || matches!(r, ReviewRow::WorktreeFile { path: p, .. } if p == path)
+    })
+}
+
+fn display_cols(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+fn format_review_finding_text(finding: &ReviewFinding, place: &str) -> String {
+    let tag = match finding.severity {
+        ReviewSeverity::Critical => "CRITICAL",
+        ReviewSeverity::Warning => "WARN",
+        ReviewSeverity::Info => "INFO",
+    };
+    format!(
+        "[{tag}] {}{}",
+        sanitize_single_line(place),
+        sanitize_single_line(&finding.comment)
+    )
+}
+
+fn change_attribution_note(attribution: ChangeAttribution) -> &'static str {
+    match attribution {
+        ChangeAttribution::AlreadyChanged => "Already changed",
+        ChangeAttribution::ChangedDuringSession => "Changed during session",
+        ChangeAttribution::OriginUnknown => "Origin unknown",
+    }
+}
+
+fn file_gutter_digits(file: &FileDiff) -> usize {
+    let last_number = file
+        .hunks
+        .iter()
+        .map(|h| (h.old_start + h.old_lines).max(h.new_start + h.new_lines))
+        .max()
+        .unwrap_or(0);
+    last_number.to_string().len().max(3)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReviewRowsKey {
+    mode: ReviewListMode,
+    data_rev: u64,
+    pane_cols: usize,
+    wrap_code: bool,
+    tab_width: u8,
+    line_numbers: bool,
 }
 
 /// The lines of a hunk with their line numbers in the old and the new file.
@@ -948,7 +1344,7 @@ impl BranchReview {
             self.awaiting_summary = None;
             let prev_revisions = self.comparison.as_ref().and_then(|c| c.revisions.as_ref());
             if prev_revisions != comparison.revisions.as_ref() {
-                self.list.collapse_all();
+                self.list.reset_expanded();
                 self.awaiting_detail.clear();
             }
             self.comparison = Some(comparison);
@@ -980,18 +1376,28 @@ pub struct DiffPanelState {
     pub worktree_expanded: HashSet<String>,
     /// Worktree file paths already seen, so auto-opening happens at most once per path.
     worktree_seen: HashSet<String>,
-    /// Worktree files that show every line, past [`MAX_INLINE_DIFF_LINES`].
-    pub worktree_show_all: HashSet<String>,
     /// Selected diff lines in worktree mode: path, anchor row and end row.
     worktree_selected: Option<(String, usize, usize)>,
     /// Hunks that were merged, for each worktree. A diff still contains them, because it
     /// always starts at the commit that the worktree was made from.
     merged_hunks: HashMap<String, HashSet<String>>,
+    /// The tab's own wrap choice, with the preference it was made against.
+    wrap_override: Option<(bool, bool)>,
+    /// Monotonic counter bumped on structural worktree list changes to invalidate cached rows.
+    worktree_revision: u64,
+    /// Cached flattened virtualized rows for the active Review mode.
+    review_rows_cache: Option<(ReviewRowsKey, Arc<ReviewRows>)>,
+    /// Index of the keyboard-focused interactive row in the virtualized Review list, if any.
+    pub focused_row: Option<usize>,
     /// The connection ended, so the diff can be out of date and no requested one arrives.
     outdated: bool,
 }
 
 impl DiffPanelState {
+    fn bump_worktree(&mut self) {
+        self.worktree_revision = self.worktree_revision.wrapping_add(1);
+    }
+
     /// Clears all diff and review state (used on session switch), but remembers merged hunks.
     pub fn reset(&mut self) {
         self.worktree_id = None;
@@ -1002,8 +1408,10 @@ impl DiffPanelState {
         self.last_merge_report = None;
         self.branch = BranchReview::default();
         self.header_menu = false;
-        self.collapse_all_worktree();
+        self.reset_worktree_expanded();
         self.reset_session_changes();
+        self.review_rows_cache = None;
+        self.focused_row = None;
     }
 
     /// Clears only the `SessionChanges` summary/detail projection and awaited branch requests.
@@ -1011,6 +1419,8 @@ impl DiffPanelState {
         self.checkout = None;
         self.changes.clear();
         self.branch.clear_awaited();
+        self.review_rows_cache = None;
+        self.focused_row = None;
     }
 
     /// Focuses and expands a specific changed file path in the Review tab.
@@ -1018,6 +1428,7 @@ impl DiffPanelState {
         self.changes.focus_path(path);
         if self.files.iter().any(|f| f.path == path) {
             self.worktree_expanded.insert(path.to_string());
+            self.bump_worktree();
         }
     }
 
@@ -1063,7 +1474,7 @@ impl DiffPanelState {
             self.worktree_id = None;
             self.requested_worktree_id = None;
             self.review = None;
-            self.collapse_all_worktree();
+            self.reset_worktree_expanded();
         }
         self.checkout = Some(checkout);
         self.changes.apply_status(status);
@@ -1077,7 +1488,7 @@ impl DiffPanelState {
             self.files.clear();
             self.accepted_hunks.clear();
             self.review = None;
-            self.collapse_all_worktree();
+            self.reset_worktree_expanded();
         }
         self.requested_worktree_id = worktree_id;
         self.outdated = false;
@@ -1123,7 +1534,7 @@ impl DiffPanelState {
 
         let is_refresh = self.worktree_id.as_deref() == Some(worktree_id.as_str());
         if !is_refresh {
-            self.collapse_all_worktree();
+            self.reset_worktree_expanded();
         } else {
             self.worktree_expanded
                 .retain(|path| files.iter().any(|f| &f.path == path));
@@ -1144,6 +1555,7 @@ impl DiffPanelState {
             .collect();
         self.worktree_id = Some(worktree_id);
         self.files = files;
+        self.bump_worktree();
     }
 
     /// Returns `true` when the Review tab is showing the managed worktree diff list.
@@ -1152,22 +1564,52 @@ impl DiffPanelState {
         !self.branch.active && self.worktree_id.is_some() && !self.files.is_empty()
     }
 
+    /// Returns the active list mode currently shown by this Review tab.
+    #[must_use]
+    pub fn active_review_mode(&self) -> ReviewListMode {
+        if self.branch.active {
+            ReviewListMode::Branch
+        } else if self.shows_worktree_diff() {
+            ReviewListMode::Worktree
+        } else {
+            ReviewListMode::WorkingTree
+        }
+    }
+
+    /// Whether this Review tab wraps long diff lines.
+    #[must_use]
+    pub fn wraps(&self, view: &FilesConfig) -> bool {
+        match self.wrap_override {
+            Some((wrap, preference)) if preference == view.word_wrap => wrap,
+            _ => view.word_wrap,
+        }
+    }
+
+    /// Flips line wrapping for this Review tab until the global preference changes.
+    pub fn toggle_wrap(&mut self, view: &FilesConfig) {
+        self.wrap_override = Some((!self.wraps(view), view.word_wrap));
+    }
+
     /// Opens newly seen worktree files up to [`MAX_AUTO_EXPANDED_FILES`] when `open` is true.
     pub fn open_new_worktree_files(&mut self, open: bool) {
+        let mut changed = false;
         for file in &self.files {
             if self.worktree_seen.insert(file.path.clone())
                 && open
                 && self.worktree_expanded.len() < MAX_AUTO_EXPANDED_FILES
             {
                 self.worktree_expanded.insert(file.path.clone());
+                changed = true;
             }
+        }
+        if changed {
+            self.bump_worktree();
         }
     }
 
     /// Toggles expansion for `path` in the worktree file list.
     pub fn toggle_worktree_expand(&mut self, path: &str) -> bool {
-        if self.worktree_expanded.remove(path) {
-            self.worktree_show_all.remove(path);
+        let now_open = if self.worktree_expanded.remove(path) {
             self.worktree_selected
                 .take_if(|(selected, ..)| selected == path);
             false
@@ -1175,8 +1617,10 @@ impl DiffPanelState {
             self.worktree_expanded.insert(path.to_string());
             true
         } else {
-            false
-        }
+            return false;
+        };
+        self.bump_worktree();
+        now_open
     }
 
     /// Returns `true` if `path` is currently expanded in the worktree file list.
@@ -1185,12 +1629,456 @@ impl DiffPanelState {
         self.worktree_expanded.contains(path)
     }
 
-    /// Collapses every expanded worktree file and clears worktree line selection.
+    /// Collapses every expanded worktree file and clears worktree line selection,
+    /// remembering seen files so a refresh does not immediately re-open them.
     pub fn collapse_all_worktree(&mut self) {
         self.worktree_expanded.clear();
-        self.worktree_seen.clear();
-        self.worktree_show_all.clear();
         self.worktree_selected = None;
+        self.bump_worktree();
+    }
+
+    fn reset_worktree_expanded(&mut self) {
+        self.worktree_expanded.clear();
+        self.worktree_seen.clear();
+        self.worktree_selected = None;
+        self.bump_worktree();
+    }
+
+    /// Returns `true` if `row` is an interactive keyboard focus target in the virtualized list.
+    #[must_use]
+    pub fn is_row_focusable(&self, row: &ReviewRow) -> bool {
+        match row {
+            ReviewRow::ChangeFile { entry, .. } => has_inline_diff(entry),
+            ReviewRow::WorktreeFile { .. } => true,
+            ReviewRow::HunkHeader {
+                interactive: true,
+                hunk_id,
+                ..
+            } => !self.is_hunk_merged(hunk_id),
+            _ => false,
+        }
+    }
+
+    /// Moves keyboard focus to the next (`forward == true`) or previous (`forward == false`)
+    /// focusable row in `rows`. Returns `None` and clears `focused_row` when stepping past
+    /// the boundary so `Tab` / `Shift+Tab` can exit the list cleanly.
+    pub fn step_review_focus(&mut self, rows: &[ReviewRow], forward: bool) -> Option<usize> {
+        let next = match self.focused_row {
+            None if forward => rows.iter().position(|r| self.is_row_focusable(r)),
+            None => rows.iter().rposition(|r| self.is_row_focusable(r)),
+            Some(cur) if forward => rows
+                .iter()
+                .enumerate()
+                .skip(cur.saturating_add(1))
+                .find(|(_, r)| self.is_row_focusable(r))
+                .map(|(i, _)| i),
+            Some(cur) => rows
+                .iter()
+                .enumerate()
+                .take(cur.min(rows.len()))
+                .rev()
+                .find(|(_, r)| self.is_row_focusable(r))
+                .map(|(i, _)| i),
+        };
+        self.focused_row = next;
+        next
+    }
+
+    /// Moves keyboard focus with `Down` (`down == true`) or `Up` (`down == false`),
+    /// clamping at the first or last focusable row instead of leaving the list.
+    pub fn move_review_focus_arrow(&mut self, rows: &[ReviewRow], down: bool) -> Option<usize> {
+        let target = match self.focused_row {
+            None if down => rows.iter().position(|r| self.is_row_focusable(r)),
+            None => rows.iter().rposition(|r| self.is_row_focusable(r)),
+            Some(cur) if down => rows
+                .iter()
+                .enumerate()
+                .skip(cur.saturating_add(1))
+                .find(|(_, r)| self.is_row_focusable(r))
+                .map(|(i, _)| i)
+                .or_else(|| rows.iter().rposition(|r| self.is_row_focusable(r))),
+            Some(cur) => rows
+                .iter()
+                .enumerate()
+                .take(cur.min(rows.len()))
+                .rev()
+                .find(|(_, r)| self.is_row_focusable(r))
+                .map(|(i, _)| i)
+                .or_else(|| rows.iter().position(|r| self.is_row_focusable(r))),
+        };
+        self.focused_row = target;
+        target
+    }
+
+    /// Jumps keyboard focus to the first (`first == true`) or last focusable row (`Home`/`End`).
+    pub fn focus_review_edge(&mut self, rows: &[ReviewRow], first: bool) -> Option<usize> {
+        let target = if first {
+            rows.iter().position(|r| self.is_row_focusable(r))
+        } else {
+            rows.iter().rposition(|r| self.is_row_focusable(r))
+        };
+        self.focused_row = target;
+        target
+    }
+
+    /// Clears `focused_row` if it no longer points to a focusable row in `rows`.
+    pub fn clamp_review_focus(&mut self, rows: &[ReviewRow]) {
+        if let Some(cur) = self.focused_row
+            && rows.get(cur).is_none_or(|r| !self.is_row_focusable(r))
+        {
+            self.focused_row = None;
+        }
+    }
+
+    /// Builds or returns the cached flat virtualized rows for the active Review mode.
+    ///
+    /// `total_cols` is the available character column width of the diff pane (used to wrap
+    /// notices, failure reasons, and findings in all modes, and code lines when wrapping is on).
+    /// When code wrapping is off, `widest_diff_cols` records the widest unwrapped diff line in
+    /// display columns and `measure_row` identifies a cheap row for `uniform_list` sizing.
+    pub fn review_rows(&mut self, total_cols: usize, view: &FilesConfig) -> Arc<ReviewRows> {
+        let mode = self.active_review_mode();
+        let wrap_code = self.wraps(view);
+        let pane_cols = total_cols.max(20);
+        let data_rev = match mode {
+            ReviewListMode::WorkingTree => self.changes.revision(),
+            ReviewListMode::Branch => self.branch.list.revision(),
+            ReviewListMode::Worktree => self.worktree_revision,
+        };
+        let key = ReviewRowsKey {
+            mode,
+            data_rev,
+            pane_cols,
+            wrap_code,
+            tab_width: view.tab_width,
+            line_numbers: view.line_numbers,
+        };
+        if let Some((cached_key, cached)) = &self.review_rows_cache
+            && *cached_key == key
+        {
+            return Arc::clone(cached);
+        }
+
+        let built = Arc::new(self.build_review_rows(mode, pane_cols, wrap_code, view));
+        self.review_rows_cache = Some((key, Arc::clone(&built)));
+        built
+    }
+
+    fn build_review_rows(
+        &self,
+        mode: ReviewListMode,
+        pane_cols: usize,
+        wrap_code: bool,
+        view: &FilesConfig,
+    ) -> ReviewRows {
+        let note_cols = pane_cols.saturating_sub(2).max(20);
+        let mut rows = Vec::new();
+        let mut widest_diff_cols: Option<usize> = None;
+        let mut measure_row: Option<usize> = None;
+
+        let push_notice = |rows: &mut Vec<ReviewRow>, full_text: String, tone: ReviewNoteTone| {
+            for (part, text) in wrap_columns(&full_text, note_cols).into_iter().enumerate() {
+                rows.push(ReviewRow::Notice {
+                    full_text: full_text.clone(),
+                    text,
+                    part,
+                    tone,
+                });
+            }
+        };
+
+        let push_file_note = |rows: &mut Vec<ReviewRow>,
+                              file_path: &str,
+                              full_text: String,
+                              tone: ReviewNoteTone| {
+            for (part, text) in wrap_columns(&full_text, note_cols).into_iter().enumerate() {
+                rows.push(ReviewRow::FileNote {
+                    file_path: file_path.to_string(),
+                    full_text: full_text.clone(),
+                    text,
+                    part,
+                    tone,
+                });
+            }
+        };
+
+        let push_finding = |rows: &mut Vec<ReviewRow>,
+                            file_path: Option<String>,
+                            finding: &ReviewFinding,
+                            place: &str,
+                            in_code_block: bool| {
+            let full_text = format_review_finding_text(finding, place);
+            let parts = wrap_columns(&full_text, note_cols);
+            let last_part = parts.len().saturating_sub(1);
+            for (part, text) in parts.into_iter().enumerate() {
+                let edge = if in_code_block {
+                    DiffBlockEdge::default()
+                } else {
+                    DiffBlockEdge {
+                        first: part == 0,
+                        last: part == last_part,
+                    }
+                };
+                rows.push(ReviewRow::Finding {
+                    file_path: file_path.clone(),
+                    finding: finding.clone(),
+                    full_text: full_text.clone(),
+                    text,
+                    part,
+                    in_code_block,
+                    edge,
+                });
+            }
+        };
+
+        let push_diff_block = |rows: &mut Vec<ReviewRow>,
+                               widest_diff_cols: &mut Option<usize>,
+                               measure_row: &mut Option<usize>,
+                               file_idx: usize,
+                               file: &FileDiff,
+                               worktree_mode: bool| {
+            let gutter_digits = file_gutter_digits(file);
+            let gutter_cols = if view.line_numbers {
+                2 * (gutter_digits + 1)
+            } else {
+                0
+            };
+            let sign_cols = 2usize;
+            let file_code_cols = if wrap_code {
+                pane_cols.saturating_sub(gutter_cols + sign_cols).max(20)
+            } else {
+                usize::MAX
+            };
+            let block_start = rows.len();
+            let mut row_idx = 0usize;
+
+            for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+                let hunk_row_idx = rows.len();
+                let header_text = format!(
+                    "@@ -{},{} +{},{} @@",
+                    hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+                );
+                rows.push(ReviewRow::HunkHeader {
+                    file_idx,
+                    file_path: file.path.clone(),
+                    hunk_idx,
+                    hunk_id: hunk.id.clone(),
+                    text: header_text,
+                    interactive: worktree_mode,
+                    edge: DiffBlockEdge::default(),
+                });
+
+                let hunk_findings = if worktree_mode {
+                    self.findings_for_hunk(&file.path, hunk)
+                } else {
+                    Vec::new()
+                };
+
+                for (old_line, new_line, line) in numbered_lines(hunk) {
+                    let expanded = if worktree_mode {
+                        whole_diff_text(&line.content, view.tab_width)
+                    } else {
+                        review_diff_text(&line.content, view.tab_width)
+                    };
+                    if wrap_code {
+                        for (part, text) in wrap_columns(&expanded, file_code_cols)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            rows.push(ReviewRow::DiffLine {
+                                file_idx,
+                                file_path: file.path.clone(),
+                                line_row: row_idx,
+                                part,
+                                old_line,
+                                new_line,
+                                kind: line.kind,
+                                text: SharedString::from(text),
+                                gutter_digits,
+                                edge: DiffBlockEdge::default(),
+                            });
+                        }
+                    } else {
+                        let width_cols = gutter_cols + sign_cols + display_cols(&expanded);
+                        if widest_diff_cols.is_none_or(|best| width_cols > best) {
+                            *widest_diff_cols = Some(width_cols);
+                        }
+                        if measure_row.is_none() {
+                            *measure_row = Some(hunk_row_idx);
+                        }
+                        rows.push(ReviewRow::DiffLine {
+                            file_idx,
+                            file_path: file.path.clone(),
+                            line_row: row_idx,
+                            part: 0,
+                            old_line,
+                            new_line,
+                            kind: line.kind,
+                            text: SharedString::from(expanded),
+                            gutter_digits,
+                            edge: DiffBlockEdge::default(),
+                        });
+                    }
+                    if let Some(new_line_no) = new_line {
+                        let place = format!("L{new_line_no}: ");
+                        for finding in hunk_findings
+                            .iter()
+                            .filter(|f| f.line.map(|n| n as usize) == Some(new_line_no))
+                        {
+                            push_finding(rows, Some(file.path.clone()), finding, &place, true);
+                        }
+                    }
+                    row_idx += 1;
+                }
+            }
+
+            if rows.len() > block_start {
+                rows[block_start].set_edge_first();
+                if let Some(last) = rows.last_mut() {
+                    last.set_edge_last();
+                }
+            }
+        };
+
+        match mode {
+            ReviewListMode::Worktree => {
+                for finding in self.findings_for_unknown_files() {
+                    let place = format!("{}: ", finding.file);
+                    push_finding(&mut rows, None, finding, &place, false);
+                }
+                for (file_idx, file) in self.files.iter().enumerate() {
+                    let expanded = self.is_worktree_expanded(&file.path);
+                    let (added, removed) = file_diff_line_counts(file);
+                    let findings_count = self.findings_for_file(&file.path).len()
+                        + file
+                            .hunks
+                            .iter()
+                            .map(|h| self.findings_for_hunk(&file.path, h).len())
+                            .sum::<usize>();
+                    rows.push(ReviewRow::WorktreeFile {
+                        file_idx,
+                        path: file.path.clone(),
+                        status: file.status,
+                        added,
+                        removed,
+                        total_hunks: file.hunks.len(),
+                        findings_count,
+                        expanded,
+                    });
+                    if expanded {
+                        for finding in self.findings_for_file(&file.path) {
+                            push_finding(&mut rows, Some(file.path.clone()), finding, "", false);
+                        }
+                        if file.hunks.is_empty() {
+                            push_file_note(
+                                &mut rows,
+                                &file.path,
+                                "No line changes.".to_string(),
+                                ReviewNoteTone::Muted,
+                            );
+                        } else {
+                            push_diff_block(
+                                &mut rows,
+                                &mut widest_diff_cols,
+                                &mut measure_row,
+                                file_idx,
+                                file,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+            ReviewListMode::WorkingTree | ReviewListMode::Branch => {
+                let branch_mode = mode == ReviewListMode::Branch;
+                let list = if branch_mode {
+                    &self.branch.list
+                } else {
+                    &self.changes
+                };
+                if let Some(ChangesViewState::Summary { files, partial }) = &list.state {
+                    if *partial {
+                        push_notice(
+                            &mut rows,
+                            "Partial results: showing changes within the review budget."
+                                .to_string(),
+                            ReviewNoteTone::Warning,
+                        );
+                    }
+                    for (file_idx, file) in files.iter().enumerate() {
+                        let expanded = list.is_expanded(&file.path);
+                        rows.push(ReviewRow::ChangeFile {
+                            file_idx,
+                            entry: file.clone(),
+                            expanded,
+                        });
+                        if !expanded {
+                            continue;
+                        }
+                        let mut about: Vec<String> = Vec::new();
+                        if let Some(old) = &file.old_path {
+                            about.push(format!("Renamed from {}", sanitize_single_line(old)));
+                        }
+                        if !branch_mode {
+                            about.push(change_attribution_note(file.attribution).to_string());
+                            if file.untracked {
+                                about.push("Untracked".to_string());
+                            }
+                        }
+                        if !about.is_empty() {
+                            push_file_note(
+                                &mut rows,
+                                &file.path,
+                                about.join(" · "),
+                                ReviewNoteTone::Muted,
+                            );
+                        }
+                        match list.expanded.get(&file.path) {
+                            Some(FileDetail::Ready(detail)) if detail.file.hunks.is_empty() => {
+                                push_file_note(
+                                    &mut rows,
+                                    &file.path,
+                                    "No line changes.".to_string(),
+                                    ReviewNoteTone::Muted,
+                                );
+                            }
+                            Some(FileDetail::Ready(detail)) => {
+                                push_diff_block(
+                                    &mut rows,
+                                    &mut widest_diff_cols,
+                                    &mut measure_row,
+                                    file_idx,
+                                    &detail.file,
+                                    false,
+                                );
+                            }
+                            Some(FileDetail::Failed(reason)) => {
+                                push_file_note(
+                                    &mut rows,
+                                    &file.path,
+                                    sanitize_single_line(reason),
+                                    ReviewNoteTone::Warning,
+                                );
+                            }
+                            _ => {
+                                push_file_note(
+                                    &mut rows,
+                                    &file.path,
+                                    "Loading diff…".to_string(),
+                                    ReviewNoteTone::Muted,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ReviewRows {
+            rows,
+            widest_diff_cols,
+            measure_row,
+        }
     }
 
     /// Selects a diff line of `path` in worktree mode, or extends the selection to it.
@@ -1238,6 +2126,20 @@ impl DiffPanelState {
             removed = removed.saturating_add(r);
         }
         Some((self.files.len(), added, removed))
+    }
+
+    /// Returns `(file_path, start_row, end_row)` for the active diff line selection, if any.
+    #[must_use]
+    pub fn selected_diff_selection(&self) -> Option<(&str, usize, usize)> {
+        if self.branch.active {
+            self.branch.list.selected_info()
+        } else if self.shows_worktree_diff() {
+            self.worktree_selected
+                .as_ref()
+                .map(|(path, a, b)| (path.as_str(), *a.min(b), *a.max(b)))
+        } else {
+            self.changes.selected_info()
+        }
     }
 
     /// Returns the plain text of the currently selected diff lines in the active Review view.
@@ -1300,6 +2202,7 @@ impl DiffPanelState {
             && self.requested_worktree_id.as_deref() == Some(review.worktree_id.as_str());
         if matches_active || matches_expected {
             self.review = Some(review);
+            self.bump_worktree();
         }
     }
 
@@ -2609,6 +3512,18 @@ pub const fn tool_min_width(tab: RightPaneTab) -> f32 {
     }
 }
 
+/// Returns the minimum logical width required to show `left` and `right` side by side,
+/// applying hysteresis (`+ SPLIT_ENTER_SPARE_PX`) when entering split view.
+#[must_use]
+pub fn split_required_width(left: RightPaneTab, right: RightPaneTab, currently_split: bool) -> f32 {
+    let base = tool_min_width(left) + tool_min_width(right) + SPLIT_GUTTER_PX;
+    if currently_split {
+        base
+    } else {
+        base + SPLIT_ENTER_SPARE_PX
+    }
+}
+
 /// Returns `true` when two tools fit side by side inside `inner_width` using
 /// hysteresis (`enter = min_l + min_r + gutter + 24`, `exit = min_l + min_r + gutter`).
 #[must_use]
@@ -2618,13 +3533,26 @@ pub fn can_show_split(
     inner_width: f32,
     currently_split: bool,
 ) -> bool {
-    let base = tool_min_width(left) + tool_min_width(right) + SPLIT_GUTTER_PX;
-    let threshold = if currently_split {
-        base
-    } else {
-        base + SPLIT_ENTER_SPARE_PX
-    };
-    inner_width >= threshold
+    inner_width >= split_required_width(left, right, currently_split)
+}
+
+/// Action represented by one row in the right-pane `Split with…` menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitMenuAction {
+    SingleView,
+    SplitWith(u64),
+}
+
+/// Pure row description for the right-pane `Split with…` menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitMenuItem {
+    pub action: SplitMenuAction,
+    /// True on the single row representing the currently visible mode or pair.
+    pub active: bool,
+    /// False when the pane is too narrow to show this split pair.
+    pub enabled: bool,
+    /// Required pane width in logical px when `!enabled`.
+    pub required_width: Option<f32>,
 }
 
 /// Computes the pixel widths `(left_w, right_w)` for a visible split pair,
@@ -2705,6 +3633,8 @@ pub struct RightPaneState {
     pub split_divider_fractions: HashMap<(u64, u64), f32>,
     /// Whether the `Split with…` popover is open.
     pub split_menu_open: bool,
+    /// Highlighted row in the open `Split with…` popover.
+    pub split_menu_selected: usize,
     /// Suppresses immediate re-pairing after closing one member of a split pair.
     suppress_auto_split_after_close: bool,
     pub checkpoints: CheckpointsPanelState,
@@ -2742,6 +3672,7 @@ impl Default for RightPaneState {
             last_distinct_tab_id: None,
             split_divider_fractions: HashMap::new(),
             split_menu_open: false,
+            split_menu_selected: 0,
             suppress_auto_split_after_close: false,
             checkpoints: CheckpointsPanelState::default(),
             side_chats: HashMap::new(),
@@ -3374,9 +4305,19 @@ impl RightPaneState {
         if active_id == partner_id || !self.tab_entries.iter().any(|e| e.id == partner_id) {
             return;
         }
+        let already_active_pair = self.last_split_visible
+            && !self.single_view_preference
+            && !self.suppress_auto_split_after_close
+            && matches!(
+                self.split_pair,
+                Some((l, r))
+                    if (l == active_id && r == partner_id) || (l == partner_id && r == active_id)
+            );
         self.single_view_preference = false;
         self.suppress_auto_split_after_close = false;
-        self.split_pair = Some((active_id, partner_id));
+        if !already_active_pair {
+            self.split_pair = Some((active_id, partner_id));
+        }
         self.last_distinct_tab_id = Some(partner_id);
         self.split_menu_open = false;
     }
@@ -3392,11 +4333,69 @@ impl RightPaneState {
         self.split_menu_open = false;
     }
 
+    /// Builds the ordered `Split with…` menu rows for the focused tab at `inner_width`.
+    /// Exactly one row has `active == true` whenever a tab is active.
+    #[must_use]
+    pub fn split_menu_items(&self, inner_width: f32) -> Vec<SplitMenuItem> {
+        let Some(active) = self.active_entry() else {
+            return Vec::new();
+        };
+        let (vis_left, vis_right) = self.current_visible_ids();
+        let currently_split = vis_left.is_some() && vis_right.is_some();
+        let active_partner_id = if currently_split {
+            if vis_left == Some(active.id) {
+                vis_right
+            } else if vis_right == Some(active.id) {
+                vis_left
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut items = Vec::with_capacity(self.tab_entries.len());
+        items.push(SplitMenuItem {
+            action: SplitMenuAction::SingleView,
+            active: active_partner_id.is_none(),
+            enabled: true,
+            required_width: None,
+        });
+        for entry in self
+            .tab_entries
+            .iter()
+            .copied()
+            .filter(|e| e.id != active.id)
+        {
+            let is_active_partner = active_partner_id == Some(entry.id);
+            let required = split_required_width(active.kind, entry.kind, currently_split);
+            let enabled = is_active_partner
+                || can_show_split(active.kind, entry.kind, inner_width, currently_split);
+            items.push(SplitMenuItem {
+                action: SplitMenuAction::SplitWith(entry.id),
+                active: is_active_partner,
+                enabled,
+                required_width: (!enabled).then_some(required),
+            });
+        }
+        items
+    }
+
     /// Toggles the `Split with…` popover.
     pub fn toggle_split_menu(&mut self) {
         self.split_menu_open = !self.split_menu_open;
         if self.split_menu_open {
             self.tab_overflow_open = false;
+            self.split_menu_selected = 0;
+        }
+    }
+
+    /// Toggles the `Split with…` popover and highlights the currently active row when opening.
+    pub fn toggle_split_menu_for_width(&mut self, inner_width: f32) {
+        self.split_menu_open = !self.split_menu_open;
+        if self.split_menu_open {
+            self.tab_overflow_open = false;
+            let items = self.split_menu_items(inner_width);
+            self.split_menu_selected = items.iter().position(|i| i.active).unwrap_or(0);
         }
     }
 
@@ -3408,6 +4407,67 @@ impl RightPaneState {
         } else {
             false
         }
+    }
+
+    /// Moves the keyboard highlight in the `Split with…` popover across enabled rows.
+    pub fn move_split_menu_selection(&mut self, delta: isize, inner_width: f32) {
+        let items = self.split_menu_items(inner_width);
+        if items.is_empty() {
+            self.split_menu_selected = 0;
+            return;
+        }
+        let len = items.len() as isize;
+        let mut idx = self.split_menu_selected.min(items.len() - 1) as isize;
+        let step = if delta < 0 { -1 } else { 1 };
+        for _ in 0..items.len() {
+            idx = (idx + step).rem_euclid(len);
+            if items[idx as usize].enabled {
+                self.split_menu_selected = idx as usize;
+                return;
+            }
+        }
+        self.split_menu_selected = 0;
+    }
+
+    /// Moves the keyboard highlight in the `Split with…` popover to the first enabled row.
+    pub fn select_split_menu_first(&mut self, inner_width: f32) {
+        let items = self.split_menu_items(inner_width);
+        self.split_menu_selected = items.iter().position(|i| i.enabled).unwrap_or(0);
+    }
+
+    /// Moves the keyboard highlight in the `Split with…` popover to the last enabled row.
+    pub fn select_split_menu_last(&mut self, inner_width: f32) {
+        let items = self.split_menu_items(inner_width);
+        self.split_menu_selected = items.iter().rposition(|i| i.enabled).unwrap_or(0);
+    }
+
+    /// Executes `action` if it is currently enabled at `inner_width`, closing the menu.
+    pub fn activate_split_menu_action(
+        &mut self,
+        action: SplitMenuAction,
+        inner_width: f32,
+    ) -> bool {
+        let items = self.split_menu_items(inner_width);
+        let Some(item) = items.iter().find(|i| i.action == action) else {
+            return false;
+        };
+        if !item.enabled {
+            return false;
+        }
+        match action {
+            SplitMenuAction::SingleView => self.set_single_view(true),
+            SplitMenuAction::SplitWith(partner_id) => self.split_with(partner_id),
+        }
+        true
+    }
+
+    /// Executes the currently highlighted row in the `Split with…` popover if enabled.
+    pub fn activate_split_menu_selection(&mut self, inner_width: f32) -> bool {
+        let items = self.split_menu_items(inner_width);
+        let Some(item) = items.get(self.split_menu_selected).copied() else {
+            return false;
+        };
+        self.activate_split_menu_action(item.action, inner_width)
     }
 
     /// Returns the stored divider fraction for `(left_id, right_id)`, defaulting to `0.5`.

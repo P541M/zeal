@@ -6,9 +6,11 @@ use zeal_gui::actions::{
 };
 use zeal_gui::palette::PaletteAction;
 use zeal_gui::right_pane::{
-    DiffPanelState, FILE_PAGE_LINES, MAX_AUTO_EXPANDED_FILES, RightPaneTab,
-    build_terminal_input_command, file_diff_line_counts, inline_diff_text, numbered_lines,
-    selected_diff_lines_mention, selected_diff_lines_text, take_inline_lines, whole_diff_text,
+    DiffPanelState, FILE_PAGE_LINES, MAX_AUTO_EXPANDED_FILES, MAX_HIGHLIGHT_LINE_BYTES,
+    ReviewNoteTone, ReviewRow, RightPaneTab, anchored_review_scroll_index,
+    build_terminal_input_command, file_diff_line_counts, numbered_lines,
+    selected_diff_lines_mention, selected_diff_lines_text, should_highlight_diff_line,
+    whole_diff_text,
 };
 use zeal_gui::state::{AttachedFile, ChatBlock, GuiState, PendingWorktreePrompt};
 use zeal_protocol::{
@@ -1331,11 +1333,9 @@ fn worktree_prompt_gating_failure_restore_and_reopen_display() {
 
 #[test]
 fn a_diff_shows_hidden_characters_and_whole_lines() {
-    // Merge review writes these lines, so none is cut. Other Review lists cut long ones.
     let long = format!("    let path = \"{}\"; // \u{202E}end\n", "x".repeat(600));
     let whole = whole_diff_text(&long, 4);
     assert_eq!(whole, long.trim_end().replace('\u{202E}', "<U+202E>"));
-    assert!(inline_diff_text(&long, 4).ends_with('…'));
     assert_eq!(whole_diff_text("x\r", 4), "x<U+000D>");
 }
 
@@ -3067,6 +3067,134 @@ fn split_thresholds() {
     // Closing one visible tab leaves the survivor single without immediately re-pairing.
     right.close_tab_id(term);
     assert_eq!(right.visible_pair(1200.0), (Some(review), None));
+
+    // Reopening a partner restores splitting automatically.
+    let term2 = right.open_new_tab(RightPaneTab::Terminal);
+    assert_eq!(right.visible_pair(1200.0), (Some(review), Some(term2)));
+}
+
+#[test]
+fn split_menu_modes_checks_and_keyboard_navigation() {
+    use zeal_gui::right_pane::{
+        RightPaneState, SplitMenuAction, can_show_split, split_required_width,
+    };
+
+    let mut right = RightPaneState::default();
+    let files = right.open_new_tab(RightPaneTab::Files);
+    let review = right.open_new_tab(RightPaneTab::Diffs);
+    // Wide enough to split Files + Review side by side, then focus Files.
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+    right.activate_tab_id(files);
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+
+    // Exactly one check marks the active pair ("Split with Review"), not Single view.
+    right.toggle_split_menu_for_width(800.0);
+    assert!(right.split_menu_open);
+    let items = right.split_menu_items(800.0);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items.iter().filter(|i| i.active).count(), 1);
+    assert_eq!(items[0].action, SplitMenuAction::SingleView);
+    assert!(!items[0].active);
+    assert!(items[0].enabled);
+    assert_eq!(items[1].action, SplitMenuAction::SplitWith(review));
+    assert!(items[1].active);
+    assert!(items[1].enabled);
+    assert_eq!(items[1].required_width, None);
+    assert_eq!(right.split_menu_selected, 1);
+
+    // Choosing Single view leaves only the focused tool visible, retains both tabs, and closes menu.
+    assert!(right.activate_split_menu_action(SplitMenuAction::SingleView, 800.0));
+    assert!(!right.split_menu_open);
+    assert_eq!(right.active_tab_id, Some(files));
+    assert_eq!(right.tab_entries.len(), 2);
+    assert_eq!(right.visible_pair(800.0), (Some(files), None));
+
+    // Reopening menu in Single view moves the single check to "Single view".
+    right.toggle_split_menu_for_width(800.0);
+    let items = right.split_menu_items(800.0);
+    assert_eq!(items.iter().filter(|i| i.active).count(), 1);
+    assert!(items[0].active);
+    assert!(!items[1].active);
+    assert!(items[1].enabled);
+    assert_eq!(right.split_menu_selected, 0);
+
+    // Choosing Split with Review brings Files and Review side by side and closes menu.
+    assert!(right.activate_split_menu_action(SplitMenuAction::SplitWith(review), 800.0));
+    assert!(!right.split_menu_open);
+    assert_eq!(right.active_tab_id, Some(files));
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+
+    // Focusing the right partner and choosing the already-active pair keeps order stable and closes.
+    right.activate_tab_id(review);
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+    right.toggle_split_menu_for_width(800.0);
+    assert!(right.activate_split_menu_action(SplitMenuAction::SplitWith(files), 800.0));
+    assert!(!right.split_menu_open);
+    assert_eq!(right.active_tab_id, Some(review));
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+
+    // Switching to another partner keeps focus and retains all open tabs.
+    right.activate_tab_id(files);
+    let term = right.open_new_tab(RightPaneTab::Terminal);
+    right.activate_tab_id(files);
+    right.split_with(term);
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(term)));
+    let items = right.split_menu_items(800.0);
+    assert_eq!(items.iter().filter(|i| i.active).count(), 1);
+    assert!(
+        items
+            .iter()
+            .any(|i| i.action == SplitMenuAction::SplitWith(term) && i.active)
+    );
+    assert!(right.activate_split_menu_action(SplitMenuAction::SplitWith(review), 800.0));
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+    assert_eq!(right.active_tab_id, Some(files));
+    assert_eq!(right.tab_entries.len(), 3);
+
+    // Resizing below exit threshold collapses split; disabled partner reports the exact enter threshold.
+    assert_eq!(right.visible_pair(687.0), (Some(files), None));
+    assert_eq!(right.visible_pair(711.0), (Some(files), None));
+    assert!(!can_show_split(
+        RightPaneTab::Files,
+        RightPaneTab::Diffs,
+        711.0,
+        false
+    ));
+    let expected_req = split_required_width(RightPaneTab::Files, RightPaneTab::Diffs, false);
+    assert_eq!(expected_req, 712.0);
+    let narrow_items = right.split_menu_items(711.0);
+    assert_eq!(narrow_items.iter().filter(|i| i.active).count(), 1);
+    assert!(narrow_items[0].active);
+    let review_item = narrow_items
+        .iter()
+        .find(|i| i.action == SplitMenuAction::SplitWith(review))
+        .expect("review item");
+    assert!(!review_item.active);
+    assert!(!review_item.enabled);
+    assert_eq!(review_item.required_width, Some(712.0));
+    // Disabled partner action is rejected and keeps menu open.
+    right.toggle_split_menu_for_width(711.0);
+    assert!(!right.activate_split_menu_action(SplitMenuAction::SplitWith(review), 711.0));
+    assert!(right.split_menu_open);
+
+    // Keyboard navigation skips disabled rows, Escape dismisses without changing layout.
+    right.move_split_menu_selection(1, 711.0);
+    let term_idx = narrow_items
+        .iter()
+        .position(|i| i.action == SplitMenuAction::SplitWith(term))
+        .expect("term item");
+    // Files (320) + Terminal (320) + gutter (8) + spare (24) = 672 <= 711, so Terminal IS enabled.
+    assert_eq!(right.split_menu_selected, term_idx);
+    assert!(right.close_split_menu());
+    assert!(!right.split_menu_open);
+    assert_eq!(right.visible_pair(711.0), (Some(files), None));
+
+    // Reopen and commit via keyboard selection.
+    right.toggle_split_menu_for_width(711.0);
+    right.move_split_menu_selection(1, 711.0);
+    assert!(right.activate_split_menu_selection(711.0));
+    assert!(!right.split_menu_open);
+    assert_eq!(right.visible_pair(711.0), (Some(files), Some(term)));
 }
 
 #[test]
@@ -5273,15 +5401,6 @@ fn review_files_expand_independently_and_refresh_open_diffs() {
     ));
     assert!(!state.right_pane.active_diffs().changes.is_expanded("a.rs"));
 
-    // Open files share one line budget, and a very long line is cut.
-    let file = &sample_diff_files("h1", "h2")[0];
-    let total: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
-    let mut budget = total + 1;
-    assert_eq!(take_inline_lines(file, &mut budget), (total, 0));
-    assert_eq!(take_inline_lines(file, &mut budget), (1, total - 1));
-    assert_eq!(inline_diff_text("\tok\r\n", 4), "    ok");
-    assert_eq!(inline_diff_text(&"é".repeat(9000), 4).chars().count(), 501);
-
     // Gutter numbers follow each side of the hunk.
     let hunk = &sample_diff_files("h1", "h2")[0].hunks[0];
     let numbers: Vec<_> = numbered_lines(hunk)
@@ -5559,9 +5678,7 @@ fn worktree_review_collapsible_rows_and_diff_line_copy_mention() {
     );
 
     // Collapsing clears selection; expand_diffs opens new files once and respects closed ones.
-    diffs.worktree_show_all.insert("src/my file.rs".to_string());
     assert!(!diffs.toggle_worktree_expand("src/my file.rs"));
-    assert!(diffs.worktree_show_all.is_empty());
     assert_eq!(diffs.selected_diff_text(), None);
 
     state.settings.parsed_config.files.expand_diffs = true;
@@ -5576,4 +5693,816 @@ fn worktree_review_collapsible_rows_and_diff_line_copy_mention() {
     let diffs = state.right_pane.active_diffs();
     assert!(!diffs.is_worktree_expanded("src/my file.rs"));
     assert!(diffs.is_worktree_expanded("src/new.rs"));
+}
+
+#[test]
+fn draft_reasoning_effort_survives_catalog_arrival_and_session_creation() {
+    use zeal_gui::models::ReasoningLevel;
+    use zeal_protocol::{
+        AdvertisedModel, BackendAvailability, ModelCatalog, ProviderModels, SessionSummary,
+    };
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.active_backend = BackendKind::Codex;
+    state.available_backends = vec![BackendAvailability {
+        backend: BackendKind::Codex,
+        acp_agent: None,
+        available: true,
+    }];
+
+    // 1. Cold start before discovery: Codex (default) supports >= 2 stops from curated fallback,
+    // and unset effort preserves provider default (None).
+    assert!(state.active_model_spec().supported_reasoning.len() >= 2);
+    assert_eq!(state.reasoning_effort, None);
+    assert!(matches!(
+        state.new_session_command("C:\\repo".to_string()),
+        ClientCommand::CreateSession {
+            reasoning_effort: None,
+            ..
+        }
+    ));
+
+    // 2. Late catalog arrival while picker is open (includes a non-reasoning model alongside
+    // the capable default): slider stops must remain available without sending a message first.
+    state.model_menu_open = true;
+    state.apply_event(global_env(ServerEvent::ProviderModelsUpdated {
+        providers: vec![ProviderModels {
+            backend: BackendKind::Codex,
+            llm_provider: None,
+            account: None,
+            catalog: ModelCatalog::Live {
+                models: vec![
+                    AdvertisedModel {
+                        id: "gpt-5.4".to_string(),
+                        display_name: "GPT-5.4".to_string(),
+                        description: "Default".to_string(),
+                        is_default: true,
+                        reasoning_efforts: vec![
+                            "low".to_string(),
+                            "medium".to_string(),
+                            "high".to_string(),
+                            "xhigh".to_string(),
+                        ],
+                        default_reasoning_effort: Some("medium".to_string()),
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                    AdvertisedModel {
+                        id: "gpt-plain".to_string(),
+                        display_name: "GPT Plain".to_string(),
+                        description: "No reasoning".to_string(),
+                        is_default: false,
+                        reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
+                        input_modalities: Vec::new(),
+                        context_window_tokens: None,
+                    },
+                ],
+            },
+        }],
+    }));
+    assert_eq!(
+        state.active_model_spec().supported_reasoning,
+        vec![
+            ReasoningLevel::Low,
+            ReasoningLevel::Medium,
+            ReasoningLevel::High,
+            ReasoningLevel::XHigh,
+        ]
+    );
+    assert_eq!(state.active_reasoning_level(), None);
+
+    // 3. Selecting an effort before session creation is carried by new_session_command.
+    state.reasoning_effort = Some("high".to_string());
+    assert_eq!(state.active_reasoning_level(), Some(ReasoningLevel::High));
+    assert!(matches!(
+        state.new_session_command("C:\\repo".to_string()),
+        ClientCommand::CreateSession {
+            reasoning_effort: Some(ref effort),
+            ..
+        } if effort == "high"
+    ));
+
+    // 4. Draft selection made while CreateSession is in flight is synced to the created session
+    // and not clobbered by a stale SessionList arriving before SessionUpdated.
+    state.begin_new_session();
+    state.snapshot_backend();
+    state.reasoning_effort = Some("xhigh".to_string());
+    state.mark_draft_backend_dirty();
+
+    state.apply_event(global_env(ServerEvent::SessionCreated {
+        session_id: "s-draft".to_string(),
+        title: "New chat".to_string(),
+    }));
+    let pending = state.take_backend_commands();
+    assert_eq!(
+        pending,
+        vec![ClientCommand::SetSessionBackend {
+            session_id: "s-draft".to_string(),
+            backend: BackendKind::Codex,
+            model: None,
+            acp_agent: None,
+            reasoning_effort: Some("xhigh".to_string()),
+        }]
+    );
+
+    // Stale SessionList from before SetSessionBackend took effect must not wipe out "xhigh".
+    state.apply_event(global_env(ServerEvent::SessionList {
+        sessions: vec![SessionSummary {
+            session_id: "s-draft".to_string(),
+            title: "New chat".to_string(),
+            workspace_root: "C:\\repo".to_string(),
+            active_backend: BackendKind::Codex,
+            model: None,
+            acp_agent: None,
+            reasoning_effort: None,
+            account: None,
+            autonomy_mode: AutonomyMode::Supervised,
+            pinned: false,
+            archived: false,
+            created_at: 0,
+            last_message_at: 0,
+        }],
+    }));
+    assert_eq!(state.reasoning_effort.as_deref(), Some("xhigh"));
+
+    // Authoritative SessionUpdated settles the backend state.
+    state.apply_event(global_env(ServerEvent::SessionUpdated {
+        session_id: "s-draft".to_string(),
+        autonomy_mode: AutonomyMode::Supervised,
+        active_backend: BackendKind::Codex,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: Some("xhigh".to_string()),
+        account: None,
+    }));
+    assert_eq!(state.reasoning_effort.as_deref(), Some("xhigh"));
+    assert!(state.backend_before_change.is_none());
+}
+
+#[test]
+fn review_rows_virtualize_large_and_multiple_expanded_files_with_wrapping_and_explanations() {
+    let entry =
+        |path: &str, kind, unavailable: Option<ChangeUnavailableReason>| SessionChangeEntry {
+            path: path.to_string(),
+            old_path: None,
+            kind,
+            untracked: false,
+            index_only: false,
+            added_lines: unavailable.is_none().then_some(1200),
+            removed_lines: unavailable.is_none().then_some(0),
+            unavailable,
+            attribution: ChangeAttribution::ChangedDuringSession,
+        };
+
+    let big_lines: Vec<DiffLine> = (0..1250)
+        .map(|i| DiffLine {
+            kind: DiffLineKind::Add,
+            content: if i == 42 {
+                format!("\tlet very_long_identifier = \"{}\";\n", "x".repeat(600))
+            } else {
+                format!("let line_{i} = {i};\n")
+            },
+        })
+        .collect();
+    let big_file = FileDiff {
+        path: "src/large.rs".to_string(),
+        status: FileDiffStatus::Modified,
+        hunks: vec![DiffHunk {
+            id: "h-big".to_string(),
+            old_start: 1,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: big_lines.len(),
+            lines: big_lines,
+        }],
+    };
+    let second_file = FileDiff {
+        path: "src/second.rs".to_string(),
+        status: FileDiffStatus::Modified,
+        hunks: vec![DiffHunk {
+            id: "h-sec".to_string(),
+            old_start: 5,
+            old_lines: 1,
+            new_start: 5,
+            new_lines: 2,
+            lines: vec![
+                DiffLine {
+                    kind: DiffLineKind::Context,
+                    content: "fn keep() {}\n".to_string(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Add,
+                    content: "\tprintln!(\"added\");\n".to_string(),
+                },
+            ],
+        }],
+    };
+
+    let mut diffs = DiffPanelState::default();
+    let checkout = SessionCheckoutIdentity {
+        mode: CheckoutMode::Local,
+        worktree_id: None,
+        path: None,
+        branch: Some("main".to_string()),
+        base_oid: None,
+        unborn: false,
+        baseline_known: true,
+    };
+    let summary_files = vec![
+        entry("src/large.rs", ChangeFileKind::Modified, None),
+        entry("src/second.rs", ChangeFileKind::Modified, None),
+        entry("src/protected.env", ChangeFileKind::Modified, None),
+        entry("src/loading.rs", ChangeFileKind::Modified, None),
+        entry(
+            "assets/logo.png",
+            ChangeFileKind::Modified,
+            Some(ChangeUnavailableReason::Binary),
+        ),
+        entry(
+            "data/huge.json",
+            ChangeFileKind::Modified,
+            Some(ChangeUnavailableReason::Oversized),
+        ),
+        entry(
+            "src/conflict.rs",
+            ChangeFileKind::Conflicted,
+            Some(ChangeUnavailableReason::Conflicted),
+        ),
+    ];
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Summary {
+            files: summary_files.clone(),
+            partial: true,
+        },
+    );
+
+    // Expand two large/normal files, one failed (protected) file, and one still-loading file.
+    assert!(diffs.toggle_change_expand("src/large.rs"));
+    assert!(diffs.toggle_change_expand("src/second.rs"));
+    assert!(diffs.toggle_change_expand("src/protected.env"));
+    assert!(diffs.toggle_change_expand("src/loading.rs"));
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Detail {
+            file: big_file,
+            old_path: None,
+            index_only: false,
+            attribution: ChangeAttribution::ChangedDuringSession,
+        },
+    );
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Detail {
+            file: second_file,
+            old_path: None,
+            index_only: false,
+            attribution: ChangeAttribution::ChangedDuringSession,
+        },
+    );
+    diffs.changes.fail(
+        "src/protected.env",
+        "Protected path cannot be read.".to_string(),
+    );
+
+    let mut prefs = FilesConfig::default();
+    let rows = diffs.review_rows(80, &prefs);
+
+    // Partial banner, all 7 file rows, failure & loading notes, and ALL 1,250 + 2 diff lines
+    // are present without a 1,000-line truncation cap.
+    assert!(matches!(
+        rows.rows.first(),
+        Some(ReviewRow::Notice {
+            tone: ReviewNoteTone::Warning,
+            ..
+        })
+    ));
+    let large_diff_lines: Vec<_> = rows
+        .rows
+        .iter()
+        .filter(
+            |r| matches!(r, ReviewRow::DiffLine { file_path, .. } if file_path == "src/large.rs"),
+        )
+        .collect();
+    let second_diff_lines: Vec<_> = rows
+        .rows
+        .iter()
+        .filter(
+            |r| matches!(r, ReviewRow::DiffLine { file_path, .. } if file_path == "src/second.rs"),
+        )
+        .collect();
+    assert_eq!(large_diff_lines.len(), 1250);
+    assert_eq!(second_diff_lines.len(), 2);
+
+    // The 600-char line is NOT truncated at 500 chars; widest_diff_cols covers it and measure_row
+    // points to a cheap HunkHeader row instead of shaping the longest diff line.
+    let widest_cols = rows
+        .widest_diff_cols
+        .expect("widest cols in horizontal scroll");
+    assert!(widest_cols > 600);
+    let measure_idx = rows.measure_row.expect("cheap measure row");
+    assert!(matches!(
+        rows.rows[measure_idx],
+        ReviewRow::HunkHeader { .. }
+    ));
+    let line_42 = rows
+        .rows
+        .iter()
+        .find(|r| matches!(r, ReviewRow::DiffLine { file_path, line_row: 42, .. } if file_path == "src/large.rs"))
+        .expect("line 42 present");
+    match line_42 {
+        ReviewRow::DiffLine {
+            part,
+            gutter_digits,
+            text,
+            ..
+        } => {
+            assert_eq!(*part, 0);
+            assert_eq!(*gutter_digits, 4);
+            assert!(text.starts_with("    let very_long_identifier = \""));
+            assert!(text.len() > 600);
+        }
+        other => panic!("expected DiffLine, got {other:?}"),
+    }
+
+    // Protected failure and loading explanations are preserved as FileNote rows.
+    assert!(rows.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::FileNote { file_path, text, tone: ReviewNoteTone::Warning, .. }
+            if file_path == "src/protected.env" && text.contains("Protected path")
+    )));
+    assert!(rows.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::FileNote { file_path, text, tone: ReviewNoteTone::Muted, .. }
+            if file_path == "src/loading.rs" && text == "Loading diff…"
+    )));
+    // Binary, oversized, and conflicted entries remain ChangeFile rows with their unavailable tags.
+    for path in ["assets/logo.png", "data/huge.json", "src/conflict.rs"] {
+        assert!(rows.rows.iter().any(|r| matches!(
+            r,
+            ReviewRow::ChangeFile { entry, expanded: false, .. }
+                if entry.path == path && entry.unavailable.is_some()
+        )));
+    }
+
+    // Selecting lines does NOT invalidate the cached Arc<ReviewRows>.
+    diffs.changes.select_line("src/large.rs", 42, false);
+    let cached_again = diffs.review_rows(80, &prefs);
+    assert!(std::sync::Arc::ptr_eq(&rows, &cached_again));
+
+    // Enabling word wrap splits the long line into continuation rows sharing line_row 42,
+    // and clears widest_diff_cols since FitList handles wrapped rows.
+    prefs.word_wrap = true;
+    prefs.tab_width = 2;
+    let wrapped = diffs.review_rows(60, &prefs);
+    assert!(!std::sync::Arc::ptr_eq(&rows, &wrapped));
+    assert_eq!(wrapped.widest_diff_cols, None);
+    let line_42_rows: Vec<_> = wrapped
+        .rows
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                ReviewRow::DiffLine { file_path, line_row: 42, .. } if file_path == "src/large.rs"
+            )
+        })
+        .collect();
+    assert!(line_42_rows.len() > 10);
+    assert!(matches!(
+        line_42_rows[0],
+        ReviewRow::DiffLine {
+            part: 0,
+            new_line: Some(43),
+            ..
+        }
+    ));
+    assert!(matches!(
+        line_42_rows[1],
+        ReviewRow::DiffLine { part: 1, .. }
+    ));
+
+    // Collapse all collapses every file and keeps them closed on refresh even when expand_diffs is on.
+    diffs.changes.open_new_files(true);
+    diffs.changes.collapse_all();
+    diffs.apply_session_changes(
+        checkout,
+        SessionChangesStatus::Summary {
+            files: summary_files,
+            partial: false,
+        },
+    );
+    diffs.changes.open_new_files(true);
+    assert!(diffs.changes.expanded.is_empty());
+    let collapsed = diffs.review_rows(80, &FilesConfig::default());
+    assert_eq!(collapsed.widest_diff_cols, None);
+    assert_eq!(collapsed.rows.len(), 7);
+}
+
+#[test]
+fn review_rows_worktree_hunks_findings_whole_lines_and_scroll_anchoring() {
+    let mut diffs = DiffPanelState::default();
+    diffs.expect_worktree(Some("wt-1".to_string()));
+    let long_cr_line = format!("let s = \"{}\";\r\n", "a".repeat(700));
+    assert!(whole_diff_text(&long_cr_line, 4).ends_with("<U+000D>"));
+
+    let files = vec![
+        FileDiff {
+            path: "src/a.rs".to_string(),
+            status: FileDiffStatus::Modified,
+            hunks: vec![DiffHunk {
+                id: "h-a".to_string(),
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 2,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        content: "fn a() {}\n".to_string(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        content: long_cr_line,
+                    },
+                ],
+            }],
+        },
+        FileDiff {
+            path: "src/empty_added.rs".to_string(),
+            status: FileDiffStatus::Added,
+            hunks: vec![DiffHunk {
+                id: "h-empty".to_string(),
+                old_start: 0,
+                old_lines: 0,
+                new_start: 0,
+                new_lines: 0,
+                lines: Vec::new(),
+            }],
+        },
+    ];
+    diffs.apply_diff("wt-1".to_string(), files);
+    diffs.apply_review(CrossReviewSummary {
+        id: "rev-1".to_string(),
+        session_id: "s1".to_string(),
+        worktree_id: "wt-1".to_string(),
+        author_backend: BackendKind::Claude,
+        reviewer_backend: BackendKind::Native,
+        status: "completed".to_string(),
+        findings: vec![
+            ReviewFinding {
+                file: "src/other.rs".to_string(),
+                line: Some(1),
+                severity: ReviewSeverity::Info,
+                comment: "Unknown file note".to_string(),
+            },
+            ReviewFinding {
+                file: "src/a.rs".to_string(),
+                line: None,
+                severity: ReviewSeverity::Warning,
+                comment: "File level note".to_string(),
+            },
+            ReviewFinding {
+                file: "src/a.rs".to_string(),
+                line: Some(2),
+                severity: ReviewSeverity::Critical,
+                comment: "Line 2 finding".to_string(),
+            },
+        ],
+        created_at: 0,
+    });
+
+    assert!(diffs.toggle_worktree_expand("src/empty_added.rs"));
+    let prefs = FilesConfig::default();
+    let before = diffs.review_rows(80, &prefs);
+    // Row layout before expanding src/a.rs:
+    // 0: unknown-file Finding, 1: WorktreeFile src/a.rs, 2: WorktreeFile src/empty_added.rs, 3: HunkHeader h-empty
+    let empty_file_idx = before
+        .rows
+        .iter()
+        .position(
+            |r| matches!(r, ReviewRow::WorktreeFile { path, .. } if path == "src/empty_added.rs"),
+        )
+        .expect("empty_added file row");
+    assert!(before.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::HunkHeader { hunk_id, interactive: true, .. } if hunk_id == "h-empty"
+    )));
+
+    // Toggling a hunk or selecting lines does NOT invalidate the cached Arc<ReviewRows>.
+    diffs.toggle_hunk("h-empty");
+    let after_toggle = diffs.review_rows(80, &prefs);
+    assert!(std::sync::Arc::ptr_eq(&before, &after_toggle));
+
+    // Expanding src/a.rs ABOVE empty_added.rs shifts empty_added.rs down; scroll anchor tracks it!
+    assert!(diffs.toggle_worktree_expand("src/a.rs"));
+    let after_expand = diffs.review_rows(80, &prefs);
+    assert!(after_expand.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::Finding { file_path: Some(p), in_code_block: true, .. } if p == "src/a.rs"
+    )));
+    assert!(after_expand.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::DiffLine { file_path, text, .. } if file_path == "src/a.rs" && text.ends_with("<U+000D>")
+    )));
+
+    let new_empty_idx = after_expand
+        .rows
+        .iter()
+        .position(
+            |r| matches!(r, ReviewRow::WorktreeFile { path, .. } if path == "src/empty_added.rs"),
+        )
+        .expect("empty_added shifted down");
+    assert!(new_empty_idx > empty_file_idx);
+    assert_eq!(
+        anchored_review_scroll_index(&before.rows, &after_expand.rows, empty_file_idx),
+        Some(new_empty_idx)
+    );
+
+    // Toggling word wrap anchors to the same diff line inside src/a.rs.
+    let diff_line_idx = after_expand
+        .rows
+        .iter()
+        .position(|r| matches!(r, ReviewRow::DiffLine { file_path, line_row: 1, .. } if file_path == "src/a.rs"))
+        .expect("line 1");
+    let mut wrap_prefs = prefs;
+    wrap_prefs.word_wrap = true;
+    let wrapped = diffs.review_rows(60, &wrap_prefs);
+    let wrapped_line_idx =
+        anchored_review_scroll_index(&after_expand.rows, &wrapped.rows, diff_line_idx)
+            .expect("anchored across wrap toggle");
+    assert!(matches!(
+        &wrapped.rows[wrapped_line_idx],
+        ReviewRow::DiffLine { file_path, line_row: 1, part: 0, .. } if file_path == "src/a.rs"
+    ));
+
+    // Collapsing src/a.rs while scrolled inside it falls back to src/a.rs's file header row.
+    diffs.toggle_worktree_expand("src/a.rs");
+    let collapsed = diffs.review_rows(80, &FilesConfig::default());
+    let fallback_idx =
+        anchored_review_scroll_index(&after_expand.rows, &collapsed.rows, diff_line_idx)
+            .expect("fallback to file header");
+    assert!(matches!(
+        &collapsed.rows[fallback_idx],
+        ReviewRow::WorktreeFile { path, .. } if path == "src/a.rs"
+    ));
+}
+
+#[test]
+fn review_rows_mixed_unicode_width_part_anchors_wrapped_notes_keyboard_focus_and_huge_lines() {
+    // 1. Mixed ASCII (100 cols) and accented non-ASCII (60 chars -> 120 display cols):
+    // widest_diff_cols must cover the maximum display columns so the 100-char ASCII line is never
+    // clipped by measuring the narrower rendered accented line, and measure_row must stay on a cheap
+    // HunkHeader instead of shaping the huge line.
+    let mut diffs = DiffPanelState::default();
+    let checkout = SessionCheckoutIdentity {
+        mode: CheckoutMode::Local,
+        worktree_id: None,
+        path: None,
+        branch: Some("main".to_string()),
+        base_oid: None,
+        unborn: false,
+        baseline_known: true,
+    };
+    let entry = |path: &str, unavailable: Option<ChangeUnavailableReason>| SessionChangeEntry {
+        path: path.to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: false,
+        added_lines: unavailable.is_none().then_some(3),
+        removed_lines: unavailable.is_none().then_some(0),
+        unavailable,
+        attribution: ChangeAttribution::ChangedDuringSession,
+    };
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Summary {
+            files: vec![
+                entry("src/mixed.rs", None),
+                entry("assets/bin.dat", Some(ChangeUnavailableReason::Binary)),
+                entry("src/failed.rs", None),
+                entry("src/tail.rs", None),
+            ],
+            partial: false,
+        },
+    );
+    assert!(diffs.toggle_change_expand("src/mixed.rs"));
+    assert!(diffs.toggle_change_expand("src/failed.rs"));
+    let accented = "é".repeat(60); // 60 chars, 120 display cols (narrower in pixels than 100 ASCII)
+    let ascii = "a".repeat(100); // 100 ASCII chars, 100 display cols
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Detail {
+            file: FileDiff {
+                path: "src/mixed.rs".to_string(),
+                status: FileDiffStatus::Modified,
+                hunks: vec![DiffHunk {
+                    id: "h-mix".to_string(),
+                    old_start: 1,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: 2,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Add,
+                            content: format!("{accented}\n"),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Add,
+                            content: format!("{ascii}\n"),
+                        },
+                    ],
+                }],
+            },
+            old_path: None,
+            index_only: false,
+            attribution: ChangeAttribution::ChangedDuringSession,
+        },
+    );
+    let long_reason = "Protected path outside allowed workspace scope: ".to_string()
+        + &"nested/secret/segment/".repeat(6);
+    diffs.changes.fail("src/failed.rs", long_reason.clone());
+
+    let mut prefs = FilesConfig::default();
+    let rows = diffs.review_rows(48, &prefs);
+    // Gutter = 2 * (3 + 1) = 8, sign = 2, max text display cols = 120 -> 130 cols.
+    assert_eq!(rows.widest_diff_cols, Some(130));
+    let measure_idx = rows.measure_row.expect("cheap measure row");
+    assert!(matches!(
+        rows.rows[measure_idx],
+        ReviewRow::HunkHeader { .. }
+    ));
+
+    // 5. Long file failure reasons wrap into multiple FileNote continuation rows (even when code wrap is off).
+    let failure_rows: Vec<_> = rows
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            ReviewRow::FileNote {
+                file_path,
+                text,
+                part,
+                tone: ReviewNoteTone::Warning,
+                ..
+            } if file_path == "src/failed.rs" => Some((*part, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(failure_rows.len() >= 3);
+    assert_eq!(failure_rows[0].0, 0);
+    assert_eq!(failure_rows[1].0, 1);
+    let joined: String = failure_rows.iter().map(|(_, t)| *t).collect();
+    assert_eq!(joined, long_reason);
+
+    // 3. Wrapped continuation scroll anchor preserves exact part index and falls back to closest.
+    prefs.word_wrap = true;
+    let narrow_wrapped = diffs.review_rows(40, &prefs);
+    let part_3_idx = narrow_wrapped
+        .rows
+        .iter()
+        .position(|r| matches!(
+            r,
+            ReviewRow::DiffLine { file_path, line_row: 1, part: 3, .. } if file_path == "src/mixed.rs"
+        ))
+        .expect("wrapped part 3 of 100-char ascii line");
+    // Refresh keeping same layout stays on exact part 3 (does not jump back to part 0).
+    let refreshed = diffs.review_rows(40, &prefs);
+    assert_eq!(
+        anchored_review_scroll_index(&narrow_wrapped.rows, &refreshed.rows, part_3_idx),
+        Some(part_3_idx)
+    );
+    // Widening viewport reduces parts to 2 (parts 0 and 1): falls back to closest part (1), not 0!
+    let wider_wrapped = diffs.review_rows(72, &prefs);
+    let closest_idx =
+        anchored_review_scroll_index(&narrow_wrapped.rows, &wider_wrapped.rows, part_3_idx)
+            .expect("fallback to closest part");
+    assert!(matches!(
+        &wider_wrapped.rows[closest_idx],
+        ReviewRow::DiffLine { file_path, line_row: 1, part: 1, .. } if file_path == "src/mixed.rs"
+    ));
+
+    // 4. Huge line highlight guard skips highlighting above MAX_HIGHLIGHT_LINE_BYTES.
+    assert!(should_highlight_diff_line("let x = 1;"));
+    assert!(should_highlight_diff_line(
+        &"a".repeat(MAX_HIGHLIGHT_LINE_BYTES)
+    ));
+    assert!(!should_highlight_diff_line(
+        &"a".repeat(MAX_HIGHLIGHT_LINE_BYTES + 1)
+    ));
+
+    // 2. Keyboard focus stepping visits all expandable files (skipping Binary) and exits cleanly.
+    let mut focus_diffs = DiffPanelState::default();
+    focus_diffs.apply_session_changes(
+        checkout,
+        SessionChangesStatus::Summary {
+            files: vec![
+                entry("src/first.rs", None),
+                entry("assets/bin.dat", Some(ChangeUnavailableReason::Binary)),
+                entry("src/last.rs", None),
+            ],
+            partial: false,
+        },
+    );
+    let focus_rows = focus_diffs.review_rows(80, &FilesConfig::default());
+    // Tab enters first focusable row (index 0: src/first.rs).
+    assert_eq!(
+        focus_diffs.step_review_focus(&focus_rows.rows, true),
+        Some(0)
+    );
+    // Next Tab skips Binary (index 1) and reaches src/last.rs (index 2).
+    assert_eq!(
+        focus_diffs.step_review_focus(&focus_rows.rows, true),
+        Some(2)
+    );
+    // Next Tab past the last row clears focus and returns None to exit the list.
+    assert_eq!(focus_diffs.step_review_focus(&focus_rows.rows, true), None);
+    assert_eq!(focus_diffs.focused_row, None);
+    // Shift+Tab entering from below lands on last focusable row (index 2).
+    assert_eq!(
+        focus_diffs.step_review_focus(&focus_rows.rows, false),
+        Some(2)
+    );
+    // Up arrow moves to index 0; another Up arrow clamps at index 0.
+    assert_eq!(
+        focus_diffs.move_review_focus_arrow(&focus_rows.rows, false),
+        Some(0)
+    );
+    assert_eq!(
+        focus_diffs.move_review_focus_arrow(&focus_rows.rows, false),
+        Some(0)
+    );
+    // Down arrow moves to index 2; another Down arrow clamps at index 2.
+    assert_eq!(
+        focus_diffs.move_review_focus_arrow(&focus_rows.rows, true),
+        Some(2)
+    );
+    assert_eq!(
+        focus_diffs.move_review_focus_arrow(&focus_rows.rows, true),
+        Some(2)
+    );
+
+    // 5b. Long worktree findings also wrap into continuation rows, and keyboard focus visits
+    // non-merged hunks while skipping merged ones.
+    let mut wt_diffs = DiffPanelState::default();
+    wt_diffs.expect_worktree(Some("wt-2".to_string()));
+    wt_diffs.apply_diff("wt-2".to_string(), sample_diff_files("h1", "h2"));
+    wt_diffs.record_merged(
+        "wt-2",
+        vec!["h1".to_string()],
+        &["src/lib.rs".to_string()],
+        1,
+    );
+    let long_comment = "This finding explains a subtle edge case in detail: ".to_string()
+        + &"important-context ".repeat(8);
+    wt_diffs.apply_review(CrossReviewSummary {
+        id: "rev-long".to_string(),
+        session_id: "s1".to_string(),
+        worktree_id: "wt-2".to_string(),
+        author_backend: BackendKind::Claude,
+        reviewer_backend: BackendKind::Codex,
+        status: "completed".to_string(),
+        findings: vec![ReviewFinding {
+            file: "src/lib.rs".to_string(),
+            line: Some(12),
+            severity: ReviewSeverity::Critical,
+            comment: long_comment.clone(),
+        }],
+        created_at: 0,
+    });
+    assert!(wt_diffs.toggle_worktree_expand("src/lib.rs"));
+    let wt_rows = wt_diffs.review_rows(48, &FilesConfig::default());
+    let finding_parts: Vec<_> = wt_rows
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            ReviewRow::Finding {
+                file_path: Some(p),
+                text,
+                part,
+                in_code_block: true,
+                ..
+            } if p == "src/lib.rs" => Some((*part, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(finding_parts.len() >= 3);
+    assert_eq!(finding_parts[0].0, 0);
+    let joined_finding: String = finding_parts.iter().map(|(_, t)| *t).collect();
+    assert!(joined_finding.contains(&long_comment));
+
+    // Keyboard focus: row 0 is WorktreeFile src/lib.rs; next skips merged h1 and lands on h2!
+    let file_row = wt_diffs
+        .step_review_focus(&wt_rows.rows, true)
+        .expect("file");
+    assert!(matches!(
+        wt_rows.rows[file_row],
+        ReviewRow::WorktreeFile { .. }
+    ));
+    let hunk_row = wt_diffs.step_review_focus(&wt_rows.rows, true).expect("h2");
+    assert!(matches!(
+        &wt_rows.rows[hunk_row],
+        ReviewRow::HunkHeader { hunk_id, .. } if hunk_id == "h2"
+    ));
+    assert_eq!(wt_diffs.step_review_focus(&wt_rows.rows, true), None);
 }

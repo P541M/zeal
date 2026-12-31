@@ -29,6 +29,12 @@ pub(crate) struct ProviderLoginModalState {
     pub pending_open_url: Option<SecretText>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyHint {
+    wide: &'static str,
+    compact: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ProviderLoginMethodFallback {
     #[default]
@@ -196,21 +202,139 @@ impl ProviderLoginModalState {
         }
     }
 
-    pub(crate) fn request_open(&mut self) -> Option<ClientCommand> {
-        let status = self.status.as_ref()?;
-        let can_fetch = matches!(
-            status.phase,
-            ProviderLoginPhase::WaitingForBrowser { prompt_ready: true }
-                | ProviderLoginPhase::WaitingForDeviceCode
-        );
-        if !can_fetch || !self.started_here {
+    fn open_key_label(&self) -> Option<&'static str> {
+        if !self.started_here {
             return None;
         }
+        match self.status.as_ref()?.phase {
+            ProviderLoginPhase::WaitingForBrowser { prompt_ready: true } => Some("o: open browser"),
+            ProviderLoginPhase::WaitingForDeviceCode => Some("o: open page"),
+            _ => None,
+        }
+    }
+
+    fn can_retry(&self) -> bool {
+        self.status.as_ref().is_some_and(|status| {
+            status.action == ProviderLoginAction::SignIn
+                && matches!(
+                    status.phase,
+                    ProviderLoginPhase::Unconfirmed
+                        | ProviderLoginPhase::Cancelled
+                        | ProviderLoginPhase::Failed { .. }
+                )
+        })
+    }
+
+    fn key_hints(&self) -> Vec<KeyHint> {
+        if self.confirm_sign_out.is_some() {
+            return vec![
+                KeyHint {
+                    wide: "y: sign out",
+                    compact: "y:sign out",
+                },
+                KeyHint {
+                    wide: "n/Esc: cancel",
+                    compact: "n/Esc:cancel",
+                },
+            ];
+        }
+
+        let mut hints = Vec::new();
+        if let Some(open_label) = self.open_key_label() {
+            hints.push(KeyHint {
+                wide: open_label,
+                compact: "o:open",
+            });
+        }
+
+        let Some(status) = &self.status else {
+            hints.push(KeyHint {
+                wide: "Esc: hide",
+                compact: "Esc:hide",
+            });
+            return hints;
+        };
+
+        let is_sign_out = status.action == ProviderLoginAction::SignOut;
+        match status.phase {
+            ProviderLoginPhase::Starting => {
+                if !is_sign_out {
+                    hints.push(KeyHint {
+                        wide: "c: cancel",
+                        compact: "c:cancel",
+                    });
+                }
+                hints.push(KeyHint {
+                    wide: "Esc: hide",
+                    compact: "Esc:hide",
+                });
+            }
+            ProviderLoginPhase::WaitingForBrowser { .. }
+            | ProviderLoginPhase::WaitingForDeviceCode => {
+                hints.push(KeyHint {
+                    wide: "c: cancel login",
+                    compact: "c:cancel",
+                });
+                hints.push(KeyHint {
+                    wide: "Esc: hide",
+                    compact: "Esc:hide",
+                });
+            }
+            ProviderLoginPhase::Checking => {
+                hints.push(KeyHint {
+                    wide: "Esc: hide",
+                    compact: "Esc:hide",
+                });
+            }
+            ProviderLoginPhase::Succeeded
+            | ProviderLoginPhase::Unconfirmed
+            | ProviderLoginPhase::Cancelled
+            | ProviderLoginPhase::Failed { .. } => {
+                if self.can_retry() {
+                    hints.push(KeyHint {
+                        wide: "r: try again",
+                        compact: "r:retry",
+                    });
+                }
+                hints.push(KeyHint {
+                    wide: "Esc: close",
+                    compact: "Esc:close",
+                });
+            }
+        }
+        hints
+    }
+
+    pub(crate) fn controls_bar_text(&self, width: u16) -> String {
+        let hints = self.key_hints();
+        let wide = format!(
+            "{} | Ctrl+C: detach",
+            hints
+                .iter()
+                .map(|hint| hint.wide)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        if wide.len() <= usize::from(width) {
+            wide
+        } else {
+            format!(
+                "{} | ^C:detach",
+                hints
+                    .iter()
+                    .map(|hint| hint.compact)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            )
+        }
+    }
+
+    pub(crate) fn request_open(&mut self) -> Option<ClientCommand> {
+        self.open_key_label()?;
+        let login_id = self.status.as_ref()?.login_id.clone();
         self.open_requested = true;
         self.open_failed = false;
-        Some(ClientCommand::GetProviderLoginPrompt {
-            login_id: status.login_id.clone(),
-        })
+        Some(ClientCommand::GetProviderLoginPrompt { login_id })
     }
 
     pub(crate) fn request_cancel(&mut self) -> Option<ClientCommand> {
@@ -219,10 +343,10 @@ impl ProviderLoginModalState {
     }
 
     pub(crate) fn request_retry(&mut self, session_id: Option<String>) -> Option<ClientCommand> {
-        let status = self.status.as_ref()?;
-        if is_active_phase(status.phase) || status.action != ProviderLoginAction::SignIn {
+        if !self.can_retry() {
             return None;
         }
+        let status = self.status.as_ref()?;
         let backend = status.backend;
         let method = status.method;
         let account = status.account.as_ref().map(|dir| {
@@ -294,7 +418,6 @@ impl ProviderLoginModalState {
         }
 
         let mut lines: Vec<Line<'static>> = Vec::new();
-        let mut keys: Vec<&'static str> = Vec::new();
         let folder = match &self.status {
             Some(status) => status.account.as_deref(),
             None => self.account.as_ref().map(|(dir, _)| dir.as_str()),
@@ -309,7 +432,6 @@ impl ProviderLoginModalState {
         match &self.status {
             None => {
                 lines.push(Line::from("Starting sign-in..."));
-                keys.push("Esc: hide");
             }
             Some(status) => {
                 let is_sign_out = status.action == ProviderLoginAction::SignOut;
@@ -320,12 +442,8 @@ impl ProviderLoginModalState {
                         } else {
                             "Starting sign-in..."
                         }));
-                        if !is_sign_out {
-                            keys.push("c: cancel");
-                        }
-                        keys.push("Esc: hide");
                     }
-                    ProviderLoginPhase::WaitingForBrowser { prompt_ready } => {
+                    ProviderLoginPhase::WaitingForBrowser { .. } => {
                         lines.push(Line::from("Finish signing in in your browser."));
                         if let Some(host) = &self.host {
                             lines.push(Line::from(format!("Sign-in host: {host}")));
@@ -348,11 +466,6 @@ impl ProviderLoginModalState {
                                 }
                             }
                         }
-                        if prompt_ready && self.started_here {
-                            keys.push("o: open browser");
-                        }
-                        keys.push("c: cancel login");
-                        keys.push("Esc: hide");
                     }
                     ProviderLoginPhase::WaitingForDeviceCode => {
                         if let Some(host) = &self.host {
@@ -375,15 +488,9 @@ impl ProviderLoginModalState {
                                 status.terminal_command
                             )));
                         }
-                        if self.started_here {
-                            keys.push("o: open page");
-                        }
-                        keys.push("c: cancel login");
-                        keys.push("Esc: hide");
                     }
                     ProviderLoginPhase::Checking => {
                         lines.push(Line::from("Checking sign-in..."));
-                        keys.push("Esc: hide");
                     }
                     ProviderLoginPhase::Succeeded => {
                         lines.push(Line::from(Span::styled(
@@ -394,22 +501,15 @@ impl ProviderLoginModalState {
                             },
                             theme.success_bold(),
                         )));
-                        keys.push("Esc: close");
                     }
                     ProviderLoginPhase::Unconfirmed => {
                         lines.push(Line::from(Span::styled(
                             "The CLI finished, but Zeal could not confirm the sign-in.",
                             theme.warning_bold(),
                         )));
-                        keys.push("r: try again");
-                        keys.push("Esc: close");
                     }
                     ProviderLoginPhase::Cancelled => {
                         lines.push(Line::from("Sign-in cancelled."));
-                        if !is_sign_out {
-                            keys.push("r: try again");
-                        }
-                        keys.push("Esc: close");
                     }
                     ProviderLoginPhase::Failed { reason } => {
                         lines.push(Line::from(Span::styled(
@@ -428,15 +528,12 @@ impl ProviderLoginModalState {
                                 ));
                             }
                         }
-                        if !is_sign_out {
-                            keys.push("r: try again");
-                        }
-                        keys.push("Esc: close");
                     }
                 }
             }
         }
 
+        let keys: Vec<&'static str> = self.key_hints().into_iter().map(|hint| hint.wide).collect();
         if !keys.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(keys.join(" | "), theme.muted())));

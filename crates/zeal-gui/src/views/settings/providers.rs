@@ -282,7 +282,7 @@ fn render_account_menu(
         .child(lucide_icon(Icon::Ellipsis, 14.0, tokens.text_secondary))
         .on_click(cx.listener(move |app, _ev, _w, cx| {
             cx.stop_propagation();
-            app.appearance_menu = None;
+            app.settings_menu = None;
             app.provider_account_menu = (!open).then_some(toggle_key.clone());
             cx.notify();
         }));
