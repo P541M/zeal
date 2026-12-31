@@ -1052,6 +1052,7 @@ fn render_installed_provider_card(
                     app,
                     backend,
                     entry_sign_in,
+                    false,
                     200 + idx,
                     tokens,
                     cx,

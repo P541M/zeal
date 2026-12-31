@@ -72,6 +72,15 @@ impl BackendLoginState {
             .filter(|status| status.action.is_setup())
     }
 
+    /// The flow that a panel for the default account alone shows. A named account's
+    /// finished flow must not replace the default account's sign-in buttons there.
+    #[must_use]
+    pub fn default_panel_status(&self) -> Option<&ProviderLoginStatus> {
+        self.status
+            .as_ref()
+            .filter(|status| status.account.is_none() || is_active_phase(status.phase))
+    }
+
     /// Returns `true` if a login or sign-out is currently in progress.
     #[must_use]
     pub fn is_active(&self) -> bool {

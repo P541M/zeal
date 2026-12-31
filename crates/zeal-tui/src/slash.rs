@@ -439,7 +439,8 @@ fn parse_account(rest: &str) -> SlashInput {
     let (sub, tail) = word(rest);
     let command = match sub.as_str() {
         "" => AccountCommand::List,
-        "add" | "remove" => {
+        // Alone, these words are account names.
+        "add" | "remove" if !tail.is_empty() => {
             let (provider, tail) = word(&tail);
             let Some(backend) = parse_login_backend(&provider) else {
                 return SlashInput::Usage(USAGE);

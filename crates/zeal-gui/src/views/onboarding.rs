@@ -995,6 +995,7 @@ fn render_cli_choices(
                     app,
                     selected_backend,
                     sign_in,
+                    true,
                     100 + usize::from(selected_backend == BackendKind::Codex),
                     tokens,
                     cx,
