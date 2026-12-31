@@ -234,7 +234,7 @@ pub struct ZealGuiApp {
     last_applied_theme_mode: ThemeMode,
     last_applied_window_opacity: u8,
     last_applied_rem_size: f32,
-    appearance_menu: Option<&'static str>,
+    settings_menu: Option<&'static str>,
     provider_account_menu: Option<(zeal_core::ProviderId, usize)>,
     /// Side chat tab whose inline model picker popover is open, if any.
     pub(crate) side_model_menu_tab: Option<u64>,
@@ -470,7 +470,7 @@ impl ZealGuiApp {
             last_applied_theme_mode,
             last_applied_window_opacity,
             last_applied_rem_size,
-            appearance_menu: None,
+            settings_menu: None,
             provider_account_menu: None,
             side_model_menu_tab: None,
             model_picker_selected: 0,
@@ -2900,9 +2900,9 @@ impl ZealGuiApp {
     }
 
     fn dismiss_settings_menus(&mut self) -> bool {
-        let appearance = self.appearance_menu.take().is_some();
+        let picker = self.settings_menu.take().is_some();
         let account = self.provider_account_menu.take().is_some();
-        appearance || account
+        picker || account
     }
 
     pub(crate) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {

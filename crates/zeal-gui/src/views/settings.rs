@@ -812,7 +812,7 @@ pub(super) fn setting_row(
         .gap_x_3()
         .gap_y_2()
         .child(left)
-        .child(div().flex_shrink_0().child(control))
+        .child(div().flex_shrink_0().max_w_full().child(control))
 }
 
 pub(crate) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
@@ -1227,51 +1227,61 @@ pub(super) fn empty_card_row(
     col
 }
 
-fn appearance_picker<T: Copy + Eq + 'static>(
+pub(super) struct PickerOption<T> {
+    pub value: T,
+    pub label: String,
+    pub font: Option<&'static str>,
+    pub swatches: Option<[u32; 3]>,
+    pub tooltip: Option<String>,
+    pub selected: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settings_picker<T: 'static>(
     app: &ZealGuiApp,
     key: &'static str,
-    active: T,
-    choices: impl IntoIterator<Item = T>,
-    describe: impl Fn(
-        T,
-    ) -> (
-        &'static str,
-        &'static str,
-        Option<&'static str>,
-        Option<[u32; 3]>,
-    ),
+    width: f32,
+    trigger_label: &str,
+    trigger_font: Option<&'static str>,
+    trigger_swatches: Option<[u32; 3]>,
+    trigger_color: Option<u32>,
+    trigger_tooltip: Option<String>,
+    options: Vec<PickerOption<T>>,
+    on_select: impl Fn(&mut ZealGuiApp, &T, &mut gpui::Window, &mut Context<ZealGuiApp>)
+    + Clone
+    + 'static,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::Div {
-    let open = app.appearance_menu == Some(key);
-    let label = |value| {
-        let (_, name, font, swatches) = describe(value);
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when_some(swatches, |row, colors| {
-                row.child(div().flex().gap_0p5().children(colors.map(|c| {
+    let open = app.settings_menu == Some(key);
+    let render_label =
+        |name: String, font: Option<&'static str>, swatches: Option<[u32; 3]>, color: u32| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when_some(swatches, |row, colors| {
+                    row.child(div().flex().gap_0p5().children(colors.map(|c| {
+                        div()
+                            .size(px(9.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .bg(ThemeTokens::color(c))
+                    })))
+                })
+                .child(
                     div()
-                        .size(px(9.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .bg(ThemeTokens::color(c))
-                })))
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(font_size::TRIGGER))
-                    .when_some(font, |el, font| el.font_family(font))
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(name),
-            )
-    };
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(font_size::TRIGGER))
+                        .when_some(font, |el, font| el.font_family(font))
+                        .text_color(ThemeTokens::color(color))
+                        .child(name),
+                )
+        };
     let trigger = div()
         .id(key)
         .tab_index(0)
@@ -1292,7 +1302,15 @@ fn appearance_picker<T: Copy + Eq + 'static>(
         }))
         .bg(ThemeTokens::color(tokens.surface_input_subtle))
         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-        .child(label(active))
+        .when_some(trigger_tooltip, |el, tip| {
+            el.tooltip(super::text_tooltip(tip, tokens))
+        })
+        .child(render_label(
+            trigger_label.to_string(),
+            trigger_font,
+            trigger_swatches,
+            trigger_color.unwrap_or(tokens.text_primary),
+        ))
         .child(lucide_icon(
             if open {
                 Icon::ChevronUp
@@ -1304,12 +1322,14 @@ fn appearance_picker<T: Copy + Eq + 'static>(
         ))
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
-            app.appearance_menu = (!open).then_some(key);
+            app.provider_account_menu = None;
+            app.settings_menu = (!open).then_some(key);
             cx.notify();
         }));
     let wrap = div()
         .relative()
-        .w(px(196.))
+        .w(px(width))
+        .max_w_full()
         .flex()
         .flex_col()
         .child(trigger);
@@ -1317,10 +1337,10 @@ fn appearance_picker<T: Copy + Eq + 'static>(
         return wrap;
     }
     let mut list = div()
-        .id("appearance-options")
+        .id(gpui::SharedString::from(format!("{key}-options")))
         .overflow_y_scroll()
         .max_h(px(254.))
-        .w(px(196.))
+        .w(px(width))
         .occlude()
         .rounded(px(radius::POPOVER))
         .p_1()
@@ -1328,8 +1348,16 @@ fn appearance_picker<T: Copy + Eq + 'static>(
         .border_color(ThemeTokens::color(tokens.border_subtle))
         .bg(ThemeTokens::color(tokens.popover_bg()))
         .shadow_md();
-    for (idx, value) in choices.into_iter().enumerate() {
-        let literal = format!("\"{}\"", describe(value).0);
+    for (idx, option) in options.into_iter().enumerate() {
+        let PickerOption {
+            value,
+            label,
+            font,
+            swatches,
+            tooltip,
+            selected,
+        } = option;
+        let on_select = on_select.clone();
         list = list.child(
             div()
                 .id((key, idx))
@@ -1343,16 +1371,19 @@ fn appearance_picker<T: Copy + Eq + 'static>(
                 .gap_1()
                 .cursor_pointer()
                 .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                .child(label(value))
-                .when(value == active, |row| {
+                .when_some(tooltip, |el, tip| {
+                    el.tooltip(super::text_tooltip(tip, tokens))
+                })
+                .child(render_label(label, font, swatches, tokens.text_primary))
+                .when(selected, |row| {
                     row.child(lucide_icon(Icon::Check, 13., tokens.text_primary))
                 })
                 .on_click(cx.listener(move |app, _, window, cx| {
                     cx.stop_propagation();
                     app.dismiss_settings_menus();
                     app.focus_handle.focus(window);
-                    if value != active {
-                        app.set_config_value("appearance", key, &literal, cx);
+                    if !selected {
+                        on_select(app, &value, window, cx);
                     }
                     cx.notify();
                 })),
@@ -1365,7 +1396,7 @@ fn appearance_picker<T: Copy + Eq + 'static>(
                 .snap_to_window_with_margin(px(8.))
                 .child(
                     list.with_animation(
-                        "appearance-menu",
+                        gpui::SharedString::from(format!("{key}-menu")),
                         Animation::new(popup_duration(app.state.appearance.reduced_motion))
                             .with_easing(ease_out_cubic),
                         |el, t| el.opacity(t),
@@ -1373,6 +1404,55 @@ fn appearance_picker<T: Copy + Eq + 'static>(
                 ),
         )
         .with_priority(2),
+    )
+}
+
+fn appearance_picker<T: Copy + Eq + 'static>(
+    app: &ZealGuiApp,
+    key: &'static str,
+    active: T,
+    choices: impl IntoIterator<Item = T>,
+    describe: impl Fn(
+        T,
+    ) -> (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<[u32; 3]>,
+    ),
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::Div {
+    let (_, active_name, active_font, active_swatches) = describe(active);
+    let options = choices
+        .into_iter()
+        .map(|value| {
+            let (toml_key, name, font, swatches) = describe(value);
+            PickerOption {
+                value: format!("\"{toml_key}\""),
+                label: name.to_string(),
+                font,
+                swatches,
+                tooltip: None,
+                selected: value == active,
+            }
+        })
+        .collect();
+    settings_picker(
+        app,
+        key,
+        196.0,
+        active_name,
+        active_font,
+        active_swatches,
+        None,
+        None,
+        options,
+        move |app, literal, _window, cx| {
+            app.set_config_value("appearance", key, literal, cx);
+        },
+        tokens,
+        cx,
     )
 }
 

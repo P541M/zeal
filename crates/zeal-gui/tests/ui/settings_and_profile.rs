@@ -3176,6 +3176,29 @@ only_when_unfocused = true
         state.settings.unavailable_configured_shell(),
         Some("missing-shell")
     );
+    assert_eq!(state.settings.selected_shell_label(), "missing-shell");
+    let choices = state.settings.shell_choices();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0].label, "System default");
+    assert_eq!(choices[0].id, None);
+    assert!(!choices[0].selected);
+    assert_eq!(choices[1].label, "Windows PowerShell");
+    assert_eq!(choices[1].id.as_deref(), Some("powershell"));
+    assert!(!choices[1].selected);
+
+    state.settings.parsed_config.terminal.shell = None;
+    assert_eq!(state.settings.unavailable_configured_shell(), None);
+    assert_eq!(state.settings.selected_shell_label(), "System default");
+    let choices = state.settings.shell_choices();
+    assert!(choices[0].selected);
+    assert!(!choices[1].selected);
+
+    state.settings.parsed_config.terminal.shell = Some("POWERSHELL".to_string());
+    assert_eq!(state.settings.unavailable_configured_shell(), None);
+    assert_eq!(state.settings.selected_shell_label(), "Windows PowerShell");
+    let choices = state.settings.shell_choices();
+    assert!(!choices[0].selected);
+    assert!(choices[1].selected);
     assert_eq!(
         state.settings.parsed_config.desktop.sidebar_grouping,
         SidebarGrouping::RecentActivity
