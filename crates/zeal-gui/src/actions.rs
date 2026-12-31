@@ -10,7 +10,7 @@ use crate::terminal_model::{
     TermColor, TerminalInputModes, TerminalModifiers, encode_terminal_key, encode_terminal_paste,
 };
 use crate::theme::ThemeTokens;
-use zeal_core::ProviderId;
+use zeal_core::{ProviderId, SendShortcut};
 use zeal_protocol::{BackendKind, ClientCommand, LlmProviderKind, WorkspaceRef};
 
 /// Documented shortcut that always leaves terminal focus back to the composer.
@@ -726,6 +726,56 @@ pub fn clamp_dragged_right_width(pointer_x: f32, window_width: f32, left_width: 
     let max_for_window =
         (window_width - MIN_CENTER_WIDTH - left_width - handle_overhead).max(MIN_RIGHT_WIDTH);
     desired.clamp(MIN_RIGHT_WIDTH, max_for_window).floor()
+}
+
+/// Result of pressing `Enter` in the main composer or side chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerEnterAction {
+    /// Do nothing (e.g. IME composition confirmation, Alt+Enter, or key repeat on submit).
+    Ignore,
+    /// Insert a literal newline (`\n`).
+    Newline,
+    /// Submit the current prompt.
+    Submit,
+}
+
+/// Classifies an `Enter` keypress for both main composer and side chat according
+/// to `[desktop] send_shortcut`, preserving `Shift+Enter` newlines and IME safety.
+#[must_use]
+pub const fn classify_composer_enter(
+    shortcut: SendShortcut,
+    shift: bool,
+    primary_mod: bool,
+    alt: bool,
+    is_ime: bool,
+    is_held: bool,
+) -> ComposerEnterAction {
+    if is_ime || alt {
+        return ComposerEnterAction::Ignore;
+    }
+    if shift {
+        return ComposerEnterAction::Newline;
+    }
+    match shortcut {
+        SendShortcut::Enter => {
+            if !primary_mod && !is_held {
+                ComposerEnterAction::Submit
+            } else {
+                ComposerEnterAction::Ignore
+            }
+        }
+        SendShortcut::CtrlEnter => {
+            if primary_mod {
+                if !is_held {
+                    ComposerEnterAction::Submit
+                } else {
+                    ComposerEnterAction::Ignore
+                }
+            } else {
+                ComposerEnterAction::Newline
+            }
+        }
+    }
 }
 
 /// Computes terminal `(rows, cols)` from the available pane pixel dimensions

@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 42;
+pub const PROTOCOL_VERSION: u32 = 44;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2750,6 +2750,17 @@ pub struct DetectedBrowser {
     pub path: String,
 }
 
+/// One trusted interactive shell detected on this machine for Settings -> Terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedShell {
+    /// Stable identifier saved in `[terminal] shell` (e.g. `"pwsh"`, `"powershell"`, `"cmd"`).
+    pub id: String,
+    /// Human-readable display label (e.g. `"PowerShell 7"`, `"Windows PowerShell"`).
+    pub label: String,
+    /// Resolved trusted executable path on disk.
+    pub path: String,
+}
+
 /// One page of a workspace's browsing history. Only the origin is kept: a path, query or
 /// fragment can hold a token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3392,6 +3403,13 @@ pub enum ClientCommand {
         #[serde(default)]
         workspace_root: Option<String>,
     },
+    /// Queries trusted interactive shells detected on this machine without launching them.
+    GetTerminalInfo,
+    /// Reports whether this authenticated UI client currently has window focus
+    /// (used for background-only desktop notifications).
+    SetWindowFocus {
+        focused: bool,
+    },
     /// Lists the browsing history of `workspace_root` whose title or host contains `query`.
     GetBrowserHistory {
         workspace_root: String,
@@ -3531,6 +3549,8 @@ impl ClientCommand {
                 | Self::RunTerminalInput { .. }
                 | Self::ResizeTerminal { .. }
                 | Self::CloseTerminal { .. }
+                | Self::GetTerminalInfo
+                | Self::SetWindowFocus { .. }
                 | Self::BrowserNavigate { .. }
                 | Self::OpenBrowserTab { .. }
                 | Self::SearchBrowser { .. }
@@ -4215,6 +4235,11 @@ pub enum ServerEvent {
         #[serde(default)]
         profile_bytes: Option<u64>,
     },
+    /// Trusted interactive shells detected on this machine for Settings -> Terminal.
+    TerminalInfo {
+        detected_shells: Vec<DetectedShell>,
+        default_shell_label: String,
+    },
     /// Browsing history of one workspace, newest first, for Settings -> History.
     BrowserHistory {
         workspace_root: String,
@@ -4262,6 +4287,7 @@ impl ServerEvent {
             | Self::TerminalStarted { .. }
             | Self::TerminalOutput { .. }
             | Self::TerminalExited { .. }
+            | Self::TerminalInfo { .. }
             | Self::BrowserStatus { .. }
             | Self::BrowserFrame { .. }
             | Self::BrowserConsoleEvent { .. }

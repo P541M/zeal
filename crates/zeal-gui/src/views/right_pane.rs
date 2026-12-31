@@ -1548,7 +1548,24 @@ fn render_side_chat_tab(
                                             if other_busy {
                                                 "Another Side Chat is currently answering"
                                             } else {
-                                                "Send side question (Enter)"
+                                                match app
+                                                    .state
+                                                    .settings
+                                                    .parsed_config
+                                                    .desktop
+                                                    .send_shortcut
+                                                {
+                                                    zeal_core::SendShortcut::Enter => {
+                                                        "Send side question (Enter)"
+                                                    }
+                                                    zeal_core::SendShortcut::CtrlEnter => {
+                                                        if cfg!(target_os = "macos") {
+                                                            "Send side question (Cmd+Enter)"
+                                                        } else {
+                                                            "Send side question (Ctrl+Enter)"
+                                                        }
+                                                    }
+                                                }
                                             },
                                             tokens,
                                         ))
@@ -5396,8 +5413,9 @@ fn render_terminal_tab(
         .size_full(),
     );
 
-    let mono_px = app.state.appearance.mono_px();
-    let row_height_px = app.state.appearance.mono_row_height_px();
+    let mono_px = app.state.terminal_mono_px();
+    let row_height_px = app.state.terminal_row_height_px();
+    let cursor_style = app.state.settings.parsed_config.terminal.cursor_style;
     if let Some(screen) = screen_opt {
         let grid = screen.cells();
         let cursor = screen.cursor_position();
@@ -5410,6 +5428,7 @@ fn render_terminal_tab(
             grid_el = grid_el.child(render_terminal_row(
                 row_cells,
                 cursor_col,
+                cursor_style,
                 mono_px,
                 row_height_px,
                 tokens,
@@ -5500,6 +5519,7 @@ struct RunStyle {
 fn render_terminal_row(
     cells: &[TerminalCell],
     cursor_col: Option<usize>,
+    cursor_style: zeal_core::TerminalCursorStyle,
     mono_px: f32,
     row_height_px: f32,
     tokens: &ThemeTokens,
@@ -5541,7 +5561,9 @@ fn render_terminal_row(
         let mut fg = term_color_packed(cell.fg, true, tokens);
         let cell_bg = term_color_packed(cell.bg, false, tokens);
         let mut bg = (cell.bg != TermColor::Default).then_some(cell_bg);
-        if cursor_col == Some(col_idx) {
+        let is_cursor = cursor_col == Some(col_idx);
+        let non_block_cursor = is_cursor && cursor_style != zeal_core::TerminalCursorStyle::Block;
+        if is_cursor && cursor_style == zeal_core::TerminalCursorStyle::Block {
             // Opaque, also when the frosted pane is not.
             fg = tokens.surface_chrome | 0xFF;
             bg = Some(tokens.accent);
@@ -5561,6 +5583,51 @@ fn render_terminal_row(
         } else {
             sanitize_single_line(&cell.ch)
         };
+
+        if non_block_cursor {
+            if let Some(prev) = current_style.take()
+                && !current_text.is_empty()
+            {
+                row = flush(row, prev, std::mem::take(&mut current_text));
+            }
+            let mut span = div()
+                .relative()
+                .text_size(px(mono_px))
+                .text_color(ThemeTokens::color(style.fg))
+                .whitespace_nowrap()
+                .child(glyph);
+            if let Some(bg) = style.bg {
+                span = span.bg(ThemeTokens::color(bg));
+            }
+            if style.bold {
+                span = span.font_weight(FontWeight::BOLD);
+            }
+            if style.italic {
+                span = span.italic();
+            }
+            if style.underline {
+                span = span.underline();
+            }
+            let indicator = match cursor_style {
+                zeal_core::TerminalCursorStyle::Bar => div()
+                    .absolute()
+                    .left_0()
+                    .top(px(1.0))
+                    .bottom(px(1.0))
+                    .w(px(2.0))
+                    .bg(ThemeTokens::color(tokens.accent)),
+                zeal_core::TerminalCursorStyle::Underline => div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.0))
+                    .bg(ThemeTokens::color(tokens.accent)),
+                zeal_core::TerminalCursorStyle::Block => unreachable!(),
+            };
+            row = row.child(span.child(indicator));
+            continue;
+        }
 
         if current_style == Some(style) {
             current_text.push_str(&glyph);

@@ -1,86 +1,71 @@
-//! Terminal: active monospace font summary and honest read-only placeholders
-//! for upcoming shell, cursor, and scrollback preferences.
+//! Terminal: live preview, trusted detected shell selection for new sessions,
+//! and live font size, cursor style, and scrollback preferences.
 
 use super::{
-    disabled_setting_row, group_label, grouped_card, option_pill, row_divider, section_heading,
-    setting_row,
+    group_label, grouped_card, icon_pill, option_pill, row_divider, section_heading, segment_pill,
+    segmented_group, setting_row, stepper_pill,
 };
-use crate::settings_model::SettingsSection;
+use crate::icons::Icon;
+use crate::settings_model::{SettingsSection, step_value};
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::ZealGuiApp;
-use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use zeal_core::TerminalCursorStyle;
 
-const UNAVAILABLE_NOTE: &str = "Uses platform defaults — configurable options tracked in #203.";
-
-fn static_segmented(options: &[(&str, bool)], tokens: &ThemeTokens) -> gpui::Div {
-    let mut group = div()
-        .p(px(2.0))
-        .rounded(px(radius::CONTROL))
-        .bg(ThemeTokens::color(tokens.surface_subtle))
-        .flex()
-        .items_center()
-        .gap(px(2.0));
-    for &(label, active) in options {
-        group = group.child(
-            div()
-                .whitespace_nowrap()
-                .px_2()
-                .py(px(3.0))
-                .rounded(px(radius::TRIGGER))
-                .text_size(px(font_size::TRIGGER))
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .when(active, |el| {
-                    el.bg(ThemeTokens::color(tokens.surface_active_item))
-                })
-                .text_color(ThemeTokens::color(if active {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                }))
-                .child(label.to_string()),
-        );
-    }
-    group
-}
-
-fn static_value_pill(label: &str, tokens: &ThemeTokens) -> gpui::Div {
-    div()
-        .whitespace_nowrap()
-        .px_2p5()
-        .py_1()
-        .rounded(px(radius::CONTROL))
-        .bg(ThemeTokens::color(tokens.surface_subtle))
-        .text_size(px(font_size::TRIGGER))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(ThemeTokens::color(tokens.text_primary))
-        .child(label.to_string())
-}
+const SCROLLBACK_PRESETS: [(&str, usize); 4] =
+    [("500", 500), ("1k", 1_000), ("5k", 5_000), ("10k", 10_000)];
 
 pub(super) fn render_terminal_section(
     app: &ZealGuiApp,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
+    let settings = &app.state.settings;
+    let term_cfg = &settings.parsed_config.terminal;
     let appearance = &app.state.appearance;
-    let font_name = appearance.mono_font.display_name();
-    let font_px = appearance.mono_px();
-    let font_family = appearance.mono_font_family();
-    let font_summary = format!("{font_name} · {} px", appearance.mono_font_size);
 
-    let font_card = grouped_card(tokens)
+    let font_name = appearance.mono_font.display_name();
+    let font_family = appearance.mono_font_family();
+    let effective_font_size = term_cfg.font_size.unwrap_or(appearance.mono_font_size);
+    let font_px = app.state.terminal_mono_px();
+    let cursor_style = term_cfg.cursor_style;
+
+    let preview_cursor = match cursor_style {
+        TerminalCursorStyle::Block => div()
+            .px(px(1.0))
+            .bg(ThemeTokens::color(tokens.accent))
+            .text_color(ThemeTokens::color(tokens.surface_chrome | 0xFF))
+            .child(" "),
+        TerminalCursorStyle::Bar => div().relative().child(" ").child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(1.0))
+                .bottom(px(1.0))
+                .w(px(2.0))
+                .bg(ThemeTokens::color(tokens.accent)),
+        ),
+        TerminalCursorStyle::Underline => div().relative().child(" ").child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(2.0))
+                .bg(ThemeTokens::color(tokens.accent)),
+        ),
+    };
+
+    let preview_card = grouped_card(tokens)
         .child(setting_row(
             app,
-            font_name,
+            "Preview",
             Some(&format!(
-                "Active monospace font ({font_summary}). Change it in Appearance."
+                "{font_name} · {effective_font_size} px · Static preview (never spawns a shell)."
             )),
             option_pill(
                 ("terminal-open-appearance", 0),
-                "Open Appearance",
+                "Font family",
                 false,
                 tokens,
             )
@@ -103,34 +88,175 @@ pub(super) fn render_terminal_section(
                 .text_color(ThemeTokens::color(tokens.terminal_fg))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .child("$ cargo test --workspace"),
+                .flex()
+                .items_center()
+                .child("$ cargo check --workspace")
+                .child(preview_cursor),
         );
 
-    let behavior_card = grouped_card(tokens)
-        .child(disabled_setting_row(
+    let (detected_shells, default_label) = match settings.terminal_info.as_ref() {
+        Some((shells, default_label)) => (shells.as_slice(), default_label.as_str()),
+        None => (&[][..], "System default"),
+    };
+    let configured_shell = term_cfg
+        .shell
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let unavailable_shell = settings.unavailable_configured_shell().map(str::to_string);
+
+    let mut shell_pills = div()
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .items_center()
+        .gap_1p5();
+    shell_pills = shell_pills.child(
+        option_pill(
+            ("term-shell-default", 0),
+            "System default",
+            configured_shell.is_none(),
+            tokens,
+        )
+        .on_click(cx.listener(|app, _ev, _w, cx| {
+            app.remove_config_key("terminal", "shell", cx);
+        })),
+    );
+    for (idx, shell) in detected_shells.iter().enumerate() {
+        let active = configured_shell.is_some_and(|cfg| {
+            cfg.eq_ignore_ascii_case(&shell.id)
+                || if cfg!(windows) {
+                    cfg.eq_ignore_ascii_case(&shell.path)
+                } else {
+                    cfg == shell.path
+                }
+        });
+        let literal = toml::Value::String(shell.id.clone()).to_string();
+        shell_pills = shell_pills.child(
+            option_pill(("term-shell", idx + 1), &shell.label, active, tokens).on_click(
+                cx.listener(move |app, _ev, _w, cx| {
+                    app.set_config_value("terminal", "shell", &literal, cx);
+                }),
+            ),
+        );
+    }
+
+    let shell_desc = format!(
+        "Default: {default_label}. Applies to new terminal tabs; running shells stay open."
+    );
+    let mut shell_card = grouped_card(tokens).child(setting_row(
+        app,
+        "Default shell",
+        Some(&shell_desc),
+        shell_pills,
+        tokens,
+    ));
+    if let Some(missing) = unavailable_shell {
+        shell_card = shell_card.child(
+            div()
+                .w_full()
+                .px_1()
+                .pt(px(2.0))
+                .text_size(px(font_size::TRIGGER))
+                .text_color(ThemeTokens::color(tokens.warning))
+                .child(format!(
+                    "Saved shell \"{missing}\" is not available on this machine. Choose a detected shell or System default for new terminals."
+                )),
+        );
+    }
+
+    let mut font_controls = div().flex().items_center().gap_1p5();
+    if term_cfg.font_size.is_some() {
+        font_controls = font_controls.child(
+            option_pill(("term-font-reset", 0), "Match code", false, tokens).on_click(cx.listener(
+                |app, _ev, _w, cx| {
+                    app.remove_config_key("terminal", "font_size", cx);
+                },
+            )),
+        );
+    }
+    font_controls = font_controls.child(stepper_pill(
+        format!("{effective_font_size} px"),
+        icon_pill(("term-font-size", 0), Icon::Minus, tokens).on_click(cx.listener(
+            move |app, _ev, _w, cx| {
+                let Some(next) = step_value(u64::from(effective_font_size), -1, 8..=32) else {
+                    return;
+                };
+                app.set_config_value("terminal", "font_size", &next.to_string(), cx);
+            },
+        )),
+        icon_pill(("term-font-size", 1), Icon::Plus, tokens).on_click(cx.listener(
+            move |app, _ev, _w, cx| {
+                let Some(next) = step_value(u64::from(effective_font_size), 1, 8..=32) else {
+                    return;
+                };
+                app.set_config_value("terminal", "font_size", &next.to_string(), cx);
+            },
+        )),
+        tokens,
+    ));
+
+    let cursor_options = [
+        ("Block", TerminalCursorStyle::Block),
+        ("Bar", TerminalCursorStyle::Bar),
+        ("Underline", TerminalCursorStyle::Underline),
+    ];
+    let mut cursor_row = segmented_group(tokens);
+    for (idx, (label, style)) in cursor_options.into_iter().enumerate() {
+        let active = cursor_style == style;
+        let literal = format!("\"{}\"", style.as_str());
+        cursor_row = cursor_row.child(
+            segment_pill(("term-cursor", idx), label, active, tokens).on_click(cx.listener(
+                move |app, _ev, _w, cx| {
+                    app.set_config_value("terminal", "cursor_style", &literal, cx);
+                },
+            )),
+        );
+    }
+
+    let mut scrollback_row = segmented_group(tokens);
+    for (idx, (label, lines)) in SCROLLBACK_PRESETS.into_iter().enumerate() {
+        let active = term_cfg.scrollback_lines == lines;
+        scrollback_row = scrollback_row.child(
+            segment_pill(("term-scrollback", idx), label, active, tokens).on_click(cx.listener(
+                move |app, _ev, _w, cx| {
+                    app.set_config_value("terminal", "scrollback_lines", &lines.to_string(), cx);
+                },
+            )),
+        );
+    }
+
+    let font_desc = if term_cfg.font_size.is_some() {
+        "Custom terminal size. Reflows open terminals immediately."
+    } else {
+        "Follows Appearance monospace size. Reflows open terminals immediately."
+    };
+
+    let display_card = grouped_card(tokens)
+        .child(setting_row(
             app,
-            "Default shell",
-            Some("Program launched when opening a new embedded terminal tab."),
-            UNAVAILABLE_NOTE,
-            static_value_pill("System default", tokens),
+            "Font size",
+            Some(font_desc),
+            font_controls,
             tokens,
         ))
         .child(row_divider(tokens))
-        .child(disabled_setting_row(
+        .child(setting_row(
             app,
             "Cursor style",
-            Some("Shape of the cursor inside the embedded terminal."),
-            UNAVAILABLE_NOTE,
-            static_segmented(&[("Block", true), ("Bar", false), ("Line", false)], tokens),
+            Some("Applies immediately to open and new terminals."),
+            cursor_row,
             tokens,
         ))
         .child(row_divider(tokens))
-        .child(disabled_setting_row(
+        .child(setting_row(
             app,
             "Scrollback limit",
-            Some("Maximum number of output lines retained per terminal session."),
-            UNAVAILABLE_NOTE,
-            static_value_pill("Default", tokens),
+            Some(&format!(
+                "Retains up to {} output lines per terminal tab. Applies immediately.",
+                term_cfg.scrollback_lines
+            )),
+            scrollback_row,
             tokens,
         ));
 
@@ -140,11 +266,12 @@ pub(super) fn render_terminal_section(
         .gap_2()
         .child(section_heading(
             "Terminal",
-            "Shell, appearance, and scrollback defaults for the embedded terminal.",
+            "Shell, font, cursor, and scrollback defaults for the embedded terminal.",
             tokens,
         ))
-        .child(group_label("Current terminal font", tokens))
-        .child(font_card)
-        .child(group_label("Shell & behavior", tokens))
-        .child(behavior_card)
+        .child(preview_card)
+        .child(group_label("New terminal sessions", tokens))
+        .child(shell_card)
+        .child(group_label("Display & scrollback", tokens))
+        .child(display_card)
 }

@@ -2240,6 +2240,17 @@ impl LeftPaneState {
         &self,
         sessions: &'a [SessionSummary],
     ) -> Vec<(String, Vec<&'a SessionSummary>)> {
+        self.unpinned_sessions_by_workspace_filtered(sessions, |_| true)
+    }
+
+    /// Like [`Self::unpinned_sessions_by_workspace`], additionally keeping only sessions
+    /// that satisfy `include`.
+    #[must_use]
+    pub fn unpinned_sessions_by_workspace_filtered<'a>(
+        &self,
+        sessions: &'a [SessionSummary],
+        include: impl Fn(&SessionSummary) -> bool,
+    ) -> Vec<(String, Vec<&'a SessionSummary>)> {
         let mut groups: Vec<(String, Vec<&'a SessionSummary>)> = Vec::new();
         let mut index_by_key: HashMap<String, usize> = HashMap::new();
         let filter = self.thread_filter.trim().to_lowercase();
@@ -2247,6 +2258,7 @@ impl LeftPaneState {
             !session.pinned
                 && !session.archived
                 && !session.workspace_root.trim().is_empty()
+                && include(session)
                 && (session.title.to_lowercase().contains(&filter)
                     || session.workspace_root.to_lowercase().contains(&filter))
         }) {
@@ -2274,6 +2286,29 @@ impl LeftPaneState {
         };
         groups.sort_by_key(|(ws_root, _)| order_rank(ws_root));
         groups
+    }
+
+    /// Returns unpinned, non-archived sessions in a single chronological list ordered
+    /// by most-recent activity first, keeping only sessions that satisfy `include`.
+    #[must_use]
+    pub fn unpinned_sessions_by_recent_activity<'a>(
+        &self,
+        sessions: &'a [SessionSummary],
+        include: impl Fn(&SessionSummary) -> bool,
+    ) -> Vec<&'a SessionSummary> {
+        let filter = self.thread_filter.trim().to_lowercase();
+        let mut items: Vec<&'a SessionSummary> = sessions
+            .iter()
+            .filter(|session| {
+                !session.pinned
+                    && !session.archived
+                    && include(session)
+                    && (session.title.to_lowercase().contains(&filter)
+                        || session.workspace_root.to_lowercase().contains(&filter))
+            })
+            .collect();
+        items.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
+        items
     }
 
     /// Closes any open project 3-dots overflow menu.
@@ -2682,6 +2717,7 @@ pub struct RightPaneState {
     default_files: FileViewerState,
     default_diffs: DiffPanelState,
     pub terminals: HashMap<String, TerminalScreen>,
+    pub terminal_scrollback_limit: usize,
     pub browser: BrowserView,
     /// Which output each terminal screen shows.
     terminal_positions: HashMap<String, TerminalPosition>,
@@ -2715,6 +2751,7 @@ impl Default for RightPaneState {
             default_files: FileViewerState::default(),
             default_diffs: DiffPanelState::default(),
             terminals: HashMap::new(),
+            terminal_scrollback_limit: crate::terminal_model::DEFAULT_SCROLLBACK_LEN,
             browser: BrowserView::default(),
             terminal_positions: HashMap::new(),
         }
@@ -3698,16 +3735,38 @@ impl RightPaneState {
         self.terminals.get_mut(session_id)
     }
 
-    /// Creates or resets `session_id`'s [`TerminalScreen`] so re-opening an
-    /// already-running terminal starts clean before receiving its recent output
-    /// tail.
-    pub fn open_terminal(&mut self, session_id: &str, rows: u16, cols: u16) -> &mut TerminalScreen {
+    /// Creates or resets `session_id`'s [`TerminalScreen`] with `scrollback_limit` so
+    /// re-opening an already-running terminal starts clean before receiving its recent
+    /// output tail.
+    pub fn open_terminal_with_scrollback(
+        &mut self,
+        session_id: &str,
+        rows: u16,
+        cols: u16,
+        scrollback_limit: usize,
+    ) -> &mut TerminalScreen {
         let entry = self
             .terminals
             .entry(session_id.to_string())
-            .or_insert_with(|| TerminalScreen::new(rows, cols));
-        *entry = TerminalScreen::new(rows, cols);
+            .or_insert_with(|| TerminalScreen::with_scrollback(rows, cols, scrollback_limit));
+        *entry = TerminalScreen::with_scrollback(rows, cols, scrollback_limit);
         entry
+    }
+
+    /// Creates or resets `session_id`'s [`TerminalScreen`] using the configured scrollback limit.
+    pub fn open_terminal(&mut self, session_id: &str, rows: u16, cols: u16) -> &mut TerminalScreen {
+        let limit = self.terminal_scrollback_limit;
+        self.open_terminal_with_scrollback(session_id, rows, cols, limit)
+    }
+
+    /// Applies an updated scrollback line limit to every open terminal screen live
+    /// without restarting any shell.
+    pub fn apply_terminal_scrollback_limit(&mut self, limit: usize) {
+        let clamped = limit.max(1);
+        self.terminal_scrollback_limit = clamped;
+        for screen in self.terminals.values_mut() {
+            screen.set_scrollback_limit(clamped);
+        }
     }
 
     /// Forgets all terminals, which can have changed while there was no connection.

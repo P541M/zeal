@@ -1334,3 +1334,104 @@ async fn rate_limit_fallback_skips_a_turned_off_provider_and_the_paid_api() {
     assert!(!*ran_elsewhere.lock().expect("flag"));
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn notifications_respect_background_only_focus_and_avoid_duplicates() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let mut cfg = ZealConfig::default();
+    cfg.queue.notifications_enabled = true;
+    cfg.notifications.task_completed = true;
+    cfg.notifications.only_when_unfocused = true;
+
+    let notifier = Arc::new(RecordingNotifier::new());
+    let store = Arc::new(EventStore::open(&tmp.path().join("zeal.db")).expect("db"));
+    let engine = Arc::new(
+        CoreEngine::with_shared_store(
+            store,
+            cfg,
+            tmp.path().join("state"),
+            BackendRegistry::default_with_claude_and_echo(zeal_agents::ClaudeCodeConfig::default()),
+            BackendKind::Echo,
+        )
+        .with_notifier(Arc::clone(&notifier) as Arc<dyn Notifier>),
+    );
+
+    // Unprivileged callers cannot spoof window focus (D18).
+    let unpriv = engine
+        .handle_command(ClientCommand::SetWindowFocus { focused: true }, false)
+        .await
+        .expect("unpriv focus");
+    assert!(matches!(unpriv, zeal_core::CommandOutcome::Rejected { .. }));
+
+    // Register an authenticated caller and mark it focused.
+    let caller = engine.register_caller();
+    let focused = engine
+        .handle_command_from_caller(
+            ClientCommand::SetWindowFocus { focused: true },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("set focus true");
+    assert!(matches!(
+        focused,
+        zeal_core::CommandOutcome::Accepted { .. }
+    ));
+
+    // Enqueue a task while focused: completion notification must be suppressed.
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "focused task".to_string(),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: None,
+            },
+            true,
+        )
+        .await
+        .expect("enqueue focused");
+    wait_for_tasks(&engine, |ts| {
+        ts.len() == 1 && ts[0].status == TaskStatus::Done
+    })
+    .await;
+    assert_eq!(notifier.events.lock().expect("notifier lock").len(), 0);
+
+    // Unfocus (or drop the caller guard): the next completed task delivers exactly ONE notification.
+    drop(caller);
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "background task".to_string(),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: None,
+            },
+            true,
+        )
+        .await
+        .expect("enqueue background");
+    wait_for_tasks(&engine, |ts| {
+        ts.len() == 2 && ts.iter().all(|t| t.status == TaskStatus::Done)
+    })
+    .await;
+    let delivered = notifier.events.lock().expect("notifier lock").clone();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "expected exactly one notification without duplicates: {delivered:?}"
+    );
+    assert!(delivered[0].0.contains("Completed"));
+    engine.shutdown().await;
+}
