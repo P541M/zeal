@@ -259,8 +259,12 @@ pub struct ZealGuiApp {
     pub(crate) opacity_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) project_expand_anims: HashMap<String, SmoothValue>,
     pub(crate) project_expand_values: HashMap<String, f32>,
+    pub(crate) archived_expand_anim: SmoothValue,
+    pub(crate) archived_expand_value: f32,
+    pub(crate) archived_scroll: ScrollHandle,
     pub(crate) project_drag: Option<ProjectDragState>,
-    pub(crate) project_header_bounds: Rc<RefCell<Vec<(String, f32, f32)>>>,
+    pub(crate) project_header_bounds: Rc<RefCell<Vec<crate::right_pane::ProjectHeaderBounds>>>,
+    pub(crate) left_threads_scroll_bounds: Rc<RefCell<Option<crate::right_pane::SidebarBounds>>>,
     left_pane_anim: SmoothValue,
     right_pane_anim: SmoothValue,
     activity_anim: SmoothValue,
@@ -507,8 +511,12 @@ impl ZealGuiApp {
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
             project_expand_anims: HashMap::new(),
             project_expand_values: HashMap::new(),
+            archived_expand_anim: SmoothValue::new(0.0, PANE_SLIDE_DURATION),
+            archived_expand_value: 0.0,
+            archived_scroll: ScrollHandle::new(),
             project_drag: None,
             project_header_bounds: Rc::new(RefCell::new(Vec::new())),
+            left_threads_scroll_bounds: Rc::new(RefCell::new(None)),
             left_pane_anim: SmoothValue::new(left_init, PANE_SLIDE_DURATION),
             right_pane_anim: SmoothValue::new(right_init, PANE_SLIDE_DURATION),
             activity_anim: SmoothValue::new(0.0, POPUP_ENTER_DURATION),
@@ -1803,7 +1811,7 @@ impl ZealGuiApp {
             let bounds = self.project_header_bounds.borrow();
             if !bounds.is_empty() {
                 let mut target = bounds.len().saturating_sub(1);
-                for (idx, (_, top, height)) in bounds.iter().enumerate() {
+                for (idx, (_, _x, top, _w, height)) in bounds.iter().enumerate() {
                     let mid = top + height * 0.5;
                     if y < mid {
                         target = idx;
@@ -5095,6 +5103,12 @@ impl ZealGuiApp {
             cx.notify();
             return;
         }
+        if key == "escape" && self.state.left_pane.project_menu_workspace.is_some() {
+            self.state.left_pane.close_project_menu();
+            self.focus_handle.focus(window);
+            cx.notify();
+            return;
+        }
         if self.state.right_pane.split_menu_open {
             let right_w = compute_pane_widths_with_overrides(
                 f32::from(window.viewport_size().width),
@@ -6044,6 +6058,18 @@ impl Render for ZealGuiApp {
             anim.settle_if_done(now);
             self.project_expand_values.insert(key, val);
         }
+        let archived_target = if self.state.left_pane.show_archived {
+            1.0
+        } else {
+            0.0
+        };
+        self.archived_expand_anim
+            .set_target_at(archived_target, now, reduced_motion);
+        self.archived_expand_value = self.archived_expand_anim.value_at(now);
+        if self.archived_expand_anim.is_animating(now) {
+            any_project_anim = true;
+        }
+        self.archived_expand_anim.settle_if_done(now);
 
         let tokens = self.state.resolved_theme_tokens();
         let vp = window.viewport_size();
@@ -6713,6 +6739,7 @@ impl Render for ZealGuiApp {
                                         .child(left_pane::render_left_pane(
                                             self,
                                             full_left_w,
+                                            f32::from(vp.height),
                                             &tokens,
                                             cx,
                                         )),
