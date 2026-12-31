@@ -512,6 +512,7 @@ pub enum SettingsFocus {
     PluginsSearch,
     McpSearch,
     HooksSearch,
+    GitHubSearch,
 }
 
 /// The history retention choices, in days.
@@ -1729,6 +1730,7 @@ pub struct SettingsViewState {
     pub plugins_search: String,
     pub mcp_search: String,
     pub hooks_search: String,
+    pub github_search: String,
     pub expanded_details: std::collections::HashSet<String>,
 
     // Context & Memory
@@ -1854,6 +1856,7 @@ impl Default for SettingsViewState {
             plugins_search: String::new(),
             mcp_search: String::new(),
             hooks_search: String::new(),
+            github_search: String::new(),
             expanded_details: std::collections::HashSet::new(),
             memories: Vec::new(),
             memory_filter: String::new(),
@@ -1909,11 +1912,31 @@ impl SettingsViewState {
     }
 
     pub(crate) fn raw_match(&self) -> bool {
-        let query = self.section_search.trim();
-        !query.is_empty()
-            && query
-                .split_whitespace()
-                .all(|word| "raw config.toml editor configuration".contains(&word.to_lowercase()))
+        raw_match_query(&self.section_search)
+    }
+
+    /// Returns a mutable reference to the active extension-page filter buffer
+    /// for `focus` (Skills, Plugins, MCP, Hooks, or GitHub).
+    pub fn extension_search_mut(&mut self, focus: SettingsFocus) -> Option<&mut String> {
+        match focus {
+            SettingsFocus::SkillsSearch => Some(&mut self.skills_search),
+            SettingsFocus::PluginsSearch => Some(&mut self.plugins_search),
+            SettingsFocus::McpSearch => Some(&mut self.mcp_search),
+            SettingsFocus::HooksSearch => Some(&mut self.hooks_search),
+            SettingsFocus::GitHubSearch => Some(&mut self.github_search),
+            _ => None,
+        }
+    }
+
+    /// Clears the active extension-page filter for `focus`, returning `true`
+    /// if `focus` targeted one of the five extension pages.
+    pub fn clear_extension_search(&mut self, focus: SettingsFocus) -> bool {
+        if let Some(search) = self.extension_search_mut(focus) {
+            search.clear();
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns the heatmap grid for the loaded [`ProfileStats`], or an empty 13-week grid.
@@ -3448,4 +3471,203 @@ pub fn format_cost_micros(micros: Option<u64>) -> String {
         || "-".to_string(),
         |m| format!("${}.{:02}", m / 1_000_000, (m % 1_000_000) / 10_000),
     )
+}
+
+/// Logical font size (px) for Settings navigation rail labels.
+pub const NAV_LABEL_FONT_SIZE: f32 = 15.0;
+
+/// Minimum width (logical px) of the Settings navigation rail so long labels
+/// such as `History & Site Data` remain legible without clipping.
+pub const NAV_RAIL_MIN_WIDTH: f32 = 222.0;
+
+/// Maximum width (logical px) of the Settings navigation rail.
+pub const NAV_RAIL_MAX_WIDTH: f32 = 280.0;
+
+/// Computes the Settings navigation rail width for a viewport `width`.
+#[must_use]
+pub fn nav_rail_width(width: f32) -> f32 {
+    (width * 0.25).clamp(NAV_RAIL_MIN_WIDTH, NAV_RAIL_MAX_WIDTH)
+}
+
+/// Returns `true` if `query` matches the pinned `Raw config.toml` editor row.
+#[must_use]
+pub fn raw_match_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .split_whitespace()
+            .all(|word| "raw config.toml editor configuration".contains(&word.to_lowercase()))
+}
+
+/// Computes the child index inside the scrollable Settings navigation rail list
+/// for the currently highlighted row (accounting for group headings when not
+/// searching, the `Raw config.toml` match row when searching, and bounds safety).
+#[must_use]
+pub fn nav_scroll_child_index(
+    query: &str,
+    section: SettingsSection,
+    focus: SettingsFocus,
+    search_index: usize,
+    raw_editor_open: bool,
+) -> Option<usize> {
+    let searching = !query.trim().is_empty();
+    if searching {
+        let count = SettingsSection::results(query).len() + usize::from(raw_match_query(query));
+        if count == 0 {
+            return Some(0);
+        }
+        return Some(search_index.min(count - 1));
+    }
+    if raw_editor_open && focus != SettingsFocus::SectionSearch {
+        return None;
+    }
+    let idx = if focus == SettingsFocus::SectionSearch {
+        search_index
+    } else {
+        section.index()
+    }
+    .min(SettingsSection::ALL.len().saturating_sub(1));
+    let headings = 1 + SettingsSection::ALL
+        .windows(2)
+        .take(idx)
+        .filter(|pair| pair[0].group() != pair[1].group())
+        .count();
+    Some(idx + headings)
+}
+
+/// Matches a skill against the Skills Hub filter query.
+#[must_use]
+pub fn skill_matches_filter(skill: &SkillInfo, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let scope_label = match skill.scope {
+        ExtensionScope::Global => "global",
+        ExtensionScope::Plugin => "plugin",
+        ExtensionScope::Project => "project",
+    };
+    let desc = skill.detail.as_deref().unwrap_or(&skill.description);
+    skill.name.to_lowercase().contains(&q)
+        || desc.to_lowercase().contains(&q)
+        || skill.description.to_lowercase().contains(&q)
+        || scope_label.contains(&q)
+}
+
+/// Matches a linked plugin or global MCP entry against the Plugins filter query.
+#[must_use]
+pub fn plugin_matches_filter(
+    name: &str,
+    source_label: &str,
+    scope_label: &str,
+    purpose: Option<&str>,
+    target: Option<&str>,
+    tools: &[String],
+    query: &str,
+) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    name.to_lowercase().contains(&q)
+        || source_label.to_lowercase().contains(&q)
+        || scope_label.to_lowercase().contains(&q)
+        || purpose.is_some_and(|p| p.to_lowercase().contains(&q))
+        || target.is_some_and(|t| t.to_lowercase().contains(&q))
+        || tools.iter().any(|tool| tool.to_lowercase().contains(&q))
+}
+
+/// Matches an MCP server against the MCP Servers filter query.
+#[must_use]
+pub fn mcp_matches_filter(srv: &McpServerInfo, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let scope_label = match srv.scope {
+        ExtensionScope::Global => "global",
+        ExtensionScope::Plugin => "plugin",
+        ExtensionScope::Project => "project",
+    };
+    srv.name.to_lowercase().contains(&q)
+        || srv.target.to_lowercase().contains(&q)
+        || scope_label.contains(&q)
+        || srv
+            .tools
+            .iter()
+            .any(|tool| tool.to_lowercase().contains(&q))
+}
+
+/// Matches a hook lifecycle stage against the Hooks filter query.
+#[must_use]
+pub fn hook_stage_matches_filter(
+    name: &str,
+    description: &str,
+    scope_note: &str,
+    query: &str,
+) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty()
+        || name.to_lowercase().contains(&q)
+        || description.to_lowercase().contains(&q)
+        || scope_note.to_lowercase().contains(&q)
+}
+
+/// Matches a GitHub review account using only safe, visible non-secret account,
+/// status, verified login, and repository labels. Never indexes credentials,
+/// token drafts, or error payloads.
+#[must_use]
+pub fn github_account_matches_filter(account: &GitHubAccountSummary, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let conn_label = if account.disconnected {
+        "disconnected"
+    } else if account.read_configured {
+        "connected"
+    } else {
+        "not configured"
+    };
+    let read_status = if account.read_configured {
+        "read"
+    } else if account.disconnected {
+        "read signed out"
+    } else {
+        "read not set"
+    };
+    let write_status = if account.write_configured && account.identity_matched {
+        "write identity matched"
+    } else if account.write_configured {
+        "write identity mismatch"
+    } else {
+        "write disabled"
+    };
+    account.label.to_lowercase().contains(&q)
+        || conn_label.contains(&q)
+        || read_status.contains(&q)
+        || write_status.contains(&q)
+        || (account.read_configured
+            && account
+                .read_login
+                .as_deref()
+                .is_some_and(|login| login.to_lowercase().contains(&q)))
+        || (account.write_configured
+            && account.identity_matched
+            && account
+                .write_login
+                .as_deref()
+                .is_some_and(|login| login.to_lowercase().contains(&q)))
+        || account
+            .write_repos
+            .iter()
+            .any(|repo| repo.to_lowercase().contains(&q))
+}
+
+/// Matches a static GitHub credential settings row label/description.
+/// Never indexes credential values or draft tokens.
+#[must_use]
+pub fn github_setting_matches_filter(title: &str, description: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || title.to_lowercase().contains(&q) || description.to_lowercase().contains(&q)
 }

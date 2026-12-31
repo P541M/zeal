@@ -6,10 +6,13 @@ use zeal_gui::palette::{PaletteAction, build_palette_items};
 use zeal_gui::projects::{FolderStatus, probe_folder};
 use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::settings_model::{
-    HeatmapGrid, HistoryDeletion, NewSkillForm, NewTabChoice, OriginList, SettingsFocus,
-    SettingsSection, TomlEditError, can_edit_skill, check_origin_entry, editor_lines,
-    export_usage_csv, export_usage_json, next_zoom, set_toml_value, step_value,
-    validate_skill_markdown, weekday_from_iso,
+    HeatmapGrid, HistoryDeletion, NAV_LABEL_FONT_SIZE, NAV_RAIL_MAX_WIDTH, NAV_RAIL_MIN_WIDTH,
+    NewSkillForm, NewTabChoice, OriginList, SettingsFocus, SettingsSection, TomlEditError,
+    can_edit_skill, check_origin_entry, editor_lines, export_usage_csv, export_usage_json,
+    github_account_matches_filter, github_setting_matches_filter, hook_stage_matches_filter,
+    mcp_matches_filter, nav_rail_width, nav_scroll_child_index, next_zoom, plugin_matches_filter,
+    raw_match_query, set_toml_value, skill_matches_filter, step_value, validate_skill_markdown,
+    weekday_from_iso,
 };
 use zeal_gui::shortcuts::{Movement, ShortcutAction};
 use zeal_gui::state::{ChatBlock, GuiState};
@@ -3310,4 +3313,280 @@ fn accounts_are_added_and_removed_through_the_saved_settings() {
         panic!("one write");
     };
     assert!(!raw_toml.expose().contains("Work"));
+}
+
+#[test]
+fn extension_pages_filter_independently_and_github_excludes_credentials() {
+    use zeal_protocol::GitHubAccountSummary;
+
+    let mut state = GuiState::new(String::new());
+    // Independent search buffers across all five extension pages.
+    state.settings.skills_search = "rust".to_string();
+    state.settings.plugins_search = "linear".to_string();
+    state.settings.mcp_search = "sqlite".to_string();
+    state.settings.hooks_search = "pre_tool".to_string();
+    state.settings.github_search = "acme".to_string();
+
+    assert!(
+        state
+            .settings
+            .clear_extension_search(SettingsFocus::GitHubSearch)
+    );
+    assert!(state.settings.github_search.is_empty());
+    assert_eq!(state.settings.skills_search, "rust");
+    assert_eq!(state.settings.plugins_search, "linear");
+    assert_eq!(state.settings.mcp_search, "sqlite");
+    assert_eq!(state.settings.hooks_search, "pre_tool");
+
+    assert!(
+        state
+            .settings
+            .clear_extension_search(SettingsFocus::SkillsSearch)
+    );
+    assert!(state.settings.skills_search.is_empty());
+    assert_eq!(state.settings.plugins_search, "linear");
+
+    assert!(
+        !state
+            .settings
+            .clear_extension_search(SettingsFocus::SectionSearch)
+    );
+
+    // Skills filter: name, description/detail, scope.
+    let skill = SkillInfo {
+        name: "rust-fmt".to_string(),
+        description: "Format code".to_string(),
+        detail: Some("Runs cargo fmt".to_string()),
+        scope: ExtensionScope::Global,
+        state: SkillState::Active,
+        path: "/skills/rust-fmt/SKILL.md".to_string(),
+        bytes: 120,
+    };
+    assert!(skill_matches_filter(&skill, ""));
+    assert!(skill_matches_filter(&skill, "RUST"));
+    assert!(skill_matches_filter(&skill, "cargo fmt"));
+    assert!(skill_matches_filter(&skill, "global"));
+    assert!(!skill_matches_filter(&skill, "python"));
+
+    // Plugins filter: name, source, scope, purpose, target, tools.
+    let plugin_tools = vec!["list_issues".to_string(), "create_pr".to_string()];
+    assert!(plugin_matches_filter(
+        "Linear",
+        "Plugin",
+        "Global",
+        Some("Track team issues"),
+        Some("https://mcp.linear.test"),
+        &plugin_tools,
+        "create_pr"
+    ));
+    assert!(plugin_matches_filter(
+        "Linear",
+        "Plugin",
+        "Global",
+        Some("Track team issues"),
+        Some("https://mcp.linear.test"),
+        &plugin_tools,
+        "plugin"
+    ));
+    assert!(!plugin_matches_filter(
+        "Linear",
+        "Plugin",
+        "Global",
+        Some("Track team issues"),
+        Some("https://mcp.linear.test"),
+        &plugin_tools,
+        "jira"
+    ));
+
+    // MCP filter: name, target, scope, tools.
+    let mcp = McpServerInfo {
+        name: "db-server".to_string(),
+        scope: ExtensionScope::Project,
+        state: McpServerState::Ready,
+        target: "npx sqlite-mcp".to_string(),
+        tools: vec!["query_sql".to_string()],
+        variables: vec!["DB_TOKEN".to_string()],
+        detail: None,
+    };
+    assert!(mcp_matches_filter(&mcp, "db-server"));
+    assert!(mcp_matches_filter(&mcp, "sqlite"));
+    assert!(mcp_matches_filter(&mcp, "project"));
+    assert!(mcp_matches_filter(&mcp, "query_sql"));
+    assert!(!mcp_matches_filter(&mcp, "DB_TOKEN"));
+    assert!(!mcp_matches_filter(&mcp, "postgres"));
+
+    // Hooks filter: stage name, description, scope note.
+    assert!(hook_stage_matches_filter(
+        "pre_tool",
+        "Runs before a tool call executes.",
+        "Global or trusted repo",
+        "PRE_TOOL"
+    ));
+    assert!(hook_stage_matches_filter(
+        "pre_tool",
+        "Runs before a tool call executes.",
+        "Global or trusted repo",
+        "trusted repo"
+    ));
+    assert!(!hook_stage_matches_filter(
+        "pre_tool",
+        "Runs before a tool call executes.",
+        "Global or trusted repo",
+        "on_stop"
+    ));
+
+    // GitHub account filter: safe visible metadata only, never credentials or error text.
+    *state.settings.github_read_token_draft.as_mut_string() = "ghp_super_secret_read".to_string();
+    *state.settings.github_write_token_draft.as_mut_string() = "ghp_super_secret_write".to_string();
+    let account = GitHubAccountSummary {
+        read_verified_at_unix: None,
+        write_verified_at_unix: None,
+        account_id: "internal-id".to_string(),
+        label: "Work Review".to_string(),
+        read_configured: true,
+        read_login: Some("octocat".to_string()),
+        write_configured: true,
+        write_login: Some("octocat".to_string()),
+        identity_matched: true,
+        write_repos: vec!["acme/web-app".to_string()],
+        disconnected: false,
+        last_error: Some("secret-err-payload".to_string()),
+    };
+    assert!(!github_account_matches_filter(&account, "internal-id"));
+    assert!(github_account_matches_filter(&account, ""));
+    assert!(github_account_matches_filter(&account, "work review"));
+    assert!(github_account_matches_filter(&account, "octocat"));
+    assert!(github_account_matches_filter(&account, "acme/web-app"));
+    assert!(github_account_matches_filter(&account, "connected"));
+    assert!(github_account_matches_filter(&account, "identity matched"));
+    assert!(!github_account_matches_filter(
+        &account,
+        "ghp_super_secret_read"
+    ));
+    assert!(!github_account_matches_filter(
+        &account,
+        "ghp_super_secret_write"
+    ));
+    assert!(!github_account_matches_filter(
+        &account,
+        "secret-err-payload"
+    ));
+    assert!(!github_account_matches_filter(&account, "unmatched"));
+
+    // Disconnected / unverified write login must not leak through login matching.
+    let mismatch = GitHubAccountSummary {
+        read_verified_at_unix: None,
+        write_verified_at_unix: None,
+        account_id: "alt".to_string(),
+        label: "Alt".to_string(),
+        read_configured: false,
+        read_login: Some("stale-reader".to_string()),
+        write_configured: true,
+        write_login: Some("other-writer".to_string()),
+        identity_matched: false,
+        write_repos: Vec::new(),
+        disconnected: true,
+        last_error: None,
+    };
+    assert!(github_account_matches_filter(&mismatch, "disconnected"));
+    assert!(github_account_matches_filter(
+        &mismatch,
+        "identity mismatch"
+    ));
+    assert!(!github_account_matches_filter(&mismatch, "stale-reader"));
+    assert!(!github_account_matches_filter(&mismatch, "other-writer"));
+
+    // GitHub settings row filter checks visible labels/descriptions only.
+    assert!(github_setting_matches_filter(
+        "Repository write allowlist (owner/repo)",
+        "Paste owner/repo to grant create, update, or merge on that repository.",
+        "allowlist"
+    ));
+    assert!(!github_setting_matches_filter(
+        "Read-only token (checks, logs, discussion)",
+        "Grant: Pull requests (read), Checks (read), Actions (read).",
+        "ghp_super_secret_read"
+    ));
+}
+
+#[test]
+fn settings_nav_rail_width_and_scroll_math_cover_long_labels_and_search() {
+    assert_eq!(NAV_LABEL_FONT_SIZE, 15.0);
+    assert_eq!(nav_rail_width(720.0), NAV_RAIL_MIN_WIDTH);
+    assert_eq!(nav_rail_width(1000.0), 250.0);
+    assert_eq!(nav_rail_width(1440.0), NAV_RAIL_MAX_WIDTH);
+
+    // Non-search mode includes group headings before each section.
+    assert_eq!(
+        nav_scroll_child_index("", SettingsSection::General, SettingsFocus::None, 0, false),
+        Some(1)
+    );
+    let history_idx = SettingsSection::ALL
+        .iter()
+        .position(|s| *s == SettingsSection::History)
+        .unwrap();
+    let expected_headings = 1 + SettingsSection::ALL
+        .windows(2)
+        .take(history_idx)
+        .filter(|pair| pair[0].group() != pair[1].group())
+        .count();
+    assert_eq!(
+        nav_scroll_child_index("", SettingsSection::History, SettingsFocus::None, 0, false),
+        Some(history_idx + expected_headings)
+    );
+
+    // When Raw config.toml editor is open without search focus, do not hijack rail scroll.
+    assert_eq!(
+        nav_scroll_child_index("", SettingsSection::General, SettingsFocus::None, 0, true),
+        None
+    );
+    assert_eq!(
+        nav_scroll_child_index(
+            "",
+            SettingsSection::General,
+            SettingsFocus::SectionSearch,
+            2,
+            true
+        ),
+        Some(3)
+    );
+
+    // Active search omits headings, includes Raw config.toml match row, and clamps bounds.
+    assert!(raw_match_query("raw"));
+    let raw_hits = SettingsSection::results("raw").len();
+    assert_eq!(
+        nav_scroll_child_index(
+            "raw",
+            SettingsSection::General,
+            SettingsFocus::SectionSearch,
+            raw_hits,
+            false
+        ),
+        Some(raw_hits)
+    );
+    assert_eq!(
+        nav_scroll_child_index(
+            "raw",
+            SettingsSection::General,
+            SettingsFocus::SectionSearch,
+            raw_hits + 99,
+            false
+        ),
+        Some(raw_hits)
+    );
+    assert_eq!(
+        nav_scroll_child_index(
+            "zzzz-no-such-setting",
+            SettingsSection::General,
+            SettingsFocus::SectionSearch,
+            5,
+            false
+        ),
+        Some(0)
+    );
+
+    // Browsing anchors remain intact after footnote repositioning (#321).
+    let browsing_hits = SettingsSection::results("origins");
+    assert!(browsing_hits.contains(&(SettingsSection::BrowserPreview, Some("Allowed origins"))));
+    assert!(browsing_hits.contains(&(SettingsSection::BrowserPreview, Some("Blocked origins"))));
 }

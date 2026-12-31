@@ -1,11 +1,12 @@
 use super::{
-    disclosure_row, empty_card_row, grouped_card, inline_search_bar, option_pill,
-    render_editor_lines, row_divider, section_heading, status_badge, toggle_switch,
+    disclosure_row, empty_card_row, empty_filter_card_row, extension_page_header, grouped_card,
+    option_pill, render_editor_lines, row_divider, status_badge, toggle_switch,
 };
 use crate::actions::{sanitize_single_line, sanitize_untrusted_text};
 use crate::icons::{Icon, lucide_icon};
 use crate::settings_model::{
-    SettingsFocus, can_edit_skill, format_compact_number, validate_skill_markdown,
+    SettingsFocus, can_edit_skill, format_compact_number, skill_matches_filter,
+    validate_skill_markdown,
 };
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, ZealGuiApp, caret_bar};
@@ -19,74 +20,56 @@ pub(super) fn render_skills_section(
 ) -> impl IntoElement {
     let settings = &app.state.settings;
     let mono_px = app.state.appearance.mono_px();
-    let query = settings.skills_search.trim().to_lowercase();
 
-    let header = div()
-        .flex()
-        .flex_wrap()
-        .items_start()
-        .justify_between()
-        .gap_3()
-        .child(div().flex_1().min_w(px(200.0)).child(section_heading(
-            "Skills Hub",
-            "Enable or disable discovered skills, inspect SKILL.md, and create or edit global skills.",
-            tokens,
-        )))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .pt_1()
-                .child(
-                    option_pill(
-                        ("new-skill-toggle", 0),
-                        if settings.new_skill_open {
-                            "Cancel"
-                        } else {
-                            "+ New Skill"
-                        },
-                        settings.new_skill_open,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.state.settings.new_skill_open = !app.state.settings.new_skill_open;
-                        if app.state.settings.new_skill_open {
-                            app.state.settings.focus = SettingsFocus::NewSkillName;
-                        } else {
-                            app.state.settings.focus = SettingsFocus::None;
-                        }
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    option_pill(("skills-refresh", 0), "Refresh", false, tokens).on_click(
-                        cx.listener(|app, _ev, _w, cx| {
-                            if let Some(sid) = app.state.active_session_id.clone() {
-                                let cmd = app.state.settings.build_refresh_extensions_command(&sid);
-                                app.send(cmd);
-                                cx.notify();
-                            }
-                        }),
-                    ),
-                ),
-        );
-
-    let search_bar = div()
-        .w_full()
+    let header_actions = div()
         .flex()
         .items_center()
-        .gap_2()
-        .child(inline_search_bar(
-            app,
-            "skills-search-input",
-            &settings.skills_search,
-            "Filter skills by name, description, or scope…",
-            SettingsFocus::SkillsSearch,
-            tokens,
-            cx,
-        ));
+        .gap_1p5()
+        .child(
+            option_pill(
+                ("new-skill-toggle", 0),
+                if settings.new_skill_open {
+                    "Cancel"
+                } else {
+                    "+ New Skill"
+                },
+                settings.new_skill_open,
+                tokens,
+            )
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.state.settings.new_skill_open = !app.state.settings.new_skill_open;
+                if app.state.settings.new_skill_open {
+                    app.state.settings.focus = SettingsFocus::NewSkillName;
+                } else {
+                    app.state.settings.focus = SettingsFocus::None;
+                }
+                cx.notify();
+            })),
+        )
+        .child(
+            option_pill(("skills-refresh", 0), "Refresh", false, tokens).on_click(cx.listener(
+                |app, _ev, _w, cx| {
+                    if let Some(sid) = app.state.active_session_id.clone() {
+                        let cmd = app.state.settings.build_refresh_extensions_command(&sid);
+                        app.send(cmd);
+                        cx.notify();
+                    }
+                },
+            )),
+        );
+
+    let header = extension_page_header(
+        app,
+        "Skills Hub",
+        "Enable or disable discovered skills, inspect SKILL.md, and create or edit global skills.",
+        Some(header_actions),
+        "skills-search-input",
+        &settings.skills_search,
+        "Filter skills by name, description, or scope…",
+        SettingsFocus::SkillsSearch,
+        tokens,
+        cx,
+    );
 
     let new_skill_panel = settings.new_skill_open.then(|| {
         let form = &settings.new_skill_form;
@@ -373,29 +356,17 @@ pub(super) fn render_skills_section(
             .skills
             .iter()
             .enumerate()
-            .filter(|(_, skill)| {
-                if query.is_empty() {
-                    return true;
-                }
-                let scope_label = match skill.scope {
-                    ExtensionScope::Global => "global",
-                    ExtensionScope::Plugin => "plugin",
-                    ExtensionScope::Project => "project",
-                };
-                let desc = skill.detail.as_deref().unwrap_or(&skill.description);
-                skill.name.to_lowercase().contains(&query)
-                    || desc.to_lowercase().contains(&query)
-                    || skill.description.to_lowercase().contains(&query)
-                    || scope_label.contains(&query)
-            })
+            .filter(|(_, skill)| skill_matches_filter(skill, &settings.skills_search))
             .collect();
 
         if filtered.is_empty() {
-            list_card = list_card.child(empty_card_row(
-                Icon::Search,
+            list_card = list_card.child(empty_filter_card_row(
+                "skills-filter-clear",
                 "No matching skills",
-                Some("Try filtering by a different name, description, or scope."),
+                "Try filtering by a different name, description, or scope.",
+                SettingsFocus::SkillsSearch,
                 tokens,
+                cx,
             ));
         } else {
             for (pos, (idx, skill)) in filtered.into_iter().enumerate() {
@@ -881,7 +852,6 @@ pub(super) fn render_skills_section(
         .flex_col()
         .gap_3()
         .child(header)
-        .child(search_bar)
         .when_some(new_skill_panel, |el, panel| el.child(panel))
         .child(list_card)
         .when_some(editor_panel, |el, panel| el.child(panel))

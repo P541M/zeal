@@ -69,8 +69,6 @@ impl ZealGuiApp {
 
 fn note(text: impl Into<String>, tokens: &ThemeTokens) -> gpui::Div {
     div()
-        .px_4()
-        .py_2p5()
         .text_xs()
         .text_color(ThemeTokens::color(tokens.text_secondary))
         .child(text.into())
@@ -604,18 +602,6 @@ pub(super) fn render_browser_section(
             "The browser that agents use and that the Browser tab shows.",
             tokens,
         ))
-        .child(
-            grouped_card(tokens)
-                .child(note(
-                    "Running JavaScript in a page asks first, also in Auto-Workspace mode and on local pages. Only YOLO mode skips the question, on pages that are already approved.",
-                    tokens,
-                ))
-                .child(row_divider(tokens))
-                .child(note(
-                    "Turning the browser tools off or on, the two address lists and the browsing settings apply at once. The other settings apply at the next browser start.",
-                    tokens,
-                )),
-        )
         .child(group_label("Links & navigation", tokens))
         .child(browsing_card(app, tokens, cx))
         .child(group_label("Browser engine & viewport", tokens))
@@ -645,4 +631,20 @@ pub(super) fn render_browser_section(
             ),
         )
         .child(origin_card(app, OriginList::Blocked, tokens, cx))
+        .child(
+            div()
+                .px(px(16.0))
+                .pt_1()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(note(
+                    "Running JavaScript in a page asks first, also in Auto-Workspace mode and on local pages. Only YOLO mode skips the question, on pages that are already approved.",
+                    tokens,
+                ))
+                .child(note(
+                    "Turning the browser tools off or on, the two address lists and the browsing settings apply at once. The other settings apply at the next browser start.",
+                    tokens,
+                )),
+        )
 }
