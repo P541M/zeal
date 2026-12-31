@@ -411,6 +411,8 @@ pub struct ZealGuiApp {
     reasoning_wave_epoch: Instant,
     pub(crate) model_selected_provider: Option<ProviderBrand>,
     pub(crate) reasoning_slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) model_trigger_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) side_model_trigger_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) last_viewport_height: f32,
     left_pane_width_override: Option<f32>,
     right_pane_width_override: Option<f32>,
@@ -666,6 +668,8 @@ impl ZealGuiApp {
             reasoning_wave_epoch: Instant::now(),
             model_selected_provider: None,
             reasoning_slider_bounds: Rc::new(RefCell::new(None)),
+            model_trigger_bounds: Rc::new(RefCell::new(None)),
+            side_model_trigger_bounds: Rc::new(RefCell::new(None)),
             last_viewport_height: 0.0,
             left_pane_width_override: None,
             right_pane_width_override: None,
@@ -918,7 +922,20 @@ impl ZealGuiApp {
                 _ => {}
             }
         }
+        let is_picker_refresh_event = matches!(
+            envelope.event,
+            ServerEvent::ProviderHealthUpdated { .. }
+                | ServerEvent::ProviderModelsUpdated { .. }
+                | ServerEvent::SettingsSnapshot { .. }
+                | ServerEvent::SettingsReloaded { .. }
+        );
         self.state.apply_event(envelope);
+        if is_picker_refresh_event
+            && (self.state.model_menu_open || self.side_model_menu_tab.is_some())
+        {
+            let row_count = self.visible_model_rows().len();
+            self.model_picker_selected = clamp_picker_index(self.model_picker_selected, row_count);
+        }
         for cmd in self.state.take_git_commands() {
             if let ClientCommand::ListCheckoutBranches { session_id } = &cmd {
                 let sid = session_id.clone();
@@ -7492,9 +7509,17 @@ pub(crate) struct VisibleModelRow {
 pub(crate) fn flatten_visible_models(groups: &[ProviderGroup]) -> Vec<VisibleModelRow> {
     let mut rows = Vec::new();
     let mut child_idx = 0usize;
+    let mut emitted_cli_header = false;
     for group in groups {
-        // Skip header child for this provider group.
-        child_idx += 1;
+        if group.brand.is_cli() {
+            if !emitted_cli_header {
+                child_idx += 1;
+                emitted_cli_header = true;
+            }
+        } else {
+            // Skip header child for this API provider group.
+            child_idx += 1;
+        }
         for spec in &group.models {
             rows.push(VisibleModelRow {
                 spec: spec.clone(),
@@ -7650,6 +7675,42 @@ mod model_picker_tests {
         assert_eq!(rows[1].list_child_index, 2);
         assert_eq!(rows[2].spec.id, "m3");
         assert_eq!(rows[2].list_child_index, 4);
+
+        // Consecutive CLI groups share a single "CLI" header child index.
+        let cli_groups = vec![
+            ProviderGroup {
+                brand: ProviderBrand::ClaudeCode,
+                models: vec![sample_spec(
+                    "",
+                    "Claude (default)",
+                    BackendKind::Claude,
+                    ProviderBrand::ClaudeCode,
+                )],
+            },
+            ProviderGroup {
+                brand: ProviderBrand::Codex,
+                models: vec![sample_spec(
+                    "",
+                    "Codex (default)",
+                    BackendKind::Codex,
+                    ProviderBrand::Codex,
+                )],
+            },
+            ProviderGroup {
+                brand: ProviderBrand::Acp,
+                models: vec![sample_spec(
+                    "agy",
+                    "Antigravity",
+                    BackendKind::Acp,
+                    ProviderBrand::Acp,
+                )],
+            },
+        ];
+        let cli_rows = flatten_visible_models(&cli_groups);
+        assert_eq!(cli_rows.len(), 3);
+        assert_eq!(cli_rows[0].list_child_index, 1);
+        assert_eq!(cli_rows[1].list_child_index, 2);
+        assert_eq!(cli_rows[2].list_child_index, 3);
     }
 
     #[test]

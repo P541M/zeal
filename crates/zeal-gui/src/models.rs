@@ -26,18 +26,23 @@ impl ProviderBrand {
             Self::OpenAi => "OpenAI",
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
-            Self::Acp => "ACP",
+            Self::Acp => "CLI",
         }
     }
 
-    /// How Zeal reaches the provider, or empty where the label already says it.
+    /// How Zeal reaches the provider.
     #[must_use]
     pub const fn connection_label(self) -> &'static str {
         match self {
             Self::Anthropic | Self::Gemini | Self::OpenAi => "API",
-            Self::ClaudeCode | Self::Codex => "CLI",
-            Self::Acp => "",
+            Self::ClaudeCode | Self::Codex | Self::Acp => "CLI",
         }
+    }
+
+    /// Returns `true` for CLI-backed providers rendered under the single `CLI` heading.
+    #[must_use]
+    pub const fn is_cli(self) -> bool {
+        matches!(self, Self::ClaudeCode | Self::Codex | Self::Acp)
     }
 
     /// Uppercase section header title inside the model selector popup.
@@ -47,9 +52,7 @@ impl ProviderBrand {
             Self::Anthropic => "ANTHROPIC",
             Self::Gemini => "GEMINI",
             Self::OpenAi => "OPENAI",
-            Self::ClaudeCode => "CLAUDE CODE",
-            Self::Codex => "CODEX",
-            Self::Acp => "ACP",
+            Self::ClaudeCode | Self::Codex | Self::Acp => "CLI",
         }
     }
 
@@ -643,45 +646,85 @@ pub fn curated_catalog(
         models.extend(listed.iter().map(|m| api_spec(brand, &curated, m)));
     }
 
-    // Dynamic ACP entries for installed/available ACP agents.
+    // Dynamic ACP entries for installed/available ACP agents (deduplicated, canonical CLI order).
+    let mut acp_names: Vec<String> = Vec::new();
     for entry in available_backends {
         if entry.backend == BackendKind::Acp
             && entry.available
-            && let Some(agent_name) = entry.acp_agent.as_deref().filter(|s| !s.trim().is_empty())
+            && let Some(agent_name) = entry
+                .acp_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !acp_names.iter().any(|existing| existing == agent_name)
         {
-            models.push(ModelSpec {
-                id: agent_name.to_string(),
-                display_name: acp_agent_display_name(agent_name),
-                description: acp_agent_description(agent_name).to_string(),
-                provider: ProviderBrand::Acp,
-                backend: BackendKind::Acp,
-                acp_agent: Some(agent_name.to_string()),
-                supported_reasoning: Vec::new(),
-                default_reasoning: None,
-                unset_display_reasoning: None,
-                context_window_tokens: 0,
-                tag: None,
-                is_default: false,
-            });
+            acp_names.push(agent_name.to_string());
         }
+    }
+    acp_names.sort_by_key(|a| acp_agent_sort_key(a));
+    for agent_name in acp_names {
+        models.push(ModelSpec {
+            id: agent_name.clone(),
+            display_name: acp_agent_display_name(&agent_name),
+            description: acp_agent_description(&agent_name).to_string(),
+            provider: ProviderBrand::Acp,
+            backend: BackendKind::Acp,
+            acp_agent: Some(agent_name),
+            supported_reasoning: Vec::new(),
+            default_reasoning: None,
+            unset_display_reasoning: None,
+            context_window_tokens: 0,
+            tag: None,
+            is_default: false,
+        });
     }
 
     models
 }
 
-fn acp_agent_display_name(agent: &str) -> String {
+/// Canonical display sort order for ACP-backed CLI agents:
+/// Antigravity (`agy`), Gemini CLI (`gemini`), OpenCode (`opencode`), then custom sorted by name.
+#[must_use]
+pub fn acp_agent_sort_key(agent: &str) -> (u8, String) {
+    let rank = match agent {
+        "agy" => 0,
+        "gemini" => 1,
+        "opencode" => 2,
+        _ => 3,
+    };
+    (rank, agent.to_ascii_lowercase())
+}
+
+/// Clean display name for an ACP-backed CLI agent (protocol/experimental details live in Providers).
+#[must_use]
+pub fn acp_agent_display_name(agent: &str) -> String {
     match agent {
-        "agy" => "Antigravity (agy)".to_string(),
-        "gemini" => "Gemini CLI (Experimental)".to_string(),
-        "opencode" => "OpenCode (Experimental)".to_string(),
+        "agy" => "Antigravity".to_string(),
+        "gemini" => "Gemini CLI".to_string(),
+        "opencode" => "OpenCode".to_string(),
         other => other.to_string(),
+    }
+}
+
+/// Protocol and experimental status copy shown only in Providers connection details.
+#[must_use]
+pub fn acp_agent_protocol_detail(agent: &str) -> &'static str {
+    match agent {
+        "agy" => "ACP protocol · Uses agent default (model discovery unsupported)",
+        "gemini" => {
+            "ACP protocol · Experimental (--experimental-acp) · Uses agent default; separate from Direct API billing"
+        }
+        "opencode" => {
+            "ACP protocol · Experimental · Uses agent default (model discovery unsupported)"
+        }
+        _ => "ACP protocol · Uses agent default (model discovery unsupported)",
     }
 }
 
 fn acp_agent_description(agent: &str) -> &'static str {
     match agent {
-        "gemini" | "opencode" => "Experimental ACP preset; not yet live-verified.",
-        _ => "External ACP-compatible coding agent.",
+        "gemini" | "opencode" => "Local CLI agent connected over ACP.",
+        _ => "Local CLI agent connected over ACP.",
     }
 }
 
@@ -908,16 +951,18 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
     filtered
 }
 
-/// Filters the curated catalog to connected providers and synthesizes a fallback entry
-/// when the active session's backend/model is not otherwise visible.
+/// Filters the curated catalog to usable connected providers only.
+///
+/// Never inserts disconnected, signed-out, or disabled fallback rows into the returned
+/// groups; use [`resolve_active_model`] to preserve the active session's identity.
 #[must_use]
 pub fn visible_provider_groups(
     provider_keys: &[ProviderKeyStatus],
     available_backends: &[BackendAvailability],
     provider_models: &[ProviderModels],
-    active_backend: BackendKind,
-    active_model: Option<&str>,
-    active_acp_agent: Option<&str>,
+    _active_backend: BackendKind,
+    _active_model: Option<&str>,
+    _active_acp_agent: Option<&str>,
 ) -> Vec<ProviderGroup> {
     let catalog = curated_catalog(available_backends, provider_models);
     let mut groups: Vec<ProviderGroup> = Vec::new();
@@ -957,43 +1002,14 @@ pub fn visible_provider_groups(
         }
     }
 
-    let active_present = groups.iter().any(|g| {
-        g.models
-            .iter()
-            .any(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
-    });
-
-    if !active_present {
-        // Check if active matches a catalog entry whose provider wasn't marked connected yet,
-        // otherwise synthesize a clean fallback entry.
-        // The fixed suggestions come last: an API list can name only the dated ID, and
-        // the chat must not lose its reasoning slider over that.
-        let suggestions = curated_catalog(available_backends, &[]);
-        let fallback = catalog
-            .iter()
-            .chain(&suggestions)
-            .find(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
-            .cloned()
-            .unwrap_or_else(|| {
-                synthesize_fallback_spec(active_backend, active_model, active_acp_agent, &catalog)
-            });
-        if let Some(group) = groups.iter_mut().find(|g| g.brand == fallback.provider) {
-            group.models.insert(0, fallback);
-        } else {
-            groups.insert(
-                0,
-                ProviderGroup {
-                    brand: fallback.provider,
-                    models: vec![fallback],
-                },
-            );
-        }
-    }
-
     groups
 }
 
 /// Resolves the [`ModelSpec`] matching the session's active backend/model/acp_agent.
+///
+/// Checks visible usable groups first, then the known catalog, and finally synthesizes
+/// a fallback spec so existing sessions always preserve their identity even when their
+/// provider is signed out, disabled, or unavailable.
 #[must_use]
 pub fn resolve_active_model(
     groups: &[ProviderGroup],
@@ -1010,6 +1026,19 @@ pub fn resolve_active_model(
         {
             return found.clone();
         }
+    }
+    if let Some(found) = catalog
+        .iter()
+        .find(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
+    {
+        return found.clone();
+    }
+    if active_backend != BackendKind::Acp
+        && let Some(found) = curated_catalog(&[], &[])
+            .into_iter()
+            .find(|m| model_matches_active(m, active_backend, active_model, active_acp_agent))
+    {
+        return found;
     }
     synthesize_fallback_spec(active_backend, active_model, active_acp_agent, catalog)
 }
@@ -1180,7 +1209,10 @@ mod tests {
         ];
         assert!(!has_any_connected_provider(&keys, &clis));
         let groups = visible_provider_groups(&keys, &clis, &[], BackendKind::Claude, None, None);
-        assert!(!groups.is_empty(), "popup must never be empty");
+        assert!(
+            groups.is_empty(),
+            "zero usable providers must produce empty groups"
+        );
         let catalog = curated_catalog(&clis, &[]);
         let active = resolve_active_model(&groups, BackendKind::Claude, None, None, &catalog);
         assert_eq!(active.provider, ProviderBrand::ClaudeCode);
@@ -1245,8 +1277,10 @@ mod tests {
     #[test]
     fn dynamic_acp_agents_appear_when_available() {
         let clis = vec![
+            cli(BackendKind::Acp, Some("z-custom"), true),
             cli(BackendKind::Acp, Some("agy"), true),
-            cli(BackendKind::Acp, Some("my-agent"), true),
+            cli(BackendKind::Acp, Some("agy"), true),
+            cli(BackendKind::Acp, Some("a-custom"), true),
             cli(BackendKind::Acp, Some("opencode"), false),
         ];
         let groups = visible_provider_groups(&[], &clis, &[], BackendKind::Acp, None, Some("agy"));
@@ -1259,7 +1293,11 @@ mod tests {
             .iter()
             .map(|m| m.acp_agent.as_deref())
             .collect();
-        assert_eq!(names, vec![Some("agy"), Some("my-agent")]);
+        assert_eq!(
+            names,
+            vec![Some("agy"), Some("a-custom"), Some("z-custom")],
+            "deduplicated and ordered with built-ins first then custom sorted"
+        );
         assert!(
             acp_group
                 .models
@@ -1268,8 +1306,9 @@ mod tests {
         );
 
         let exp_clis = vec![
-            cli(BackendKind::Acp, Some("gemini"), true),
+            cli(BackendKind::Acp, Some("custom-x"), true),
             cli(BackendKind::Acp, Some("opencode"), true),
+            cli(BackendKind::Acp, Some("gemini"), true),
             cli(BackendKind::Acp, Some("agy"), true),
         ];
         let exp_groups =
@@ -1279,21 +1318,22 @@ mod tests {
             .find(|g| g.brand == ProviderBrand::Acp)
             .expect("ACP group")
             .models;
-        let gemini = exp_models
-            .iter()
-            .find(|m| m.id == "gemini")
-            .expect("gemini");
-        let opencode = exp_models
-            .iter()
-            .find(|m| m.id == "opencode")
-            .expect("opencode");
-        let agy = exp_models.iter().find(|m| m.id == "agy").expect("agy");
-        assert_eq!(gemini.display_name, "Gemini CLI (Experimental)");
-        assert_eq!(opencode.display_name, "OpenCode (Experimental)");
-        assert!(gemini.description.contains("Experimental"));
-        assert!(opencode.description.contains("Experimental"));
-        assert_eq!(agy.display_name, "Antigravity (agy)");
-        assert!(!agy.description.contains("Experimental"));
+        let ids: Vec<&str> = exp_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["agy", "gemini", "opencode", "custom-x"]);
+        assert_eq!(exp_models[0].display_name, "Antigravity");
+        assert_eq!(exp_models[1].display_name, "Gemini CLI");
+        assert_eq!(exp_models[2].display_name, "OpenCode");
+        assert_eq!(exp_models[3].display_name, "custom-x");
+        // Picker display names keep protocol and experimental details out (Providers-only).
+        for m in exp_models {
+            assert!(!m.display_name.contains("ACP"));
+            assert!(!m.display_name.contains("Experimental"));
+            assert!(!m.display_name.contains("(agy)"));
+        }
+        assert!(acp_agent_protocol_detail("agy").contains("ACP"));
+        assert!(acp_agent_protocol_detail("gemini").contains("Experimental"));
+        assert!(acp_agent_protocol_detail("opencode").contains("Experimental"));
+        assert!(acp_agent_protocol_detail("custom-x").contains("ACP"));
     }
 
     #[test]
@@ -1306,16 +1346,23 @@ mod tests {
                 let clis = vec![cli(backend, None, connected)];
                 let catalog = curated_catalog(&clis, &[]);
                 let groups = visible_provider_groups(&[], &clis, &[], backend, None, None);
-                let group = groups
-                    .iter()
-                    .find(|g| g.brand == brand)
-                    .expect("backend group");
-                let default_rows: Vec<_> = group
-                    .models
-                    .iter()
-                    .filter(|m| m.is_provider_default())
-                    .collect();
-                assert_eq!(default_rows.len(), 1, "exactly one default row");
+                if connected {
+                    let group = groups
+                        .iter()
+                        .find(|g| g.brand == brand)
+                        .expect("backend group");
+                    let default_rows: Vec<_> = group
+                        .models
+                        .iter()
+                        .filter(|m| m.is_provider_default())
+                        .collect();
+                    assert_eq!(default_rows.len(), 1, "exactly one default row");
+                } else {
+                    assert!(
+                        groups.is_empty(),
+                        "disconnected backend must not appear in picker groups"
+                    );
+                }
 
                 let active = resolve_active_model(&groups, backend, None, None, &catalog);
                 assert!(active.is_provider_default());
@@ -1398,6 +1445,33 @@ mod tests {
                 .all(|m| !m.display_name.starts_with("Use "))
         );
         assert_eq!(filter_provider_groups(&groups, "api").len(), 3);
+
+        // Gemini CLI and Gemini API stay distinct under separate headings with no duplicate routes.
+        let gemini_key = vec![key(LlmProviderKind::Gemini, ApiKeySource::Keychain)];
+        let gemini_cli = vec![cli(BackendKind::Acp, Some("gemini"), true)];
+        let both = visible_provider_groups(
+            &gemini_key,
+            &gemini_cli,
+            &[],
+            BackendKind::Native,
+            None,
+            None,
+        );
+        let cli_only = filter_provider_groups(&both, "gemini cli");
+        assert_eq!(cli_only.len(), 1);
+        assert_eq!(cli_only[0].brand, ProviderBrand::Acp);
+        assert_eq!(cli_only[0].models.len(), 1);
+        assert_eq!(cli_only[0].models[0].backend, BackendKind::Acp);
+        assert_eq!(cli_only[0].models[0].acp_agent.as_deref(), Some("gemini"));
+        let both_gemini = filter_provider_groups(&both, "gemini");
+        assert_eq!(both_gemini.len(), 2);
+        assert_eq!(both_gemini[0].brand, ProviderBrand::Gemini);
+        assert_eq!(both_gemini[1].brand, ProviderBrand::Acp);
+        assert_eq!(filter_provider_groups(&both, "cli").len(), 1);
+        assert_eq!(
+            filter_provider_groups(&both, "cli")[0].brand,
+            ProviderBrand::Acp
+        );
     }
 
     #[test]
@@ -1738,9 +1812,37 @@ mod tests {
         assert!(shown[2].supported_reasoning.is_empty());
 
         // An active model that the API does not list keeps what Zeal knows about it.
-        let shown = rows(&live, "claude-haiku-4-5");
-        assert_eq!(&shown[0], haiku);
-        assert_eq!(rows(&live, "anthropic/my-own")[0].id, "anthropic/my-own");
+        let catalog = curated_catalog(&[], &live);
+        let active = resolve_active_model(
+            &visible_provider_groups(
+                &keys,
+                &[],
+                &live,
+                BackendKind::Native,
+                Some("claude-haiku-4-5"),
+                None,
+            ),
+            BackendKind::Native,
+            Some("claude-haiku-4-5"),
+            None,
+            &catalog,
+        );
+        assert_eq!(&active, haiku);
+        let own = resolve_active_model(
+            &visible_provider_groups(
+                &keys,
+                &[],
+                &live,
+                BackendKind::Native,
+                Some("anthropic/my-own"),
+                None,
+            ),
+            BackendKind::Native,
+            Some("anthropic/my-own"),
+            None,
+            &catalog,
+        );
+        assert_eq!(own.id, "anthropic/my-own");
 
         for catalog in [
             ModelCatalog::Empty,

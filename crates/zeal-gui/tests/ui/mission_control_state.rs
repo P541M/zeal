@@ -1848,7 +1848,7 @@ fn settings_snapshot_hydrates_available_backends_and_model_groups() {
 
     let groups = state.visible_model_groups();
     assert!(groups.iter().any(|g| g.brand == ProviderBrand::Anthropic));
-    assert!(groups.iter().any(|g| g.brand == ProviderBrand::Codex));
+    assert!(!groups.iter().any(|g| g.brand == ProviderBrand::Codex));
 }
 
 #[test]
