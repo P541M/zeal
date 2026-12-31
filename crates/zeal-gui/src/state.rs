@@ -7902,7 +7902,8 @@ impl GuiState {
                     }
                 }
             }
-            PendingConfirmation::DiscardSettingsChanges => {
+            PendingConfirmation::DiscardSettingsChanges
+            | PendingConfirmation::CloseWindowWithUnsavedSettings => {
                 self.close_settings_force();
             }
             PendingConfirmation::DeleteProviderApiKey { .. } => {
@@ -9135,6 +9136,20 @@ impl GuiState {
     /// Closes Settings immediately, discarding any unsaved edits and wiping transient keys.
     pub fn close_settings_force(&mut self) {
         self.settings.close_and_discard();
+    }
+
+    /// Handles a request to close the desktop window.
+    ///
+    /// Returns `true` when the window may close immediately. When Settings has
+    /// unsaved edits or an active non-empty API key entry, opens an in-window
+    /// confirmation prompt and returns `false`.
+    pub fn request_window_close(&mut self) -> bool {
+        if self.settings.open && self.settings.has_unsaved_window_close_state() {
+            self.request_confirmation(PendingConfirmation::CloseWindowWithUnsavedSettings);
+            return false;
+        }
+        self.settings.cancel_api_key_entry();
+        true
     }
 
     /// Updates the preferred checkout mode (`Local` or `Worktree`).
