@@ -1029,6 +1029,12 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 else {
                                     return UiAction::None;
                                 };
+                                if app.login_runs_for_another_account(backend, account.as_ref()) {
+                                    app.show_notice(
+                                        "Another account is signing in or out. Finish it or run /login cancel first.",
+                                    );
+                                    return UiAction::None;
+                                }
                                 return UiAction::SendCommand(
                                     app.start_provider_login(backend, method, account),
                                 );

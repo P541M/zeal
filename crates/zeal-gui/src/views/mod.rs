@@ -1021,6 +1021,7 @@ impl ZealGuiApp {
         self.model_picker_notice = None;
         self.state.model_search_query.clear();
         self.state.autonomy_menu_open = false;
+        self.state.account_menu_open = false;
         self.state.slash_open = false;
         self.state.mention_suggestions.clear();
         let _ = self.state.dismiss_transient_activity();

@@ -1381,30 +1381,8 @@ async fn notifications_respect_background_only_focus_and_avoid_duplicates() {
         zeal_core::CommandOutcome::Accepted { .. }
     ));
 
-    // Enqueue a task while focused: completion notification must be suppressed.
-    engine
-        .handle_command(
-            ClientCommand::EnqueueTask {
-                workspace_root: repo.to_string_lossy().into_owned(),
-                prompt: "focused task".to_string(),
-                backend: Some(BackendKind::Echo),
-                model: None,
-                acp_agent: None,
-                isolation: TaskIsolation::Local,
-                autonomy_mode: AutonomyMode::AutoWorkspace,
-                verification_gate: None,
-            },
-            true,
-        )
-        .await
-        .expect("enqueue focused");
-    wait_for_tasks(&engine, |ts| {
-        ts.len() == 1 && ts[0].status == TaskStatus::Done
-    })
-    .await;
-    assert_eq!(notifier.events.lock().expect("notifier lock").len(), 0);
-
-    // Unfocus (or drop the caller guard): the next completed task delivers exactly ONE notification.
+    // A task reads as done shortly before its notification, so the background task runs
+    // first and its notification is awaited. A focused caller that left suppresses nothing.
     drop(caller);
     engine
         .handle_command(
@@ -1422,10 +1400,54 @@ async fn notifications_respect_background_only_focus_and_avoid_duplicates() {
         )
         .await
         .expect("enqueue background");
-    wait_for_tasks(&engine, |ts| {
-        ts.len() == 2 && ts.iter().all(|t| t.status == TaskStatus::Done)
+    tokio::time::timeout(HANG_GUARD, async {
+        while notifier.events.lock().expect("notifier lock").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     })
-    .await;
+    .await
+    .expect("background notification");
+
+    // While a caller is focused, a completion must be suppressed.
+    let caller = engine.register_caller();
+    engine
+        .handle_command_from_caller(
+            ClientCommand::SetWindowFocus { focused: true },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("set focus true");
+    let mut rx = engine.subscribe_broadcast();
+    engine
+        .handle_command(
+            ClientCommand::EnqueueTask {
+                workspace_root: repo.to_string_lossy().into_owned(),
+                prompt: "focused task".to_string(),
+                backend: Some(BackendKind::Echo),
+                model: None,
+                acp_agent: None,
+                isolation: TaskIsolation::Local,
+                autonomy_mode: AutonomyMode::AutoWorkspace,
+                verification_gate: None,
+            },
+            true,
+        )
+        .await
+        .expect("enqueue focused");
+    // On this single-threaded runtime the notification follows the last queue update at once.
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            if let ServerEvent::TaskQueueUpdated { tasks } = rx.recv().await.expect("event").event
+                && tasks.len() == 2
+                && tasks.iter().all(|task| task.status == TaskStatus::Done)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("focused task ends");
     let delivered = notifier.events.lock().expect("notifier lock").clone();
     assert_eq!(
         delivered.len(),
@@ -1433,5 +1455,6 @@ async fn notifications_respect_background_only_focus_and_avoid_duplicates() {
         "expected exactly one notification without duplicates: {delivered:?}"
     );
     assert!(delivered[0].0.contains("Completed"));
+    assert!(delivered[0].1.contains("background task"), "{delivered:?}");
     engine.shutdown().await;
 }

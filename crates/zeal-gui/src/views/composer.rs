@@ -972,6 +972,7 @@ pub(crate) fn render_composer(
                                         app.state.autonomy_menu_open =
                                             !app.state.autonomy_menu_open;
                                         if app.state.autonomy_menu_open {
+                                            app.state.account_menu_open = false;
                                             app.dismiss_model_picker(false);
                                             app.state.slash_open = false;
                                             app.state.mention_suggestions.clear();

@@ -978,4 +978,8 @@ fn accounts_config_checks_form_only_and_set_account_toml_preserves_comments() {
     );
     let err = add_account_toml(&added, BackendKind::Codex, " Work ", "").expect_err("taken");
     assert!(err.contains("already exists"), "{err}");
+    // `/login` would read these names as the default account or as a sign-in method.
+    for name in ["Default", "device", "Work Device"] {
+        assert!(add_account_toml("", BackendKind::Codex, name, "").is_err());
+    }
 }

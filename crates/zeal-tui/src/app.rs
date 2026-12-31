@@ -1288,7 +1288,15 @@ impl TuiApp {
             .provider_health
             .iter()
             .find(|e| e.backend == *backend && e.acp_agent.is_none() && e.llm_provider.is_none())?;
-        match entry.sign_in? {
+        let sign_in = match self.account_for(*backend) {
+            Some(dir) => entry
+                .named_accounts
+                .iter()
+                .find(|account| account.dir == dir)
+                .and_then(|account| account.sign_in),
+            None => entry.sign_in,
+        };
+        match sign_in? {
             CliSignIn::SignedOut => Some(" [signed out]"),
             CliSignIn::Expired => Some(" [sign-in needed]"),
             CliSignIn::SignedIn { .. } | CliSignIn::Unknown => None,
@@ -2053,6 +2061,19 @@ impl TuiApp {
         cmd
     }
 
+    /// Whether a sign-in or sign-out of another account of `backend` still runs. Core
+    /// allows one per CLI, and its updates must not pass for the account just named.
+    pub(crate) fn login_runs_for_another_account(
+        &self,
+        backend: BackendKind,
+        account: Option<&(String, String)>,
+    ) -> bool {
+        self.provider_login.active_login_id().is_some()
+            && self.provider_login.status.as_ref().is_some_and(|status| {
+                status.backend == backend && status.account.as_ref() != account.map(|(dir, _)| dir)
+            })
+    }
+
     /// Folder and name of the account called `name`. `None` and `default` are the
     /// default account. Says so and returns `Err` for an unknown name.
     pub(crate) fn account_named(
@@ -2122,7 +2143,10 @@ impl TuiApp {
                 name,
                 folder,
             } => {
-                let raw = self.settings_raw_toml.as_ref()?.expose();
+                let Some(raw) = self.settings_raw_toml.as_ref().map(SecretText::expose) else {
+                    self.show_notice("Settings are not loaded yet.");
+                    return None;
+                };
                 let updated = add_account_toml(raw, backend, &name, &folder);
                 let shown = account_folder(backend, &name, &folder)
                     .map(|dir| escape_untrusted(&dir.to_string_lossy()).to_string())
@@ -4729,17 +4753,25 @@ impl TuiApp {
         if actionable {
             let mut actions = Vec::new();
             if failed.kind == zeal_protocol::TurnFailureKind::Auth {
-                match self.active_backend {
-                    BackendKind::Claude => actions.push("/login claude: sign in again"),
-                    BackendKind::Codex => actions.push("/login codex: sign in again"),
-                    _ => {}
+                let account = self
+                    .account_label()
+                    .map(|name| format!(" {name}"))
+                    .unwrap_or_default();
+                if matches!(
+                    self.active_backend,
+                    BackendKind::Claude | BackendKind::Codex
+                ) {
+                    actions.push(format!(
+                        "/login {}{account}: sign in again",
+                        self.active_backend.as_str()
+                    ));
                 }
             }
             if failed.can_continue() {
-                actions.push("/continue: go on from here");
+                actions.push("/continue: go on from here".to_string());
             }
-            actions.push("/retry: send the message again");
-            actions.push("/handoff: use another provider");
+            actions.push("/retry: send the message again".to_string());
+            actions.push("/handoff: use another provider".to_string());
             lines.push(Line::from(Span::styled(
                 format!("    {}", actions.join(" | ")),
                 self.theme.accent_bold(),
@@ -9839,6 +9871,45 @@ mod tests {
             Some(ClientCommand::UpdateSettings { raw_toml, .. })
                 if !raw_toml.expose().contains("Work")
         ));
+
+        // A failed sign-in names the chat's account, not the default one.
+        app.account = Some("C:\\accounts\\work".to_string());
+        let failed = FailedTurn {
+            turn_seq: 1,
+            kind: TurnFailureKind::Auth,
+            reason: "expired".to_string(),
+            hint: None,
+            reset_at_unix: None,
+            has_partial_output: false,
+            had_side_effects: false,
+            ambiguous_tools: false,
+            affected_tools: Vec::new(),
+        };
+        let mut lines = Vec::new();
+        app.push_recovery_lines(&failed, true, &mut lines);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_string().contains("/login claude Work: sign in"))
+        );
+
+        // Its sign-in must not take over the panel of another account's running one.
+        app.apply_event(live(ServerEvent::ProviderLoginUpdated {
+            status: zeal_protocol::ProviderLoginStatus {
+                login_id: "a".to_string(),
+                backend: BackendKind::Claude,
+                account: None,
+                action: zeal_protocol::ProviderLoginAction::SignIn,
+                method: zeal_protocol::ProviderLoginMethod::Browser,
+                phase: zeal_protocol::ProviderLoginPhase::Starting,
+                terminal_command: String::new(),
+            },
+        }));
+        let work = app
+            .account_named(BackendKind::Claude, Some("Work"))
+            .expect("known");
+        assert!(app.login_runs_for_another_account(BackendKind::Claude, work.as_ref()));
+        assert!(!app.login_runs_for_another_account(BackendKind::Claude, None));
     }
 
     #[test]

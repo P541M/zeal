@@ -1333,6 +1333,14 @@ pub(crate) fn validate_account_name(name: &str) -> Result<(), String> {
     if name.eq_ignore_ascii_case("default") {
         return Err("account name 'default' is reserved".to_string());
     }
+    // `/login codex <account> device` reads a last word "device" as the sign-in method.
+    if name
+        .split_whitespace()
+        .next_back()
+        .is_some_and(|word| word.eq_ignore_ascii_case("device"))
+    {
+        return Err("account name must not end with the word 'device'".to_string());
+    }
     Ok(())
 }
 

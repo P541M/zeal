@@ -395,6 +395,9 @@ pub(crate) fn render_confirmation_modal(
         PendingConfirmation::CleanupOrphanWorktrees { workspace_root } => {
             *workspace_root = app.state.shown_name(workspace_root);
         }
+        PendingConfirmation::RemoveAccount { name, .. } => {
+            *name = app.state.shown_name(name);
+        }
         _ => {}
     }
     let description = app.state.shown(&drawn.description());
