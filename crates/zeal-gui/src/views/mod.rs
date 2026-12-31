@@ -920,7 +920,14 @@ impl ZealGuiApp {
         }
         self.state.apply_event(envelope);
         for cmd in self.state.take_git_commands() {
-            self.send(cmd);
+            if let ClientCommand::ListCheckoutBranches { session_id } = &cmd {
+                let sid = session_id.clone();
+                if !self.send(cmd) {
+                    self.state.fail_branch_list_send(&sid);
+                }
+            } else {
+                self.send(cmd);
+            }
         }
         for cmd in self.state.take_backend_commands() {
             self.send(cmd);
@@ -1181,22 +1188,83 @@ impl ZealGuiApp {
                     CheckoutMode::Worktree => CheckoutMode::Local,
                 };
                 self.state.set_checkout_mode(next);
-            } else if let Some(command) = self.state.open_branch_picker() {
-                self.side_model_menu_tab = None;
-                self.branch_picker_scroll
-                    .set_offset(point(px(0.0), px(0.0)));
-                self.send(command);
+            } else {
+                let command = self.state.open_branch_picker();
+                if let Some(picker) = self.state.branch_picker.as_ref() {
+                    self.side_model_menu_tab = None;
+                    let selected = picker.selected;
+                    let matches_len = picker.matches().len();
+                    if selected > 0 && selected < matches_len {
+                        self.branch_picker_scroll.scroll_to_item(selected);
+                    } else {
+                        self.branch_picker_scroll
+                            .set_offset(point(px(0.0), px(0.0)));
+                    }
+                }
+                if let Some(command) = command
+                    && let ClientCommand::ListCheckoutBranches { session_id } = &command
+                {
+                    let sid = session_id.clone();
+                    if !self.send(command) {
+                        self.state.fail_branch_list_send(&sid);
+                    }
+                }
             }
         }
         cx.notify();
     }
 
     pub(crate) fn activate_branch_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        let was_new_worktree = self
+            .state
+            .branch_picker
+            .as_ref()
+            .is_some_and(|p| p.new_worktree);
         if let Some(command) = self.state.activate_branch_row(index)
             && !self.send(command)
         {
             self.state.worktree_pending = false;
             self.state.branch_picker = None;
+        } else if let Some(picker) = self.state.branch_picker.as_ref()
+            && picker.new_worktree != was_new_worktree
+        {
+            let selected = picker.selected;
+            if selected > 0 && selected < picker.matches().len() {
+                self.branch_picker_scroll.scroll_to_item(selected);
+            } else {
+                self.branch_picker_scroll
+                    .set_offset(point(px(0.0), px(0.0)));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn activate_branch_target(
+        &mut self,
+        scope: &crate::branch_picker::BranchPickerScope,
+        target: crate::branch_picker::BranchRowTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let was_new_worktree = self
+            .state
+            .branch_picker
+            .as_ref()
+            .is_some_and(|p| p.new_worktree);
+        if let Some(command) = self.state.activate_branch_target(scope, target)
+            && !self.send(command)
+        {
+            self.state.worktree_pending = false;
+            self.state.branch_picker = None;
+        } else if let Some(picker) = self.state.branch_picker.as_ref()
+            && picker.new_worktree != was_new_worktree
+        {
+            let selected = picker.selected;
+            if selected > 0 && selected < picker.matches().len() {
+                self.branch_picker_scroll.scroll_to_item(selected);
+            } else {
+                self.branch_picker_scroll
+                    .set_offset(point(px(0.0), px(0.0)));
+            }
         }
         cx.notify();
     }
