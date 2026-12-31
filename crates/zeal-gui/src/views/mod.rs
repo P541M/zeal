@@ -4260,6 +4260,7 @@ impl ZealGuiApp {
             SettingsFocus::PluginsSearch => edit(&mut self.state.settings.plugins_search),
             SettingsFocus::McpSearch => edit(&mut self.state.settings.mcp_search),
             SettingsFocus::HooksSearch => edit(&mut self.state.settings.hooks_search),
+            SettingsFocus::GitHubSearch => edit(&mut self.state.settings.github_search),
         }
     }
 
@@ -4433,11 +4434,7 @@ impl ZealGuiApp {
                     SettingsFocus::ArchiveSearch => {
                         Some(&mut self.state.projects_page.archive_search)
                     }
-                    SettingsFocus::SkillsSearch => Some(&mut self.state.settings.skills_search),
-                    SettingsFocus::PluginsSearch => Some(&mut self.state.settings.plugins_search),
-                    SettingsFocus::McpSearch => Some(&mut self.state.settings.mcp_search),
-                    SettingsFocus::HooksSearch => Some(&mut self.state.settings.hooks_search),
-                    _ => None,
+                    focus => self.state.settings.extension_search_mut(focus),
                 };
                 if let Some(search) = search.filter(|search| !search.is_empty()) {
                     search.clear();
@@ -6296,17 +6293,18 @@ impl Render for ZealGuiApp {
             };
             let position = (settings.section, index, searching);
             if self.settings_nav_position != Some(position) {
-                let headings = if searching {
-                    0
+                if let Some(child_index) = crate::settings_model::nav_scroll_child_index(
+                    &settings.section_search,
+                    settings.section,
+                    settings.focus,
+                    settings.search_index,
+                    settings.raw_editor_open,
+                ) {
+                    self.settings_nav.scroll_to_item(child_index);
+                    self.settings_nav_position = Some(position);
                 } else {
-                    1 + SettingsSection::ALL
-                        .windows(2)
-                        .take(index)
-                        .filter(|pair| pair[0].group() != pair[1].group())
-                        .count()
-                };
-                self.settings_nav.scroll_to_item(index + headings);
-                self.settings_nav_position = Some(position);
+                    self.settings_nav_position = None;
+                }
             }
             if !settings.raw_editor_open && self.page_scroll().bounds().size.height == px(0.) {
                 self.settings_jump = self.settings_jump.or(settings.section.entry_row());

@@ -1,10 +1,10 @@
 use super::{
-    danger_pill, disclosure_row, empty_card_row, group_label, grouped_card, inline_search_bar,
-    option_pill, row_divider, section_heading,
+    danger_pill, disclosure_row, empty_card_row, empty_filter_card_row, extension_page_header,
+    group_label, grouped_card, option_pill, row_divider,
 };
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
-use crate::settings_model::SettingsFocus;
+use crate::settings_model::{SettingsFocus, plugin_matches_filter};
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, ZealGuiApp};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -17,38 +17,24 @@ pub(super) fn render_plugins_section(
 ) -> impl IntoElement {
     let settings = &app.state.settings;
     let linked = app.state.connections.settings_linked_entries();
-    let query = settings.plugins_search.trim().to_lowercase();
 
-    let has_linked = !linked.is_empty();
-    let header = div()
-        .flex()
-        .flex_wrap()
-        .items_start()
-        .justify_between()
-        .gap_3()
-        .child(div().flex_1().min_w(px(200.0)).child(section_heading(
-            "Plugins",
-            "Linked plugins and global MCP servers. Open the hub to discover or connect more.",
+    let header_actions = (!linked.is_empty()).then(|| {
+        option_pill(
+            ("settings-plugins-browse-btn", 0),
+            "Open Hub",
+            false,
             tokens,
-        )))
-        .when(has_linked, |row| {
-            row.child(
-                div().flex_shrink_0().pt_1().child(
-                    option_pill(
-                        ("settings-plugins-browse-btn", 0),
-                        "Open Hub",
-                        false,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        app.open_connections_hub(crate::connections::HubOrigin::Settings, cx);
-                    })),
-                ),
-            )
-        });
-
-    let search_bar = inline_search_bar(
+        )
+        .on_click(cx.listener(|app, _ev, _w, cx| {
+            app.open_connections_hub(crate::connections::HubOrigin::Settings, cx);
+        }))
+        .into_any_element()
+    });
+    let header = extension_page_header(
         app,
+        "Plugins",
+        "Linked plugins and global MCP servers. Open the hub to discover or connect more.",
+        header_actions.map(|el| div().child(el)),
         "plugins-search-input",
         &settings.plugins_search,
         "Filter linked plugins by name, source, scope, or capability…",
@@ -98,35 +84,26 @@ pub(super) fn render_plugins_section(
             .into_iter()
             .enumerate()
             .filter(|(_, entry)| {
-                if query.is_empty() {
-                    return true;
-                }
-                let src = crate::views::connections::source_label(entry.source).to_lowercase();
-                let scope = crate::views::connections::scope_label(entry.scope).to_lowercase();
-                entry.name.to_lowercase().contains(&query)
-                    || src.contains(&query)
-                    || scope.contains(&query)
-                    || entry
-                        .purpose
-                        .as_deref()
-                        .is_some_and(|p| p.to_lowercase().contains(&query))
-                    || entry
-                        .target
-                        .as_deref()
-                        .is_some_and(|t| t.to_lowercase().contains(&query))
-                    || entry
-                        .tools
-                        .iter()
-                        .any(|tool| tool.to_lowercase().contains(&query))
+                plugin_matches_filter(
+                    &entry.name,
+                    crate::views::connections::source_label(entry.source),
+                    crate::views::connections::scope_label(entry.scope),
+                    entry.purpose.as_deref(),
+                    entry.target.as_deref(),
+                    &entry.tools,
+                    &settings.plugins_search,
+                )
             })
             .collect();
 
         if filtered.is_empty() {
-            card = card.child(empty_card_row(
-                Icon::Search,
+            card = card.child(empty_filter_card_row(
+                "plugins-filter-clear",
                 "No matching plugins",
-                Some("Try filtering by a different name, source, scope, or tool."),
+                "Try filtering by a different name, source, scope, or tool.",
+                SettingsFocus::PluginsSearch,
                 tokens,
+                cx,
             ));
         } else {
             for (pos, (idx, entry)) in filtered.into_iter().enumerate() {
@@ -445,7 +422,6 @@ pub(super) fn render_plugins_section(
         .flex_col()
         .gap_3()
         .child(header)
-        .child(search_bar)
         .child(group_label("Linked connections", tokens))
         .child(card)
 }

@@ -1,10 +1,10 @@
 use super::{
-    disclosure_row, empty_card_row, group_label, grouped_card, inline_search_bar, row_divider,
-    section_heading, status_badge,
+    disclosure_row, empty_filter_card_row, extension_page_header, group_label, grouped_card,
+    row_divider, status_badge,
 };
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
-use crate::settings_model::SettingsFocus;
+use crate::settings_model::{SettingsFocus, hook_stage_matches_filter};
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, ZealGuiApp};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -50,7 +50,6 @@ pub(super) fn render_hooks_section(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let settings = &app.state.settings;
-    let query = settings.hooks_search.trim().to_lowercase();
 
     let (trust_icon, trust_label, trust_fg, trust_bg, trust_desc) = match app
         .state
@@ -121,20 +120,24 @@ pub(super) fn render_hooks_section(
         .iter()
         .enumerate()
         .filter(|(_, stage)| {
-            query.is_empty()
-                || stage.name.to_lowercase().contains(&query)
-                || stage.description.to_lowercase().contains(&query)
-                || stage.scope_note.to_lowercase().contains(&query)
+            hook_stage_matches_filter(
+                stage.name,
+                stage.description,
+                stage.scope_note,
+                &settings.hooks_search,
+            )
         })
         .collect();
 
     let mut stages_card = grouped_card(tokens);
     if filtered.is_empty() {
-        stages_card = stages_card.child(empty_card_row(
-            Icon::Search,
+        stages_card = stages_card.child(empty_filter_card_row(
+            "hooks-filter-clear",
             "No matching lifecycle stages",
-            Some("Try searching for pre_tool, post_edit, pre_merge, or on_stop."),
+            "Try searching for pre_tool, post_edit, pre_merge, or on_stop.",
+            SettingsFocus::HooksSearch,
             tokens,
+            cx,
         ));
     } else {
         for (pos, (idx, stage)) in filtered.into_iter().enumerate() {
@@ -273,13 +276,11 @@ pub(super) fn render_hooks_section(
         .flex()
         .flex_col()
         .gap_3()
-        .child(section_heading(
-            "Hooks & Verification Gates",
-            "Lifecycle hooks run from ~/.config/zeal/hooks.toml (global) and <repo>/.zeal/hooks.toml (trusted workspaces only).",
-            tokens,
-        ))
-        .child(inline_search_bar(
+        .child(extension_page_header(
             app,
+            "Hooks",
+            "Lifecycle hooks run from ~/.config/zeal/hooks.toml (global) and <repo>/.zeal/hooks.toml (trusted workspaces only).",
+            None,
             "hooks-search-input",
             &settings.hooks_search,
             "Filter lifecycle stages by name or description…",

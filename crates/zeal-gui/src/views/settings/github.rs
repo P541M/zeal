@@ -1,13 +1,24 @@
 use super::{
-    danger_pill, empty_card_row, group_label, grouped_card, option_pill, row_divider,
-    section_heading, status_badge,
+    danger_pill, empty_card_row, empty_filter_card_row, extension_page_header, group_label,
+    grouped_card, option_pill, row_divider, status_badge,
 };
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
+use crate::settings_model::{
+    SettingsFocus, github_account_matches_filter, github_setting_matches_filter,
+};
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::ZealGuiApp;
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use zeal_protocol::{ClientCommand, GitHubCredentialRole, GitHubTokenInput};
+
+const GH_READ_TITLE: &str = "Read-only token (checks, logs, discussion)";
+const GH_READ_DESC: &str =
+    "Grant: Pull requests (read), Checks (read), Actions (read). Stored outside MCP/LLM keys.";
+const GH_WRITE_TITLE: &str = "Write token (optional, separate credential)";
+const GH_WRITE_DESC: &str = "Grant: Pull requests (write) for selected repos only. Must match read identity and use a distinct token.";
+const GH_REPO_TITLE: &str = "Repository write allowlist (owner/repo)";
+const GH_REPO_DESC: &str = "Paste owner/repo to grant create, update, or merge on that repository.";
 
 pub(super) fn render_github_section(
     app: &ZealGuiApp,
@@ -16,6 +27,8 @@ pub(super) fn render_github_section(
 ) -> impl IntoElement {
     let settings = &app.state.settings;
     let accounts = &settings.github_accounts;
+    let query = settings.github_search.trim();
+    let filtering = !query.is_empty();
     let read_len = settings.github_read_token_draft.as_str().chars().count();
     let write_len = settings.github_write_token_draft.as_str().chars().count();
     let repo_draft = settings.github_repo_draft.trim().to_string();
@@ -30,8 +43,14 @@ pub(super) fn render_github_section(
         .as_ref()
         .map(|(owner, repo)| format!("{owner}/{repo}"));
 
+    let filtered_accounts: Vec<_> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, account)| github_account_matches_filter(account, query))
+        .collect();
+
     let mut list_card = grouped_card(tokens);
-    if accounts.is_empty() {
+    if accounts.is_empty() && !filtering {
         list_card = list_card.child(empty_card_row(
             Icon::GitBranch,
             "No GitHub review accounts configured",
@@ -41,8 +60,8 @@ pub(super) fn render_github_section(
             tokens,
         ));
     } else {
-        for (idx, account) in accounts.iter().enumerate() {
-            if idx > 0 {
+        for (pos, (idx, account)) in filtered_accounts.iter().copied().enumerate() {
+            if pos > 0 {
                 list_card = list_card.child(row_divider(tokens));
             }
             let (conn_label, conn_fg, conn_bg) = if account.disconnected {
@@ -355,8 +374,12 @@ pub(super) fn render_github_section(
 
     let aid_read = account_id.clone();
     let aid_write = account_id.clone();
-    let setup_card = grouped_card(tokens)
-        .child(
+    let show_read_row = github_setting_matches_filter(GH_READ_TITLE, GH_READ_DESC, query);
+    let show_write_row = github_setting_matches_filter(GH_WRITE_TITLE, GH_WRITE_DESC, query);
+    let show_repo_row = github_setting_matches_filter(GH_REPO_TITLE, GH_REPO_DESC, query);
+    let mut setup_rows = Vec::new();
+    if show_read_row {
+        setup_rows.push(
             div()
                 .px(px(14.0))
                 .py(px(12.0))
@@ -377,14 +400,14 @@ pub(super) fn render_github_section(
                                 .text_size(px(font_size::BASE))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Read-only token (checks, logs, discussion)"),
+                                .child(GH_READ_TITLE),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(if read_len == 0 {
-                                    "Grant: Pull requests (read), Checks (read), Actions (read). Stored outside MCP/LLM keys.".to_string()
+                                    GH_READ_DESC.to_string()
                                 } else {
                                     format!("Masked draft ready ({read_len} chars)")
                                 }),
@@ -402,8 +425,10 @@ pub(super) fn render_github_section(
                                     if let Some(text) =
                                         cx.read_from_clipboard().and_then(|item| item.text())
                                     {
-                                        *app.state.settings.github_read_token_draft.as_mut_string() =
-                                            text.trim().to_string();
+                                        *app.state
+                                            .settings
+                                            .github_read_token_draft
+                                            .as_mut_string() = text.trim().to_string();
                                         cx.notify();
                                     }
                                 })),
@@ -442,9 +467,10 @@ pub(super) fn render_github_section(
                             )
                         }),
                 ),
-        )
-        .child(row_divider(tokens))
-        .child(
+        );
+    }
+    if show_write_row {
+        setup_rows.push(
             div()
                 .px(px(14.0))
                 .py(px(12.0))
@@ -465,14 +491,14 @@ pub(super) fn render_github_section(
                                 .text_size(px(font_size::BASE))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Write token (optional, separate credential)"),
+                                .child(GH_WRITE_TITLE),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(if write_len == 0 {
-                                    "Grant: Pull requests (write) for selected repos only. Must match read identity and use a distinct token.".to_string()
+                                    GH_WRITE_DESC.to_string()
                                 } else {
                                     format!("Masked draft ready ({write_len} chars)")
                                 }),
@@ -531,9 +557,10 @@ pub(super) fn render_github_section(
                             )
                         }),
                 ),
-        )
-        .child(row_divider(tokens))
-        .child(
+        );
+    }
+    if show_repo_row {
+        setup_rows.push(
             div()
                 .px(px(14.0))
                 .py(px(12.0))
@@ -554,14 +581,14 @@ pub(super) fn render_github_section(
                                 .text_size(px(font_size::BASE))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child("Repository write allowlist (owner/repo)"),
+                                .child(GH_REPO_TITLE),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
                                 .child(if repo_draft.is_empty() {
-                                    "Paste owner/repo to grant create, update, or merge on that repository.".to_string()
+                                    GH_REPO_DESC.to_string()
                                 } else {
                                     format!("Ready to add: {}", sanitize_single_line(&repo_draft))
                                 }),
@@ -597,15 +624,35 @@ pub(super) fn render_github_section(
                         }),
                 ),
         );
+    }
+    let has_setup_rows = !setup_rows.is_empty();
+    let mut setup_card = grouped_card(tokens);
+    for (pos, row) in setup_rows.into_iter().enumerate() {
+        if pos > 0 {
+            setup_card = setup_card.child(row_divider(tokens));
+        }
+        setup_card = setup_card.child(row);
+    }
+
+    let show_accounts_section = !filtering || !filtered_accounts.is_empty();
+    let show_setup_section = !filtering || has_setup_rows;
+    let nothing_matched = filtering && filtered_accounts.is_empty() && !has_setup_rows;
 
     div()
         .flex()
         .flex_col()
         .gap_3()
-        .child(section_heading(
+        .child(extension_page_header(
+            app,
             "GitHub",
             "Review and pull request account credentials, kept separate from general plugins and LLM provider keys.",
+            None,
+            "github-search-input",
+            &settings.github_search,
+            "Filter accounts, repositories, or settings…",
+            SettingsFocus::GitHubSearch,
             tokens,
+            cx,
         ))
         .when_some(settings.github_error.as_deref(), |col, err| {
             col.child(
@@ -621,10 +668,24 @@ pub(super) fn render_github_section(
                     .child(app.state.shown(&sanitize_single_line(err))),
             )
         })
-        .child(group_label("Account status", tokens))
-        .child(list_card)
-        .child(group_label("Configure review credentials", tokens))
-        .child(setup_card)
+        .when(nothing_matched, |col| {
+            col.child(grouped_card(tokens).child(empty_filter_card_row(
+                "github-filter-clear",
+                "No matching GitHub accounts or settings",
+                "Try filtering by account label, status, repository, or setting name.",
+                SettingsFocus::GitHubSearch,
+                tokens,
+                cx,
+            )))
+        })
+        .when(show_accounts_section, |col| {
+            col.child(group_label("Account status", tokens))
+                .child(list_card)
+        })
+        .when(show_setup_section, |col| {
+            col.child(group_label("Configure review credentials", tokens))
+                .child(setup_card)
+        })
         .child(
             div()
                 .px(px(16.0))

@@ -30,7 +30,9 @@ use crate::actions::sanitize_single_line;
 use crate::anim::{ease_out_cubic, popup_duration};
 use crate::fonts::{MonoFontPreset, UiFontPreset};
 use crate::icons::{Icon, lucide_icon};
-use crate::settings_model::{SettingsFocus, SettingsSection, editor_lines, step_value};
+use crate::settings_model::{
+    NAV_LABEL_FONT_SIZE, SettingsFocus, SettingsSection, editor_lines, nav_rail_width, step_value,
+};
 use crate::theme::{
     SurfaceStyle, ThemePreference, ThemePreset, ThemeTokens, UiDensity, font_size, parse_hex_rgb,
     radius,
@@ -90,6 +92,7 @@ pub(crate) fn render_settings_workspace(
 ) -> impl IntoElement {
     let settings = &app.state.settings;
     let compact = app.state.appearance.density.is_compact();
+    let ui_font_family = app.state.appearance.ui_font_family();
 
     let search_query = &settings.section_search;
     let search_focused = settings.focus == SettingsFocus::SectionSearch;
@@ -102,11 +105,24 @@ pub(crate) fn render_settings_workspace(
         || settings.saving_api_key
         || settings.cleaning_worktrees;
 
+    let nav_icon = |icon: Icon, color: u32| {
+        div()
+            .w(px(16.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(lucide_icon(icon, 15.0, color))
+    };
+
+    let nav_row_pad_y = if compact { 3.5 } else { 5.0 };
+    let nav_row_min_h = if compact { 28.0 } else { 30.0 };
+
     let search_box = div()
         .id("settings-section-search")
         .h(px(32.))
         .cursor_text()
-        .mx_3()
+        .mx_2()
         .mb_2()
         .flex_shrink_0()
         .px_2p5()
@@ -180,7 +196,8 @@ pub(crate) fn render_settings_workspace(
                     .on_click(cx.listener(|app, _ev, _w, cx| {
                         cx.stop_propagation();
                         app.state.settings.section_search.clear();
-                        app.state.settings.search_index = 0;
+                        app.state.settings.search_index = app.state.settings.section.index();
+                        app.settings_nav_position = None;
                         cx.notify();
                     })),
             )
@@ -213,11 +230,17 @@ pub(crate) fn render_settings_workspace(
             rail_list = rail_list.child(
                 div()
                     .px_2p5()
-                    .pt(px(if idx == 0 { 4. } else { 12. }))
-                    .pb_1()
+                    .pt(px(if idx == 0 {
+                        4.0
+                    } else if compact {
+                        10.0
+                    } else {
+                        14.0
+                    }))
+                    .pb(px(if compact { 2.0 } else { 4.0 }))
                     .flex_shrink_0()
-                    .text_size(px(font_size::SECTION_HEADER))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(font_size::CAPTION))
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child(page.group().label()),
             );
@@ -232,13 +255,14 @@ pub(crate) fn render_settings_workspace(
                 .id(("settings-nav", idx))
                 .cursor_pointer()
                 .flex_shrink_0()
+                .min_h(px(nav_row_min_h))
                 .px_2p5()
-                .py(px(if compact { 3. } else { 4. }))
+                .py(px(nav_row_pad_y))
                 .rounded(px(radius::ROW))
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(font_size::BASE))
+                .when_some(ui_font_family, |el, family| el.font_family(family))
                 .when(selected, |el| {
                     el.bg(ThemeTokens::color(tokens.surface_active_item))
                         .font_weight(FontWeight::MEDIUM)
@@ -251,29 +275,49 @@ pub(crate) fn render_settings_workspace(
                 } else {
                     tokens.text_secondary
                 }))
-                .child(lucide_icon(
+                .child(nav_icon(
                     section_icon(page),
-                    14.,
                     if selected {
                         tokens.text_primary
                     } else {
                         tokens.text_muted
                     },
                 ))
-                .child(
+                .child(if let Some(target_label) = target {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .child(div().child(target.unwrap_or(page.label())))
-                        .when(target.is_some(), |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(page.label()),
-                            )
-                        }),
-                )
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(NAV_LABEL_FONT_SIZE))
+                                .line_height(px(19.0))
+                                .child(target_label),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(page.label()),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(NAV_LABEL_FONT_SIZE))
+                        .line_height(px(19.0))
+                        .child(page.label())
+                        .into_any_element()
+                })
                 .on_click(
                     cx.listener(move |app, _, _, cx| app.navigate_settings(page, target, cx)),
                 ),
@@ -286,15 +330,20 @@ pub(crate) fn render_settings_workspace(
             div()
                 .id("settings-nav-raw-match")
                 .cursor_pointer()
+                .flex_shrink_0()
+                .min_h(px(nav_row_min_h))
                 .px_2p5()
-                .py(px(if compact { 5.0 } else { 6.5 }))
+                .py(px(nav_row_pad_y))
                 .rounded(px(radius::ROW))
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(font_size::BASE))
+                .when_some(ui_font_family, |el, family| el.font_family(family))
+                .text_size(px(NAV_LABEL_FONT_SIZE))
+                .line_height(px(19.0))
                 .when(selected, |el| {
                     el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        .font_weight(FontWeight::MEDIUM)
                 })
                 .when(!selected, |el| {
                     el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
@@ -304,9 +353,8 @@ pub(crate) fn render_settings_workspace(
                 } else {
                     tokens.text_secondary
                 }))
-                .child(lucide_icon(
+                .child(nav_icon(
                     Icon::FileText,
-                    14.0,
                     if selected {
                         tokens.text_primary
                     } else {
@@ -333,9 +381,10 @@ pub(crate) fn render_settings_workspace(
     }
 
     let rail = div()
-        .w(px((width * 0.24).clamp(186., 280.)))
+        .w(px(nav_rail_width(width)))
         .flex_shrink_0()
         .min_h_0()
+        .overflow_hidden()
         .pt_2()
         .pb_3()
         .bg(ThemeTokens::color(tokens.surface_chrome))
@@ -346,7 +395,8 @@ pub(crate) fn render_settings_workspace(
             el.child(
                 div()
                     .id("settings-review")
-                    .mx_3()
+                    .flex_shrink_0()
+                    .mx_2()
                     .mb_2()
                     .p_2()
                     .rounded(px(radius::CONTROL))
@@ -365,64 +415,80 @@ pub(crate) fn render_settings_workspace(
         .when(any_saving, |el| {
             el.child(
                 div()
+                    .flex_shrink_0()
                     .px_4()
+                    .py_1()
                     .text_xs()
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .child("Saving…"),
             )
         })
         .child(
-            div().px_2().pt_3().child(
-                div()
-                    .id("toggle-raw-toml-btn")
-                    .cursor_pointer()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded(px(radius::ROW))
-                    .when(settings.raw_editor_open, |el| {
-                        el.bg(ThemeTokens::color(tokens.surface_active_item))
-                    })
-                    .when(!settings.raw_editor_open, |el| {
-                        el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(font_size::BASE))
-                    .font_weight(if settings.raw_editor_open {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(ThemeTokens::color(if settings.raw_editor_open {
-                        tokens.text_primary
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .child(lucide_icon(
-                        Icon::FileText,
-                        14.0,
-                        if settings.raw_editor_open {
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(ThemeTokens::color(tokens.border_hairline))
+                .child(
+                    div()
+                        .id("toggle-raw-toml-btn")
+                        .cursor_pointer()
+                        .min_h(px(nav_row_min_h))
+                        .px_2p5()
+                        .py(px(nav_row_pad_y))
+                        .rounded(px(radius::ROW))
+                        .when_some(ui_font_family, |el, family| el.font_family(family))
+                        .when(settings.raw_editor_open, |el| {
+                            el.bg(ThemeTokens::color(tokens.surface_active_item))
+                        })
+                        .when(!settings.raw_editor_open, |el| {
+                            el.hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(NAV_LABEL_FONT_SIZE))
+                        .line_height(px(19.0))
+                        .font_weight(if settings.raw_editor_open {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(ThemeTokens::color(if settings.raw_editor_open {
                             tokens.text_primary
                         } else {
-                            tokens.text_muted
-                        },
-                    ))
-                    .child(if settings.raw_editor_open {
-                        "Back to Controls"
-                    } else {
-                        "Raw config.toml"
-                    })
-                    .on_click(cx.listener(|app, _ev, _w, cx| {
-                        if app.state.settings.raw_editor_open {
-                            app.state.settings.raw_editor_open = false;
-                            app.state.settings.focus = SettingsFocus::None;
-                        } else {
-                            app.open_settings_raw();
-                        }
-                        cx.notify();
-                    })),
-            ),
+                            tokens.text_secondary
+                        }))
+                        .child(nav_icon(
+                            Icon::FileText,
+                            if settings.raw_editor_open {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_muted
+                            },
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(if settings.raw_editor_open {
+                                    "Back to Controls"
+                                } else {
+                                    "Raw config.toml"
+                                }),
+                        )
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            if app.state.settings.raw_editor_open {
+                                app.state.settings.raw_editor_open = false;
+                                app.state.settings.focus = SettingsFocus::None;
+                                app.settings_nav_position = None;
+                            } else {
+                                app.open_settings_raw();
+                            }
+                            cx.notify();
+                        })),
+                ),
         );
 
     let body_content = if settings.raw_editor_open {
@@ -1162,12 +1228,6 @@ pub(super) fn inline_search_bar(
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                         cx.stop_propagation();
                         match focus {
-                            SettingsFocus::SkillsSearch => app.state.settings.skills_search.clear(),
-                            SettingsFocus::PluginsSearch => {
-                                app.state.settings.plugins_search.clear();
-                            }
-                            SettingsFocus::McpSearch => app.state.settings.mcp_search.clear(),
-                            SettingsFocus::HooksSearch => app.state.settings.hooks_search.clear(),
                             SettingsFocus::MemoryFilter => app.state.settings.memory_filter.clear(),
                             SettingsFocus::HistorySearch => {
                                 app.state.settings.history_query.clear();
@@ -1178,7 +1238,9 @@ pub(super) fn inline_search_bar(
                             SettingsFocus::ArchiveSearch => {
                                 app.state.projects_page.archive_search.clear();
                             }
-                            _ => {}
+                            other => {
+                                app.state.settings.clear_extension_search(other);
+                            }
                         }
                         cx.notify();
                     })),
@@ -1188,6 +1250,131 @@ pub(super) fn inline_search_bar(
             app.state.settings.focus = focus;
             cx.notify();
         }))
+}
+
+/// Shared title, top-right actions, reserved description block, and
+/// full-column filter slot for Skills, Plugins, MCP, Hooks, and GitHub so the
+/// filter sits at identical geometry across all five pages.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extension_page_header(
+    app: &ZealGuiApp,
+    title: &str,
+    description: &str,
+    actions: Option<gpui::Div>,
+    search_id: &'static str,
+    search_value: &str,
+    search_placeholder: &'static str,
+    search_focus: SettingsFocus,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::Div {
+    let title_row = div()
+        .w_full()
+        .px(px(16.0))
+        .min_h(px(30.0))
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .justify_between()
+        .gap_x_3()
+        .gap_y_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .min_h(px(30.0))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(font_size::PAGE_TITLE))
+                        .line_height(px(26.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ThemeTokens::color(tokens.text_primary))
+                        .child(title.to_owned()),
+                ),
+        )
+        .when_some(actions, |row, actions| {
+            row.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_1p5()
+                    .pt(px(2.0))
+                    .child(actions),
+            )
+        });
+
+    let description_row = div()
+        .w_full()
+        .px(px(16.0))
+        .min_h(px(38.0))
+        .text_size(px(font_size::BASE))
+        .line_height(px(19.0))
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .child(description.to_owned());
+
+    let search_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .child(inline_search_bar(
+            app,
+            search_id,
+            search_value,
+            search_placeholder,
+            search_focus,
+            tokens,
+            cx,
+        ));
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb_1()
+                .child(title_row)
+                .child(description_row),
+        )
+        .child(search_row)
+}
+
+/// Calm empty state row with an inline `Clear filter` button for filtered extension lists.
+pub(super) fn empty_filter_card_row(
+    clear_id: &'static str,
+    title: impl Into<String>,
+    detail: &str,
+    focus: SettingsFocus,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pb_4()
+        .child(empty_card_row(Icon::Search, title, Some(detail), tokens))
+        .child(
+            option_pill((clear_id, 0), "Clear filter", false, tokens).on_click(cx.listener(
+                move |app, _ev, _w, cx| {
+                    app.state.settings.clear_extension_search(focus);
+                    app.state.settings.focus = focus;
+                    cx.notify();
+                },
+            )),
+        )
 }
 
 /// Calm empty state row rendered inside a [`grouped_card`].

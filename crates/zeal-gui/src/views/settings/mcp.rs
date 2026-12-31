@@ -1,10 +1,10 @@
 use super::{
-    disclosure_row, empty_card_row, group_label, grouped_card, inline_search_bar, option_pill,
-    row_divider, section_heading, status_badge,
+    disclosure_row, empty_card_row, empty_filter_card_row, extension_page_header, group_label,
+    grouped_card, option_pill, row_divider, status_badge,
 };
 use crate::actions::sanitize_single_line;
 use crate::icons::{Icon, lucide_icon};
-use crate::settings_model::SettingsFocus;
+use crate::settings_model::{SettingsFocus, mcp_matches_filter};
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, ZealGuiApp};
 use gpui::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -18,30 +18,20 @@ pub(super) fn render_mcp_section(
     let settings = &app.state.settings;
     let servers = &settings.mcp_servers;
     let has_session = app.state.active_session_id.is_some();
-    let query = settings.mcp_search.trim().to_lowercase();
 
-    let header = div()
-        .flex()
-        .flex_wrap()
-        .items_start()
-        .justify_between()
-        .gap_3()
-        .child(div().flex_1().min_w(px(200.0)).child(section_heading(
-            "MCP Servers",
-            "Inspect live server status, discovered tools, and restart servers.",
-            tokens,
-        )))
-        .child(div().flex_shrink_0().pt_1().child(
-            option_pill(("mcp-edit-config", 0), "Edit in config.toml", false, tokens).on_click(
-                cx.listener(|app, _ev, _w, cx| {
-                    app.open_settings_raw();
-                    cx.notify();
-                }),
-            ),
-        ));
-
-    let search_bar = inline_search_bar(
+    let header_actions = div().child(
+        option_pill(("mcp-edit-config", 0), "Edit in config.toml", false, tokens).on_click(
+            cx.listener(|app, _ev, _w, cx| {
+                app.open_settings_raw();
+                cx.notify();
+            }),
+        ),
+    );
+    let header = extension_page_header(
         app,
+        "MCP Servers",
+        "Inspect live server status, discovered tools, and restart servers.",
+        Some(header_actions),
         "mcp-search-input",
         &settings.mcp_search,
         "Filter servers by name, target, scope, or tool…",
@@ -62,31 +52,17 @@ pub(super) fn render_mcp_section(
         let filtered: Vec<_> = servers
             .iter()
             .enumerate()
-            .filter(|(_, srv)| {
-                if query.is_empty() {
-                    return true;
-                }
-                let scope_label = match srv.scope {
-                    ExtensionScope::Global => "global",
-                    ExtensionScope::Plugin => "plugin",
-                    ExtensionScope::Project => "project",
-                };
-                srv.name.to_lowercase().contains(&query)
-                    || srv.target.to_lowercase().contains(&query)
-                    || scope_label.contains(&query)
-                    || srv
-                        .tools
-                        .iter()
-                        .any(|tool| tool.to_lowercase().contains(&query))
-            })
+            .filter(|(_, srv)| mcp_matches_filter(srv, &settings.mcp_search))
             .collect();
 
         if filtered.is_empty() {
-            card = card.child(empty_card_row(
-                Icon::Search,
+            card = card.child(empty_filter_card_row(
+                "mcp-filter-clear",
                 "No matching MCP servers",
-                Some("Try filtering by a different server name, target, or tool."),
+                "Try filtering by a different server name, target, or tool.",
+                SettingsFocus::McpSearch,
                 tokens,
+                cx,
             ));
         } else {
             for (pos, (idx, srv)) in filtered.into_iter().enumerate() {
@@ -397,7 +373,6 @@ pub(super) fn render_mcp_section(
         .flex_col()
         .gap_3()
         .child(header)
-        .child(search_bar)
         .child(group_label("Configured servers", tokens))
         .child(card)
 }
