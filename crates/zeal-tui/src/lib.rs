@@ -2665,6 +2665,7 @@ mod tests {
                 archived: false,
                 last_message_at: 1,
                 created_at: 1,
+                activity: zeal_protocol::SessionActivity::default(),
             })
             .collect();
         app.apply_event(EventEnvelope {

@@ -150,6 +150,15 @@ async fn echo_turn_persists_and_broadcasts_events() {
             .await
             .expect("timed out waiting for broadcast event")
             .expect("broadcast recv");
+        if let ServerEvent::SessionActivityChanged {
+            session_id: ref id, ..
+        } = env.event
+        {
+            assert_eq!(id, &session_id);
+            assert!(env.session_id.is_empty());
+            assert_eq!(env.seq, 0);
+            continue;
+        }
         if env.event == ServerEvent::TurnCompleted {
             saw_turn_completed = true;
         }

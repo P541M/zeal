@@ -435,6 +435,7 @@ mod tests {
             archived: false,
             last_message_at: 0,
             created_at: 0,
+            activity: zeal_protocol::SessionActivity::default(),
         }
     }
 

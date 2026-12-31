@@ -808,6 +808,7 @@ fn summary(
         archived,
         last_message_at,
         created_at: last_message_at,
+        activity: zeal_protocol::SessionActivity::default(),
     }
 }
 
@@ -3904,6 +3905,7 @@ fn replay_preserves_renamed_titles_palette_refreshes_and_blank_reuse_keeps_draft
         archived: false,
         last_message_at: 10,
         created_at: 10,
+        activity: zeal_protocol::SessionActivity::default(),
     };
 
     // 1. Open palette and receive a SessionList update after auto-title / rename.
@@ -5451,6 +5453,7 @@ fn stop_turn_is_session_scoped_clears_on_terminal_events_and_keeps_editing() {
         archived: false,
         last_message_at: 0,
         created_at: 0,
+        activity: zeal_protocol::SessionActivity::default(),
     };
 
     let mut state = GuiState::new("C:\\repo".to_string());
@@ -5601,4 +5604,242 @@ fn stop_turn_is_session_scoped_clears_on_terminal_events_and_keeps_editing() {
         },
     ));
     assert!(!state.is_cancelling());
+}
+
+#[test]
+fn sidebar_session_activity_tracks_independent_chats_approvals_and_reconnect() {
+    use zeal_protocol::{
+        BackendKind, PermissionDecision, SessionActivity, SessionSummary, TurnChangesSummary,
+        TurnFailureKind, TurnOutcome, TurnSummary, TurnUsageSummary,
+    };
+
+    let make_session = |id: &str, activity: SessionActivity| SessionSummary {
+        account: None,
+        session_id: id.to_string(),
+        title: format!("Session {id}"),
+        workspace_root: "C:\\repo".to_string(),
+        autonomy_mode: zeal_protocol::AutonomyMode::Supervised,
+        active_backend: BackendKind::Echo,
+        model: None,
+        acp_agent: None,
+        reasoning_effort: None,
+        pinned: false,
+        archived: false,
+        last_message_at: 0,
+        created_at: 0,
+        activity,
+    };
+
+    let mut state = GuiState::new("C:\\repo".to_string());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionList {
+            sessions: vec![
+                make_session("A", SessionActivity::Idle),
+                make_session("B", SessionActivity::Idle),
+                make_session("C", SessionActivity::Idle),
+            ],
+        },
+    ));
+
+    // Start A, select idle B, start B. Both track Working with independent timestamps.
+    state.select_session("A".to_string());
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionActivityChanged {
+            session_id: "A".to_string(),
+            activity: SessionActivity::Working,
+        },
+    ));
+    let started_a = state.working_session_started_at("A").expect("A started");
+
+    state.select_session("B".to_string());
+    assert_eq!(state.session_activity("A"), SessionActivity::Working);
+    assert_eq!(state.session_activity("B"), SessionActivity::Idle);
+
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionActivityChanged {
+            session_id: "B".to_string(),
+            activity: SessionActivity::Working,
+        },
+    ));
+    assert_eq!(state.session_activity("A"), SessionActivity::Working);
+    assert_eq!(state.session_activity("B"), SessionActivity::Working);
+
+    // Reordering / pinning sessions preserves A's animation start instant.
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionList {
+            sessions: vec![
+                make_session("B", SessionActivity::Working),
+                make_session("C", SessionActivity::Idle),
+                make_session("A", SessionActivity::Working),
+            ],
+        },
+    ));
+    assert_eq!(state.working_session_started_at("A"), Some(started_a));
+
+    // Finish B as Completed while A continues Working.
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionActivityChanged {
+            session_id: "B".to_string(),
+            activity: SessionActivity::Completed,
+        },
+    ));
+    assert_eq!(state.session_activity("B"), SessionActivity::Completed);
+    assert!(state.working_session_started_at("B").is_none());
+    assert_eq!(state.session_activity("A"), SessionActivity::Working);
+    assert_eq!(state.working_session_started_at("A"), Some(started_a));
+
+    // Multiple pending approvals on unselected chat C stay WaitingApproval until the last resolves.
+    state.apply_event(env(
+        "C",
+        1,
+        ServerEvent::PermissionRequested {
+            request_id: "p1".to_string(),
+            session_id: "C".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "echo 1".to_string(),
+            detail: "".to_string(),
+            details: None,
+        },
+    ));
+    state.apply_event(env(
+        "C",
+        2,
+        ServerEvent::PermissionRequested {
+            request_id: "p2".to_string(),
+            session_id: "C".to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "echo 2".to_string(),
+            detail: "".to_string(),
+            details: None,
+        },
+    ));
+    assert_eq!(
+        state.session_activity("C"),
+        SessionActivity::WaitingApproval
+    );
+    state.apply_event(env(
+        "C",
+        3,
+        ServerEvent::PermissionResolved {
+            request_id: "p1".to_string(),
+            decision: PermissionDecision::AllowOnce,
+            decided_by: "user".to_string(),
+        },
+    ));
+    assert_eq!(
+        state.session_activity("C"),
+        SessionActivity::WaitingApproval
+    );
+    assert!(state.approval_sessions.contains("C"));
+    state.apply_event(env(
+        "C",
+        4,
+        ServerEvent::PermissionResolved {
+            request_id: "p2".to_string(),
+            decision: PermissionDecision::AllowOnce,
+            decided_by: "user".to_string(),
+        },
+    ));
+    assert!(!state.approval_sessions.contains("C"));
+
+    // Manual cancel (TurnSummary Cancelled followed by TurnInterrupted for same turn_seq) stays Idle.
+    state.apply_event(env(
+        "A",
+        10,
+        ServerEvent::TurnSummary {
+            summary: Box::new(TurnSummary {
+                turn_seq: 5,
+                outcome: TurnOutcome::Cancelled,
+                reason: None,
+                elapsed_ms: Some(120),
+                usage: TurnUsageSummary::default(),
+                mutating_tool_calls: 0,
+                changes: TurnChangesSummary::empty_turn_delta(),
+                checks: Vec::new(),
+                checkpoint_id: None,
+                pre_shell_checkpoint_ids: Vec::new(),
+                checkpoint_failed: None,
+                pull_requests: Vec::new(),
+                models: Vec::new(),
+            }),
+        },
+    ));
+    state.apply_event(env(
+        "A",
+        11,
+        ServerEvent::TurnInterrupted {
+            turn_seq: 5,
+            kind: TurnFailureKind::Interrupted,
+            reason: "You stopped this response.".to_string(),
+            hint: None,
+            reset_at_unix: None,
+            has_partial_output: false,
+            had_side_effects: false,
+            ambiguous_tools: false,
+            affected_tools: Vec::new(),
+        },
+    ));
+    assert_eq!(state.session_activity("A"), SessionActivity::Idle);
+    assert!(!state.running_sessions.contains("A"));
+
+    // Error stops running_sessions and marks Failed.
+    state.apply_event(env(
+        "A",
+        12,
+        ServerEvent::AgentStateChanged {
+            state: "streaming".to_string(),
+        },
+    ));
+    assert!(state.running_sessions.contains("A"));
+    state.apply_event(env(
+        "A",
+        13,
+        ServerEvent::Error {
+            message: "boom".to_string(),
+        },
+    ));
+    assert!(!state.running_sessions.contains("A"));
+    assert_eq!(state.session_activity("A"), SessionActivity::Failed);
+
+    // Disconnect clears working animation clocks so no stale frames continue.
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionActivityChanged {
+            session_id: "B".to_string(),
+            activity: SessionActivity::Working,
+        },
+    ));
+    assert!(state.working_session_started_at("B").is_some());
+    state.disconnect("lost pipe".to_string());
+    assert!(state.working_session_started_at("B").is_none());
+
+    // Reconnect SessionList snapshot reconciles all sessions authoritatively.
+    state.connection_restored();
+    state.apply_event(env(
+        "",
+        0,
+        ServerEvent::SessionList {
+            sessions: vec![
+                make_session("A", SessionActivity::Interrupted),
+                make_session("B", SessionActivity::Completed),
+                make_session("C", SessionActivity::Paused),
+            ],
+        },
+    ));
+    assert_eq!(state.session_activity("A"), SessionActivity::Interrupted);
+    assert_eq!(state.session_activity("B"), SessionActivity::Completed);
+    assert_eq!(state.session_activity("C"), SessionActivity::Paused);
+    assert!(state.running_sessions.is_empty());
+    assert!(state.approval_sessions.is_empty());
 }

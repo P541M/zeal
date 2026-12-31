@@ -3233,14 +3233,26 @@ fn render_changes_empty_or_status(
             div()
                 .flex_1()
                 .p_3()
-                .text_size(px(font_size::TRIGGER))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(if branch_mode {
-                    "Loading branch comparison…"
+                    super::Loading::inline(
+                        "Loading branch comparison…",
+                        tokens,
+                        app.state.appearance.reduced_motion,
+                    )
+                    .into_any_element()
                 } else if has_wt {
-                    "No diff changes in this worktree yet."
+                    div()
+                        .text_size(px(font_size::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("No diff changes in this worktree yet.")
+                        .into_any_element()
                 } else {
-                    "Loading checkout changes…"
+                    super::Loading::inline(
+                        "Loading checkout changes…",
+                        tokens,
+                        app.state.appearance.reduced_motion,
+                    )
+                    .into_any_element()
                 })
                 .into_any_element(),
         ),
@@ -4646,6 +4658,7 @@ fn render_files_tab(
     let more_entries = files.may_miss_entries();
 
     let explorer_panel = if show_explorer {
+        let reduced_files = app.state.appearance.reduced_motion;
         let tree_body = if tree_count == 0 {
             div()
                 .flex_1()
@@ -4655,9 +4668,12 @@ fn render_files_tab(
                 .text_xs()
                 .text_color(ThemeTokens::color(tokens.text_muted))
                 .child(if files.pending_dirs.is_empty() {
-                    "No files in folder"
+                    "No files in folder".into_any_element()
                 } else {
-                    "Loading files…"
+                    super::Loading::inline("Loading files…", tokens, reduced_files)
+                        .key(format!("files-tree-{tab_id}"))
+                        .text_size(font_size::CAPTION)
+                        .into_any_element()
                 })
                 .into_any_element()
         } else {
@@ -4750,10 +4766,8 @@ fn render_files_tab(
                                 )
                                 .when(loading, |row| {
                                     row.child(
-                                        div()
-                                            .text_size(px(font_size::TRIGGER))
-                                            .text_color(ThemeTokens::color(tokens_copy.text_muted))
-                                            .child("…"),
+                                        super::Loading::inline("", &tokens_copy, reduced_files)
+                                            .key(format!("files-dir-{tab_id}-{path}")),
                                     )
                                 })
                                 .on_click(cx.listener(move |app, _ev, _w, cx| {

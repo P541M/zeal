@@ -2242,3 +2242,327 @@ async fn cancel_during_backend_error_yields_single_cancelled_outcome_and_keeps_p
             .any(|e| matches!(e.event, ServerEvent::TurnCompleted))
     );
 }
+
+#[tokio::test]
+async fn core_tracks_authoritative_session_activity_for_concurrent_approvals_and_outcomes() {
+    use zeal_protocol::SessionActivity;
+
+    struct TwoApprovalBackend;
+    impl AgentBackend for TwoApprovalBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Claude
+        }
+        fn run_turn<'a>(
+            &'a self,
+            _req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                let on_p1 = Arc::clone(&on_permission);
+                let on_p2 = Arc::clone(&on_permission);
+                let (r1, r2) = tokio::join!(
+                    on_p1(BackendPermissionQuery {
+                        request_id: "r1".to_string(),
+                        tool_name: "Bash".to_string(),
+                        input: json!({ "command": "echo 1" }),
+                    }),
+                    on_p2(BackendPermissionQuery {
+                        request_id: "r2".to_string(),
+                        tool_name: "Bash".to_string(),
+                        input: json!({ "command": "echo 2" }),
+                    }),
+                );
+                if cancel.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+                let _ = (r1, r2);
+                let _ = event_tx.send(BackendEvent::TurnCompleted).await;
+                Ok(())
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws tempdir");
+    let state = TempDir::new().expect("state tempdir");
+    let store = EventStore::open(&state.path().join("zeal.db")).expect("open store");
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(TwoApprovalBackend));
+    let engine = CoreEngine::with_backends(
+        store,
+        ZealConfig::default(),
+        state.path().to_path_buf(),
+        registry,
+        BackendKind::Claude,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    let create_sid = |title: &'static str| {
+        let engine = &engine;
+        let ws_root = ws.path().to_string_lossy().into_owned();
+        async move {
+            match engine
+                .handle_command(
+                    ClientCommand::CreateSession {
+                        account: None,
+                        workspace_root: ws_root,
+                        title: Some(title.to_string()),
+                        backend: Some(BackendKind::Claude),
+                        model: None,
+                        autonomy_mode: Some(AutonomyMode::Supervised),
+                        acp_agent: None,
+                        reasoning_effort: None,
+                    },
+                    true,
+                )
+                .await
+                .expect("create")
+            {
+                CommandOutcome::Accepted {
+                    session_id: Some(id),
+                } => id,
+                other => panic!("expected Accepted, got {other:?}"),
+            }
+        }
+    };
+
+    let sid = create_sid("MultiApproval").await;
+    let idle_sid = create_sid("Idle").await;
+
+    // Newly created sessions report Idle.
+    let list_activity = |target: &str| {
+        let engine = &engine;
+        let target = target.to_string();
+        async move {
+            match engine
+                .handle_command(ClientCommand::ListSessions, true)
+                .await
+                .expect("list")
+            {
+                CommandOutcome::Sessions(list) => {
+                    list.into_iter()
+                        .find(|s| s.session_id == target)
+                        .expect("session present")
+                        .activity
+                }
+                other => panic!("expected Sessions, got {other:?}"),
+            }
+        }
+    };
+    assert_eq!(list_activity(&sid).await, SessionActivity::Idle);
+    assert_eq!(list_activity(&idle_sid).await, SessionActivity::Idle);
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid.clone(),
+                content: "run two".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+
+    // Collect both pending permission requests and confirm global Working/WaitingApproval broadcasts.
+    let mut req_ids = Vec::new();
+    let mut saw_global_working = false;
+    let mut saw_global_waiting = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while req_ids.len() < 2 || !saw_global_working || !saw_global_waiting {
+            let env = rx.recv().await.expect("recv");
+            match env.event {
+                ServerEvent::PermissionRequested { request_id, .. } if env.session_id == sid => {
+                    req_ids.push(request_id);
+                }
+                ServerEvent::SessionActivityChanged {
+                    session_id,
+                    activity: SessionActivity::Working,
+                } if env.session_id.is_empty() && env.seq == 0 && session_id == sid => {
+                    saw_global_working = true;
+                }
+                ServerEvent::SessionActivityChanged {
+                    session_id,
+                    activity: SessionActivity::WaitingApproval,
+                } if env.session_id.is_empty() && env.seq == 0 && session_id == sid => {
+                    saw_global_waiting = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for two permissions");
+    assert_eq!(list_activity(&sid).await, SessionActivity::WaitingApproval);
+    assert_eq!(list_activity(&idle_sid).await, SessionActivity::Idle);
+
+    // Resolving only the first approval must keep WaitingApproval.
+    engine
+        .handle_command(
+            ClientCommand::ApprovePermission {
+                request_id: req_ids[0].clone(),
+                scope: PermissionScope::Once,
+            },
+            true,
+        )
+        .await
+        .expect("approve 1");
+    assert_eq!(list_activity(&sid).await, SessionActivity::WaitingApproval);
+
+    // Resolving the second approval resumes Working and finishes Completed.
+    engine
+        .handle_command(
+            ClientCommand::ApprovePermission {
+                request_id: req_ids[1].clone(),
+                scope: PermissionScope::Once,
+            },
+            true,
+        )
+        .await
+        .expect("approve 2");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let env = rx.recv().await.expect("recv");
+            if matches!(
+                env.event,
+                ServerEvent::SessionActivityChanged {
+                    ref session_id,
+                    activity: SessionActivity::Completed,
+                } if env.session_id.is_empty() && env.seq == 0 && session_id == &sid
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Completed activity");
+    assert_eq!(list_activity(&sid).await, SessionActivity::Completed);
+    assert_eq!(list_activity(&idle_sid).await, SessionActivity::Idle);
+}
+
+#[tokio::test]
+async fn core_manual_cancel_reports_idle_activity_not_interrupted() {
+    use zeal_protocol::SessionActivity;
+
+    struct WaitBackend;
+    impl AgentBackend for WaitBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Claude
+        }
+        fn run_turn<'a>(
+            &'a self,
+            _req: BackendTurnRequest,
+            event_tx: mpsc::Sender<BackendEvent>,
+            _on_permission: PermissionCallback,
+            _on_spawn: Option<ChildPidCallback>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                let _ = event_tx
+                    .send(BackendEvent::TokenDelta("hi there\n".to_string()))
+                    .await;
+                cancel.cancelled().await;
+                Err(AgentError::Cancelled)
+            })
+        }
+    }
+
+    let ws = TempDir::new().expect("ws tempdir");
+    let state = TempDir::new().expect("state tempdir");
+    let store = EventStore::open(&state.path().join("zeal.db")).expect("open store");
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(WaitBackend));
+    let engine = CoreEngine::with_backends(
+        store,
+        ZealConfig::default(),
+        state.path().to_path_buf(),
+        registry,
+        BackendKind::Claude,
+    );
+    let mut rx = engine.subscribe_broadcast();
+
+    let sid = match engine
+        .handle_command(
+            ClientCommand::CreateSession {
+                account: None,
+                workspace_root: ws.path().to_string_lossy().into_owned(),
+                title: Some("CancelMe".to_string()),
+                backend: Some(BackendKind::Claude),
+                model: None,
+                autonomy_mode: Some(AutonomyMode::Supervised),
+                acp_agent: None,
+                reasoning_effort: None,
+            },
+            true,
+        )
+        .await
+        .expect("create")
+    {
+        CommandOutcome::Accepted {
+            session_id: Some(id),
+        } => id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+
+    engine
+        .handle_command(
+            ClientCommand::SendMessage {
+                session_id: sid.clone(),
+                content: "wait".to_string(),
+            },
+            true,
+        )
+        .await
+        .expect("send");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                rx.recv().await.expect("recv").event,
+                ServerEvent::TokenDelta { .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("token delta");
+
+    engine
+        .handle_command(
+            ClientCommand::CancelTurn {
+                session_id: sid.clone(),
+            },
+            true,
+        )
+        .await
+        .expect("cancel");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                rx.recv().await.expect("recv").event,
+                ServerEvent::AgentStateChanged { ref state } if state == "idle"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("idle");
+
+    let list = match engine
+        .handle_command(ClientCommand::ListSessions, true)
+        .await
+        .expect("list")
+    {
+        CommandOutcome::Sessions(list) => list,
+        other => panic!("expected Sessions, got {other:?}"),
+    };
+    let s = list
+        .into_iter()
+        .find(|s| s.session_id == sid)
+        .expect("session");
+    assert_eq!(s.activity, SessionActivity::Idle);
+}

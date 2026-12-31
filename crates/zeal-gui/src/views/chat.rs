@@ -306,6 +306,7 @@ pub(crate) fn render_chat_canvas(
                         .parsed_config
                         .desktop
                         .compact_tool_summaries,
+                    app.state.appearance.reduced_motion,
                     mono_family,
                     tokens,
                     cx,
@@ -2528,6 +2529,7 @@ fn render_tool_call_row(
     block_idx: usize,
     item_idx: usize,
     item: &crate::state::ToolActivityItem,
+    reduced_motion: bool,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -2719,12 +2721,17 @@ fn render_tool_call_row(
 
         if show_truncation_bar {
             let can_request_more = has_local_more || (item.has_more_output && !item.loading_more);
-            let btn_label = if item.loading_more {
-                "Loading…"
+            let btn_content = if item.loading_more {
+                super::Loading::inline("Loading…", tokens, reduced_motion)
+                    .key(format!("tool-more-{block_idx}-{item_idx}"))
+                    .immediate_label()
+                    .text_size(font_size::CAPTION)
+                    .color_secondary(tokens.text_primary)
+                    .into_any_element()
             } else if has_local_more {
-                "Show more"
+                "Show more".into_any_element()
             } else {
-                "Load more output"
+                "Load more output".into_any_element()
             };
             detail_box = detail_box.child(
                 div()
@@ -2759,7 +2766,7 @@ fn render_tool_call_row(
                                     }
                                     cx.notify();
                                 }))
-                                .child(btn_label),
+                                .child(btn_content),
                         )
                     }),
             );
@@ -3959,6 +3966,7 @@ fn render_tool_group(
     block_idx: usize,
     group: &ToolActivityGroup,
     compact: bool,
+    reduced_motion: bool,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -4110,6 +4118,7 @@ fn render_tool_group(
                         block_idx,
                         item_idx,
                         &group.items[item_idx],
+                        reduced_motion,
                         mono_family,
                         tokens,
                         cx,
@@ -4179,6 +4188,7 @@ fn render_tool_group(
                                 block_idx,
                                 idx,
                                 &group.items[idx],
+                                reduced_motion,
                                 mono_family,
                                 tokens,
                                 cx,

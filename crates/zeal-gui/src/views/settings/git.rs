@@ -478,14 +478,23 @@ fn discovery_card(
         ))
         .child(row_divider(tokens));
     let Some(preferences) = preferences else {
-        return card.child(note(
-            if app.state.has_workspace() {
-                "Loading…"
-            } else {
-                "Open a project to choose for its repository."
-            },
-            tokens.text_muted,
-        ));
+        return if app.state.has_workspace() {
+            card.child(
+                div().px_4().py_2p5().child(
+                    super::super::Loading::inline(
+                        "Loading…",
+                        tokens,
+                        app.state.appearance.reduced_motion,
+                    )
+                    .key("settings-git-prefs"),
+                ),
+            )
+        } else {
+            card.child(note(
+                "Open a project to choose for its repository.",
+                tokens.text_muted,
+            ))
+        };
     };
     let origin = preferences.origin.as_ref();
     match origin {

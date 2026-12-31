@@ -5070,6 +5070,7 @@ mod tests {
             archived,
             last_message_at: ts,
             created_at: 10,
+            activity: zeal_protocol::SessionActivity::default(),
         };
         let mut fallback_tie = mk("arch-b", false, true, 0);
         fallback_tie.created_at = 250;

@@ -1959,7 +1959,20 @@ pub(crate) fn render_model_popover_anchored(
                             } else {
                                 tokens.text_primary
                             }))
-                            .child(if checking { "Checking…" } else { "Refresh" })
+                            .child(if checking {
+                                super::Loading::inline(
+                                    "Checking…",
+                                    tokens,
+                                    app.state.appearance.reduced_motion,
+                                )
+                                .key("refresh-models-btn")
+                                .immediate_label()
+                                .text_size(10.5)
+                                .color_secondary(tokens.text_muted)
+                                .into_any_element()
+                            } else {
+                                "Refresh".into_any_element()
+                            })
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 cx.stop_propagation();
                                 if !app.checking_providers {

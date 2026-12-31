@@ -8,8 +8,8 @@ use crate::bridge::{AgentCapability, CapabilityRegistry, DEFAULT_MAX_DELEGATION_
 use crate::config::{LiveConfig, NotificationConfig, PrivacyConfig};
 use crate::engine::background::{Ledger, Permissions, Role, add_usage, client_event};
 use crate::engine::{
-    BackendRegistry, PendingPermission, persist_and_broadcast, resolve_acp_agent_config,
-    short_ident,
+    BackendRegistry, PendingPermission, SessionActivityState, persist_and_broadcast,
+    resolve_acp_agent_config, short_ident,
 };
 use crate::handoff::{HandoffRecord, build_handoff_bundle};
 use crate::hooks::{Hook, HookContext, HookSource, run_hook_in};
@@ -139,6 +139,7 @@ pub(crate) struct QueueDeps {
     pub(crate) broker: Arc<PermissionBroker>,
     pub(crate) live_questions: LiveQuestions,
     pub(crate) pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    pub(crate) session_activity: Arc<SessionActivityState>,
     pub(crate) rate_limits: Arc<RateLimitTracker>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
     pub(crate) orchestrator: Arc<Orchestrator>,

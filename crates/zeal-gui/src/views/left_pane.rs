@@ -12,12 +12,49 @@ use crate::right_pane::{
 use crate::shortcuts::ShortcutAction;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{ZealGuiApp, caret_bar, text_tooltip};
+use crate::zeal_mark::ZealMark;
 use gpui::{
-    Animation, AnimationExt, BoxShadow, ClickEvent, Context, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, Styled, canvas, div, point, prelude::*, px, rgba,
+    Animation, AnimationExt, BoxShadow, ClickEvent, Context, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, Styled, canvas, div, point,
+    prelude::*, px, rgba,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
-use zeal_protocol::{SessionSummary, SubagentStatus, TaskStatus};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeal_protocol::{SessionActivity, SessionSummary, SubagentStatus, TaskStatus};
+
+const SIDEBAR_MARK_SIZE_PX: f32 = 15.0;
+const SIDEBAR_WORKING_DELAY: Duration = Duration::from_millis(180);
+
+/// Trailing status presentation for a sidebar chat row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarRowIndicator {
+    Timestamp,
+    Working { started_at: Instant },
+    Completed,
+    Attention(&'static str),
+}
+
+fn sidebar_row_indicator(
+    activity: SessionActivity,
+    working_started_at: Option<Instant>,
+    now: Instant,
+) -> SidebarRowIndicator {
+    match activity {
+        SessionActivity::Idle => SidebarRowIndicator::Timestamp,
+        SessionActivity::Working => match working_started_at {
+            Some(started_at)
+                if now.saturating_duration_since(started_at) >= SIDEBAR_WORKING_DELAY =>
+            {
+                SidebarRowIndicator::Working { started_at }
+            }
+            _ => SidebarRowIndicator::Timestamp,
+        },
+        SessionActivity::Completed => SidebarRowIndicator::Completed,
+        SessionActivity::WaitingApproval => SidebarRowIndicator::Attention("Waiting for approval"),
+        SessionActivity::Paused => SidebarRowIndicator::Attention("Paused"),
+        SessionActivity::Interrupted => SidebarRowIndicator::Attention("Interrupted"),
+        SessionActivity::Failed => SidebarRowIndicator::Attention("Failed"),
+    }
+}
 
 fn keyed_element_id(prefix: &str, key: &str) -> SharedString {
     SharedString::from(format!("{prefix}-{key}"))
@@ -165,9 +202,76 @@ pub(crate) fn render_left_pane(
 
         let sid = session_id.clone();
         let menu_sid = session_id.clone();
+        let menu_sid_key = session_id.clone();
         let right_click_sid = session_id.clone();
         let menu_open = open_menu_sid.as_deref() == Some(session_id.as_str());
         let grp = format!("thread-row-grp-{uid}");
+        let row_activity = state.session_activity(session_id);
+        let row_indicator = sidebar_row_indicator(
+            row_activity,
+            state.working_session_started_at(session_id),
+            Instant::now(),
+        );
+        let reduced_motion = state.appearance.reduced_motion;
+        let status_slot = match row_indicator {
+            SidebarRowIndicator::Timestamp => div()
+                .flex_shrink_0()
+                .min_w(px(SIDEBAR_MARK_SIZE_PX))
+                .h(px(SIDEBAR_MARK_SIZE_PX))
+                .flex()
+                .items_center()
+                .justify_end()
+                .text_xs()
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(relative_time)
+                .into_any_element(),
+            SidebarRowIndicator::Working { started_at } => div()
+                .id(("thread-status", uid))
+                .flex_shrink_0()
+                .w(px(SIDEBAR_MARK_SIZE_PX))
+                .h(px(SIDEBAR_MARK_SIZE_PX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(text_tooltip("Working", tokens))
+                .child(
+                    ZealMark::breathe(started_at)
+                        .size_px(SIDEBAR_MARK_SIZE_PX)
+                        .color(tokens.text_primary)
+                        .reduced_motion(reduced_motion),
+                )
+                .into_any_element(),
+            SidebarRowIndicator::Completed => div()
+                .id(("thread-status", uid))
+                .flex_shrink_0()
+                .w(px(SIDEBAR_MARK_SIZE_PX))
+                .h(px(SIDEBAR_MARK_SIZE_PX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(text_tooltip("Completed", tokens))
+                .child(
+                    ZealMark::rest(SIDEBAR_MARK_SIZE_PX)
+                        .color(tokens.success)
+                        .reduced_motion(true),
+                )
+                .into_any_element(),
+            SidebarRowIndicator::Attention(label) => div()
+                .id(("thread-status", uid))
+                .flex_shrink_0()
+                .w(px(SIDEBAR_MARK_SIZE_PX))
+                .h(px(SIDEBAR_MARK_SIZE_PX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(text_tooltip(label, tokens))
+                .child(
+                    ZealMark::rest(SIDEBAR_MARK_SIZE_PX)
+                        .color(tokens.warning)
+                        .reduced_motion(true),
+                )
+                .into_any_element(),
+        };
         div()
             .id(("thread-row", uid))
             .group(grp.clone())
@@ -180,7 +284,7 @@ pub(crate) fn render_left_pane(
             .flex()
             .items_center()
             .justify_between()
-            .gap_1p5()
+            .gap_2()
             .when(active, |row| {
                 row.bg(ThemeTokens::color(tokens.surface_active_item))
             })
@@ -228,6 +332,8 @@ pub(crate) fn render_left_pane(
                     .when(!title.is_empty(), |el| {
                         el.tooltip(text_tooltip(title.clone(), tokens))
                     })
+                    .overflow_hidden()
+                    .pr_0p5()
                     .truncate()
                     .child(title),
             )
@@ -237,15 +343,11 @@ pub(crate) fn render_left_pane(
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(relative_time),
-                    )
+                    .child(status_slot)
                     .child(
                         div()
                             .id(("thread-menu-btn", uid))
+                            .tab_index(0)
                             .cursor_pointer()
                             .p_0p5()
                             .rounded(px(radius::KEYCAP))
@@ -255,8 +357,29 @@ pub(crate) fn render_left_pane(
                             .justify_center()
                             .opacity(if menu_open { 1.0 } else { 0.0 })
                             .group_hover(grp, |s| s.opacity(1.0))
+                            .focus(|s| {
+                                s.opacity(1.0)
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .border_1()
+                                    .border_color(ThemeTokens::color(tokens.border_focus))
+                            })
                             .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                             .child(lucide_icon(Icon::Ellipsis, 13.0, tokens.text_secondary))
+                            .on_key_down(cx.listener(move |app, ev: &KeyDownEvent, _w, cx| {
+                                if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                    cx.stop_propagation();
+                                    app.state.left_pane.close_project_menu();
+                                    if app.state.left_pane.thread_menu_session_id.as_deref()
+                                        == Some(menu_sid_key.as_str())
+                                    {
+                                        app.state.left_pane.close_thread_menu();
+                                    } else {
+                                        app.state.left_pane.thread_menu_session_id =
+                                            Some(menu_sid_key.clone());
+                                    }
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(move |app, ev: &ClickEvent, _w, cx| {
                                 cx.stop_propagation();
                                 app.state.left_pane.close_project_menu();
@@ -2193,4 +2316,54 @@ pub(crate) fn render_project_menu_overlay(
                     ),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_row_indicator_applies_delay_and_status_mapping() {
+        let start = Instant::now();
+        assert_eq!(
+            sidebar_row_indicator(SessionActivity::Idle, None, start),
+            SidebarRowIndicator::Timestamp
+        );
+        assert_eq!(
+            sidebar_row_indicator(
+                SessionActivity::Working,
+                Some(start),
+                start + Duration::from_millis(179)
+            ),
+            SidebarRowIndicator::Timestamp
+        );
+        assert_eq!(
+            sidebar_row_indicator(
+                SessionActivity::Working,
+                Some(start),
+                start + Duration::from_millis(180)
+            ),
+            SidebarRowIndicator::Working { started_at: start }
+        );
+        assert_eq!(
+            sidebar_row_indicator(SessionActivity::Completed, None, start),
+            SidebarRowIndicator::Completed
+        );
+        assert_eq!(
+            sidebar_row_indicator(SessionActivity::WaitingApproval, None, start),
+            SidebarRowIndicator::Attention("Waiting for approval")
+        );
+        assert_eq!(
+            sidebar_row_indicator(SessionActivity::Paused, None, start),
+            SidebarRowIndicator::Attention("Paused")
+        );
+        assert_eq!(
+            sidebar_row_indicator(SessionActivity::Interrupted, None, start),
+            SidebarRowIndicator::Attention("Interrupted")
+        );
+        assert_eq!(
+            sidebar_row_indicator(SessionActivity::Failed, None, start),
+            SidebarRowIndicator::Attention("Failed")
+        );
+    }
 }

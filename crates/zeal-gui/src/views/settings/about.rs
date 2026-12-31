@@ -141,19 +141,32 @@ pub(super) fn render_about_section(
     let checking = app.state.update_check_pending;
     let disconnected = app.state.disconnected.is_some();
     let can_check = !checking && !disconnected;
-    let check_label = if checking { "Checking…" } else { "Check now" };
-    let check_now = option_pill(("update-check", 0), check_label, false, tokens)
-        .when(!can_check, |el| el.opacity(0.5).cursor_default())
-        .when(can_check, |el| {
-            el.on_click(cx.listener(|app, _ev, _w, cx| {
-                if let Some(command) = app.state.check_for_update()
-                    && !app.send(command)
-                {
-                    app.state.update_check_pending = false;
-                }
-                cx.notify();
-            }))
-        });
+    let check_now = option_pill(
+        ("update-check", 0),
+        if checking { "" } else { "Check now" },
+        false,
+        tokens,
+    )
+    .when(checking, |el| {
+        el.child(
+            super::super::Loading::inline("Checking…", tokens, app.state.appearance.reduced_motion)
+                .key("update-check")
+                .immediate_label()
+                .text_size(font_size::BUTTON)
+                .color_secondary(tokens.text_primary),
+        )
+    })
+    .when(!can_check, |el| el.opacity(0.5).cursor_default())
+    .when(can_check, |el| {
+        el.on_click(cx.listener(|app, _ev, _w, cx| {
+            if let Some(command) = app.state.check_for_update()
+                && !app.send(command)
+            {
+                app.state.update_check_pending = false;
+            }
+            cx.notify();
+        }))
+    });
     let detail = if disconnected {
         Some("Reconnect to check for updates.".to_string())
     } else if checking {

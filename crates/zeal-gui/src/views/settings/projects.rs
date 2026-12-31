@@ -253,13 +253,32 @@ fn project_subtitle(
         .text_color(ThemeTokens::color(tokens.text_secondary))
         .child(sessions)
         .child(format!("· {elided}"))
-        .child(
+        .child(if trust_label == "Checking…" {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child("·")
+                .child(
+                    super::super::Loading::inline(
+                        "Checking…",
+                        tokens,
+                        app.state.appearance.reduced_motion,
+                    )
+                    .key(format!("project-trust-{idx}"))
+                    .immediate_label()
+                    .text_size(font_size::CAPTION)
+                    .color_secondary(tokens.text_secondary),
+                )
+                .into_any_element()
+        } else {
             div()
                 .when(warns, |el| {
                     el.text_color(ThemeTokens::color(tokens.warning))
                 })
-                .child(format!("· {trust_label}")),
-        )
+                .child(format!("· {trust_label}"))
+                .into_any_element()
+        })
         .tooltip(text_tooltip(full_path, tokens))
 }
 

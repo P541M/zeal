@@ -192,7 +192,23 @@ fn history_card(app: &ZealGuiApp, tokens: &ThemeTokens, cx: &mut Context<ZealGui
             i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
         });
     match entries {
-        None => card.child(empty_card_row(Icon::Clock, "Loading…", None, tokens)),
+        None => card.child(
+            div()
+                .w_full()
+                .px_4()
+                .py_6()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    super::super::Loading::inline(
+                        "Loading…",
+                        tokens,
+                        app.state.appearance.reduced_motion,
+                    )
+                    .key("settings-history-entries"),
+                ),
+        ),
         Some([]) if searching => card.child(empty_card_row(
             Icon::Search,
             "No matching entries",
@@ -370,14 +386,28 @@ pub(super) fn render_history_section(
                                     .text_color(ThemeTokens::color(tokens.text_primary))
                                     .child("Workspace browser profile"),
                             )
-                            .child(
+                            .child(if settings.browser_info.is_none() {
+                                div()
+                                    .flex_shrink_0()
+                                    .child(
+                                        super::super::Loading::inline(
+                                            "Loading…",
+                                            tokens,
+                                            app.state.appearance.reduced_motion,
+                                        )
+                                        .key("settings-history-size")
+                                        .immediate_label(),
+                                    )
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .flex_shrink_0()
                                     .font_family(MONO_FONT)
                                     .text_size(px(font_size::TRIGGER))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(size_label),
-                            ),
+                                    .child(size_label)
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         div()

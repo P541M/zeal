@@ -1530,25 +1530,43 @@ fn render_detail_view(
         }
 
         if can_recheck {
-            req_card = req_card.child(
-                div().flex().items_center().justify_start().child(
+            let reduced = app.state.appearance.reduced_motion;
+            req_card = req_card.child(div().flex().items_center().justify_start().child(
+                if checking_setup {
+                    div()
+                        .id("connections-recheck-setup")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border_hairline))
+                        .bg(ThemeTokens::color(tokens.surface_subtle))
+                        .opacity(0.75)
+                        .flex()
+                        .items_center()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(
+                            super::Loading::inline("Checking…", tokens, reduced)
+                                .key("connections-recheck-setup")
+                                .immediate_label(),
+                        )
+                        .into_any_element()
+                } else {
                     icon_action_button(
                         "connections-recheck-setup",
                         Icon::RotateCcw,
-                        if checking_setup {
-                            "Checking…"
-                        } else {
-                            "Recheck setup"
-                        },
-                        checking_setup || mutating,
+                        "Recheck setup",
+                        mutating,
                         tokens,
                     )
                     .tooltip(text_tooltip("Recheck prerequisite setup", tokens))
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                         app.recheck_connection_setup(recheck_key.clone(), cx);
-                    })),
-                ),
-            );
+                    }))
+                    .into_any_element()
+                },
+            ));
         }
         content = content.child(req_card);
     }

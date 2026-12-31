@@ -42,8 +42,9 @@ use zeal_protocol::{
     CheckoutMode, CheckpointKind, CliSignIn, ClientCommand, ConnectionKey, EventEnvelope,
     HookStage, LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind,
     PermissionDecision, ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus,
-    PullChecksState, RepoPullDiscovery, ServerEvent, SessionSearchMatch, SessionSummary,
-    SetupStatus, TaskStatus, UpdateState, WorkspaceTrustState, WorktreeStatus, WorktreeSummary,
+    PullChecksState, RepoPullDiscovery, ServerEvent, SessionActivity, SessionSearchMatch,
+    SessionSummary, SetupStatus, TaskStatus, UpdateState, WorkspaceTrustState, WorktreeStatus,
+    WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -2370,6 +2371,18 @@ pub struct GuiState {
     pub failed_sessions: HashSet<String>,
     /// Sessions with at least one pending permission request (kept visible when hiding completed chats).
     pub approval_sessions: HashSet<String>,
+    /// Authoritative sidebar activity per session (owned by `zeal-core`, updated via
+    /// `SessionList` and `SessionActivityChanged`, with local fallback for direct event tests).
+    session_activities: HashMap<String, SessionActivity>,
+    /// Unresolved permission request IDs per session so resolving one of multiple
+    /// pending requests never clears `WaitingApproval` prematurely.
+    pending_approval_ids: HashMap<String, HashSet<String>>,
+    /// First instant each currently-`Working` session entered `Working` (keyed by
+    /// session identity so reordering, pinning, or moving never restarts Breathe).
+    working_session_started_at: HashMap<String, Instant>,
+    /// Recently manually cancelled `(session_id, turn_seq)` pairs so the companion
+    /// `TurnInterrupted` event emitted right after `TurnSummary { Cancelled }` stays `Idle`.
+    cancelled_turn_seqs: HashMap<String, u64>,
     pub latest_verification: Option<ActivityVerification>,
     pub session_plan: SessionPlanState,
     pub session_subagents: Vec<zeal_protocol::SubagentSummary>,
@@ -2596,6 +2609,10 @@ impl GuiState {
             running_sessions: HashSet::new(),
             failed_sessions: HashSet::new(),
             approval_sessions: HashSet::new(),
+            session_activities: HashMap::new(),
+            pending_approval_ids: HashMap::new(),
+            working_session_started_at: HashMap::new(),
+            cancelled_turn_seqs: HashMap::new(),
             latest_verification: None,
             session_plan: SessionPlanState::default(),
             session_subagents: Vec::new(),
@@ -4790,6 +4807,7 @@ impl GuiState {
         self.reset_turn_progress();
         self.restore_submission();
         self.pending_approvals.clear();
+        self.working_session_started_at.clear();
         self.permission_review_open = false;
         self.streaming = false;
         self.turn_started_at = None;
@@ -9347,43 +9365,206 @@ impl GuiState {
         })
     }
 
+    /// Returns the authoritative sidebar [`SessionActivity`] for `session_id`.
+    #[must_use]
+    pub fn session_activity(&self, session_id: &str) -> SessionActivity {
+        if let Some(&activity) = self.session_activities.get(session_id) {
+            return activity;
+        }
+        if self.approval_sessions.contains(session_id) {
+            SessionActivity::WaitingApproval
+        } else if self.running_sessions.contains(session_id) {
+            SessionActivity::Working
+        } else if self.failed_sessions.contains(session_id) {
+            SessionActivity::Failed
+        } else {
+            SessionActivity::Idle
+        }
+    }
+
+    /// Returns the instant `session_id` entered its current `Working` state, if any.
+    #[must_use]
+    pub fn working_session_started_at(&self, session_id: &str) -> Option<Instant> {
+        self.working_session_started_at.get(session_id).copied()
+    }
+
+    /// Time until the next working mark becomes visible, including with reduced motion.
+    #[must_use]
+    pub fn next_sidebar_delay(&self, now: Instant) -> Option<Duration> {
+        self.working_session_started_at
+            .values()
+            .filter_map(|started| {
+                (*started + Duration::from_millis(180)).checked_duration_since(now)
+            })
+            .min()
+    }
+
+    /// Applies an authoritative `SessionActivity` transition for `session_id`, keeping
+    /// the legacy visibility sets and animation start clock in sync.
+    fn set_session_activity(&mut self, session_id: &str, activity: SessionActivity) {
+        self.session_activities
+            .insert(session_id.to_string(), activity);
+        match activity {
+            SessionActivity::Working => {
+                self.running_sessions.insert(session_id.to_string());
+                self.approval_sessions.remove(session_id);
+                self.failed_sessions.remove(session_id);
+                self.pending_approval_ids.remove(session_id);
+                self.working_session_started_at
+                    .entry(session_id.to_string())
+                    .or_insert_with(Instant::now);
+            }
+            SessionActivity::WaitingApproval => {
+                self.approval_sessions.insert(session_id.to_string());
+                self.working_session_started_at.remove(session_id);
+            }
+            SessionActivity::Failed => {
+                self.running_sessions.remove(session_id);
+                self.approval_sessions.remove(session_id);
+                self.pending_approval_ids.remove(session_id);
+                self.failed_sessions.insert(session_id.to_string());
+                self.working_session_started_at.remove(session_id);
+            }
+            SessionActivity::Paused | SessionActivity::Interrupted => {
+                self.running_sessions.remove(session_id);
+                self.approval_sessions.remove(session_id);
+                self.pending_approval_ids.remove(session_id);
+                self.failed_sessions.remove(session_id);
+                self.working_session_started_at.remove(session_id);
+            }
+            SessionActivity::Completed | SessionActivity::Idle => {
+                self.running_sessions.remove(session_id);
+                self.approval_sessions.remove(session_id);
+                self.pending_approval_ids.remove(session_id);
+                self.failed_sessions.remove(session_id);
+                self.working_session_started_at.remove(session_id);
+            }
+        }
+    }
+
     /// Deterministic event reducer shared across live streaming and session replay.
     pub fn apply_event(&mut self, envelope: EventEnvelope) {
-        // Track per-session activity status across all sessions so sidebar filters
-        // keep running, failed, and approval-waiting chats reachable.
+        // Track per-session activity status across all sessions so sidebar rows and
+        // filters stay accurate for selected and unselected chats alike.
         if !envelope.session_id.is_empty() {
             match &envelope.event {
                 ServerEvent::AgentStateChanged { state } => {
                     if state == "idle" {
                         self.running_sessions.remove(&envelope.session_id);
+                        self.working_session_started_at.remove(&envelope.session_id);
+                        if matches!(
+                            self.session_activities.get(&envelope.session_id),
+                            Some(SessionActivity::Working)
+                        ) {
+                            self.session_activities
+                                .insert(envelope.session_id.clone(), SessionActivity::Idle);
+                        }
                     } else {
+                        self.cancelled_turn_seqs.remove(&envelope.session_id);
+                        let next = if self
+                            .pending_approval_ids
+                            .get(&envelope.session_id)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            SessionActivity::WaitingApproval
+                        } else {
+                            SessionActivity::Working
+                        };
                         self.running_sessions.insert(envelope.session_id.clone());
                         self.failed_sessions.remove(&envelope.session_id);
+                        if next == SessionActivity::Working {
+                            self.working_session_started_at
+                                .entry(envelope.session_id.clone())
+                                .or_insert_with(Instant::now);
+                        }
+                        self.session_activities
+                            .insert(envelope.session_id.clone(), next);
                     }
                 }
-                ServerEvent::PermissionRequested { .. } => {
-                    self.approval_sessions.insert(envelope.session_id.clone());
+                ServerEvent::PermissionRequested { request_id, .. } => {
+                    self.pending_approval_ids
+                        .entry(envelope.session_id.clone())
+                        .or_default()
+                        .insert(request_id.clone());
+                    self.set_session_activity(
+                        &envelope.session_id,
+                        SessionActivity::WaitingApproval,
+                    );
                 }
-                ServerEvent::PermissionResolved { .. } => {
-                    if self.active_session_id.as_deref() != Some(envelope.session_id.as_str())
-                        || self.pending_approvals.len() <= 1
+                ServerEvent::PermissionResolved { request_id, .. } => {
+                    let still_pending = if let Some(ids) =
+                        self.pending_approval_ids.get_mut(&envelope.session_id)
                     {
-                        self.approval_sessions.remove(&envelope.session_id);
+                        ids.remove(request_id);
+                        let empty = ids.is_empty();
+                        if empty {
+                            self.pending_approval_ids.remove(&envelope.session_id);
+                        }
+                        !empty
+                    } else {
+                        false
+                    };
+                    if !still_pending {
+                        let fallback = if self.running_sessions.contains(&envelope.session_id) {
+                            SessionActivity::Working
+                        } else {
+                            SessionActivity::Idle
+                        };
+                        self.set_session_activity(&envelope.session_id, fallback);
                     }
                 }
-                ServerEvent::TurnCompleted | ServerEvent::TurnCancelled => {
-                    self.running_sessions.remove(&envelope.session_id);
+                ServerEvent::TurnCompleted => {
+                    self.cancelled_turn_seqs.remove(&envelope.session_id);
+                    self.set_session_activity(&envelope.session_id, SessionActivity::Completed);
+                }
+                ServerEvent::TurnCancelled => {
+                    self.set_session_activity(&envelope.session_id, SessionActivity::Idle);
                 }
                 ServerEvent::TurnSummary { summary } => {
-                    self.running_sessions.remove(&envelope.session_id);
-                    if summary.outcome == zeal_protocol::TurnOutcome::Failed {
-                        self.failed_sessions.insert(envelope.session_id.clone());
+                    let next = match summary.outcome {
+                        zeal_protocol::TurnOutcome::Completed => {
+                            self.cancelled_turn_seqs.remove(&envelope.session_id);
+                            SessionActivity::Completed
+                        }
+                        zeal_protocol::TurnOutcome::Failed => {
+                            self.cancelled_turn_seqs.remove(&envelope.session_id);
+                            SessionActivity::Failed
+                        }
+                        zeal_protocol::TurnOutcome::Interrupted => {
+                            self.cancelled_turn_seqs.remove(&envelope.session_id);
+                            SessionActivity::Interrupted
+                        }
+                        zeal_protocol::TurnOutcome::Cancelled => {
+                            self.cancelled_turn_seqs
+                                .insert(envelope.session_id.clone(), summary.turn_seq);
+                            SessionActivity::Idle
+                        }
+                    };
+                    self.set_session_activity(&envelope.session_id, next);
+                }
+                ServerEvent::TurnInterrupted { turn_seq, kind, .. } => {
+                    let was_manual_cancel =
+                        self.cancelled_turn_seqs.get(&envelope.session_id).copied()
+                            == Some(*turn_seq);
+                    if was_manual_cancel {
+                        self.cancelled_turn_seqs.remove(&envelope.session_id);
+                        self.set_session_activity(&envelope.session_id, SessionActivity::Idle);
                     } else {
-                        self.failed_sessions.remove(&envelope.session_id);
+                        let next = match kind {
+                            zeal_protocol::TurnFailureKind::Interrupted
+                            | zeal_protocol::TurnFailureKind::DaemonRestarted => {
+                                SessionActivity::Interrupted
+                            }
+                            zeal_protocol::TurnFailureKind::Auth
+                            | zeal_protocol::TurnFailureKind::RateLimit
+                            | zeal_protocol::TurnFailureKind::Other => SessionActivity::Failed,
+                        };
+                        self.set_session_activity(&envelope.session_id, next);
                     }
                 }
                 ServerEvent::Error { .. } => {
-                    self.failed_sessions.insert(envelope.session_id.clone());
+                    self.cancelled_turn_seqs.remove(&envelope.session_id);
+                    self.set_session_activity(&envelope.session_id, SessionActivity::Failed);
                 }
                 _ => {}
             }
@@ -9427,6 +9608,7 @@ impl GuiState {
         let is_global = matches!(
             envelope.event,
             ServerEvent::SessionList { .. }
+                | ServerEvent::SessionActivityChanged { .. }
                 | ServerEvent::SessionCreated { .. }
                 | ServerEvent::SessionSearchResults { .. }
                 | ServerEvent::MentionSuggestions { .. }
@@ -9667,6 +9849,17 @@ impl GuiState {
                 for removed_id in removed_ids {
                     self.discard_session_draft(&removed_id);
                     self.forget_branch_picker_session(&removed_id);
+                    self.session_activities.remove(&removed_id);
+                    self.pending_approval_ids.remove(&removed_id);
+                    self.working_session_started_at.remove(&removed_id);
+                    self.cancelled_turn_seqs.remove(&removed_id);
+                    self.running_sessions.remove(&removed_id);
+                    self.approval_sessions.remove(&removed_id);
+                    self.failed_sessions.remove(&removed_id);
+                }
+                // Reconcile authoritative activity snapshot from zeal-core for every session.
+                for s in &sessions {
+                    self.set_session_activity(&s.session_id, s.activity);
                 }
                 self.session_drafts
                     .retain(|sid, _| sessions.iter().any(|s| s.session_id == *sid));
@@ -9703,6 +9896,19 @@ impl GuiState {
                     if self.active_session_id.is_none() {
                         let _ = self.select_initial_valid_workspace();
                     }
+                }
+            }
+            ServerEvent::SessionActivityChanged {
+                session_id,
+                activity,
+            } => {
+                self.set_session_activity(&session_id, activity);
+                if let Some(summary) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.session_id == session_id)
+                {
+                    summary.activity = activity;
                 }
             }
             ServerEvent::ReplayComplete { last_seq, .. } => {

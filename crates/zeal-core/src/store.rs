@@ -14,9 +14,9 @@ use zeal_browser::url_policy::parse_page_url;
 use zeal_protocol::{
     ActivityKind, AuditLogEntry, AutonomyMode, BackendKind, BrowserHistoryEntry, CheckpointKind,
     CheckpointSummary, CrossReviewSummary, EventEnvelope, PermissionDecision, PlanEntry,
-    PullDiscoveryPolicy, RepoPullDiscovery, ReviewFinding, ServerEvent, SessionSearchMatch,
-    SessionSummary, SubagentActivityStep, SubagentStatus, SubagentSummary, TaskIsolation,
-    TaskStatus, TaskSummary, WorktreeStatus, WorktreeSummary,
+    PullDiscoveryPolicy, RepoPullDiscovery, ReviewFinding, ServerEvent, SessionActivity,
+    SessionSearchMatch, SessionSummary, SubagentActivityStep, SubagentStatus, SubagentSummary,
+    TaskIsolation, TaskStatus, TaskSummary, WorktreeStatus, WorktreeSummary,
 };
 
 /// Most history entries kept per workspace.
@@ -128,6 +128,7 @@ impl SessionRecord {
             last_message_at: self.last_message_at,
             created_at: self.created_at,
             account: self.account.clone(),
+            activity: SessionActivity::Idle,
         }
     }
 }
@@ -1572,11 +1573,135 @@ impl EventStore {
 
     /// Lists wire [`SessionSummary`] records ordered by creation time.
     pub fn list_session_summaries(&self) -> Result<Vec<SessionSummary>, CoreError> {
-        Ok(self
+        let mut summaries: Vec<SessionSummary> = self
             .list_sessions()?
             .into_iter()
             .map(|r| r.to_summary())
-            .collect())
+            .collect();
+        let persisted = self.latest_session_turn_activities()?;
+        for summary in &mut summaries {
+            if let Some(&activity) = persisted.get(&summary.session_id) {
+                summary.activity = activity;
+            }
+        }
+        Ok(summaries)
+    }
+
+    /// Computes each session's persisted sidebar outcome from non-superseded turn events.
+    ///
+    /// - `turn_summary`: `completed` -> `Completed`, `failed` -> `Failed`,
+    ///   `interrupted` -> `Interrupted`, `cancelled` -> `Idle` (timestamp).
+    /// - `turn_interrupted` only applies when its `turn_seq` is strictly newer than the
+    ///   latest `turn_summary` (or when no `turn_summary` exists), so a manual cancel
+    ///   followed by its companion `TurnInterrupted` event stays `Idle`.
+    /// - Parked background tasks yield `Paused` when no turn outcome outranks them.
+    pub fn latest_session_turn_activities(
+        &self,
+    ) -> Result<std::collections::HashMap<String, SessionActivity>, CoreError> {
+        use std::collections::HashMap;
+        let conn = self.lock_conn()?;
+        let mut activities: HashMap<String, SessionActivity> = HashMap::new();
+        let mut summary_seqs: HashMap<String, i64> = HashMap::new();
+
+        // Latest turn_summary per session (non-superseded).
+        let mut stmt = conn.prepare(
+            "SELECT e.session_id,
+                    json_extract(e.payload_json, '$.summary.turn_seq'),
+                    json_extract(e.payload_json, '$.summary.outcome')
+             FROM sessions s JOIN events e ON e.session_id = s.id
+               AND e.seq = (
+                   SELECT MAX(e2.seq) FROM events e2
+                   WHERE e2.session_id = s.id
+                     AND e2.event_type = 'turn_summary'
+                     AND e2.superseded_by_checkpoint_id IS NULL
+               )",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (sid, turn_seq, outcome) = row?;
+            if let Some(seq) = turn_seq {
+                summary_seqs.insert(sid.clone(), seq);
+            }
+            let activity = match outcome.as_deref() {
+                Some("completed") => SessionActivity::Completed,
+                Some("failed") => SessionActivity::Failed,
+                Some("interrupted") => SessionActivity::Interrupted,
+                Some("cancelled") => SessionActivity::Idle,
+                _ => SessionActivity::Idle,
+            };
+            activities.insert(sid, activity);
+        }
+
+        // Fallback for turns that ended with turn_interrupted without a turn_summary
+        // (e.g. daemon restart before the queued message started).
+        let mut stmt = conn.prepare(
+            "SELECT e.session_id,
+                    json_extract(e.payload_json, '$.turn_seq'),
+                    json_extract(e.payload_json, '$.kind')
+             FROM sessions s JOIN events e ON e.session_id = s.id
+               AND e.seq = (
+                   SELECT MAX(e2.seq) FROM events e2
+                   WHERE e2.session_id = s.id
+                     AND e2.event_type = 'turn_interrupted'
+                     AND e2.superseded_by_checkpoint_id IS NULL
+               )",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (sid, turn_seq, kind) = row?;
+            let is_newer = match (turn_seq, summary_seqs.get(&sid).copied()) {
+                (Some(int_seq), Some(sum_seq)) => int_seq > sum_seq,
+                (_, None) => true,
+                (None, Some(_)) => false,
+            };
+            if is_newer {
+                let activity = match kind.as_deref() {
+                    Some("daemon_restarted") => SessionActivity::Interrupted,
+                    Some("auth" | "rate_limit" | "other") => SessionActivity::Failed,
+                    // Manual cancellation before first output reports Interrupted kind
+                    // with no turn_summary; keep Idle so timestamp is shown.
+                    _ => SessionActivity::Idle,
+                };
+                activities.insert(sid, activity);
+            }
+        }
+
+        // Parked background tasks indicate paused work waiting for the user.
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT session_id FROM tasks
+             WHERE status = 'parked' AND session_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let sid = row?;
+            activities.insert(sid, SessionActivity::Paused);
+        }
+
+        Ok(activities)
+    }
+
+    /// Computes the persisted sidebar outcome for a single session.
+    pub fn latest_session_turn_activity(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionActivity, CoreError> {
+        Ok(self
+            .latest_session_turn_activities()?
+            .get(session_id)
+            .copied()
+            .unwrap_or(SessionActivity::Idle))
     }
 
     /// Searches persisted sessions by title and secret-redacted message text using FTS5.
@@ -4708,6 +4833,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::SessionCreated { .. } => "session_created",
         ServerEvent::SessionUpdated { .. } => "session_updated",
         ServerEvent::SessionList { .. } => "session_list",
+        ServerEvent::SessionActivityChanged { .. } => "session_activity_changed",
         ServerEvent::ReplayComplete { .. } => "replay_complete",
         ServerEvent::UserMessage { .. } => "user_message",
         ServerEvent::AgentStateChanged { .. } => "agent_state_changed",

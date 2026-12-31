@@ -2856,6 +2856,7 @@ impl TuiApp {
                 )));
                 self.scroll_from_bottom.set(0);
             }
+            ServerEvent::SessionActivityChanged { .. } => {}
             ServerEvent::SessionList { sessions } => {
                 self.sessions = sessions;
                 if let Some(sid) = self.session_id.as_deref()
@@ -6566,6 +6567,7 @@ mod tests {
                         archived: false,
                         last_message_at: 1,
                         created_at: 1,
+                        activity: zeal_protocol::SessionActivity::default(),
                     },
                     zeal_protocol::SessionSummary {
                         account: None,
@@ -6581,6 +6583,7 @@ mod tests {
                         archived: false,
                         last_message_at: 2,
                         created_at: 2,
+                        activity: zeal_protocol::SessionActivity::default(),
                     },
                 ],
             },
@@ -7884,6 +7887,7 @@ mod tests {
                     autonomy_mode: AutonomyMode::Supervised,
                     created_at: 1_760_000_000,
                     last_message_at: 1_760_000_000,
+                    activity: zeal_protocol::SessionActivity::default(),
                     pinned: false,
                     archived: false,
                 }],
@@ -8203,6 +8207,7 @@ mod tests {
             archived: false,
             last_message_at: 1,
             created_at: 1,
+            activity: zeal_protocol::SessionActivity::default(),
         }
     }
 
@@ -8971,6 +8976,7 @@ mod tests {
                         archived: false,
                         last_message_at: 0,
                         created_at: 0,
+                        activity: zeal_protocol::SessionActivity::default(),
                     })
                     .collect(),
             },
@@ -9831,6 +9837,7 @@ mod tests {
                     archived: false,
                     last_message_at: 1,
                     created_at: 1,
+                    activity: zeal_protocol::SessionActivity::default(),
                 }],
             },
         });
