@@ -4026,6 +4026,26 @@ fn provider_models_updated_drives_catalog_notices_and_clears_on_missing_entry() 
         acp_agent: None,
         available: true,
     }];
+    assert!(state.catalog_notices().is_empty());
+    state.setup.provider_health = [BackendKind::Claude, BackendKind::Codex]
+        .into_iter()
+        .map(|backend| zeal_protocol::ProviderHealthEntry {
+            backend,
+            acp_agent: None,
+            llm_provider: None,
+            detail: None,
+            status: zeal_protocol::ProviderHealthStatus::Ready,
+            sign_in: Some(zeal_protocol::CliSignIn::SignedIn {
+                method: zeal_protocol::CliAuthMethod::Subscription,
+            }),
+            cli_version: None,
+            sign_in_checking: false,
+            setup: None,
+            accounts: vec![],
+            named_accounts: vec![],
+            last_checked_at: 1,
+        })
+        .collect();
     assert_eq!(
         state.catalog_notices(),
         vec!["Suggested Codex models. Not checked yet."]
@@ -4458,7 +4478,7 @@ fn model_picker_filters_to_usable_connections_and_preserves_session_identity() {
     // Unknown sibling account also stays distinct from signed out.
     state.setup.provider_health[0].named_accounts = vec![named("work", Some(CliSignIn::Unknown))];
     assert!(
-        state
+        !state
             .visible_model_groups()
             .iter()
             .any(|g| g.brand == ProviderBrand::ClaudeCode)

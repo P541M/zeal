@@ -661,7 +661,7 @@ pub fn curated_catalog(
             acp_names.push(agent_name.to_string());
         }
     }
-    acp_names.sort_by(|a, b| acp_agent_sort_key(a).cmp(&acp_agent_sort_key(b)));
+    acp_names.sort_by_key(|a| acp_agent_sort_key(a));
     for agent_name in acp_names {
         models.push(ModelSpec {
             id: agent_name.clone(),

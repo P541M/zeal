@@ -3288,27 +3288,25 @@ impl GuiState {
         )
     }
 
-    /// Returns whether a CLI/ACP backend has at least one usable account (treating
-    /// `Unknown` / unchecked as distinct from `SignedOut` / `Expired`).
     fn cli_account_usable(&self, backend: BackendKind, acp_agent: Option<&str>) -> bool {
         let Some(entry) = self.setup.cli_health(backend, acp_agent) else {
-            return true;
+            return backend == BackendKind::Acp;
         };
         if matches!(entry.status, ProviderHealthStatus::Unavailable { .. }) {
             return false;
         }
-        let account_ok = |sign_in: Option<CliSignIn>| {
-            !matches!(sign_in, Some(CliSignIn::SignedOut | CliSignIn::Expired))
-        };
+        // ACP has no standard account probe. Honor explicit failures when supplied.
         if backend == BackendKind::Acp {
-            return account_ok(entry.sign_in);
+            return !matches!(
+                entry.sign_in,
+                Some(CliSignIn::SignedOut | CliSignIn::Expired)
+            );
         }
-        let default_ok = account_ok(entry.sign_in);
-        let any_named_ok = entry
-            .named_accounts
-            .iter()
-            .any(|account| account_ok(account.sign_in));
-        default_ok || any_named_ok
+        matches!(entry.sign_in, Some(CliSignIn::SignedIn { .. }))
+            || entry
+                .named_accounts
+                .iter()
+                .any(|account| matches!(account.sign_in, Some(CliSignIn::SignedIn { .. })))
     }
 
     fn model_groups_for(

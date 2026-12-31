@@ -2418,6 +2418,22 @@ fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
     };
     load(&mut state, raw);
     state.active_backend = BackendKind::Codex;
+    state.setup.provider_health = vec![zeal_protocol::ProviderHealthEntry {
+        backend: BackendKind::Codex,
+        acp_agent: None,
+        llm_provider: None,
+        detail: None,
+        status: zeal_protocol::ProviderHealthStatus::Ready,
+        sign_in: Some(zeal_protocol::CliSignIn::SignedIn {
+            method: zeal_protocol::CliAuthMethod::Subscription,
+        }),
+        cli_version: None,
+        sign_in_checking: false,
+        setup: None,
+        accounts: Vec::new(),
+        named_accounts: Vec::new(),
+        last_checked_at: 1,
+    }];
     let offers_codex = |state: &GuiState| {
         state
             .visible_model_groups()
@@ -2460,18 +2476,8 @@ fn provider_switches_confirm_before_turning_off_and_filter_new_chats() {
         &state.settings.provider_keys,
         &state.settings.parsed_config,
         &[zeal_protocol::ProviderHealthEntry {
-            backend: BackendKind::Codex,
-            acp_agent: None,
-            llm_provider: None,
-            detail: None,
-            status: zeal_protocol::ProviderHealthStatus::Ready,
             sign_in: Some(zeal_protocol::CliSignIn::SignedOut),
-            cli_version: None,
-            sign_in_checking: false,
-            setup: None,
-            accounts: Vec::new(),
-            named_accounts: Vec::new(),
-            last_checked_at: 1,
+            ..state.setup.provider_health[0].clone()
         }],
     );
     let codex = rows
