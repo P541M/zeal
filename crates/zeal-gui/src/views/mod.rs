@@ -92,6 +92,21 @@ pub(crate) const MONO_FONT: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) const MONO_FONT: &str = "DejaVu Sans Mono";
 
+/// Current UI font family synchronized from `GuiAppearance::ui_font_family()`
+/// so separate GPUI tooltip views follow font preference changes live.
+struct ActiveTooltipFont(Option<&'static str>);
+
+impl gpui::Global for ActiveTooltipFont {}
+
+pub(crate) const TOOLTIP_FONT_SIZE_PX: f32 = crate::theme::font_size::BUTTON;
+pub(crate) const TOOLTIP_LINE_HEIGHT_PX: f32 = 17.5;
+pub(crate) const TOOLTIP_MAX_WIDTH_PX: f32 = 360.0;
+
+pub(crate) const SINGLE_LINE_FIELD_HEIGHT_PX: f32 = 34.0;
+pub(crate) const SINGLE_LINE_FIELD_INSET_X_PX: f32 = 12.0;
+pub(crate) const SINGLE_LINE_FIELD_LINE_HEIGHT_PX: f32 = 18.0;
+pub(crate) const SINGLE_LINE_FIELD_CARET_HEIGHT_PX: f32 = 16.0;
+
 /// Small GPUI view rendered inside hover tooltips across the Zeal UI.
 struct HoverTextTooltip {
     text: String,
@@ -101,17 +116,23 @@ struct HoverTextTooltip {
 }
 
 impl Render for HoverTextTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui_font_family = cx.try_global::<ActiveTooltipFont>().and_then(|g| g.0);
         div()
-            .max_w(px(420.0))
-            .px_2p5()
-            .py_1()
+            .when_some(ui_font_family, |el, family| el.font_family(family))
+            .max_w(px(TOOLTIP_MAX_WIDTH_PX))
+            .px(px(10.0))
+            .py(px(5.0))
             .rounded_lg()
             .border_1()
             .border_color(ThemeTokens::color(self.border))
             .bg(ThemeTokens::color(self.bg))
             .shadow_md()
-            .text_xs()
+            .overflow_hidden()
+            .whitespace_normal()
+            .text_size(px(TOOLTIP_FONT_SIZE_PX))
+            .line_height(px(TOOLTIP_LINE_HEIGHT_PX))
+            .font_weight(gpui::FontWeight::NORMAL)
             .text_color(ThemeTokens::color(self.fg))
             .child(self.text.clone())
     }
@@ -136,6 +157,101 @@ pub(crate) fn text_tooltip(
         })
         .into()
     }
+}
+
+/// Display content for [`single_line_field`], sharing one baseline across
+/// placeholder, unfocused text and focused caret windows.
+pub(crate) enum SingleLineContent {
+    Placeholder(String),
+    Text(String),
+    FocusedWindow { before: String, after: String },
+}
+
+/// Shared single-line text field chrome used by Add Project and browser origin/URL inputs.
+/// Always reserves a 1px border so focus changes never shift text or placeholder baselines.
+pub(crate) fn single_line_field(
+    id: impl Into<gpui::ElementId>,
+    content: SingleLineContent,
+    focused: bool,
+    invalid: bool,
+    caret_visible: bool,
+    tokens: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let is_placeholder = matches!(content, SingleLineContent::Placeholder(_));
+    let border_color = if invalid {
+        tokens.danger
+    } else if focused {
+        tokens.border_focus
+    } else {
+        tokens.border_subtle
+    };
+    let text_color = if is_placeholder {
+        tokens.text_muted
+    } else {
+        tokens.text_primary
+    };
+
+    div()
+        .id(id)
+        .cursor_text()
+        .w_full()
+        .min_w_0()
+        .h(px(SINGLE_LINE_FIELD_HEIGHT_PX))
+        .px(px(SINGLE_LINE_FIELD_INSET_X_PX))
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(ThemeTokens::color(border_color))
+        .bg(ThemeTokens::color(tokens.surface_input_subtle))
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .text_size(px(crate::theme::font_size::BASE))
+        .line_height(px(SINGLE_LINE_FIELD_LINE_HEIGHT_PX))
+        .text_color(ThemeTokens::color(text_color))
+        .child(match content {
+            SingleLineContent::Placeholder(placeholder) => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .when(focused, |row| {
+                    row.child(caret_bar(
+                        caret_visible,
+                        SINGLE_LINE_FIELD_CARET_HEIGHT_PX,
+                        tokens,
+                    ))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(placeholder),
+                )
+                .into_any_element(),
+            SingleLineContent::Text(display) => div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_nowrap()
+                .truncate()
+                .child(display)
+                .into_any_element(),
+            SingleLineContent::FocusedWindow { before, after } => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .when(!before.is_empty(), |el| el.child(before))
+                .child(caret_bar(
+                    caret_visible,
+                    SINGLE_LINE_FIELD_CARET_HEIGHT_PX,
+                    tokens,
+                ))
+                .when(!after.is_empty(), |el| el.child(after))
+                .into_any_element(),
+        })
 }
 
 /// Renders a crisp, blinking neutral vertical text caret with zero
@@ -6255,6 +6371,9 @@ impl Render for ZealGuiApp {
         }
 
         let ui_font_family = self.state.appearance.ui_font_family();
+        if cx.try_global::<ActiveTooltipFont>().map(|g| g.0) != Some(ui_font_family) {
+            cx.set_global(ActiveTooltipFont(ui_font_family));
+        }
         if !self.state.setup.resolving {
             let welcome = self.state.setup.open
                 && self.state.setup.step == SetupStep::Welcome
@@ -7213,5 +7332,33 @@ mod model_picker_tests {
             classify_model_selection(false, false),
             ModelSelectionOutcome::Switch
         );
+    }
+
+    #[test]
+    fn tooltip_and_single_line_field_contrast_across_themes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let t = ThemeTokens::for_mode(mode, SurfaceStyle::Solid);
+            let value_ratio = crate::theme::contrast_ratio(
+                t.text_primary,
+                t.surface_input_subtle,
+                t.popover_bg(),
+            );
+            let placeholder_ratio =
+                crate::theme::contrast_ratio(t.text_muted, t.surface_input_subtle, t.popover_bg());
+            assert!(
+                value_ratio >= 4.5,
+                "single-line value contrast {value_ratio:.2} in {mode:?}"
+            );
+            assert!(
+                placeholder_ratio >= 4.5,
+                "single-line placeholder contrast {placeholder_ratio:.2} in {mode:?}"
+            );
+            let tip_ratio =
+                crate::theme::contrast_ratio(t.text_primary, t.popover_bg(), t.surface_canvas);
+            assert!(
+                tip_ratio >= 4.5,
+                "tooltip contrast {tip_ratio:.2} in {mode:?}"
+            );
+        }
     }
 }
