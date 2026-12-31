@@ -3214,6 +3214,13 @@ impl LeftPaneState {
         items
     }
 
+    /// Opens or retargets the project context menu at a window-space anchor.
+    pub fn open_project_menu(&mut self, workspace_root: String, anchor: (i32, i32)) {
+        self.close_thread_menu();
+        self.project_menu_workspace = Some(workspace_root);
+        self.project_menu_anchor = Some(anchor);
+    }
+
     /// Closes any open project 3-dots overflow menu.
     pub fn close_project_menu(&mut self) {
         self.project_menu_workspace = None;
@@ -3363,19 +3370,39 @@ impl LeftPaneState {
         }
     }
 
-    /// Returns archived sessions matching `thread_filter`, ordered most-recent first.
-    #[must_use]
-    pub fn archived_sessions<'a>(&self, sessions: &'a [SessionSummary]) -> Vec<&'a SessionSummary> {
+    fn matching_archived_sessions<'a>(
+        &self,
+        sessions: &'a [SessionSummary],
+    ) -> Vec<&'a SessionSummary> {
         let filter = self.thread_filter.trim().to_lowercase();
-        let mut archived: Vec<&'a SessionSummary> = sessions
+        sessions
             .iter()
             .filter(|s| {
                 s.archived
                     && (s.title.to_lowercase().contains(&filter)
                         || s.workspace_root.to_lowercase().contains(&filter))
             })
-            .collect();
+            .collect()
+    }
+
+    /// Returns archived sessions matching `thread_filter`, ordered most-recent first.
+    #[must_use]
+    pub fn archived_sessions<'a>(&self, sessions: &'a [SessionSummary]) -> Vec<&'a SessionSummary> {
+        let mut archived = self.matching_archived_sessions(sessions);
         archived.sort_by_key(|s| std::cmp::Reverse(session_activity_ts(s)));
+        archived
+    }
+
+    /// Returns archived sessions matching `thread_filter`, ordered oldest first
+    /// (using session ID for equal recency timestamps) so the newest
+    /// chats sit closest to the bottom-anchored `Archived` header.
+    #[must_use]
+    pub(crate) fn archived_sessions_oldest_first<'a>(
+        &self,
+        sessions: &'a [SessionSummary],
+    ) -> Vec<&'a SessionSummary> {
+        let mut archived = self.matching_archived_sessions(sessions);
+        archived.sort_by_key(|s| (session_activity_ts(s), &s.session_id));
         archived
     }
 
@@ -3396,6 +3423,69 @@ pub const fn session_activity_ts(session: &SessionSummary) -> i64 {
     } else {
         session.created_at
     }
+}
+
+/// Width budget used to clamp the floating project menu inside the window.
+pub const PROJECT_MENU_WIDTH_PX: f32 = 186.0;
+/// Height budget used to clamp the floating project menu inside the window.
+pub const PROJECT_MENU_HEIGHT_PX: f32 = 172.0;
+
+/// Computes clamped `(left, top)` window coordinates for the project menu near `anchor`.
+#[must_use]
+pub fn project_menu_position(
+    anchor: (i32, i32),
+    window_width: f32,
+    window_height: f32,
+) -> (f32, f32) {
+    let left_max = (window_width - PROJECT_MENU_WIDTH_PX - 12.0).max(8.0);
+    let left_px = (anchor.0 as f32 + 8.0).clamp(8.0, left_max);
+    let top_max = (window_height - PROJECT_MENU_HEIGHT_PX - 12.0).max(8.0);
+    let top_min = 48.0_f32.min(top_max);
+    let top_px = (anchor.1 as f32 - 8.0).clamp(top_min, top_max);
+    (left_px, top_px)
+}
+
+pub(crate) type ProjectHeaderBounds = (String, f32, f32, f32, f32);
+pub(crate) type SidebarBounds = (f32, f32, f32, f32);
+
+/// Returns the workspace root of the visible project header containing `(x, y)`.
+#[must_use]
+pub fn hit_test_project_header(
+    headers: &[ProjectHeaderBounds],
+    clip: Option<SidebarBounds>,
+    x: f32,
+    y: f32,
+) -> Option<&str> {
+    if let Some((cx, cy, cw, ch)) = clip
+        && (x < cx || x > cx + cw || y < cy || y > cy + ch)
+    {
+        return None;
+    }
+    headers
+        .iter()
+        .find(|(_, hx, hy, hw, hh)| x >= *hx && x <= hx + hw && y >= *hy && y <= hy + hh)
+        .map(|(ws, _, _, _, _)| ws.as_str())
+}
+
+/// Maximum height of the expanded bottom-anchored archived chat list.
+pub const MAX_ARCHIVED_LIST_HEIGHT_PX: f32 = 220.0;
+/// Minimum height reserved for the project/thread scroller when the window is short.
+pub const MIN_PROJECTS_HEIGHT_PX: f32 = 96.0;
+
+/// Computes the target height of the expanded archived chat list so it grows
+/// independently and leaves the project scroller usable in short windows.
+#[must_use]
+pub fn archived_list_height(count: usize, row_h: f32, available_lists_h: f32) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let content_h = (count as f32) * (row_h + 2.0);
+    let avail = available_lists_h.max(0.0);
+    let max_h = (avail - MIN_PROJECTS_HEIGHT_PX)
+        .min(avail * 0.45)
+        .min(MAX_ARCHIVED_LIST_HEIGHT_PX)
+        .max(row_h);
+    content_h.min(max_h)
 }
 
 /// Formats elapsed time since `timestamp` relative to `now_unix` (`now`, `5m`, `1h`, `2d`).
@@ -4981,10 +5071,16 @@ mod tests {
             last_message_at: ts,
             created_at: 10,
         };
+        let mut fallback_tie = mk("arch-b", false, true, 0);
+        fallback_tie.created_at = 250;
         let sessions = [
             mk("old-unpinned", false, false, 100),
             mk("pin-old", true, false, 200),
-            mk("arch-1", false, true, 300),
+            mk("arch-oldest", false, true, 150),
+            mk("arch-a", false, true, 250),
+            mk("arch-c", false, true, 250),
+            fallback_tie,
+            mk("arch-newest", false, true, 300),
             mk("new-unpinned", false, false, 400),
             mk("pin-new", true, false, 500),
         ];
@@ -5005,12 +5101,125 @@ mod tests {
             .collect();
         assert_eq!(unpinned_ids, ["new-unpinned", "old-unpinned"]);
 
-        let archived_ids: Vec<&str> = pane
+        let archived_newest: Vec<&str> = pane
             .archived_sessions(&sessions)
             .into_iter()
             .map(|s| s.session_id.as_str())
             .collect();
-        assert_eq!(archived_ids, ["arch-1"]);
+        assert_eq!(
+            archived_newest,
+            ["arch-newest", "arch-a", "arch-c", "arch-b", "arch-oldest"]
+        );
+
+        let archived_oldest_first: Vec<&str> = pane
+            .archived_sessions_oldest_first(&sessions)
+            .into_iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(
+            archived_oldest_first,
+            ["arch-oldest", "arch-a", "arch-b", "arch-c", "arch-newest"]
+        );
+
+        // Zero and one archived session cases plus filter matching.
+        assert!(pane.archived_sessions_oldest_first(&[]).is_empty());
+        let mut filtered = LeftPaneState {
+            thread_filter: "arch-c".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            filtered
+                .archived_sessions_oldest_first(&sessions)
+                .into_iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["arch-c"]
+        );
+        filtered.thread_filter = "no-match".to_string();
+        assert!(
+            filtered
+                .archived_sessions_oldest_first(&sessions)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn archived_drawer_height_and_project_menu_helpers() {
+        // Archived drawer height: zero, one, many capped, and short-window reserve.
+        assert_eq!(archived_list_height(0, 26.0, 500.0), 0.0);
+        assert_eq!(archived_list_height(1, 26.0, 500.0), 28.0);
+        assert_eq!(archived_list_height(3, 26.0, 500.0), 84.0);
+        assert_eq!(
+            archived_list_height(20, 26.0, 600.0),
+            MAX_ARCHIVED_LIST_HEIGHT_PX
+        );
+        let short_h = archived_list_height(20, 26.0, 260.0);
+        assert_eq!(short_h, 117.0);
+        assert!(260.0 - short_h >= MIN_PROJECTS_HEIGHT_PX);
+        assert_eq!(archived_list_height(20, 26.0, 60.0), 26.0);
+
+        // Project menu open closes thread menu, retargets second project, and closes cleanly.
+        let mut pane = LeftPaneState {
+            thread_menu_session_id: Some("s1".to_string()),
+            thread_menu_anchor: Some((10, 20)),
+            ..Default::default()
+        };
+        pane.open_project_menu("C:\\alpha".to_string(), (100, 120));
+        assert!(pane.thread_menu_session_id.is_none());
+        assert_eq!(pane.project_menu_workspace.as_deref(), Some("C:\\alpha"));
+        assert_eq!(pane.project_menu_anchor, Some((100, 120)));
+
+        pane.open_project_menu("C:\\beta".to_string(), (140, 260));
+        assert_eq!(pane.project_menu_workspace.as_deref(), Some("C:\\beta"));
+        assert_eq!(pane.project_menu_anchor, Some((140, 260)));
+
+        pane.close_project_menu();
+        assert!(pane.project_menu_workspace.is_none());
+        assert!(pane.project_menu_anchor.is_none());
+
+        // Project menu positioning clamps within all four window edges including bottom.
+        assert_eq!(
+            project_menu_position((180, 120), 1280.0, 800.0),
+            (188.0, 112.0)
+        );
+        assert_eq!(
+            project_menu_position((1250, 120), 1280.0, 800.0),
+            (1280.0 - PROJECT_MENU_WIDTH_PX - 12.0, 112.0)
+        );
+        assert_eq!(
+            project_menu_position((180, 490), 1280.0, 500.0),
+            (188.0, 500.0 - PROJECT_MENU_HEIGHT_PX - 12.0)
+        );
+        assert_eq!(project_menu_position((-10, 10), 1280.0, 500.0), (8.0, 48.0));
+        assert_eq!(
+            project_menu_position((180, 180), 300.0, 200.0),
+            (102.0, 200.0 - PROJECT_MENU_HEIGHT_PX - 12.0)
+        );
+
+        // Hit-testing headers through backdrop respects full header row and scroll clip.
+        let headers = vec![
+            ("C:\\alpha".to_string(), 8.0, 100.0, 220.0, 32.0),
+            ("C:\\beta".to_string(), 8.0, 180.0, 220.0, 32.0),
+            ("C:\\scrolled".to_string(), 8.0, 380.0, 220.0, 32.0),
+        ];
+        let clip = Some((0.0, 90.0, 240.0, 200.0));
+        // Folder icon, name, and empty trailing space all resolve to C:\beta.
+        assert_eq!(
+            hit_test_project_header(&headers, clip, 24.0, 196.0),
+            Some("C:\\beta")
+        );
+        assert_eq!(
+            hit_test_project_header(&headers, clip, 90.0, 196.0),
+            Some("C:\\beta")
+        );
+        assert_eq!(
+            hit_test_project_header(&headers, clip, 210.0, 196.0),
+            Some("C:\\beta")
+        );
+        // Header below scroll viewport clip is ignored.
+        assert_eq!(hit_test_project_header(&headers, clip, 90.0, 396.0), None);
+        // Blank space between headers misses.
+        assert_eq!(hit_test_project_header(&headers, clip, 90.0, 150.0), None);
     }
 
     #[test]
