@@ -3067,6 +3067,134 @@ fn split_thresholds() {
     // Closing one visible tab leaves the survivor single without immediately re-pairing.
     right.close_tab_id(term);
     assert_eq!(right.visible_pair(1200.0), (Some(review), None));
+
+    // Reopening a partner restores splitting automatically.
+    let term2 = right.open_new_tab(RightPaneTab::Terminal);
+    assert_eq!(right.visible_pair(1200.0), (Some(review), Some(term2)));
+}
+
+#[test]
+fn split_menu_modes_checks_and_keyboard_navigation() {
+    use zeal_gui::right_pane::{
+        RightPaneState, SplitMenuAction, can_show_split, split_required_width,
+    };
+
+    let mut right = RightPaneState::default();
+    let files = right.open_new_tab(RightPaneTab::Files);
+    let review = right.open_new_tab(RightPaneTab::Diffs);
+    // Wide enough to split Files + Review side by side, then focus Files.
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+    right.activate_tab_id(files);
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+
+    // Exactly one check marks the active pair ("Split with Review"), not Single view.
+    right.toggle_split_menu_for_width(800.0);
+    assert!(right.split_menu_open);
+    let items = right.split_menu_items(800.0);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items.iter().filter(|i| i.active).count(), 1);
+    assert_eq!(items[0].action, SplitMenuAction::SingleView);
+    assert!(!items[0].active);
+    assert!(items[0].enabled);
+    assert_eq!(items[1].action, SplitMenuAction::SplitWith(review));
+    assert!(items[1].active);
+    assert!(items[1].enabled);
+    assert_eq!(items[1].required_width, None);
+    assert_eq!(right.split_menu_selected, 1);
+
+    // Choosing Single view leaves only the focused tool visible, retains both tabs, and closes menu.
+    assert!(right.activate_split_menu_action(SplitMenuAction::SingleView, 800.0));
+    assert!(!right.split_menu_open);
+    assert_eq!(right.active_tab_id, Some(files));
+    assert_eq!(right.tab_entries.len(), 2);
+    assert_eq!(right.visible_pair(800.0), (Some(files), None));
+
+    // Reopening menu in Single view moves the single check to "Single view".
+    right.toggle_split_menu_for_width(800.0);
+    let items = right.split_menu_items(800.0);
+    assert_eq!(items.iter().filter(|i| i.active).count(), 1);
+    assert!(items[0].active);
+    assert!(!items[1].active);
+    assert!(items[1].enabled);
+    assert_eq!(right.split_menu_selected, 0);
+
+    // Choosing Split with Review brings Files and Review side by side and closes menu.
+    assert!(right.activate_split_menu_action(SplitMenuAction::SplitWith(review), 800.0));
+    assert!(!right.split_menu_open);
+    assert_eq!(right.active_tab_id, Some(files));
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+
+    // Focusing the right partner and choosing the already-active pair keeps order stable and closes.
+    right.activate_tab_id(review);
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+    right.toggle_split_menu_for_width(800.0);
+    assert!(right.activate_split_menu_action(SplitMenuAction::SplitWith(files), 800.0));
+    assert!(!right.split_menu_open);
+    assert_eq!(right.active_tab_id, Some(review));
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+
+    // Switching to another partner keeps focus and retains all open tabs.
+    right.activate_tab_id(files);
+    let term = right.open_new_tab(RightPaneTab::Terminal);
+    right.activate_tab_id(files);
+    right.split_with(term);
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(term)));
+    let items = right.split_menu_items(800.0);
+    assert_eq!(items.iter().filter(|i| i.active).count(), 1);
+    assert!(
+        items
+            .iter()
+            .any(|i| i.action == SplitMenuAction::SplitWith(term) && i.active)
+    );
+    assert!(right.activate_split_menu_action(SplitMenuAction::SplitWith(review), 800.0));
+    assert_eq!(right.visible_pair(800.0), (Some(files), Some(review)));
+    assert_eq!(right.active_tab_id, Some(files));
+    assert_eq!(right.tab_entries.len(), 3);
+
+    // Resizing below exit threshold collapses split; disabled partner reports the exact enter threshold.
+    assert_eq!(right.visible_pair(687.0), (Some(files), None));
+    assert_eq!(right.visible_pair(711.0), (Some(files), None));
+    assert!(!can_show_split(
+        RightPaneTab::Files,
+        RightPaneTab::Diffs,
+        711.0,
+        false
+    ));
+    let expected_req = split_required_width(RightPaneTab::Files, RightPaneTab::Diffs, false);
+    assert_eq!(expected_req, 712.0);
+    let narrow_items = right.split_menu_items(711.0);
+    assert_eq!(narrow_items.iter().filter(|i| i.active).count(), 1);
+    assert!(narrow_items[0].active);
+    let review_item = narrow_items
+        .iter()
+        .find(|i| i.action == SplitMenuAction::SplitWith(review))
+        .expect("review item");
+    assert!(!review_item.active);
+    assert!(!review_item.enabled);
+    assert_eq!(review_item.required_width, Some(712.0));
+    // Disabled partner action is rejected and keeps menu open.
+    right.toggle_split_menu_for_width(711.0);
+    assert!(!right.activate_split_menu_action(SplitMenuAction::SplitWith(review), 711.0));
+    assert!(right.split_menu_open);
+
+    // Keyboard navigation skips disabled rows, Escape dismisses without changing layout.
+    right.move_split_menu_selection(1, 711.0);
+    let term_idx = narrow_items
+        .iter()
+        .position(|i| i.action == SplitMenuAction::SplitWith(term))
+        .expect("term item");
+    // Files (320) + Terminal (320) + gutter (8) + spare (24) = 672 <= 711, so Terminal IS enabled.
+    assert_eq!(right.split_menu_selected, term_idx);
+    assert!(right.close_split_menu());
+    assert!(!right.split_menu_open);
+    assert_eq!(right.visible_pair(711.0), (Some(files), None));
+
+    // Reopen and commit via keyboard selection.
+    right.toggle_split_menu_for_width(711.0);
+    right.move_split_menu_selection(1, 711.0);
+    assert!(right.activate_split_menu_selection(711.0));
+    assert!(!right.split_menu_open);
+    assert_eq!(right.visible_pair(711.0), (Some(files), Some(term)));
 }
 
 #[test]

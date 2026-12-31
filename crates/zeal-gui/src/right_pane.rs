@@ -2609,6 +2609,18 @@ pub const fn tool_min_width(tab: RightPaneTab) -> f32 {
     }
 }
 
+/// Returns the minimum logical width required to show `left` and `right` side by side,
+/// applying hysteresis (`+ SPLIT_ENTER_SPARE_PX`) when entering split view.
+#[must_use]
+pub fn split_required_width(left: RightPaneTab, right: RightPaneTab, currently_split: bool) -> f32 {
+    let base = tool_min_width(left) + tool_min_width(right) + SPLIT_GUTTER_PX;
+    if currently_split {
+        base
+    } else {
+        base + SPLIT_ENTER_SPARE_PX
+    }
+}
+
 /// Returns `true` when two tools fit side by side inside `inner_width` using
 /// hysteresis (`enter = min_l + min_r + gutter + 24`, `exit = min_l + min_r + gutter`).
 #[must_use]
@@ -2618,13 +2630,26 @@ pub fn can_show_split(
     inner_width: f32,
     currently_split: bool,
 ) -> bool {
-    let base = tool_min_width(left) + tool_min_width(right) + SPLIT_GUTTER_PX;
-    let threshold = if currently_split {
-        base
-    } else {
-        base + SPLIT_ENTER_SPARE_PX
-    };
-    inner_width >= threshold
+    inner_width >= split_required_width(left, right, currently_split)
+}
+
+/// Action represented by one row in the right-pane `Split with…` menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitMenuAction {
+    SingleView,
+    SplitWith(u64),
+}
+
+/// Pure row description for the right-pane `Split with…` menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitMenuItem {
+    pub action: SplitMenuAction,
+    /// True on the single row representing the currently visible mode or pair.
+    pub active: bool,
+    /// False when the pane is too narrow to show this split pair.
+    pub enabled: bool,
+    /// Required pane width in logical px when `!enabled`.
+    pub required_width: Option<f32>,
 }
 
 /// Computes the pixel widths `(left_w, right_w)` for a visible split pair,
@@ -2705,6 +2730,8 @@ pub struct RightPaneState {
     pub split_divider_fractions: HashMap<(u64, u64), f32>,
     /// Whether the `Split with…` popover is open.
     pub split_menu_open: bool,
+    /// Highlighted row in the open `Split with…` popover.
+    pub split_menu_selected: usize,
     /// Suppresses immediate re-pairing after closing one member of a split pair.
     suppress_auto_split_after_close: bool,
     pub checkpoints: CheckpointsPanelState,
@@ -2742,6 +2769,7 @@ impl Default for RightPaneState {
             last_distinct_tab_id: None,
             split_divider_fractions: HashMap::new(),
             split_menu_open: false,
+            split_menu_selected: 0,
             suppress_auto_split_after_close: false,
             checkpoints: CheckpointsPanelState::default(),
             side_chats: HashMap::new(),
@@ -3374,9 +3402,19 @@ impl RightPaneState {
         if active_id == partner_id || !self.tab_entries.iter().any(|e| e.id == partner_id) {
             return;
         }
+        let already_active_pair = self.last_split_visible
+            && !self.single_view_preference
+            && !self.suppress_auto_split_after_close
+            && matches!(
+                self.split_pair,
+                Some((l, r))
+                    if (l == active_id && r == partner_id) || (l == partner_id && r == active_id)
+            );
         self.single_view_preference = false;
         self.suppress_auto_split_after_close = false;
-        self.split_pair = Some((active_id, partner_id));
+        if !already_active_pair {
+            self.split_pair = Some((active_id, partner_id));
+        }
         self.last_distinct_tab_id = Some(partner_id);
         self.split_menu_open = false;
     }
@@ -3392,11 +3430,69 @@ impl RightPaneState {
         self.split_menu_open = false;
     }
 
+    /// Builds the ordered `Split with…` menu rows for the focused tab at `inner_width`.
+    /// Exactly one row has `active == true` whenever a tab is active.
+    #[must_use]
+    pub fn split_menu_items(&self, inner_width: f32) -> Vec<SplitMenuItem> {
+        let Some(active) = self.active_entry() else {
+            return Vec::new();
+        };
+        let (vis_left, vis_right) = self.current_visible_ids();
+        let currently_split = vis_left.is_some() && vis_right.is_some();
+        let active_partner_id = if currently_split {
+            if vis_left == Some(active.id) {
+                vis_right
+            } else if vis_right == Some(active.id) {
+                vis_left
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut items = Vec::with_capacity(self.tab_entries.len());
+        items.push(SplitMenuItem {
+            action: SplitMenuAction::SingleView,
+            active: active_partner_id.is_none(),
+            enabled: true,
+            required_width: None,
+        });
+        for entry in self
+            .tab_entries
+            .iter()
+            .copied()
+            .filter(|e| e.id != active.id)
+        {
+            let is_active_partner = active_partner_id == Some(entry.id);
+            let required = split_required_width(active.kind, entry.kind, currently_split);
+            let enabled = is_active_partner
+                || can_show_split(active.kind, entry.kind, inner_width, currently_split);
+            items.push(SplitMenuItem {
+                action: SplitMenuAction::SplitWith(entry.id),
+                active: is_active_partner,
+                enabled,
+                required_width: (!enabled).then_some(required),
+            });
+        }
+        items
+    }
+
     /// Toggles the `Split with…` popover.
     pub fn toggle_split_menu(&mut self) {
         self.split_menu_open = !self.split_menu_open;
         if self.split_menu_open {
             self.tab_overflow_open = false;
+            self.split_menu_selected = 0;
+        }
+    }
+
+    /// Toggles the `Split with…` popover and highlights the currently active row when opening.
+    pub fn toggle_split_menu_for_width(&mut self, inner_width: f32) {
+        self.split_menu_open = !self.split_menu_open;
+        if self.split_menu_open {
+            self.tab_overflow_open = false;
+            let items = self.split_menu_items(inner_width);
+            self.split_menu_selected = items.iter().position(|i| i.active).unwrap_or(0);
         }
     }
 
@@ -3408,6 +3504,67 @@ impl RightPaneState {
         } else {
             false
         }
+    }
+
+    /// Moves the keyboard highlight in the `Split with…` popover across enabled rows.
+    pub fn move_split_menu_selection(&mut self, delta: isize, inner_width: f32) {
+        let items = self.split_menu_items(inner_width);
+        if items.is_empty() {
+            self.split_menu_selected = 0;
+            return;
+        }
+        let len = items.len() as isize;
+        let mut idx = self.split_menu_selected.min(items.len() - 1) as isize;
+        let step = if delta < 0 { -1 } else { 1 };
+        for _ in 0..items.len() {
+            idx = (idx + step).rem_euclid(len);
+            if items[idx as usize].enabled {
+                self.split_menu_selected = idx as usize;
+                return;
+            }
+        }
+        self.split_menu_selected = 0;
+    }
+
+    /// Moves the keyboard highlight in the `Split with…` popover to the first enabled row.
+    pub fn select_split_menu_first(&mut self, inner_width: f32) {
+        let items = self.split_menu_items(inner_width);
+        self.split_menu_selected = items.iter().position(|i| i.enabled).unwrap_or(0);
+    }
+
+    /// Moves the keyboard highlight in the `Split with…` popover to the last enabled row.
+    pub fn select_split_menu_last(&mut self, inner_width: f32) {
+        let items = self.split_menu_items(inner_width);
+        self.split_menu_selected = items.iter().rposition(|i| i.enabled).unwrap_or(0);
+    }
+
+    /// Executes `action` if it is currently enabled at `inner_width`, closing the menu.
+    pub fn activate_split_menu_action(
+        &mut self,
+        action: SplitMenuAction,
+        inner_width: f32,
+    ) -> bool {
+        let items = self.split_menu_items(inner_width);
+        let Some(item) = items.iter().find(|i| i.action == action) else {
+            return false;
+        };
+        if !item.enabled {
+            return false;
+        }
+        match action {
+            SplitMenuAction::SingleView => self.set_single_view(true),
+            SplitMenuAction::SplitWith(partner_id) => self.split_with(partner_id),
+        }
+        true
+    }
+
+    /// Executes the currently highlighted row in the `Split with…` popover if enabled.
+    pub fn activate_split_menu_selection(&mut self, inner_width: f32) -> bool {
+        let items = self.split_menu_items(inner_width);
+        let Some(item) = items.get(self.split_menu_selected).copied() else {
+            return false;
+        };
+        self.activate_split_menu_action(item.action, inner_width)
     }
 
     /// Returns the stored divider fraction for `(left_id, right_id)`, defaulting to `0.5`.
