@@ -2310,7 +2310,7 @@ fn render_virtualized_review_list(
         ReviewListMode::Worktree => tab_id * 3 + 2,
     };
 
-    uniform_list(
+    let list = uniform_list(
         ("review-virtual-list", list_id),
         row_count,
         cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
@@ -2420,7 +2420,7 @@ fn render_virtualized_review_list(
                         } else {
                             inner.rounded(px(radius::ROW))
                         };
-                        pin_to_viewport(div().h(px(row_height)).px_1().flex().child(inner))
+                        pin_to_viewport(div().h(px(row_height)).flex().child(inner))
                             .into_any_element()
                     }
                     ReviewRow::ChangeFile {
@@ -2549,7 +2549,7 @@ fn render_virtualized_review_list(
                                     tokens_copy.text_secondary,
                                 ))
                             }));
-                        pin_to_viewport(div().h(px(row_height)).px_1().flex().child(row_el))
+                        pin_to_viewport(div().h(px(row_height)).flex().child(row_el))
                             .into_any_element()
                     }
                     ReviewRow::WorktreeFile {
@@ -2690,7 +2690,7 @@ fn render_virtualized_review_list(
                                 12.0,
                                 tokens_copy.text_secondary,
                             )));
-                        pin_to_viewport(div().h(px(row_height)).px_1().flex().child(row_el))
+                        pin_to_viewport(div().h(px(row_height)).flex().child(row_el))
                             .into_any_element()
                     }
                     ReviewRow::HunkHeader {
@@ -2784,7 +2784,7 @@ fn render_virtualized_review_list(
                                 *edge,
                             )
                         };
-                        pin_to_viewport(div().h(px(row_height)).px_1().flex().child(inner))
+                        pin_to_viewport(div().h(px(row_height)).flex().child(inner))
                             .into_any_element()
                     }
                     ReviewRow::DiffLine {
@@ -2944,7 +2944,6 @@ fn render_virtualized_review_list(
                         div()
                             .w_full()
                             .h(px(row_height))
-                            .px_1()
                             .flex()
                             .child(surface)
                             .into_any_element()
@@ -2961,8 +2960,17 @@ fn render_virtualized_review_list(
     .flex_1()
     .min_h_0()
     .w_full()
-    .py_1()
-    .into_any_element()
+    .py_1();
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .px_1()
+        .flex()
+        .flex_col()
+        .child(list)
+        .into_any_element()
 }
 
 /// The full-row background of an added or removed line, light enough for syntax colors.
