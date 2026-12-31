@@ -382,6 +382,8 @@ pub(crate) fn render_profile_section(
     };
 
     let breakdown = div()
+        .w_full()
+        .min_w_0()
         .p_4()
         .flex()
         .flex_col()
@@ -520,7 +522,7 @@ fn render_usage_bars(rows: &[UsageRow], by_model: bool, tokens: &ThemeTokens) ->
     let max_tokens = sorted.iter().map(|r| row_tokens(r)).max().unwrap_or(0);
     let max_turns = sorted.iter().map(|r| r.turns).max().unwrap_or(1).max(1);
 
-    let mut list = div().w_full().flex().flex_col().gap_2p5();
+    let mut list = div().w_full().min_w_0().flex().flex_col().gap_2p5();
     for row in sorted.into_iter().take(10) {
         let label = if by_model {
             row.model
@@ -537,45 +539,55 @@ fn render_usage_bars(rows: &[UsageRow], by_model: bool, tokens: &ThemeTokens) ->
         } else {
             (row.turns as f32 / max_turns as f32).clamp(0.02, 1.0)
         };
-        let detail = if toks > 0 {
-            format!(
-                "{} tokens · {} turns · {}",
-                format_compact_number(toks),
-                row.turns,
-                format_cost_micros(row.cost_micros)
-            )
-        } else {
-            format!("{} turns (token count unavailable)", row.turns)
-        };
+        let (summary, detail_note) = usage_bar_copy(row, toks);
 
         list = list.child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(
+                    // Keep the trailing count nowrap inside this flex_wrap row;
+                    // wrapping text with min_w_0 in a GPUI flex row collapses to
+                    // one character per line and overflows the card.
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_x_2()
+                        .gap_y_0p5()
                         .text_xs()
                         .child(
                             div()
+                                .min_w_0()
+                                .max_w_full()
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .truncate()
                                 .child(label),
                         )
                         .child(
                             div()
-                                .min_w_0()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(detail),
+                                .child(summary),
                         ),
                 )
+                .when_some(detail_note, |el, note| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(note),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
@@ -594,4 +606,64 @@ fn render_usage_bars(rows: &[UsageRow], by_model: bool, tokens: &ThemeTokens) ->
         );
     }
     list
+}
+
+fn usage_bar_copy(row: &UsageRow, tokens: u64) -> (String, Option<&'static str>) {
+    let turns = if row.turns == 1 {
+        "1 turn".to_string()
+    } else {
+        format!("{} turns", row.turns)
+    };
+    if tokens > 0 {
+        (
+            format!(
+                "{} tokens · {} · {}",
+                format_compact_number(tokens),
+                turns,
+                format_cost_micros(row.cost_micros)
+            ),
+            None,
+        )
+    } else {
+        (turns, Some("Token count unavailable"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usage_bar_copy;
+    use zeal_protocol::{BackendKind, UsageRow};
+
+    fn row(turns: u64, input: Option<u64>, output: Option<u64>, cost: Option<u64>) -> UsageRow {
+        UsageRow {
+            backend: BackendKind::Codex,
+            provider: None,
+            model: None,
+            turns,
+            incomplete_turns: 0,
+            has_gaps: input.is_none() || output.is_none(),
+            input_tokens: input,
+            cached_tokens: None,
+            output_tokens: output,
+            cost_micros: cost,
+        }
+    }
+
+    #[test]
+    fn usage_bar_copy_splits_unavailable_tokens_onto_secondary_note() {
+        let (summary, note) = usage_bar_copy(&row(2, None, None, None), 0);
+        assert_eq!(summary, "2 turns");
+        assert_eq!(note, Some("Token count unavailable"));
+
+        let (single, note) = usage_bar_copy(&row(1, None, None, None), 0);
+        assert_eq!(single, "1 turn");
+        assert_eq!(note, Some("Token count unavailable"));
+
+        let (known, note) = usage_bar_copy(
+            &row(14, Some(850_000), Some(250_000), Some(3_420_000)),
+            1_100_000,
+        );
+        assert_eq!(known, "1.1M tokens · 14 turns · $3.42");
+        assert_eq!(note, None);
+    }
 }
