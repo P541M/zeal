@@ -351,7 +351,19 @@ pub(super) fn render_branch_picker(
         Some(_) if matches.is_empty() => Some("No matching branches."),
         _ => None,
     };
-    if let Some(text) = empty {
+    if list.is_none() && picker.error.is_none() {
+        card = card.child(
+            div().px(px(CONTENT_INSET_X_PX)).py_1().child(
+                crate::views::Loading::inline(
+                    "Reading local branches…",
+                    tokens,
+                    app.state.appearance.reduced_motion,
+                )
+                .key("branch-picker-loading")
+                .text_size(font_size::CAPTION),
+            ),
+        );
+    } else if let Some(text) = empty {
         card = card.child(note(text.to_string(), tokens.text_secondary));
     } else {
         card = card.child(rows);

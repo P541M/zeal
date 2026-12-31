@@ -321,6 +321,7 @@ fn render_feedback_bar(
 fn render_feedback_preview_panel(
     review: &PullReviewState,
     mono_family: &'static str,
+    reduced: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
@@ -362,10 +363,8 @@ fn render_feedback_preview_panel(
 
     if fb.loading {
         panel = panel.child(
-            div()
-                .text_size(px(font_size::TRIGGER))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child("Preparing bounded excerpt…"),
+            super::Loading::inline("Preparing bounded excerpt…", tokens, reduced)
+                .key("pull-feedback-preview"),
         );
     }
 
@@ -544,12 +543,13 @@ pub(crate) fn render_pull_review(
             ReviewSection::Discussion => review.discussion.safe_url.clone(),
         });
 
+    let reduced = app.state.appearance.reduced_motion;
     let header = render_header(
         &review,
-        branch_pair.as_deref(),
-        fallback_url.as_deref(),
+        (branch_pair.as_deref(), fallback_url.as_deref()),
         mono_family,
         app.state.privacy_mode(),
+        reduced,
         tokens,
         cx,
     );
@@ -585,6 +585,7 @@ pub(crate) fn render_pull_review(
                 &review,
                 mono_family,
                 app.state.privacy_mode(),
+                reduced,
                 tokens,
                 cx,
             ))
@@ -593,7 +594,7 @@ pub(crate) fn render_pull_review(
 
     let tabs = render_section_tabs(&review, tokens, cx);
     let merge_bar = if !review.disconnected && !review.unlinked && review.target.is_some() {
-        Some(render_merge_bar(&review, tokens, cx))
+        Some(render_merge_bar(&review, reduced, tokens, cx))
     } else {
         None
     };
@@ -613,13 +614,18 @@ pub(crate) fn render_pull_review(
     } else {
         match review.active_section {
             ReviewSection::Checks => {
-                render_checks_section(&review, &review.checks, mono_family, tokens, cx)
+                render_checks_section(&review, &review.checks, mono_family, reduced, tokens, cx)
                     .into_any_element()
             }
-            ReviewSection::Discussion => {
-                render_discussion_section(&review, &review.discussion, mono_family, tokens, cx)
-                    .into_any_element()
-            }
+            ReviewSection::Discussion => render_discussion_section(
+                &review,
+                &review.discussion,
+                mono_family,
+                reduced,
+                tokens,
+                cx,
+            )
+            .into_any_element(),
         }
     };
 
@@ -636,7 +642,10 @@ pub(crate) fn render_pull_review(
 
     let show_feedback_footer = !review.draft_mode && !review.disconnected && !review.unlinked;
     let footer = if show_feedback_footer && review.feedback.open {
-        Some(render_feedback_preview_panel(&review, mono_family, tokens, cx).into_any_element())
+        Some(
+            render_feedback_preview_panel(&review, mono_family, reduced, tokens, cx)
+                .into_any_element(),
+        )
     } else if show_feedback_footer
         && (!review.selected_feedback.is_empty() || review.feedback.sent_notice.is_some())
     {
@@ -665,10 +674,10 @@ pub(crate) fn render_pull_review(
 
 fn render_header(
     review: &PullReviewState,
-    branch_pair: Option<&str>,
-    fallback_url: Option<&str>,
+    (branch_pair, fallback_url): (Option<&str>, Option<&str>),
     mono_family: &'static str,
     private: bool,
+    reduced: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
@@ -896,7 +905,18 @@ fn render_header(
                     )
                 })
                 .child(account_label)
-                .child(freshness),
+                .child(if freshness == "Loading…" {
+                    super::Loading::inline("Loading…", tokens, reduced)
+                        .key(match review.active_section {
+                            ReviewSection::Checks => "pull-review-hdr-checks",
+                            ReviewSection::Discussion => "pull-review-hdr-discussion",
+                        })
+                        .immediate_label()
+                        .text_size(font_size::CAPTION)
+                        .into_any_element()
+                } else {
+                    freshness.into_any_element()
+                }),
         )
 }
 
@@ -1278,6 +1298,7 @@ fn render_draft_view(
     review: &PullReviewState,
     mono_family: &'static str,
     private: bool,
+    reduced: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
@@ -1356,10 +1377,12 @@ fn render_draft_view(
 
     if draft.loading {
         scroll_body = scroll_body.child(
-            div()
-                .text_size(px(font_size::TRIGGER))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child("Collecting session file changes and verification evidence…"),
+            super::Loading::inline(
+                "Collecting session file changes and verification evidence…",
+                tokens,
+                reduced,
+            )
+            .key("pull-draft-collect"),
         );
     }
 
@@ -1905,13 +1928,20 @@ fn render_draft_view(
             action_button(
                 "pull-draft-preview-mutation",
                 if review.mutation.preparing {
-                    "Checking…"
+                    ""
                 } else {
                     prepare_label
                 },
                 can_prepare,
                 tokens,
             )
+            .when(review.mutation.preparing, |el| {
+                el.child(
+                    super::Loading::inline("Checking…", tokens, reduced)
+                        .key("pull-draft-prepare-btn")
+                        .immediate_label(),
+                )
+            })
             .when(!can_prepare, |el| el.opacity(0.5))
             .when(can_prepare, |el| {
                 el.on_click(cx.listener(|app, _ev, _w, cx| {
@@ -1947,6 +1977,7 @@ fn merge_method_label(method: PullMergeMethod) -> &'static str {
 
 fn render_merge_bar(
     review: &PullReviewState,
+    reduced: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
@@ -1998,13 +2029,20 @@ fn render_merge_bar(
             action_button(
                 "pull-review-merge-btn",
                 if review.mutation.preparing {
-                    "Checking…"
+                    ""
                 } else {
                     "Merge PR"
                 },
                 false,
                 tokens,
             )
+            .when(review.mutation.preparing, |el| {
+                el.child(
+                    super::Loading::inline("Checking…", tokens, reduced)
+                        .key("pull-review-merge-btn")
+                        .immediate_label(),
+                )
+            })
             .tooltip(text_tooltip(
                 "Prepare a single-use merge confirmation (never deletes branch or bypasses protections)",
                 tokens,
@@ -2384,6 +2422,7 @@ fn render_checks_section(
     review: &PullReviewState,
     state: &ReviewChecksPageState,
     mono_family: &'static str,
+    reduced: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
@@ -2407,10 +2446,9 @@ fn render_checks_section(
 
     if state.loading && state.page.is_none() {
         return col.child(
-            div()
-                .text_size(px(font_size::BASE))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child("Loading checks…"),
+            super::Loading::inline("Loading checks…", tokens, reduced)
+                .key("pull-review-checks")
+                .text_size(font_size::BASE),
         );
     }
 
@@ -2464,6 +2502,7 @@ fn render_checks_section(
                 log_state,
                 &review.selected_feedback,
                 mono_family,
+                reduced,
                 tokens,
                 cx,
             ));
@@ -2495,6 +2534,7 @@ fn render_checks_section(
                 log_state,
                 &review.selected_feedback,
                 mono_family,
+                reduced,
                 tokens,
                 cx,
             ));
@@ -2507,14 +2547,17 @@ fn render_checks_section(
             div().pt(px(space::XS)).child(
                 action_button(
                     "pull-review-checks-load-more",
-                    if state.loading_more {
-                        "Loading…"
-                    } else {
-                        "Load more"
-                    },
+                    if state.loading_more { "" } else { "Load more" },
                     false,
                     tokens,
                 )
+                .when(state.loading_more, |el| {
+                    el.child(
+                        super::Loading::inline("Loading…", tokens, reduced)
+                            .key("pull-review-checks-more")
+                            .immediate_label(),
+                    )
+                })
                 .when(!state.loading_more, |el| {
                     el.on_click(cx.listener(|app, _ev, _w, cx| {
                         app.load_more_review_page(cx);
@@ -2535,6 +2578,7 @@ fn render_check_run_row(
     log_state: Option<&crate::state::ReviewJobLogState>,
     selected_feedback: &[FeedbackSourceId],
     mono_family: &'static str,
+    reduced: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
@@ -2761,13 +2805,20 @@ fn render_check_run_row(
                 action_button(
                     ("pull-check-load-log", check_id),
                     if log_state.is_some_and(|l| l.loading) {
-                        "Loading log…"
+                        ""
                     } else {
                         "Load log excerpt"
                     },
                     true,
                     tokens,
                 )
+                .when(log_state.is_some_and(|l| l.loading), |el| {
+                    el.child(
+                        super::Loading::inline("Loading log…", tokens, reduced)
+                            .key(format!("pull-check-log-{check_id}"))
+                            .immediate_label(),
+                    )
+                })
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     app.request_job_log_excerpt(run_id, run_attempt, job_id, cx);
                 })),
@@ -2793,6 +2844,7 @@ fn render_check_run_row(
                 ls,
                 selected_feedback,
                 mono_family,
+                reduced,
                 tokens,
                 cx,
             ));
@@ -2889,12 +2941,14 @@ fn render_legacy_status_row(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_unmatched_job_row(
     job: &WorkflowJobDetail,
     has_head_sha: bool,
     log_state: Option<&crate::state::ReviewJobLogState>,
     selected_feedback: &[FeedbackSourceId],
     mono_family: &'static str,
+    reduced: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
@@ -2965,13 +3019,20 @@ fn render_unmatched_job_row(
                         action_button(
                             ("pull-unmatched-load-log", job_id),
                             if log_state.is_some_and(|l| l.loading) {
-                                "Loading log…"
+                                ""
                             } else {
                                 "Load log excerpt"
                             },
                             true,
                             tokens,
                         )
+                        .when(log_state.is_some_and(|l| l.loading), |el| {
+                            el.child(
+                                super::Loading::inline("Loading log…", tokens, reduced)
+                                    .key(format!("pull-unmatched-log-{job_id}"))
+                                    .immediate_label(),
+                            )
+                        })
                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                             app.request_job_log_excerpt(run_id, run_attempt, job_id, cx);
                         })),
@@ -2996,6 +3057,7 @@ fn render_unmatched_job_row(
             ls,
             selected_feedback,
             mono_family,
+            reduced,
             tokens,
             cx,
         ));
@@ -3007,14 +3069,14 @@ fn render_job_log_state(
     ls: &crate::state::ReviewJobLogState,
     selected_feedback: &[FeedbackSourceId],
     mono_family: &'static str,
+    reduced: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
     if ls.loading {
-        return div()
-            .text_size(px(font_size::CAPTION))
-            .text_color(ThemeTokens::color(tokens.text_secondary))
-            .child("Loading bounded log excerpt…")
+        return super::Loading::inline("Loading bounded log excerpt…", tokens, reduced)
+            .key(format!("pull-job-excerpt-{}-{}", ls.run_id, ls.job_id))
+            .text_size(font_size::CAPTION)
             .into_any_element();
     }
     if let Some(excerpt) = &ls.excerpt {
@@ -3132,6 +3194,7 @@ fn render_discussion_section(
     review: &PullReviewState,
     state: &ReviewDiscussionPageState,
     mono_family: &'static str,
+    reduced: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement + use<> {
@@ -3155,10 +3218,9 @@ fn render_discussion_section(
 
     if state.loading && state.page.is_none() {
         return col.child(
-            div()
-                .text_size(px(font_size::BASE))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child("Loading discussion…"),
+            super::Loading::inline("Loading discussion…", tokens, reduced)
+                .key("pull-review-discussion")
+                .text_size(font_size::BASE),
         );
     }
 
@@ -3253,14 +3315,17 @@ fn render_discussion_section(
             div().pt(px(space::XS)).child(
                 action_button(
                     "pull-review-discussion-load-more",
-                    if state.loading_more {
-                        "Loading…"
-                    } else {
-                        "Load more"
-                    },
+                    if state.loading_more { "" } else { "Load more" },
                     false,
                     tokens,
                 )
+                .when(state.loading_more, |el| {
+                    el.child(
+                        super::Loading::inline("Loading…", tokens, reduced)
+                            .key("pull-review-discussion-more")
+                            .immediate_label(),
+                    )
+                })
                 .when(!state.loading_more, |el| {
                     el.on_click(cx.listener(|app, _ev, _w, cx| {
                         app.load_more_review_page(cx);

@@ -965,16 +965,31 @@ fn render_page(
                 } else {
                     "Preparing the isolated browser session.".to_string()
                 };
-                state_panel(
-                    Icon::Globe,
-                    tokens.text_secondary,
-                    heading,
-                    detail,
-                    None,
-                    tokens,
-                    cx,
-                )
-                .into_any_element()
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2p5()
+                    .child(super::Loading::new(
+                        heading,
+                        32.0,
+                        tokens,
+                        app.state.appearance.reduced_motion,
+                    ))
+                    .child(
+                        div()
+                            .max_w(px(340.0))
+                            .text_center()
+                            .text_xs()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(detail),
+                    )
+                    .into_any_element()
             }
             BrowserDisplayState::Blocked => state_panel(
                 Icon::ShieldExclamationPoint,

@@ -709,8 +709,12 @@ impl ZealGuiApp {
                     unfinished = more;
                     continue;
                 }
+                let mut sidebar_delay = None;
                 let wait_timeout = this
                     .read_with(cx, |app, _| {
+                        if app.state.left_pane_open {
+                            sidebar_delay = app.state.next_sidebar_delay(Instant::now());
+                        }
                         if app.pending_mention_query.is_some()
                             || app.pending_search_query.is_some()
                             || app.pending_file_query.is_some()
@@ -742,6 +746,8 @@ impl ZealGuiApp {
                     })
                     .unwrap_or(IDLE_WAKE_TIMEOUT);
 
+                let wait_timeout = wait_timeout.min(sidebar_delay.unwrap_or(wait_timeout));
+
                 let wake_bg = std::sync::Arc::clone(&wake);
                 let next_wake = cx
                     .background_executor()
@@ -760,6 +766,9 @@ impl ZealGuiApp {
                 last_wake = next_wake;
 
                 let drained = this.update(cx, |app, cx| {
+                    if sidebar_delay.is_some_and(|delay| delay <= wait_timeout) {
+                        cx.notify();
+                    }
                     let unfinished = app.drain_bridge_events(false, cx);
                     app.flush_debounced_queries();
                     let next_caret = caret_is_visible(
@@ -7555,31 +7564,61 @@ pub(crate) fn classify_model_selection(streaming: bool, reselect: bool) -> Model
 }
 #[derive(IntoElement)]
 pub(crate) struct Loading {
+    key: gpui::SharedString,
     label: &'static str,
     size: f32,
+    text_size: f32,
     foreground: u32,
     secondary: u32,
     reduced: bool,
+    immediate_label: bool,
     action: Option<gpui::AnyElement>,
 }
 
 impl Loading {
     pub(crate) fn new(label: &'static str, size: f32, tokens: &ThemeTokens, reduced: bool) -> Self {
         Self {
+            key: gpui::SharedString::from(label),
             label,
             size,
+            text_size: crate::theme::font_size::TRIGGER,
             foreground: tokens.text_primary,
             action: None,
             secondary: tokens.text_secondary,
             reduced,
+            immediate_label: false,
         }
+    }
+
+    pub(crate) fn inline(label: &'static str, tokens: &ThemeTokens, reduced: bool) -> Self {
+        Self::new(label, 14.0, tokens, reduced)
+    }
+
+    pub(crate) fn key(mut self, key: impl Into<gpui::SharedString>) -> Self {
+        self.key = key.into();
+        self
+    }
+
+    pub(crate) fn immediate_label(mut self) -> Self {
+        self.immediate_label = true;
+        self
+    }
+
+    pub(crate) fn text_size(mut self, size: f32) -> Self {
+        self.text_size = size;
+        self
+    }
+
+    pub(crate) fn color_secondary(mut self, color: u32) -> Self {
+        self.secondary = color;
+        self
     }
 }
 
 impl RenderOnce for Loading {
     fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
         // GPUI drops this clock when the wait leaves the view.
-        let clock = window.use_keyed_state(self.label, cx, |_, cx| {
+        let clock = window.use_keyed_state(self.key, cx, |_, cx| {
             let delay = Duration::from_millis(180);
             cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(delay).await;
@@ -7592,13 +7631,19 @@ impl RenderOnce for Loading {
             None::<Instant>
         });
         let start = *clock.read(cx);
+        let inline = self.size <= 24.0;
+        let show_mark = start.is_some();
+        let show_label = show_mark || self.immediate_label;
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .when(self.size > 24., |s| s.flex_col())
-            .text_size(px(crate::theme::font_size::TRIGGER))
+            .when(inline, |el| el.gap_1p5().min_h(px(self.size.max(16.0))))
+            .when(!inline, |el| el.flex_col().gap_2())
+            .text_size(px(self.text_size))
             .text_color(ThemeTokens::color(self.secondary))
+            .when(self.immediate_label && inline && !show_mark, |el| {
+                el.child(div().w(px(self.size)).h(px(self.size)).flex_shrink_0())
+            })
             .when_some(start, |el, start| {
                 el.child(
                     crate::zeal_mark::ZealMark::breathe(start)
@@ -7606,9 +7651,8 @@ impl RenderOnce for Loading {
                         .color(self.foreground)
                         .reduced_motion(self.reduced),
                 )
-                .child(self.label)
-                .children(self.action)
             })
+            .when(show_label, |el| el.child(self.label).children(self.action))
     }
 }
 

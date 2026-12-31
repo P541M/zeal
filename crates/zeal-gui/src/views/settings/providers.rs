@@ -1203,7 +1203,29 @@ fn render_named_accounts(
                                 .text_color(ThemeTokens::color(tokens.text_primary))
                                 .child(app.state.shown_name(&sanitize_single_line(&name))),
                         )
-                        .child(
+                        .child(if account.sign_in_checking {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(muted)
+                                .child(
+                                    super::super::Loading::inline(
+                                        "Checking…",
+                                        tokens,
+                                        app.state.appearance.reduced_motion,
+                                    )
+                                    .key(format!("provider-acct-check-{salt}"))
+                                    .immediate_label(),
+                                )
+                                .child(div().truncate().child(format!(
+                                    "· {}",
+                                    app.state.shown_name(&sanitize_single_line(&account.dir))
+                                )))
+                                .into_any_element()
+                        } else {
                             div()
                                 .truncate()
                                 .text_size(px(font_size::TRIGGER))
@@ -1211,8 +1233,9 @@ fn render_named_accounts(
                                 .child(format!(
                                     "{status} · {}",
                                     app.state.shown_name(&sanitize_single_line(&account.dir))
-                                )),
-                        ),
+                                ))
+                                .into_any_element()
+                        }),
                 )
                 .child(
                     div()

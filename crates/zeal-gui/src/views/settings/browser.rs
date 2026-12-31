@@ -581,7 +581,22 @@ pub(super) fn render_browser_section(
                             div()
                                 .text_size(px(font_size::TRIGGER))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(profile_summary),
+                                .child(
+                                    if !app.state.workspace_root.is_empty()
+                                        && settings.browser_info.is_none()
+                                    {
+                                        super::super::Loading::inline(
+                                            "Checking workspace profile size…",
+                                            tokens,
+                                            app.state.appearance.reduced_motion,
+                                        )
+                                        .key("settings-browser-size")
+                                        .immediate_label()
+                                        .into_any_element()
+                                    } else {
+                                        profile_summary.into_any_element()
+                                    },
+                                ),
                         ),
                 )
                 .child(lucide_icon(Icon::ChevronRight, 14.0, tokens.text_muted))

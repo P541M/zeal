@@ -89,10 +89,10 @@ use zeal_mcp::{Limits, ManagerHooks};
 use zeal_protocol::{
     AutonomyMode, BackendKind, CheckpointKind, ClientCommand, ClientKind, DiffHunk, DiffLine,
     DiffLineKind, EventEnvelope, FileDiff, FileDiffStatus, HookStage, MemoryChange,
-    MemoryProvenance, PermissionDecision, PermissionScope, ServerEvent, SessionSummary,
-    TurnChangesSummary, TurnFailureKind, TurnOutcome, TurnPullRequestRef, TurnPullRequestSource,
-    TurnSummary, TurnUsageSummary, WorkspaceFileEntry, WorkspaceRef, WorkspaceTrustState,
-    WorktreeStatus,
+    MemoryProvenance, PermissionDecision, PermissionScope, ServerEvent, SessionActivity,
+    SessionSummary, TurnChangesSummary, TurnFailureKind, TurnOutcome, TurnPullRequestRef,
+    TurnPullRequestSource, TurnSummary, TurnUsageSummary, WorkspaceFileEntry, WorkspaceRef,
+    WorkspaceTrustState, WorktreeStatus,
 };
 use zeal_sandbox::SandboxPolicy;
 use zeal_tools::lsp::{LspManager, LspStatus, ProcessHooks};
@@ -334,6 +334,7 @@ struct EngineShared {
     tx: broadcast::Sender<EventEnvelope>,
     broker: Arc<PermissionBroker>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    session_activity: Arc<SessionActivityState>,
     child_pid_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
     child_pid_exit_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
     checkpoints: Option<Arc<CheckpointService>>,
@@ -1297,11 +1298,187 @@ impl SessionQueue {
     }
 }
 
+/// Tracks live in-memory session activity (executing turns and unresolved permission
+/// requests) so `zeal-core` owns authoritative sidebar status and broadcasts compact
+/// global `SessionActivityChanged` updates for both selected and unselected chats.
+#[derive(Default)]
+pub(crate) struct SessionActivityState {
+    inner: std::sync::Mutex<SessionActivityInner>,
+}
+
+#[derive(Default)]
+struct SessionActivityInner {
+    running: HashSet<String>,
+    approvals: HashMap<String, usize>,
+    last_broadcast: HashMap<String, SessionActivity>,
+}
+
+impl SessionActivityState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SessionActivityInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn emit_if_changed(
+        inner: &mut SessionActivityInner,
+        session_id: &str,
+        activity: SessionActivity,
+        tx: &broadcast::Sender<EventEnvelope>,
+    ) {
+        if inner.last_broadcast.get(session_id).copied() == Some(activity) {
+            return;
+        }
+        inner
+            .last_broadcast
+            .insert(session_id.to_string(), activity);
+        let _ = tx.send(EventEnvelope {
+            session_id: String::new(),
+            seq: 0,
+            event: ServerEvent::SessionActivityChanged {
+                session_id: session_id.to_string(),
+                activity,
+            },
+        });
+    }
+
+    fn set_running(&self, session_id: &str, tx: &broadcast::Sender<EventEnvelope>) {
+        let mut inner = self.lock();
+        inner.running.insert(session_id.to_string());
+        let activity = if inner.approvals.get(session_id).copied().unwrap_or(0) > 0 {
+            SessionActivity::WaitingApproval
+        } else {
+            SessionActivity::Working
+        };
+        Self::emit_if_changed(&mut inner, session_id, activity, tx);
+    }
+
+    fn finish_running(
+        &self,
+        session_id: &str,
+        fallback: SessionActivity,
+        tx: &broadcast::Sender<EventEnvelope>,
+    ) {
+        let mut inner = self.lock();
+        inner.running.remove(session_id);
+        let activity = if inner.approvals.get(session_id).copied().unwrap_or(0) > 0 {
+            SessionActivity::WaitingApproval
+        } else {
+            fallback
+        };
+        Self::emit_if_changed(&mut inner, session_id, activity, tx);
+    }
+
+    fn inc_approval(&self, session_id: &str, tx: &broadcast::Sender<EventEnvelope>) {
+        let mut inner = self.lock();
+        *inner.approvals.entry(session_id.to_string()).or_insert(0) += 1;
+        Self::emit_if_changed(&mut inner, session_id, SessionActivity::WaitingApproval, tx);
+    }
+
+    fn dec_approval(
+        &self,
+        session_id: &str,
+        fallback: Option<SessionActivity>,
+        tx: &broadcast::Sender<EventEnvelope>,
+    ) {
+        let mut inner = self.lock();
+        let remaining = match inner.approvals.get_mut(session_id) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                *count
+            }
+            Some(_) => {
+                inner.approvals.remove(session_id);
+                0
+            }
+            None => 0,
+        };
+        if remaining == 0 {
+            let next = if inner.running.contains(session_id) {
+                SessionActivity::Working
+            } else {
+                fallback.unwrap_or(SessionActivity::Idle)
+            };
+            Self::emit_if_changed(&mut inner, session_id, next, tx);
+        }
+    }
+
+    fn overlay(&self, summaries: &mut [SessionSummary]) {
+        let inner = self.lock();
+        for summary in summaries {
+            if inner
+                .approvals
+                .get(&summary.session_id)
+                .copied()
+                .unwrap_or(0)
+                > 0
+            {
+                summary.activity = SessionActivity::WaitingApproval;
+            } else if inner.running.contains(&summary.session_id) {
+                summary.activity = SessionActivity::Working;
+            }
+        }
+    }
+
+    fn set_external(
+        &self,
+        session_id: &str,
+        activity: SessionActivity,
+        tx: &broadcast::Sender<EventEnvelope>,
+    ) {
+        let mut inner = self.lock();
+        if inner.approvals.get(session_id).copied().unwrap_or(0) > 0
+            || inner.running.contains(session_id)
+        {
+            return;
+        }
+        Self::emit_if_changed(&mut inner, session_id, activity, tx);
+    }
+
+    fn remove(&self, session_id: &str) {
+        let mut inner = self.lock();
+        inner.running.remove(session_id);
+        inner.approvals.remove(session_id);
+        inner.last_broadcast.remove(session_id);
+    }
+}
+
+/// Ensures an executing turn or compaction clears its live `Working` status on every exit path.
+struct RunningTurnGuard {
+    activity: Arc<SessionActivityState>,
+    tx: broadcast::Sender<EventEnvelope>,
+    session_id: String,
+    final_activity: Option<SessionActivity>,
+}
+
+impl RunningTurnGuard {
+    fn enter(
+        activity: &Arc<SessionActivityState>,
+        tx: &broadcast::Sender<EventEnvelope>,
+        session_id: &str,
+    ) -> Self {
+        activity.set_running(session_id, tx);
+        Self {
+            activity: Arc::clone(activity),
+            tx: tx.clone(),
+            session_id: session_id.to_string(),
+            final_activity: None,
+        }
+    }
+}
+
+impl Drop for RunningTurnGuard {
+    fn drop(&mut self) {
+        let outcome = self.final_activity.unwrap_or(SessionActivity::Interrupted);
+        self.activity
+            .finish_running(&self.session_id, outcome, &self.tx);
+    }
+}
+
 /// Ensures that if `evaluate_and_await_permission` is dropped early (e.g., by
 /// `tokio::select!` on timeout or cancel in an adapter), the pending request is
 /// evicted, audited, and resolved with `Deny` so the TUI never hangs.
 struct PendingPermissionGuard {
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    session_activity: Arc<SessionActivityState>,
     cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     store: Arc<EventStore>,
     write_lock: Arc<Mutex<()>>,
@@ -1320,6 +1497,8 @@ impl Drop for PendingPermissionGuard {
         if self.completed {
             return;
         }
+        self.session_activity
+            .dec_approval(&self.session_id, None, &self.tx);
         let pending_permissions = Arc::clone(&self.pending_permissions);
         let store = Arc::clone(&self.store);
         let write_lock = Arc::clone(&self.write_lock);
@@ -1419,6 +1598,7 @@ pub struct CoreEngine {
     child_pid_exit_hook: Arc<std::sync::Mutex<Option<ChildPidCallback>>>,
     session_turns: Arc<Mutex<HashMap<String, SessionTurnState>>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    session_activity: Arc<SessionActivityState>,
     rate_limits: Arc<RateLimitTracker>,
     capabilities: Arc<CapabilityRegistry>,
     orchestrator: Arc<Orchestrator>,
@@ -1550,6 +1730,7 @@ impl CoreEngine {
         let backends = Arc::new(backends);
         let capabilities = Arc::new(CapabilityRegistry::new());
         let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
+        let session_activity = Arc::new(SessionActivityState::default());
         let write_lock = Arc::new(Mutex::new(()));
         let bridge_url = Arc::new(tokio::sync::OnceCell::new());
         let worktree_uses = Arc::new(WorktreeUses::default());
@@ -1589,6 +1770,7 @@ impl CoreEngine {
                 backends: Arc::clone(&backends),
                 broker: Arc::clone(&broker),
                 pending_permissions: Arc::clone(&pending_permissions),
+                session_activity: Arc::clone(&session_activity),
                 rate_limits: Arc::clone(&rate_limits),
                 capabilities: Arc::clone(&capabilities),
                 orchestrator: Arc::clone(&orchestrator),
@@ -1666,6 +1848,7 @@ impl CoreEngine {
             child_pid_exit_hook,
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions,
+            session_activity,
             rate_limits,
             capabilities,
             orchestrator,
@@ -2432,7 +2615,8 @@ impl CoreEngine {
                 })
                 .await;
                 match updated_summaries {
-                    Ok(Some(sessions)) => {
+                    Ok(Some(mut sessions)) => {
+                        self.session_activity.overlay(&mut sessions);
                         let _ = self.tx.send(EventEnvelope {
                             session_id: String::new(),
                             seq: 0,
@@ -2613,20 +2797,25 @@ impl CoreEngine {
 
             ClientCommand::ListSessions => {
                 let store = Arc::clone(&self.store);
-                let summaries = tokio::task::spawn_blocking(move || store.list_session_summaries())
-                    .await
-                    .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                let mut summaries =
+                    tokio::task::spawn_blocking(move || store.list_session_summaries())
+                        .await
+                        .map_err(|err| {
+                            CoreError::Internal(format!("blocking task failed: {err}"))
+                        })??;
+                self.session_activity.overlay(&mut summaries);
                 Ok(CommandOutcome::Sessions(summaries))
             }
 
             ClientCommand::RenameSession { session_id, title } => {
                 let store = Arc::clone(&self.store);
-                let summaries = tokio::task::spawn_blocking(move || {
+                let mut summaries = tokio::task::spawn_blocking(move || {
                     store.rename_session(&session_id, &title)?;
                     store.list_session_summaries()
                 })
                 .await
                 .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                self.session_activity.overlay(&mut summaries);
                 let _ = self.tx.send(EventEnvelope {
                     session_id: String::new(),
                     seq: 0,
@@ -2639,12 +2828,13 @@ impl CoreEngine {
 
             ClientCommand::PinSession { session_id, pinned } => {
                 let store = Arc::clone(&self.store);
-                let summaries = tokio::task::spawn_blocking(move || {
+                let mut summaries = tokio::task::spawn_blocking(move || {
                     store.pin_session(&session_id, pinned)?;
                     store.list_session_summaries()
                 })
                 .await
                 .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                self.session_activity.overlay(&mut summaries);
                 let _ = self.tx.send(EventEnvelope {
                     session_id: String::new(),
                     seq: 0,
@@ -2660,12 +2850,13 @@ impl CoreEngine {
                 archived,
             } => {
                 let store = Arc::clone(&self.store);
-                let summaries = tokio::task::spawn_blocking(move || {
+                let mut summaries = tokio::task::spawn_blocking(move || {
                     store.archive_session(&session_id, archived)?;
                     store.list_session_summaries()
                 })
                 .await
                 .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                self.session_activity.overlay(&mut summaries);
                 let _ = self.tx.send(EventEnvelope {
                     session_id: String::new(),
                     seq: 0,
@@ -2683,7 +2874,7 @@ impl CoreEngine {
                 self.checkout_states.lock().await.remove(&session_id);
                 let store = Arc::clone(&self.store);
                 let sid_moved = session_id.clone();
-                let (summaries, links) = tokio::task::spawn_blocking(move || {
+                let (mut summaries, links) = tokio::task::spawn_blocking(move || {
                     store.move_session_workspace(&session_id, &workspace_root)?;
                     let links = store.list_session_pull_links(&session_id)?;
                     let summaries = store.list_session_summaries()?;
@@ -2691,6 +2882,7 @@ impl CoreEngine {
                 })
                 .await
                 .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))??;
+                self.session_activity.overlay(&mut summaries);
                 let _ = self.tx.send(EventEnvelope {
                     session_id: String::new(),
                     seq: 0,
@@ -5088,6 +5280,7 @@ impl CoreEngine {
             tx: self.tx.clone(),
             broker: Arc::clone(&self.broker),
             pending_permissions: Arc::clone(&self.pending_permissions),
+            session_activity: Arc::clone(&self.session_activity),
             child_pid_hook: Arc::clone(&self.child_pid_hook),
             child_pid_exit_hook: Arc::clone(&self.child_pid_exit_hook),
             checkpoints: self.checkpoints.clone(),
@@ -5140,11 +5333,12 @@ impl CoreEngine {
         self.review_cache.clear_session(&session_id);
         self.feedback_previews.clear_session(&session_id);
         self.pull_mutations.clear_session(&session_id);
+        self.session_activity.remove(&session_id);
 
         let store = Arc::clone(&self.store);
         let uses = Arc::clone(&self.worktree_uses);
         let git_binary = self.config().checkpoints.git_binary.clone();
-        let (summaries, removed) = {
+        let (mut summaries, removed) = {
             blocking(move || {
                 let worktrees = store.list_worktrees(&session_id)?;
                 store.delete_session(&session_id)?;
@@ -5176,6 +5370,7 @@ impl CoreEngine {
             })
             .await?
         };
+        self.session_activity.overlay(&mut summaries);
         let updates = removed
             .into_iter()
             .map(|worktree| ServerEvent::WorktreeStatusChanged { worktree })
@@ -5300,6 +5495,8 @@ impl CoreEngine {
             for env in envelopes {
                 let _ = self.tx.send(env);
             }
+            self.session_activity
+                .set_external(session_id, SessionActivity::Interrupted, &self.tx);
         }
     }
 
@@ -5463,6 +5660,16 @@ async fn report_never_run(
             },
         )
         .await;
+    let next = match kind {
+        TurnFailureKind::DaemonRestarted => SessionActivity::Interrupted,
+        TurnFailureKind::Auth | TurnFailureKind::RateLimit | TurnFailureKind::Other => {
+            SessionActivity::Failed
+        }
+        TurnFailureKind::Interrupted => SessionActivity::Idle,
+    };
+    shared
+        .session_activity
+        .set_external(session_id, next, &shared.tx);
 }
 
 fn resolve_ledger_model(
@@ -5523,6 +5730,7 @@ async fn run_compaction(
     work_guard: WorkGuard,
     cancel: CancellationToken,
 ) {
+    let mut running_guard = RunningTurnGuard::enter(&shared.session_activity, &shared.tx, sid);
     let store = Arc::clone(&shared.store);
     let sid_owned = sid.to_string();
     let session = match blocking(move || store.get_session(&sid_owned)).await {
@@ -5539,6 +5747,8 @@ async fn run_compaction(
                     .await;
             }
             drop(work_guard);
+            running_guard.final_activity = Some(SessionActivity::Failed);
+            drop(running_guard);
             shared
                 .emit(
                     sid,
@@ -5743,6 +5953,14 @@ async fn run_compaction(
     }
 
     drop(work_guard);
+    let store_act = Arc::clone(&shared.store);
+    let sid_act = sid.to_string();
+    running_guard.final_activity = Some(
+        blocking(move || store_act.latest_session_turn_activity(&sid_act))
+            .await
+            .unwrap_or(SessionActivity::Idle),
+    );
+    drop(running_guard);
     shared
         .emit(
             sid,
@@ -5791,6 +6009,7 @@ async fn run_single_turn(
     mut queued: QueuedTurn,
     cancel: CancellationToken,
 ) {
+    let mut running_guard = RunningTurnGuard::enter(&shared.session_activity, &shared.tx, sid_task);
     let store = Arc::clone(&shared.store);
     let sid = sid_task.to_string();
     let hooks_dir = shared.hooks_dir.clone();
@@ -5903,6 +6122,8 @@ async fn run_single_turn(
                 )
                 .await;
             drop(queued.work_guard);
+            running_guard.final_activity = Some(SessionActivity::Failed);
+            drop(running_guard);
             shared
                 .emit(
                     sid_task,
@@ -5969,6 +6190,8 @@ async fn run_single_turn(
                 )
                 .await;
             drop(queued.work_guard);
+            running_guard.final_activity = Some(SessionActivity::Failed);
+            drop(running_guard);
             shared
                 .emit(
                     sid_task,
@@ -6661,6 +6884,13 @@ async fn run_single_turn(
     drop(lsp_pause);
     // Release the workspace first, so a client that sees `idle` can rewind at once.
     drop(queued.work_guard);
+    running_guard.final_activity = Some(match outcome {
+        TurnOutcome::Completed => SessionActivity::Completed,
+        TurnOutcome::Failed => SessionActivity::Failed,
+        TurnOutcome::Interrupted => SessionActivity::Interrupted,
+        TurnOutcome::Cancelled => SessionActivity::Idle,
+    });
+    drop(running_guard);
     shared
         .emit(
             sid_task,
@@ -7735,14 +7965,21 @@ async fn resolve_permission(
             detail,
             rule_matched,
         } => {
-            let (pending_permissions, write_lock, tx, live_questions, cleanup_tasks) = match &target
-            {
+            let (
+                pending_permissions,
+                session_activity,
+                write_lock,
+                tx,
+                live_questions,
+                cleanup_tasks,
+            ) = match &target {
                 PermissionTarget::Turn {
                     shared,
                     cleanup_tasks,
                     ..
                 } => (
                     &shared.pending_permissions,
+                    &shared.session_activity,
                     &shared.write_lock,
                     &shared.tx,
                     &shared.live_questions,
@@ -7750,6 +7987,7 @@ async fn resolve_permission(
                 ),
                 PermissionTarget::Task { queue, .. } => (
                     &queue.deps.pending_permissions,
+                    &queue.deps.session_activity,
                     &queue.deps.write_lock,
                     &queue.deps.tx,
                     &queue.deps.live_questions,
@@ -7786,9 +8024,11 @@ async fn resolve_permission(
                     },
                 );
             }
+            session_activity.inc_approval(session_id, tx);
 
             let mut guard = PendingPermissionGuard {
                 pending_permissions: Arc::clone(pending_permissions),
+                session_activity: Arc::clone(session_activity),
                 cleanup_tasks,
                 store: Arc::clone(store),
                 write_lock: Arc::clone(write_lock),
@@ -7850,6 +8090,7 @@ async fn resolve_permission(
             };
 
             guard.completed = true;
+            session_activity.dec_approval(session_id, None, tx);
             drop(open);
 
             // Files may have changed while the prompt was open.

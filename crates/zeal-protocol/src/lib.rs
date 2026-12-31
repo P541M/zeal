@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 44;
+pub const PROTOCOL_VERSION: u32 = 45;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +172,27 @@ pub enum TurnFailureKind {
     Other,
 }
 
+/// Authoritative sidebar status for a session, owned by `zeal-core`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionActivity {
+    /// Idle, queued-only, or manually cancelled — sidebar shows the relative timestamp.
+    #[default]
+    Idle,
+    /// A turn (startup, reasoning, tools, streaming, or compacting) is actively running.
+    Working,
+    /// Waiting on one or more permission approvals or user input.
+    WaitingApproval,
+    /// Paused (for example a parked background task).
+    Paused,
+    /// Stopped unexpectedly (interrupted or daemon restarted).
+    Interrupted,
+    /// Most recent turn failed.
+    Failed,
+    /// Most recent turn completed successfully.
+    Completed,
+}
+
 /// Summary metadata for a persisted session returned by `ListSessions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
@@ -195,6 +216,9 @@ pub struct SessionSummary {
     /// Named CLI account folder the chat is bound to, or `None` for the default account.
     #[serde(default)]
     pub account: Option<String>,
+    /// Authoritative sidebar activity owned by `zeal-core`.
+    #[serde(default)]
+    pub activity: SessionActivity,
 }
 
 /// Full-text search match returned by `SearchSessions`.
@@ -3624,6 +3648,11 @@ pub enum ServerEvent {
     SessionList {
         sessions: Vec<SessionSummary>,
     },
+    /// Authoritative sidebar activity change for any session (global, not stored).
+    SessionActivityChanged {
+        session_id: String,
+        activity: SessionActivity,
+    },
     ReplayComplete {
         session_id: String,
         last_seq: u64,
@@ -4324,6 +4353,7 @@ impl ServerEvent {
             Self::SessionCreated { .. }
             | Self::SessionUpdated { .. }
             | Self::SessionList { .. }
+            | Self::SessionActivityChanged { .. }
             | Self::ReplayComplete { .. }
             | Self::UserMessage { .. }
             | Self::AgentStateChanged { .. }

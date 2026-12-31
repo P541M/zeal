@@ -617,6 +617,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             archived: false,
             last_message_at: 100,
             created_at: 100,
+            activity: zeal_protocol::SessionActivity::default(),
         },
         SessionSummary {
             account: None,
@@ -632,6 +633,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             archived: false,
             last_message_at: 200,
             created_at: 200,
+            activity: zeal_protocol::SessionActivity::default(),
         },
     ];
     let grouped = state.left_pane.sessions_by_workspace(&sessions);
@@ -1569,6 +1571,7 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
         archived: false,
         last_message_at: 1,
         created_at: 1,
+        activity: zeal_protocol::SessionActivity::default(),
     };
     let sessions = [
         session("s1", "Fix the Parser", "E:\\one"),
@@ -1919,6 +1922,7 @@ fn select_session_and_new_session_sync_reasoning_effort_and_context_window() {
                 archived: false,
                 last_message_at: 2,
                 created_at: 2,
+                activity: zeal_protocol::SessionActivity::default(),
             },
             SessionSummary {
                 account: None,
@@ -1934,6 +1938,7 @@ fn select_session_and_new_session_sync_reasoning_effort_and_context_window() {
                 archived: false,
                 last_message_at: 1,
                 created_at: 1,
+                activity: zeal_protocol::SessionActivity::default(),
             },
         ],
     }));
@@ -5685,6 +5690,7 @@ fn branch_picker_isolates_repos_invalidates_mutations_and_guards_stale_actions()
         archived: false,
         last_message_at: 0,
         created_at: 0,
+        activity: zeal_protocol::SessionActivity::default(),
     };
     let repo_a = zeal_protocol::CheckoutBranchList {
         project: "repo-a".to_string(),
@@ -6154,6 +6160,7 @@ fn draft_reasoning_effort_survives_catalog_arrival_and_session_creation() {
             archived: false,
             created_at: 0,
             last_message_at: 0,
+            activity: zeal_protocol::SessionActivity::default(),
         }],
     }));
     assert_eq!(state.reasoning_effort.as_deref(), Some("xhigh"));

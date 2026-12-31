@@ -2555,6 +2555,7 @@ fn summary(id: &str, root: &str, archived: bool, at: i64) -> SessionSummary {
         archived,
         last_message_at: at,
         created_at: at,
+        activity: zeal_protocol::SessionActivity::default(),
     }
 }
 
@@ -3238,6 +3239,7 @@ only_when_unfocused = true
         archived: false,
         last_message_at: ts,
         created_at: ts,
+        activity: zeal_protocol::SessionActivity::default(),
     };
     state.active_session_id = Some("active".to_string());
     state.running_sessions.insert("running".to_string());

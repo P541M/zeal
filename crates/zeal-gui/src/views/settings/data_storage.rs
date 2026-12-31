@@ -6,7 +6,7 @@ use super::{
     section_heading, setting_row,
 };
 use crate::actions::{PendingConfirmation, sanitize_single_line};
-use crate::icons::{Icon, lucide_icon};
+use crate::icons::Icon;
 use crate::settings_model::format_bytes;
 use crate::theme::{ThemeTokens, font_size, radius};
 use crate::views::{MONO_FONT, ZealGuiApp};
@@ -213,16 +213,14 @@ pub(super) fn render_data_storage_section(
             tokens,
         )),
         None => grouped_card(tokens).child(
-            div()
-                .px_4()
-                .py_3()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(lucide_icon(Icon::HardDrive, 14.0, tokens.text_muted))
-                .child("Loading storage usage…"),
+            div().px_4().py_3().child(
+                super::super::Loading::inline(
+                    "Loading storage usage…",
+                    tokens,
+                    app.state.appearance.reduced_motion,
+                )
+                .key("settings-storage-usage"),
+            ),
         ),
     };
 
