@@ -6,9 +6,10 @@ use zeal_gui::actions::{
 };
 use zeal_gui::palette::PaletteAction;
 use zeal_gui::right_pane::{
-    DiffPanelState, FILE_PAGE_LINES, MAX_AUTO_EXPANDED_FILES, RightPaneTab,
-    build_terminal_input_command, file_diff_line_counts, inline_diff_text, numbered_lines,
-    selected_diff_lines_mention, selected_diff_lines_text, take_inline_lines, whole_diff_text,
+    DiffPanelState, FILE_PAGE_LINES, MAX_AUTO_EXPANDED_FILES, ReviewNoteTone, ReviewRow,
+    RightPaneTab, anchored_review_scroll_index, build_terminal_input_command,
+    file_diff_line_counts, numbered_lines, selected_diff_lines_mention, selected_diff_lines_text,
+    whole_diff_text,
 };
 use zeal_gui::state::{AttachedFile, ChatBlock, GuiState, PendingWorktreePrompt};
 use zeal_protocol::{
@@ -1331,11 +1332,9 @@ fn worktree_prompt_gating_failure_restore_and_reopen_display() {
 
 #[test]
 fn a_diff_shows_hidden_characters_and_whole_lines() {
-    // Merge review writes these lines, so none is cut. Other Review lists cut long ones.
     let long = format!("    let path = \"{}\"; // \u{202E}end\n", "x".repeat(600));
     let whole = whole_diff_text(&long, 4);
     assert_eq!(whole, long.trim_end().replace('\u{202E}', "<U+202E>"));
-    assert!(inline_diff_text(&long, 4).ends_with('…'));
     assert_eq!(whole_diff_text("x\r", 4), "x<U+000D>");
 }
 
@@ -5401,15 +5400,6 @@ fn review_files_expand_independently_and_refresh_open_diffs() {
     ));
     assert!(!state.right_pane.active_diffs().changes.is_expanded("a.rs"));
 
-    // Open files share one line budget, and a very long line is cut.
-    let file = &sample_diff_files("h1", "h2")[0];
-    let total: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
-    let mut budget = total + 1;
-    assert_eq!(take_inline_lines(file, &mut budget), (total, 0));
-    assert_eq!(take_inline_lines(file, &mut budget), (1, total - 1));
-    assert_eq!(inline_diff_text("\tok\r\n", 4), "    ok");
-    assert_eq!(inline_diff_text(&"é".repeat(9000), 4).chars().count(), 501);
-
     // Gutter numbers follow each side of the hunk.
     let hunk = &sample_diff_files("h1", "h2")[0].hunks[0];
     let numbers: Vec<_> = numbered_lines(hunk)
@@ -5687,9 +5677,7 @@ fn worktree_review_collapsible_rows_and_diff_line_copy_mention() {
     );
 
     // Collapsing clears selection; expand_diffs opens new files once and respects closed ones.
-    diffs.worktree_show_all.insert("src/my file.rs".to_string());
     assert!(!diffs.toggle_worktree_expand("src/my file.rs"));
-    assert!(diffs.worktree_show_all.is_empty());
     assert_eq!(diffs.selected_diff_text(), None);
 
     state.settings.parsed_config.files.expand_diffs = true;
@@ -5849,4 +5837,407 @@ fn draft_reasoning_effort_survives_catalog_arrival_and_session_creation() {
     }));
     assert_eq!(state.reasoning_effort.as_deref(), Some("xhigh"));
     assert!(state.backend_before_change.is_none());
+}
+
+#[test]
+fn review_rows_virtualize_large_and_multiple_expanded_files_with_wrapping_and_explanations() {
+    let entry =
+        |path: &str, kind, unavailable: Option<ChangeUnavailableReason>| SessionChangeEntry {
+            path: path.to_string(),
+            old_path: None,
+            kind,
+            untracked: false,
+            index_only: false,
+            added_lines: unavailable.is_none().then_some(1200),
+            removed_lines: unavailable.is_none().then_some(0),
+            unavailable,
+            attribution: ChangeAttribution::ChangedDuringSession,
+        };
+
+    let big_lines: Vec<DiffLine> = (0..1250)
+        .map(|i| DiffLine {
+            kind: DiffLineKind::Add,
+            content: if i == 42 {
+                format!("\tlet very_long_identifier = \"{}\";\n", "x".repeat(600))
+            } else {
+                format!("let line_{i} = {i};\n")
+            },
+        })
+        .collect();
+    let big_file = FileDiff {
+        path: "src/large.rs".to_string(),
+        status: FileDiffStatus::Modified,
+        hunks: vec![DiffHunk {
+            id: "h-big".to_string(),
+            old_start: 1,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: big_lines.len(),
+            lines: big_lines,
+        }],
+    };
+    let second_file = FileDiff {
+        path: "src/second.rs".to_string(),
+        status: FileDiffStatus::Modified,
+        hunks: vec![DiffHunk {
+            id: "h-sec".to_string(),
+            old_start: 5,
+            old_lines: 1,
+            new_start: 5,
+            new_lines: 2,
+            lines: vec![
+                DiffLine {
+                    kind: DiffLineKind::Context,
+                    content: "fn keep() {}\n".to_string(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Add,
+                    content: "\tprintln!(\"added\");\n".to_string(),
+                },
+            ],
+        }],
+    };
+
+    let mut diffs = DiffPanelState::default();
+    let checkout = SessionCheckoutIdentity {
+        mode: CheckoutMode::Local,
+        worktree_id: None,
+        path: None,
+        branch: Some("main".to_string()),
+        base_oid: None,
+        unborn: false,
+        baseline_known: true,
+    };
+    let summary_files = vec![
+        entry("src/large.rs", ChangeFileKind::Modified, None),
+        entry("src/second.rs", ChangeFileKind::Modified, None),
+        entry("src/protected.env", ChangeFileKind::Modified, None),
+        entry("src/loading.rs", ChangeFileKind::Modified, None),
+        entry(
+            "assets/logo.png",
+            ChangeFileKind::Modified,
+            Some(ChangeUnavailableReason::Binary),
+        ),
+        entry(
+            "data/huge.json",
+            ChangeFileKind::Modified,
+            Some(ChangeUnavailableReason::Oversized),
+        ),
+        entry(
+            "src/conflict.rs",
+            ChangeFileKind::Conflicted,
+            Some(ChangeUnavailableReason::Conflicted),
+        ),
+    ];
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Summary {
+            files: summary_files.clone(),
+            partial: true,
+        },
+    );
+
+    // Expand two large/normal files, one failed (protected) file, and one still-loading file.
+    assert!(diffs.toggle_change_expand("src/large.rs"));
+    assert!(diffs.toggle_change_expand("src/second.rs"));
+    assert!(diffs.toggle_change_expand("src/protected.env"));
+    assert!(diffs.toggle_change_expand("src/loading.rs"));
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Detail {
+            file: big_file,
+            old_path: None,
+            index_only: false,
+            attribution: ChangeAttribution::ChangedDuringSession,
+        },
+    );
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Detail {
+            file: second_file,
+            old_path: None,
+            index_only: false,
+            attribution: ChangeAttribution::ChangedDuringSession,
+        },
+    );
+    diffs.changes.fail(
+        "src/protected.env",
+        "Protected path cannot be read.".to_string(),
+    );
+
+    let mut prefs = FilesConfig::default();
+    let rows = diffs.review_rows(80, &prefs);
+
+    // Partial banner, all 7 file rows, failure & loading notes, and ALL 1,250 + 2 diff lines
+    // are present without a 1,000-line truncation cap.
+    assert!(matches!(
+        rows.rows.first(),
+        Some(ReviewRow::Notice {
+            tone: ReviewNoteTone::Warning,
+            ..
+        })
+    ));
+    let large_diff_lines: Vec<_> = rows
+        .rows
+        .iter()
+        .filter(
+            |r| matches!(r, ReviewRow::DiffLine { file_path, .. } if file_path == "src/large.rs"),
+        )
+        .collect();
+    let second_diff_lines: Vec<_> = rows
+        .rows
+        .iter()
+        .filter(
+            |r| matches!(r, ReviewRow::DiffLine { file_path, .. } if file_path == "src/second.rs"),
+        )
+        .collect();
+    assert_eq!(large_diff_lines.len(), 1250);
+    assert_eq!(second_diff_lines.len(), 2);
+
+    // The 600-char line is NOT truncated at 500 chars and is selected as widest_diff_row.
+    let widest_idx = rows
+        .widest_diff_row
+        .expect("widest row in horizontal scroll");
+    match &rows.rows[widest_idx] {
+        ReviewRow::DiffLine {
+            file_path,
+            line_row,
+            continued,
+            gutter_digits,
+            text,
+            ..
+        } => {
+            assert_eq!(file_path, "src/large.rs");
+            assert_eq!(*line_row, 42);
+            assert!(!continued);
+            assert_eq!(*gutter_digits, 4);
+            assert!(text.starts_with("    let very_long_identifier = \""));
+            assert!(text.len() > 600);
+        }
+        other => panic!("expected DiffLine as widest row, got {other:?}"),
+    }
+
+    // Protected failure and loading explanations are preserved as FileNote rows.
+    assert!(rows.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::FileNote { file_path, text, tone: ReviewNoteTone::Warning }
+            if file_path == "src/protected.env" && text.contains("Protected path")
+    )));
+    assert!(rows.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::FileNote { file_path, text, tone: ReviewNoteTone::Muted }
+            if file_path == "src/loading.rs" && text == "Loading diff…"
+    )));
+    // Binary, oversized, and conflicted entries remain ChangeFile rows with their unavailable tags.
+    for path in ["assets/logo.png", "data/huge.json", "src/conflict.rs"] {
+        assert!(rows.rows.iter().any(|r| matches!(
+            r,
+            ReviewRow::ChangeFile { entry, expanded: false, .. }
+                if entry.path == path && entry.unavailable.is_some()
+        )));
+    }
+
+    // Selecting lines does NOT invalidate the cached Arc<ReviewRows>.
+    diffs.changes.select_line("src/large.rs", 42, false);
+    let cached_again = diffs.review_rows(80, &prefs);
+    assert!(std::sync::Arc::ptr_eq(&rows, &cached_again));
+
+    // Enabling word wrap splits the long line into continuation rows sharing line_row 42,
+    // and clears widest_diff_row since FitList handles wrapped rows.
+    prefs.word_wrap = true;
+    prefs.tab_width = 2;
+    let wrapped = diffs.review_rows(60, &prefs);
+    assert!(!std::sync::Arc::ptr_eq(&rows, &wrapped));
+    assert_eq!(wrapped.widest_diff_row, None);
+    let line_42_rows: Vec<_> = wrapped
+        .rows
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                ReviewRow::DiffLine { file_path, line_row: 42, .. } if file_path == "src/large.rs"
+            )
+        })
+        .collect();
+    assert!(line_42_rows.len() > 10);
+    assert!(matches!(
+        line_42_rows[0],
+        ReviewRow::DiffLine {
+            continued: false,
+            new_line: Some(43),
+            ..
+        }
+    ));
+    assert!(matches!(
+        line_42_rows[1],
+        ReviewRow::DiffLine {
+            continued: true,
+            ..
+        }
+    ));
+
+    // Collapse all collapses every file and keeps them closed on refresh even when expand_diffs is on.
+    diffs.changes.open_new_files(true);
+    diffs.changes.collapse_all();
+    diffs.apply_session_changes(
+        checkout,
+        SessionChangesStatus::Summary {
+            files: summary_files,
+            partial: false,
+        },
+    );
+    diffs.changes.open_new_files(true);
+    assert!(diffs.changes.expanded.is_empty());
+    let collapsed = diffs.review_rows(80, &FilesConfig::default());
+    assert_eq!(collapsed.widest_diff_row, None);
+    assert_eq!(collapsed.rows.len(), 7);
+}
+
+#[test]
+fn review_rows_worktree_hunks_findings_whole_lines_and_scroll_anchoring() {
+    let mut diffs = DiffPanelState::default();
+    diffs.expect_worktree(Some("wt-1".to_string()));
+    let long_cr_line = format!("let s = \"{}\";\r\n", "a".repeat(700));
+    assert!(whole_diff_text(&long_cr_line, 4).ends_with("<U+000D>"));
+
+    let files = vec![
+        FileDiff {
+            path: "src/a.rs".to_string(),
+            status: FileDiffStatus::Modified,
+            hunks: vec![DiffHunk {
+                id: "h-a".to_string(),
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 2,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        content: "fn a() {}\n".to_string(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        content: long_cr_line,
+                    },
+                ],
+            }],
+        },
+        FileDiff {
+            path: "src/empty_added.rs".to_string(),
+            status: FileDiffStatus::Added,
+            hunks: vec![DiffHunk {
+                id: "h-empty".to_string(),
+                old_start: 0,
+                old_lines: 0,
+                new_start: 0,
+                new_lines: 0,
+                lines: Vec::new(),
+            }],
+        },
+    ];
+    diffs.apply_diff("wt-1".to_string(), files);
+    diffs.apply_review(CrossReviewSummary {
+        id: "rev-1".to_string(),
+        session_id: "s1".to_string(),
+        worktree_id: "wt-1".to_string(),
+        author_backend: BackendKind::Claude,
+        reviewer_backend: BackendKind::Native,
+        status: "completed".to_string(),
+        findings: vec![
+            ReviewFinding {
+                file: "src/other.rs".to_string(),
+                line: Some(1),
+                severity: ReviewSeverity::Info,
+                comment: "Unknown file note".to_string(),
+            },
+            ReviewFinding {
+                file: "src/a.rs".to_string(),
+                line: None,
+                severity: ReviewSeverity::Warning,
+                comment: "File level note".to_string(),
+            },
+            ReviewFinding {
+                file: "src/a.rs".to_string(),
+                line: Some(2),
+                severity: ReviewSeverity::Critical,
+                comment: "Line 2 finding".to_string(),
+            },
+        ],
+        created_at: 0,
+    });
+
+    assert!(diffs.toggle_worktree_expand("src/empty_added.rs"));
+    let prefs = FilesConfig::default();
+    let before = diffs.review_rows(80, &prefs);
+    // Row layout before expanding src/a.rs:
+    // 0: unknown-file Finding, 1: WorktreeFile src/a.rs, 2: WorktreeFile src/empty_added.rs, 3: HunkHeader h-empty
+    let empty_file_idx = before
+        .rows
+        .iter()
+        .position(
+            |r| matches!(r, ReviewRow::WorktreeFile { path, .. } if path == "src/empty_added.rs"),
+        )
+        .expect("empty_added file row");
+    assert!(before.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::HunkHeader { hunk_id, interactive: true, .. } if hunk_id == "h-empty"
+    )));
+
+    // Toggling a hunk or selecting lines does NOT invalidate the cached Arc<ReviewRows>.
+    diffs.toggle_hunk("h-empty");
+    let after_toggle = diffs.review_rows(80, &prefs);
+    assert!(std::sync::Arc::ptr_eq(&before, &after_toggle));
+
+    // Expanding src/a.rs ABOVE empty_added.rs shifts empty_added.rs down; scroll anchor tracks it!
+    assert!(diffs.toggle_worktree_expand("src/a.rs"));
+    let after_expand = diffs.review_rows(80, &prefs);
+    assert!(after_expand.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::Finding { file_path: Some(p), in_code_block: true, .. } if p == "src/a.rs"
+    )));
+    assert!(after_expand.rows.iter().any(|r| matches!(
+        r,
+        ReviewRow::DiffLine { file_path, text, .. } if file_path == "src/a.rs" && text.ends_with("<U+000D>")
+    )));
+
+    let new_empty_idx = after_expand
+        .rows
+        .iter()
+        .position(
+            |r| matches!(r, ReviewRow::WorktreeFile { path, .. } if path == "src/empty_added.rs"),
+        )
+        .expect("empty_added shifted down");
+    assert!(new_empty_idx > empty_file_idx);
+    assert_eq!(
+        anchored_review_scroll_index(&before.rows, &after_expand.rows, empty_file_idx),
+        Some(new_empty_idx)
+    );
+
+    // Toggling word wrap anchors to the same diff line inside src/a.rs.
+    let diff_line_idx = after_expand
+        .rows
+        .iter()
+        .position(|r| matches!(r, ReviewRow::DiffLine { file_path, line_row: 1, .. } if file_path == "src/a.rs"))
+        .expect("line 1");
+    let mut wrap_prefs = prefs;
+    wrap_prefs.word_wrap = true;
+    let wrapped = diffs.review_rows(60, &wrap_prefs);
+    let wrapped_line_idx =
+        anchored_review_scroll_index(&after_expand.rows, &wrapped.rows, diff_line_idx)
+            .expect("anchored across wrap toggle");
+    assert!(matches!(
+        &wrapped.rows[wrapped_line_idx],
+        ReviewRow::DiffLine { file_path, line_row: 1, continued: false, .. } if file_path == "src/a.rs"
+    ));
+
+    // Collapsing src/a.rs while scrolled inside it falls back to src/a.rs's file header row.
+    diffs.toggle_worktree_expand("src/a.rs");
+    let collapsed = diffs.review_rows(80, &FilesConfig::default());
+    let fallback_idx =
+        anchored_review_scroll_index(&after_expand.rows, &collapsed.rows, diff_line_idx)
+            .expect("fallback to file header");
+    assert!(matches!(
+        &collapsed.rows[fallback_idx],
+        ReviewRow::WorktreeFile { path, .. } if path == "src/a.rs"
+    ));
 }
