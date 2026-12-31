@@ -573,8 +573,6 @@ pub(crate) fn render_settings_workspace(
         }
     };
 
-    let dur = popup_duration(app.state.appearance.reduced_motion);
-
     div()
         .id("settings-workspace")
         .relative()
@@ -712,11 +710,6 @@ pub(crate) fn render_settings_workspace(
                                 .child(body_content),
                         ),
                 ),
-        )
-        .with_animation(
-            "settings-enter",
-            Animation::new(dur).with_easing(ease_out_cubic),
-            |el, delta| el.opacity(delta),
         )
 }
 

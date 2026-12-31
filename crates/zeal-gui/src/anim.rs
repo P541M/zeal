@@ -11,6 +11,8 @@ pub const PANE_SLIDE_DURATION: Duration = Duration::from_millis(200);
 pub const COMPOSER_DOCK_DURATION: Duration = Duration::from_millis(240);
 /// Standard duration for popup / modal entrance transitions.
 pub const POPUP_ENTER_DURATION: Duration = Duration::from_millis(160);
+/// Standard duration for Settings workspace exit fade transitions.
+pub const SETTINGS_EXIT_DURATION: Duration = Duration::from_millis(120);
 /// Standard duration for the blooming model selector popup entrance.
 pub const MODEL_POPUP_DURATION: Duration = Duration::from_millis(180);
 /// Standard duration for reasoning slider thumb snap transitions.
@@ -47,6 +49,18 @@ impl SmoothValue {
     /// Updates the target value at `now`. When `reduced_motion` is true (or
     /// duration is zero), snaps immediately to `target`.
     pub fn set_target_at(&mut self, target: f32, now: Instant, reduced_motion: bool) {
+        self.set_target_with_duration_at(target, self.duration, now, reduced_motion);
+    }
+
+    /// Updates the target value at `now` using an explicit transition `duration`.
+    /// When `reduced_motion` is true (or `duration` is zero), snaps immediately to `target`.
+    pub fn set_target_with_duration_at(
+        &mut self,
+        target: f32,
+        duration: Duration,
+        now: Instant,
+        reduced_motion: bool,
+    ) {
         if (self.to - target).abs() <= 0.0005 {
             if reduced_motion {
                 self.from = target;
@@ -54,14 +68,16 @@ impl SmoothValue {
             }
             return;
         }
-        if reduced_motion || self.duration.is_zero() {
+        if reduced_motion || duration.is_zero() {
             self.from = target;
             self.to = target;
+            self.duration = duration;
             self.started_at = None;
             return;
         }
         self.from = self.value_at(now);
         self.to = target;
+        self.duration = duration;
         self.started_at = Some(now);
     }
 
@@ -583,6 +599,53 @@ mod tests {
         anim.set_target_at(1.0, t0, true);
         assert!(!anim.is_animating(t0));
         assert_eq!(anim.value_at(t0), 1.0);
+    }
+
+    #[test]
+    fn smooth_value_supports_asymmetric_reversal_and_reduced_motion_snap() {
+        let t0 = Instant::now();
+        assert_eq!(POPUP_ENTER_DURATION, Duration::from_millis(160));
+        assert_eq!(SETTINGS_EXIT_DURATION, Duration::from_millis(120));
+
+        let mut anim = SmoothValue::new(0.0, POPUP_ENTER_DURATION);
+        assert!(!anim.is_animating(t0));
+
+        anim.set_target_with_duration_at(1.0, POPUP_ENTER_DURATION, t0, false);
+        assert!(anim.is_animating(t0));
+        let opened = t0 + POPUP_ENTER_DURATION;
+        assert!(!anim.is_animating(opened));
+        assert_eq!(anim.value_at(opened), 1.0);
+
+        anim.set_target_with_duration_at(0.0, SETTINGS_EXIT_DURATION, opened, false);
+        assert!(anim.is_animating(opened));
+        let mid_exit = opened + Duration::from_millis(60);
+        let mid_val = anim.value_at(mid_exit);
+        assert!(
+            mid_val > 0.0 && mid_val < 0.5,
+            "expected eased exit below 0.5 at 60/120ms, got {mid_val}"
+        );
+
+        // Immediate reopen reverses smoothly from the current opacity without resetting to 0.
+        anim.set_target_with_duration_at(1.0, POPUP_ENTER_DURATION, mid_exit, false);
+        assert!(anim.is_animating(mid_exit));
+        assert!((anim.value_at(mid_exit) - mid_val).abs() < 0.001);
+        let reopen_mid = mid_exit + Duration::from_millis(80);
+        assert!(anim.value_at(reopen_mid) > mid_val);
+        let reopen_end = mid_exit + POPUP_ENTER_DURATION;
+        assert!(!anim.is_animating(reopen_end));
+        assert_eq!(anim.value_at(reopen_end), 1.0);
+
+        // Reduced motion snaps immediately even mid-flight when target matches or changes.
+        anim.set_target_with_duration_at(0.0, SETTINGS_EXIT_DURATION, reopen_end, false);
+        assert!(anim.is_animating(reopen_end));
+        anim.set_target_with_duration_at(
+            0.0,
+            SETTINGS_EXIT_DURATION,
+            reopen_end + Duration::from_millis(20),
+            true,
+        );
+        assert!(!anim.is_animating(reopen_end + Duration::from_millis(20)));
+        assert_eq!(anim.value_at(reopen_end + Duration::from_millis(20)), 0.0);
     }
 
     #[test]

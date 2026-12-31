@@ -1648,6 +1648,16 @@ fn verify_single_key_change(
     Ok(())
 }
 
+/// Saved view fields swapped temporarily while fading out the closing Settings surface.
+#[derive(Debug)]
+pub struct SettingsExitPreviewBackup {
+    raw_editor_open: bool,
+    raw_editor_dirty: bool,
+    raw_editor_text: HiddenString,
+    feedback_message: Option<String>,
+    feedback_is_error: bool,
+}
+
 /// Complete pure UI state for the GPUI Settings overlay, Profile Heatmap, and Skills Hub.
 #[derive(Debug)]
 pub struct SettingsViewState {
@@ -2408,6 +2418,41 @@ impl SettingsViewState {
     #[must_use]
     pub fn raw_editor_text(&self) -> &str {
         self.raw_editor_text.as_str()
+    }
+
+    /// Temporarily populates the raw editor view from the last loaded `config.toml`
+    /// for an inert closing fade; pass the returned backup to [`Self::restore_exit_preview`].
+    pub fn apply_exit_preview(
+        &mut self,
+        show_raw: bool,
+        feedback: Option<(String, bool)>,
+    ) -> SettingsExitPreviewBackup {
+        let backup = SettingsExitPreviewBackup {
+            raw_editor_open: self.raw_editor_open,
+            raw_editor_dirty: self.raw_editor_dirty,
+            raw_editor_text: std::mem::take(&mut self.raw_editor_text),
+            feedback_message: self.feedback_message.take(),
+            feedback_is_error: self.feedback_is_error,
+        };
+        if show_raw {
+            self.raw_editor_open = true;
+            self.raw_editor_dirty = false;
+            self.raw_editor_text = HiddenString::new(self.config_toml.expose().to_string());
+        }
+        if let Some((msg, is_err)) = feedback {
+            self.feedback_message = Some(msg);
+            self.feedback_is_error = is_err;
+        }
+        backup
+    }
+
+    /// Restores the state saved by [`Self::apply_exit_preview`].
+    pub fn restore_exit_preview(&mut self, backup: SettingsExitPreviewBackup) {
+        self.raw_editor_open = backup.raw_editor_open;
+        self.raw_editor_dirty = backup.raw_editor_dirty;
+        self.raw_editor_text = backup.raw_editor_text;
+        self.feedback_message = backup.feedback_message;
+        self.feedback_is_error = backup.feedback_is_error;
     }
 
     /// Applies an edit to the raw TOML editor buffer.
