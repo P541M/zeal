@@ -112,6 +112,7 @@ async fn supervised_tool_call_pauses_for_approval_without_deadlocking_other_comm
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: Some("Approval".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -254,6 +255,7 @@ async fn deny_permission_and_cancel_turn_unblock_pending_prompt() {
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: Some("DenyCancel".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -444,6 +446,7 @@ async fn session_persists_external_session_id_and_resumes_on_second_turn() {
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: Some("Resume".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -619,6 +622,7 @@ async fn dropped_permission_future_cleans_up_pending_and_emits_resolved() {
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: Some("DropTest".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -855,6 +859,7 @@ async fn tool_output_streaming_redaction_paging_and_cancel_drain() {
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: tmp.path().to_string_lossy().to_string(),
                 title: Some("tool-pipeline".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -1220,6 +1225,7 @@ async fn turn_summary_records_execution_evidence_outcomes_and_crash_recovery() {
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: Some("summary-test".to_string()),
                 backend: Some(BackendKind::Echo),
@@ -1605,6 +1611,7 @@ async fn stopped_and_failed_turns_can_be_retried_without_a_second_prompt() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Echo),
@@ -1871,6 +1878,7 @@ async fn reported_model_is_stored_apart_from_the_selection() {
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.path().to_string_lossy().into_owned(),
                 title: Some("ModelReport".to_string()),
                 backend: Some(BackendKind::Claude),

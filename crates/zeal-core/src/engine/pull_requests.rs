@@ -46,6 +46,7 @@ struct StoredFeedbackPreview {
     pull: PullKey,
     expected_backend: BackendKind,
     expected_acp_agent: Option<String>,
+    expected_account: Option<String>,
     quoted_text: String,
     expires_at_unix: i64,
     created_at_unix: i64,
@@ -1266,6 +1267,7 @@ pub(super) async fn handle_preview_review_feedback(
         pull: valid_target.pull.clone(),
         expected_backend: session.active_backend,
         expected_acp_agent: session.acp_agent.clone(),
+        expected_account: session.account.clone(),
         quoted_text: quoted_text.clone(),
         expires_at_unix,
         created_at_unix: now,
@@ -1352,6 +1354,7 @@ pub(super) async fn handle_send_review_feedback(
 
     if session.active_backend != entry.expected_backend
         || session.acp_agent != entry.expected_acp_agent
+        || session.account != entry.expected_account
     {
         engine.feedback_previews.finish_send_release(&preview_id);
         return Ok(CommandOutcome::Direct(ServerEvent::ReviewFeedbackSent {

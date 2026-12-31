@@ -34,6 +34,14 @@ impl WorktreeLocations {
             .unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
+    /// Zeal's configuration folder, if the engine has one.
+    pub(crate) fn config_dir(&self) -> Option<PathBuf> {
+        self.config_dir
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn state_dir(&self) -> &Path {
         &self.state_dir
     }

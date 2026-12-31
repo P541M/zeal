@@ -20,6 +20,7 @@ use self::side::{SideChats, SideTasks};
 use self::sign_in::{PromptReply, SignInService};
 use self::turn_context::{MentionPlace, MentionUse, prompt_with_blocks, without_mentions};
 use crate::CoreError;
+use crate::account::account_backend;
 use crate::activity;
 use crate::bridge::{CapabilityRegistry, InternalMcpBridge};
 use crate::checkpoints::{CheckpointService, TurnGuard};
@@ -48,8 +49,8 @@ use crate::recovery::{
 use crate::review::is_address_findings_prompt;
 use crate::routing::RateLimitTracker;
 use crate::sandbox::{
-    SANDBOX_TEMP_MAX_AGE, SandboxNetwork, build_terminal_sandbox_policy, build_turn_sandbox_policy,
-    remove_old_sandbox_temp_dirs, sandbox_temp_root,
+    SANDBOX_TEMP_MAX_AGE, SandboxNetwork, apply_account, build_terminal_sandbox_policy,
+    build_turn_sandbox_policy, remove_old_sandbox_temp_dirs, sandbox_temp_root,
 };
 use crate::side_chat::promoted_blocks;
 use crate::storage::{RootUse, WorktreeUse, WorktreeUses, clean_up};
@@ -166,6 +167,15 @@ struct ConfiguredCodex {
 impl AgentBackend for ConfiguredCodex {
     fn kind(&self) -> BackendKind {
         BackendKind::Codex
+    }
+
+    fn for_config_dir(&self, dir: &Path) -> Option<Arc<dyn AgentBackend>> {
+        let mut base = self.base.clone();
+        base.config_dir = Some(dir.to_path_buf());
+        Some(Arc::new(Self {
+            config: self.config.clone(),
+            base,
+        }))
     }
 
     fn run_turn<'a>(
@@ -395,6 +405,7 @@ impl EngineShared {
         &self,
         session_id: &str,
         backend: BackendKind,
+        account: Option<&str>,
         reset_at_unix: Option<i64>,
         message: &str,
     ) {
@@ -408,8 +419,14 @@ impl EngineShared {
         )
         .await;
         let now = now_unix_secs();
-        self.rate_limits
-            .record_rate_limit(backend, reset_at_unix, now);
+        // The limit of a named account must not hold back the other accounts.
+        match (account, &self.sign_in) {
+            (Some(dir), Some(sign_in)) => sign_in.record_rate_limit(backend, dir, reset_at_unix),
+            (Some(_), None) => {}
+            (None, _) => self
+                .rate_limits
+                .record_rate_limit(backend, reset_at_unix, now),
+        }
         // Clients replace their whole list, so it has to be complete. It is not
         // stored: a replay would bring back an old sign-in state.
         if let Some(sign_in) = &self.sign_in {
@@ -1081,6 +1098,8 @@ struct CheckpointRequest {
 
 /// Fixed facts about the running turn that permission decisions depend on.
 struct TurnScope {
+    /// CLI account folder of this turn, or `None` for the default account.
+    account: Option<String>,
     session_id: String,
     /// Where the turn works, which can be a worktree.
     workspace_root: PathBuf,
@@ -2315,6 +2334,13 @@ impl CoreEngine {
             };
             backend
         };
+        let backend = match self
+            .backend_for_account(backend, session.account.clone(), &session.workspace_root)
+            .await?
+        {
+            Ok(backend) => backend,
+            Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+        };
 
         let root_use = match self.use_root(&session.workspace_root).await? {
             Ok(root_use) => root_use,
@@ -2359,6 +2385,7 @@ impl CoreEngine {
         let current = blocking(move || store.get_session(&sid)).await?;
         if current.active_backend != session.active_backend
             || current.acp_agent != session.acp_agent
+            || current.account != session.account
         {
             return Ok(CommandOutcome::Rejected {
                 reason: "the session was switched to another agent; send the message again"
@@ -2521,6 +2548,7 @@ impl CoreEngine {
                 autonomy_mode,
                 acp_agent,
                 reasoning_effort,
+                account,
             } => {
                 let resolved_backend = backend.unwrap_or_else(|| {
                     self.config()
@@ -2533,6 +2561,13 @@ impl CoreEngine {
                     allow_privileged,
                 );
                 let acp_agent = self.named_agent(resolved_backend, acp_agent);
+                if let Some(dir) = account.as_deref()
+                    && let Some(reason) = self
+                        .refuse_account(resolved_backend, dir, &workspace_root)
+                        .await?
+                {
+                    return Ok(CommandOutcome::Rejected { reason });
+                }
                 let _guard = self.write_lock.lock().await;
                 let store = Arc::clone(&self.store);
                 let open_elsewhere = self
@@ -2548,6 +2583,7 @@ impl CoreEngine {
                         reasoning_effort.as_deref(),
                         resolved_mode,
                         open_elsewhere.as_deref(),
+                        account.as_deref(),
                     )?;
                     if reused {
                         return Ok::<_, CoreError>((session.id, None));
@@ -2836,6 +2872,7 @@ impl CoreEngine {
                             model: updated.model,
                             acp_agent: updated.acp_agent,
                             reasoning_effort: updated.reasoning_effort,
+                            account: updated.account,
                         },
                     )
                 })
@@ -2895,6 +2932,7 @@ impl CoreEngine {
                             model: updated.model,
                             acp_agent: updated.acp_agent,
                             reasoning_effort: updated.reasoning_effort,
+                            account: updated.account,
                         },
                     )
                 })
@@ -3558,6 +3596,7 @@ impl CoreEngine {
                 target_acp_agent,
                 target_reasoning_effort,
                 reason,
+                target_account,
             } => {
                 self.switch_backend(
                     session_id,
@@ -3566,6 +3605,7 @@ impl CoreEngine {
                     target_acp_agent,
                     target_reasoning_effort,
                     reason,
+                    target_account,
                 )
                 .await
             }
@@ -4782,6 +4822,51 @@ impl CoreEngine {
         Ok((current.as_ref() != Some(&off)).then(|| off.off_reason()))
     }
 
+    /// The backend that runs as `account`, or why it cannot. Never another account.
+    async fn backend_for_account(
+        &self,
+        backend: Arc<dyn AgentBackend>,
+        account: Option<String>,
+        workspace_root: &str,
+    ) -> Result<Result<Arc<dyn AgentBackend>, String>, CoreError> {
+        let config = self.config();
+        let store = Arc::clone(&self.store);
+        let state_dir = self.state_dir.clone();
+        let config_dir = self.config_dir.clone();
+        let root = PathBuf::from(workspace_root);
+        blocking(move || {
+            Ok(account_backend(
+                backend,
+                account.as_deref(),
+                &config,
+                &store,
+                &state_dir,
+                config_dir.as_deref(),
+                &root,
+            ))
+        })
+        .await
+    }
+
+    /// Why a chat of `kind` in `workspace_root` cannot use the account folder `dir`.
+    async fn refuse_account(
+        &self,
+        kind: BackendKind,
+        dir: &str,
+        workspace_root: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let Some(backend) = self.backends.get(kind) else {
+            return Ok(Some(format!(
+                "{} does not support separate accounts",
+                kind.as_str()
+            )));
+        };
+        Ok(self
+            .backend_for_account(backend, Some(dir.to_string()), workspace_root)
+            .await?
+            .err())
+    }
+
     /// Why a task cannot be queued: no provider that is on could ever run it.
     fn refuse_task(
         &self,
@@ -4858,6 +4943,7 @@ impl CoreEngine {
     }
 
     /// Hands an idle session to another agent, with a summary of the conversation so far.
+    #[allow(clippy::too_many_arguments)]
     async fn switch_backend(
         &self,
         session_id: String,
@@ -4866,6 +4952,7 @@ impl CoreEngine {
         acp_agent: Option<String>,
         reasoning_effort: Option<String>,
         reason: Option<String>,
+        account: Option<String>,
     ) -> Result<CommandOutcome, CoreError> {
         let rejected = |reason: String| {
             Ok(CommandOutcome::Rejected {
@@ -4902,6 +4989,13 @@ impl CoreEngine {
                 to_backend.as_str()
             ));
         }
+        if let Some(dir) = account.as_deref()
+            && let Some(reason) = self
+                .refuse_account(to_backend, dir, &workspace_root)
+                .await?
+        {
+            return rejected(reason);
+        }
 
         // No message can be queued, and no rewind can start, until the switch is stored.
         let _enqueue_guard = self.enqueue_lock.lock().await;
@@ -4923,6 +5017,14 @@ impl CoreEngine {
         if busy {
             return rejected(
                 "cannot switch backend while a turn is active; cancel the turn first".to_string(),
+            );
+        }
+        // A background task runs on the default account and stores its CLI thread in the chat.
+        if account.is_some() && self.queue.runs_session(&session_id).await {
+            return rejected(
+                "cannot switch account while a background task runs in this chat; cancel the task \
+                 first"
+                    .to_string(),
             );
         }
 
@@ -4967,6 +5069,7 @@ impl CoreEngine {
                 zeal_protocol::explicit_model(model.as_deref()),
                 acp_agent.as_deref(),
                 reasoning_effort.as_deref(),
+                account.as_deref(),
             )
         })
         .await?;
@@ -5541,7 +5644,13 @@ async fn run_compaction(
                     message,
                 } => {
                     forward
-                        .report_rate_limit(&forward_sid, forward_backend, reset_at_unix, &message)
+                        .report_rate_limit(
+                            &forward_sid,
+                            forward_backend,
+                            None,
+                            reset_at_unix,
+                            &message,
+                        )
                         .await;
                 }
                 _ => {}
@@ -5559,6 +5668,7 @@ async fn run_compaction(
         effort: match shared.sign_in.as_ref() {
             Some(sign_in) => sign_in.supported_effort(
                 backend.kind(),
+                session.account.as_deref(),
                 session.model.as_deref(),
                 session.reasoning_effort.clone(),
             ),
@@ -5678,7 +5788,7 @@ fn check_queued_worktree(
 async fn run_single_turn(
     shared: &EngineShared,
     sid_task: &str,
-    queued: QueuedTurn,
+    mut queued: QueuedTurn,
     cancel: CancellationToken,
 ) {
     let store = Arc::clone(&shared.store);
@@ -5713,6 +5823,25 @@ async fn run_single_turn(
         Ok(Ok((session, trust, latest_globs, hooks)))
     })
     .await;
+    // The account may also have been removed or become unsafe while the turn waited.
+    let loaded = match loaded {
+        Ok(Ok(loaded)) => match shared
+            .orchestrator
+            .account_backend(
+                Arc::clone(&queued.backend),
+                loaded.0.account.clone(),
+                Path::new(&loaded.0.workspace_root),
+            )
+            .await
+        {
+            Ok(backend) => {
+                queued.backend = backend;
+                Ok(Ok(loaded))
+            }
+            Err(err) => Ok(Err((Some(loaded.0), err))),
+        },
+        other => other,
+    };
     let (latest, trust, latest_globs, hooks) = match loaded {
         Ok(Ok(loaded)) => loaded,
         Ok(Err((maybe_session, err))) => {
@@ -5927,6 +6056,7 @@ async fn run_single_turn(
 
     let scope = Arc::new(TurnScope {
         session_id: sid_task.to_string(),
+        account: latest.account.clone(),
         workspace_root: workspace_root.clone(),
         session_root: session_workspace_root.clone(),
         backend: backend_kind,
@@ -6131,6 +6261,11 @@ async fn run_single_turn(
         &shared.state_dir,
         sid_task,
     );
+    apply_account(
+        &mut sandbox_policy,
+        &shared.config.accounts,
+        scope.account.as_deref(),
+    );
     let turn_bridge_url = shared.sandbox_network.apply_for_agent(
         &shared.config.sandbox,
         shared.bridge_url.get().cloned(),
@@ -6224,6 +6359,7 @@ async fn run_single_turn(
     let effort = match shared.sign_in.as_ref() {
         Some(sign_in) => sign_in.supported_effort(
             backend_kind,
+            scope.account.as_deref(),
             latest.model.as_deref(),
             latest.reasoning_effort,
         ),
@@ -6427,7 +6563,11 @@ async fn run_single_turn(
             if classified.kind == zeal_protocol::TurnFailureKind::Auth
                 && let Some(sign_in) = &shared.sign_in
             {
-                sign_in.record_auth_failure(backend_kind, shared.settings_change.clone());
+                sign_in.record_auth_failure(
+                    backend_kind,
+                    scope.account.clone(),
+                    shared.settings_change.clone(),
+                );
             }
             Some(classified)
         }
@@ -6451,7 +6591,11 @@ async fn run_single_turn(
     match end {
         TurnEnd::Completed => {
             if let Some(sign_in) = &shared.sign_in {
-                sign_in.record_turn_completed(backend_kind, shared.settings_change.clone());
+                sign_in.record_turn_completed(
+                    backend_kind,
+                    scope.account.clone(),
+                    shared.settings_change.clone(),
+                );
             }
             if used_handoff_seed {
                 let store = Arc::clone(&shared.store);
@@ -7149,7 +7293,13 @@ async fn run_backend(
                     message,
                 } => {
                     forward
-                        .report_rate_limit(&forward_sid, forward_backend, reset_at_unix, &message)
+                        .report_rate_limit(
+                            &forward_sid,
+                            forward_backend,
+                            forward_scope.account.as_deref(),
+                            reset_at_unix,
+                            &message,
+                        )
                         .await;
                 }
                 // `TurnCompleted` is reported by the engine once the verification gate has

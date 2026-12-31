@@ -276,6 +276,7 @@ impl TestHarness {
             .engine
             .handle_command(
                 ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: self.workspace.to_string_lossy().into_owned(),
                     title: Some("test".to_string()),
                     backend: Some(backend),
@@ -981,6 +982,7 @@ async fn failed_and_cancelled_turns_are_recorded_as_incomplete() {
     let sid2 = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: tmp.path().to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Codex),
@@ -1198,6 +1200,7 @@ async fn pinning_respects_global_and_project_globs() {
     let sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: workspace.to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Echo),

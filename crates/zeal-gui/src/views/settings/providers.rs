@@ -635,7 +635,7 @@ fn render_installed_provider_card(
     let model_line = provider_model_summary(
         &row.id,
         &app.state.settings.parsed_config,
-        &app.state.provider_models,
+        &app.state.default_provider_models(),
     )
     .or_else(|| {
         if health.is_none() {
@@ -1272,7 +1272,7 @@ pub(super) fn render_providers_section(
         let model_info = provider_model_summary(
             &provider_id,
             &settings.parsed_config,
-            &app.state.provider_models,
+            &app.state.default_provider_models(),
         );
         let native_health = find_native_health(health, provider);
         let meta_line = match (model_info, native_health) {
@@ -1286,7 +1286,7 @@ pub(super) fn render_providers_section(
         let show_source_separately = model_info_present(
             &provider_id,
             &settings.parsed_config,
-            &app.state.provider_models,
+            &app.state.default_provider_models(),
         );
         let entering = settings
             .api_key_entry

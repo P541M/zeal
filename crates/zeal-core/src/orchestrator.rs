@@ -2,6 +2,7 @@
 //! monotonic capability attenuation, and immediate cancel/token revocation (D18, D20).
 
 use crate::CoreError;
+use crate::account::account_backend;
 use crate::activity;
 use crate::bridge::{AgentCapability, CapabilityRegistry};
 use crate::config::{CheckpointConfig, LiveConfig, SandboxSettings, ZealConfig};
@@ -10,7 +11,7 @@ use crate::engine::{
     BackendRegistry, persist_and_broadcast, resolve_acp_agent_config, short_ident,
 };
 use crate::permissions::{PermissionBroker, redact_secrets};
-use crate::sandbox::{SandboxNetwork, build_child_sandbox_policy};
+use crate::sandbox::{SandboxNetwork, apply_account, build_child_sandbox_policy};
 use crate::storage::{RootUse, WorktreeUse, WorktreeUses};
 use crate::store::{AgentRecord, EventStore, WorktreeRecord, now_unix_secs};
 use crate::trust::WorkspaceTrust;
@@ -425,7 +426,22 @@ impl Orchestrator {
         ) {
             return Err(CoreError::InvalidData(off.off_reason()));
         }
-        let backend = self.resolve_backend(req.backend, acp_agent.as_deref(), &trust)?;
+        // A subagent on the chat's own agent stays on the chat's account.
+        let store_session = Arc::clone(&self.store);
+        let parent_sid = req.parent_session_id.clone();
+        let session = tokio::task::spawn_blocking(move || store_session.get_session(&parent_sid))
+            .await
+            .map_err(|err| CoreError::Internal(format!("load session failed: {err}")))??;
+        let account = session
+            .account
+            .filter(|_| session.active_backend == req.backend);
+        let backend = self
+            .account_backend(
+                self.resolve_backend(req.backend, acp_agent.as_deref(), &trust)?,
+                account.clone(),
+                &parent_cap.workspace_root,
+            )
+            .await?;
 
         // Writers get an isolated worktree; readers share the workspace.
         let mut worktree_use = None;
@@ -481,6 +497,7 @@ impl Orchestrator {
             backend: req.backend,
             model: req.model,
             acp_agent,
+            account,
             external_session_id: None,
             worktree_id: worktree_id.clone(),
             worktree_path: worktree_id
@@ -588,7 +605,13 @@ impl Orchestrator {
         })
         .await
         .map_err(|err| CoreError::Internal(format!("trust eval failed: {err}")))?;
-        let backend = self.resolve_backend(agent.backend, agent.acp_agent.as_deref(), &trust)?;
+        let backend = self
+            .account_backend(
+                self.resolve_backend(agent.backend, agent.acp_agent.as_deref(), &trust)?,
+                agent.account.clone(),
+                &parent_cap.workspace_root,
+            )
+            .await?;
         let work_dir = worktree_path.unwrap_or_else(|| parent_cap.workspace_root.clone());
         let read_only = agent.autonomy_mode == AutonomyMode::Plan;
         let has_worktree = agent.worktree_id.is_some();
@@ -634,6 +657,34 @@ impl Orchestrator {
             .await
             .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
             .map_err(CoreError::InvalidData)
+    }
+
+    /// The backend that runs as `account`, or why it cannot. Never another account.
+    pub(crate) async fn account_backend(
+        &self,
+        backend: Arc<dyn AgentBackend>,
+        account: Option<String>,
+        workspace_root: &Path,
+    ) -> Result<Arc<dyn AgentBackend>, CoreError> {
+        let config = self.config.current();
+        let store = Arc::clone(&self.store);
+        let state_dir = self.state_dir.clone();
+        let config_dir = self.worktree_locations.config_dir();
+        let root = workspace_root.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            account_backend(
+                backend,
+                account.as_deref(),
+                &config,
+                &store,
+                &state_dir,
+                config_dir.as_deref(),
+                &root,
+            )
+        })
+        .await
+        .map_err(|err| CoreError::Internal(format!("blocking task failed: {err}")))?
+        .map_err(CoreError::InvalidData)
     }
 
     fn resolve_backend(
@@ -716,6 +767,11 @@ impl Orchestrator {
             &self.state_dir,
             &child_agent_id,
             read_only,
+        );
+        apply_account(
+            &mut sandbox_policy,
+            &config.accounts,
+            agent_record.account.as_deref(),
         );
         let bridge_url =
             self.sandbox_network
@@ -1072,6 +1128,7 @@ mod tests {
             .with_write_lock(Arc::clone(&write_lock)),
         );
         let agent = AgentRecord {
+            account: None,
             id: "ag-1".to_string(),
             session_id: session_id.clone(),
             parent_agent_id: None,

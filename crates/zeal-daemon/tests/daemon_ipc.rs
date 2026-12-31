@@ -85,6 +85,7 @@ async fn two_clients_mirror_live_echo_session_in_lockstep() {
 
     client_a
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("Lockstep".to_string()),
             backend: None,
@@ -183,6 +184,7 @@ async fn late_client_replays_missed_events_and_joins_live() {
 
     client_a
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("Replay".to_string()),
             backend: None,
@@ -355,6 +357,7 @@ async fn rejects_privileged_command_from_registered_child_descendant() {
     // Non-privileged commands still succeed.
     client
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("ChildTest".to_string()),
             backend: None,
@@ -535,6 +538,7 @@ async fn recv_event_is_cancel_safe_across_timeout_and_select() {
     // Stream must remain completely uncorrupted after repeated cancellations.
     client
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("CancelSafe".to_string()),
             backend: None,
@@ -613,6 +617,7 @@ async fn subscribe_emits_replay_complete_after_backlog() {
 
     client
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("ReplayComplete".to_string()),
             backend: None,
@@ -777,6 +782,7 @@ async fn resync_replays_from_the_start_over_ipc() {
 
     client
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: None,
             backend: None,
@@ -904,6 +910,7 @@ async fn mcp_child_is_registered_as_descendant() {
         .expect("connect");
     client
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: None,
             backend: None,
@@ -992,6 +999,7 @@ async fn terminal_events_reach_only_subscribed_privileged_clients_never_descenda
 
     priv_sub
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: ws.to_string_lossy().into_owned(),
             title: Some("Terminal Isolation".to_string()),
             backend: None,
@@ -1204,6 +1212,7 @@ async fn settings_reach_every_client_of_the_user_and_no_child_process() {
         .expect("connect child");
 
     tui.send_command(ClientCommand::CreateSession {
+        account: None,
         workspace_root: dir.path().to_string_lossy().into_owned(),
         title: None,
         backend: None,
@@ -1356,6 +1365,7 @@ async fn create_session(
 ) -> String {
     client
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: workspace.to_string_lossy().into_owned(),
             title: None,
             backend: acp_agent.map(|_| BackendKind::Acp),
@@ -1908,6 +1918,7 @@ async fn browser_events_need_the_control_token_and_a_subscription() {
 
     subscribed
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: None,
             backend: None,
@@ -2150,6 +2161,7 @@ async fn review_is_requester_only() {
 
     requester
         .send_command(ClientCommand::CreateSession {
+            account: None,
             workspace_root: dir.path().to_string_lossy().into_owned(),
             title: Some("Review isolation".to_string()),
             backend: None,

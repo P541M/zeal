@@ -143,6 +143,10 @@ struct Cli {
     #[arg(long, global = true, value_enum)]
     mode: Option<ModeArg>,
 
+    /// Named Claude Code or Codex account from config.toml, for newly created sessions.
+    #[arg(long, global = true, value_name = "NAME")]
+    account: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -720,6 +724,7 @@ struct SessionTarget {
     model: Option<String>,
     acp_agent: Option<String>,
     autonomy_mode: Option<AutonomyMode>,
+    account: Option<String>,
 }
 
 async fn attach_or_create_session(
@@ -762,6 +767,7 @@ async fn attach_or_create_session(
                 autonomy_mode: target.autonomy_mode,
                 acp_agent: target.acp_agent,
                 reasoning_effort: None,
+                account: target.account,
             })
             .await?;
 
@@ -1065,6 +1071,7 @@ type CreateWaiterSlot =
     Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(String, u64), String>>>>>;
 
 struct ZealAcpHandler {
+    account: Option<String>,
     cmd_tx: tokio::sync::mpsc::Sender<ClientCommand>,
     sessions: SessionRxMap,
     create_waiter: CreateWaiterSlot,
@@ -1082,6 +1089,7 @@ impl ZealAcpHandler {
         model: Option<String>,
         acp_agent: Option<String>,
         autonomy_mode: Option<AutonomyMode>,
+        account: Option<String>,
     ) -> Arc<Self> {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<ClientCommand>(256);
         let session_txs: SessionTxMap =
@@ -1140,6 +1148,7 @@ impl ZealAcpHandler {
         });
 
         Arc::new(Self {
+            account,
             cmd_tx,
             sessions,
             create_waiter,
@@ -1178,6 +1187,7 @@ impl AcpServerHandler for ZealAcpHandler {
                     acp_agent: self.acp_agent.clone(),
                     reasoning_effort: None,
                     autonomy_mode: self.autonomy_mode,
+                    account: self.account.clone(),
                 })
                 .await
                 .map_err(|_| zeal_agents::AgentError::Protocol("connection closed".to_string()))?;
@@ -2222,6 +2232,9 @@ fn main() -> Result<()> {
             launcher: gui_launcher,
             workspace: gui_workspace,
         }) => {
+            if cli.account.is_some() {
+                bail!("--account is not supported by the desktop app");
+            }
             let own_console = console::is_own();
             let paths = match ZealPaths::resolve() {
                 Ok(paths) => paths,
@@ -2412,14 +2425,48 @@ fn exit_with(code: i32) -> Result<()> {
     Ok(())
 }
 
+/// The backend and folder of `--account <name>`, which only new chats take.
+fn resolve_account(cli: &Cli, config: &ZealConfig, name: &str) -> Result<(BackendKind, String)> {
+    let creates_chat = matches!(
+        cli.command,
+        None | Some(Commands::Run { .. } | Commands::Send { .. } | Commands::AcpServe)
+    );
+    if !creates_chat || cli.session.is_some() {
+        bail!("--account applies to new chats only (`zeal`, `run`, `send` and `acp-serve`)");
+    }
+    let Some(kind) = cli
+        .backend
+        .and_then(BackendArg::to_backend)
+        .or(config.routing.default_backend)
+    else {
+        bail!("--account needs --backend claude or --backend codex");
+    };
+    let Some(dir) = config.accounts.dir_for_name(kind, name) else {
+        bail!(
+            "no {} account is named '{}' in config.toml",
+            kind.as_str(),
+            escape_untrusted(name)
+        );
+    };
+    Ok((kind, dir.to_string_lossy().into_owned()))
+}
+
 async fn run_command(
     cli: Cli,
     paths: ZealPaths,
     config: ZealConfig,
     local: &LocalEngine,
 ) -> Result<()> {
-    let backend = cli.backend.and_then(BackendArg::to_backend);
+    let mut backend = cli.backend.and_then(BackendArg::to_backend);
     let autonomy_mode = cli.mode.map(Into::into);
+    let account = match cli.account.as_deref() {
+        Some(name) => {
+            let (kind, dir) = resolve_account(&cli, &config, name)?;
+            backend = Some(kind);
+            Some(dir)
+        }
+        None => None,
+    };
 
     match cli.command {
         Some(Commands::Daemon {
@@ -2447,6 +2494,7 @@ async fn run_command(
                     model: cli.model,
                     acp_agent: cli.acp_agent,
                     autonomy_mode,
+                    account,
                 },
                 json,
                 combined_prompt,
@@ -2466,6 +2514,7 @@ async fn run_command(
                     model: cli.model,
                     acp_agent: cli.acp_agent,
                     autonomy_mode,
+                    account,
                 },
                 message,
             )
@@ -2484,8 +2533,14 @@ async fn run_command(
         Some(Commands::AcpServe) => {
             let conn =
                 connect_client(&paths, config, cli.no_daemon, ClientKind::Cli, local).await?;
-            let handler =
-                ZealAcpHandler::spawn(conn, backend, cli.model, cli.acp_agent, autonomy_mode);
+            let handler = ZealAcpHandler::spawn(
+                conn,
+                backend,
+                cli.model,
+                cli.acp_agent,
+                autonomy_mode,
+                account,
+            );
             let stdin = tokio::io::BufReader::new(tokio::io::stdin());
             let stdout = tokio::io::stdout();
             run_acp_server(stdin, stdout, handler)
@@ -2571,6 +2626,7 @@ async fn run_command(
                     acp_agent: cli.acp_agent,
                     autonomy_mode,
                     explicit_backend,
+                    account,
                     reconnect,
                 },
             )

@@ -16,7 +16,7 @@ pub use sanitize::{StreamTerminalSanitizer, sanitize_single_line_text, sanitize_
 use serde::{Deserialize, Serialize};
 
 /// Current Zeal daemon IPC protocol version.
-pub const PROTOCOL_VERSION: u32 = 43;
+pub const PROTOCOL_VERSION: u32 = 44;
 
 /// Completion state for desktop first-run setup (`[desktop] setup_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +192,9 @@ pub struct SessionSummary {
     #[serde(default)]
     pub last_message_at: i64,
     pub created_at: i64,
+    /// Named CLI account folder the chat is bound to, or `None` for the default account.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// Full-text search match returned by `SearchSessions`.
@@ -2786,6 +2789,9 @@ pub enum ClientCommand {
         acp_agent: Option<String>,
         #[serde(default)]
         reasoning_effort: Option<String>,
+        /// Named CLI account folder, or `None` for the default account (privileged when given).
+        #[serde(default)]
+        account: Option<String>,
     },
     ListSessions,
     RenameSession {
@@ -3078,6 +3084,9 @@ pub enum ClientCommand {
         target_reasoning_effort: Option<String>,
         #[serde(default)]
         reason: Option<String>,
+        /// Account the chat continues on: a named account folder, or `None` for the default.
+        #[serde(default)]
+        target_account: Option<String>,
     },
     CheckProviderHealth,
     CompactSession {
@@ -3479,6 +3488,10 @@ impl ClientCommand {
                 | Self::ListCheckoutBranches { .. }
                 | Self::SwitchCheckoutBranch { .. }
                 | Self::CreateWorktree { base: Some(_), .. }
+                | Self::CreateSession {
+                    account: Some(_),
+                    ..
+                }
                 | Self::SetSessionPull { .. }
                 | Self::GetSessionPulls { .. }
                 | Self::SetPullDiscovery { .. }
@@ -3605,6 +3618,8 @@ pub enum ServerEvent {
         acp_agent: Option<String>,
         #[serde(default)]
         reasoning_effort: Option<String>,
+        #[serde(default)]
+        account: Option<String>,
     },
     SessionList {
         sessions: Vec<SessionSummary>,

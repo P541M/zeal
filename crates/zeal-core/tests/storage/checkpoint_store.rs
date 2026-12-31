@@ -142,6 +142,7 @@ fn pre_shell_rewind_keeps_the_turn_up_to_the_command() {
     let target = checkpoint(&store, &sid, CheckpointKind::PreShell, msg.seq);
     store.append_event(&sid, None, &token("after")).expect("a");
     let updated = ServerEvent::SessionUpdated {
+        account: None,
         session_id: sid.clone(),
         autonomy_mode: AutonomyMode::AutoWorkspace,
         active_backend: BackendKind::Codex,

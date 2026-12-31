@@ -412,10 +412,29 @@ impl SignInService {
     pub(super) fn supported_effort(
         &self,
         backend: BackendKind,
+        account: Option<&str>,
         model: Option<&str>,
         effort: Option<String>,
     ) -> Option<String> {
-        listed_effort(&self.lock_state(), backend, model, effort)
+        listed_effort(&self.lock_state(), backend, account, model, effort)
+    }
+
+    /// Records a limit that a turn of the named account `dir` ran into.
+    pub(super) fn record_rate_limit(
+        &self,
+        backend: BackendKind,
+        dir: &str,
+        reset_at_unix: Option<i64>,
+    ) {
+        let cfg = self.live_config.current();
+        if !cfg.accounts.contains_dir(backend, dir) {
+            return;
+        }
+        let cooldown = i64::try_from(cfg.routing.default_cooldown_secs).unwrap_or(300);
+        let until = reset_at_unix.unwrap_or_else(|| now_unix_secs().saturating_add(cooldown));
+        self.lock_state()
+            .rate_limits
+            .insert((backend, Some(dir.to_string())), until);
     }
 
     /// Broadcasts the current provider models snapshot.
@@ -560,12 +579,23 @@ impl SignInService {
     pub(super) fn record_auth_failure(
         self: &Arc<Self>,
         backend: BackendKind,
+        account: Option<String>,
         settings_change: Option<SettingsChange>,
     ) {
         if !matches!(backend, BackendKind::Claude | BackendKind::Codex) {
             return;
         }
-        let key = (backend, None);
+        // A removed account must not come back through a late turn.
+        if let Some(dir) = &account
+            && !self
+                .live_config
+                .current()
+                .accounts
+                .contains_dir(backend, dir)
+        {
+            return;
+        }
+        let key = (backend, account);
         let changed = {
             let mut guard = self.lock_state();
             guard.bump(key.clone());
@@ -595,12 +625,23 @@ impl SignInService {
     pub(super) fn record_turn_completed(
         self: &Arc<Self>,
         backend: BackendKind,
+        account: Option<String>,
         settings_change: Option<SettingsChange>,
     ) {
         if !matches!(backend, BackendKind::Claude | BackendKind::Codex) {
             return;
         }
-        let key = (backend, None);
+        // A removed account must not come back through a late turn.
+        if let Some(dir) = &account
+            && !self
+                .live_config
+                .current()
+                .accounts
+                .contains_dir(backend, dir)
+        {
+            return;
+        }
+        let key = (backend, account);
         let was_expired = {
             let mut guard = self.lock_state();
             if guard.cache.get(&key) == Some(&CliSignIn::Expired) {
@@ -1483,12 +1524,13 @@ fn global_login_event(status: ProviderLoginStatus) -> EventEnvelope {
 fn listed_effort(
     state: &SignInState,
     backend: BackendKind,
+    account: Option<&str>,
     model: Option<&str>,
     effort: Option<String>,
 ) -> Option<String> {
     let requested = effort.as_deref()?;
     let Some((_, ModelCatalog::Live { models } | ModelCatalog::Stale { models })) =
-        state.models.get(&(backend, None))
+        state.models.get(&(backend, account.map(str::to_string)))
     else {
         return effort;
     };
@@ -1671,7 +1713,7 @@ mod tests {
             (&stale, Some("opus"), "xhigh", false),
             (&failed, Some("opus"), "xhigh", true),
         ] {
-            let sent = listed_effort(state, backend, model, Some(effort.to_string()));
+            let sent = listed_effort(state, backend, None, model, Some(effort.to_string()));
             assert_eq!(sent.is_some(), passes, "{model:?} {effort}");
         }
 
@@ -1685,6 +1727,7 @@ mod tests {
             listed_effort(
                 &api,
                 BackendKind::Native,
+                None,
                 Some("openai/gpt-x"),
                 effort.clone()
             ),

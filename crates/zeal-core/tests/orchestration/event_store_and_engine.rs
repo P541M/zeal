@@ -92,6 +92,7 @@ async fn echo_turn_persists_and_broadcasts_events() {
     let create_outcome = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: "/workspace/echo".to_string(),
                 title: Some("Echo Test".to_string()),
                 backend: None,
@@ -221,6 +222,7 @@ async fn subscribe_while_appending_has_no_gaps_or_duplicates() {
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: "/workspace/race".to_string(),
                 title: Some("Race Test".to_string()),
                 backend: None,
@@ -347,6 +349,7 @@ async fn unprivileged_session_creation_caps_the_persisted_autonomy_mode() {
         let outcome = engine
             .handle_command(
                 ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: tmp.path().to_string_lossy().into_owned(),
                     title: None,
                     backend: None,
@@ -389,6 +392,7 @@ async fn unprivileged_caller_rejected_on_privileged_command() {
     let session_id = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: "/workspace/sec".to_string(),
                 title: Some("Security Test".to_string()),
                 backend: None,
@@ -460,6 +464,7 @@ async fn unprivileged_caller_rejected_on_privileged_command() {
     assert_eq!(
         env.event,
         ServerEvent::SessionUpdated {
+            account: None,
             session_id,
             autonomy_mode: AutonomyMode::AutoWorkspace,
             active_backend: zeal_protocol::BackendKind::Echo,
@@ -483,6 +488,7 @@ async fn first_user_message_auto_titles_updates_fts_and_respects_manual_names() 
     let sid_auto = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.clone(),
                 title: None,
                 backend: None,
@@ -577,6 +583,7 @@ async fn first_user_message_auto_titles_updates_fts_and_respects_manual_names() 
     let sid_manual = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.clone(),
                 title: None,
                 backend: None,
@@ -657,6 +664,7 @@ async fn create_session_reuses_untouched_blank_and_protects_pinned_named_and_use
         .expect("connect in-process client");
 
     let new_blank = || ClientCommand::CreateSession {
+        account: None,
         workspace_root: ws.clone(),
         title: None,
         backend: None,

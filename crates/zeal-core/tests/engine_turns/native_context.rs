@@ -303,6 +303,7 @@ impl NativeSession {
         let created = engine
             .handle_command(
                 ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: ws.to_string_lossy().into_owned(),
                     title: None,
                     backend: Some(BackendKind::Native),
@@ -1400,6 +1401,7 @@ async fn external_turn_taints(external: BackendKind) {
     let external_sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws_str.clone(),
                 title: None,
                 backend: Some(external),
@@ -1421,6 +1423,7 @@ async fn external_turn_taints(external: BackendKind) {
     let echo_sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws_str,
                 title: None,
                 backend: Some(BackendKind::Echo),

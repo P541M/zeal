@@ -2454,6 +2454,7 @@ fn browsing_preferences_are_saved_as_literals() {
 
 fn summary(id: &str, root: &str, archived: bool, at: i64) -> SessionSummary {
     SessionSummary {
+        account: None,
         session_id: id.to_string(),
         title: format!("Chat {id}"),
         workspace_root: root.to_string(),
@@ -3113,6 +3114,7 @@ only_when_unfocused = true
 
     // 4. Hide completed chats keeps pinned, active, running, failed, and approval-waiting chats.
     let mk_session = |id: &str, pinned: bool, ts: i64| SessionSummary {
+        account: None,
         session_id: id.to_string(),
         title: id.to_string(),
         workspace_root: "E:\\workspace\\zeal".to_string(),

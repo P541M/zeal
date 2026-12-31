@@ -464,6 +464,17 @@ pub(crate) fn render_composer(
                     ),
             )
         })
+        .when_some(state.account_label(), |column, account| {
+            column.child(
+                div()
+                    .id("account-note")
+                    .px_2()
+                    .truncate()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(format!("Account: {account}")),
+            )
+        })
         .when_some(queue_note, |column, note| {
             column.child(
                 div()

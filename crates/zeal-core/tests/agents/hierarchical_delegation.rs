@@ -793,6 +793,7 @@ async fn bridge_repo_map_respects_protected_globs_and_lsp_rejects_traversal() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: repo.to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Codex),
@@ -979,6 +980,7 @@ async fn subagent_persists_progress_supports_targeted_cancel_and_recovers_on_res
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: repo.to_string_lossy().into_owned(),
                 title: Some("delegation".to_string()),
                 backend: Some(BackendKind::Codex),
@@ -1099,6 +1101,7 @@ async fn subagent_persists_progress_supports_targeted_cancel_and_recovers_on_res
     // 3. Seed a stuck running agent and verify restart recovery marks it Failed.
     store
         .insert_agent(&AgentRecord {
+            account: None,
             id: "ag-stuck".to_string(),
             session_id: sid.clone(),
             parent_agent_id: None,

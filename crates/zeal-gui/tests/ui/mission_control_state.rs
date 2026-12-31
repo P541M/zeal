@@ -602,6 +602,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
 
     let sessions = vec![
         SessionSummary {
+            account: None,
             session_id: "s1".to_string(),
             title: "First".to_string(),
             workspace_root: "E:\\repo-a".to_string(),
@@ -616,6 +617,7 @@ fn side_chat_checkpoints_and_left_pane_track_live_events() {
             created_at: 100,
         },
         SessionSummary {
+            account: None,
             session_id: "s2".to_string(),
             title: "Second".to_string(),
             workspace_root: "E:\\repo-b".to_string(),
@@ -1554,6 +1556,7 @@ fn left_pane_puts_running_work_first_and_filters_threads() {
     assert_eq!(order, ["b", "c", "a"]);
 
     let session = |id: &str, title: &str, root: &str| SessionSummary {
+        account: None,
         session_id: id.to_string(),
         title: title.to_string(),
         workspace_root: root.to_string(),
@@ -1854,6 +1857,7 @@ fn session_updated_syncs_reasoning_effort_and_context_window() {
 
     let mut state = session_state();
     state.apply_event(global_env(ServerEvent::SessionUpdated {
+        account: None,
         session_id: "s1".to_string(),
         autonomy_mode: AutonomyMode::Supervised,
         active_backend: BackendKind::Native,
@@ -1865,6 +1869,7 @@ fn session_updated_syncs_reasoning_effort_and_context_window() {
     assert_eq!(state.context_gauge.window_tokens, 1_000_000);
 
     state.apply_event(global_env(ServerEvent::SessionUpdated {
+        account: None,
         session_id: "s1".to_string(),
         autonomy_mode: AutonomyMode::Supervised,
         active_backend: BackendKind::Native,
@@ -1901,6 +1906,7 @@ fn select_session_and_new_session_sync_reasoning_effort_and_context_window() {
     state.apply_event(global_env(ServerEvent::SessionList {
         sessions: vec![
             SessionSummary {
+                account: None,
                 session_id: "s1".to_string(),
                 title: "Gemini".to_string(),
                 workspace_root: "E:\\repo".to_string(),
@@ -1915,6 +1921,7 @@ fn select_session_and_new_session_sync_reasoning_effort_and_context_window() {
                 created_at: 2,
             },
             SessionSummary {
+                account: None,
                 session_id: "s2".to_string(),
                 title: "GPT-4o".to_string(),
                 workspace_root: "E:\\repo".to_string(),
@@ -4139,6 +4146,7 @@ fn composer_separates_default_requested_and_reported_model() {
 
     // 3. Requested (user switches to an explicit model before any report for it)
     state.apply_event(global_env(ServerEvent::SessionUpdated {
+        account: None,
         session_id: "s1".to_string(),
         autonomy_mode: AutonomyMode::Supervised,
         active_backend: BackendKind::Claude,
@@ -4182,6 +4190,7 @@ fn composer_separates_default_requested_and_reported_model() {
 
     // 5. Confirmed (exact/dated match)
     state.apply_event(global_env(ServerEvent::SessionUpdated {
+        account: None,
         session_id: "s1".to_string(),
         autonomy_mode: AutonomyMode::Supervised,
         active_backend: BackendKind::Claude,

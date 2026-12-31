@@ -81,6 +81,7 @@ async fn gui_bridge_mirrors_tui_client_and_leaves_daemon_alive_on_drop() {
 
     // TUI creates a session.
     tui.send_command(ClientCommand::CreateSession {
+        account: None,
         workspace_root: ws_str.clone(),
         title: Some("Mirror check".to_string()),
         backend: Some(BackendKind::Echo),
@@ -224,6 +225,7 @@ fn gui_bridge_in_process_mode_roundtrips_search_mentions_and_workspace_info() {
 
     bridge
         .send(ClientCommand::CreateSession {
+            account: None,
             workspace_root: ws_str.clone(),
             title: Some("In-process GUI check".to_string()),
             backend: Some(BackendKind::Echo),

@@ -72,6 +72,8 @@ pub struct TuiLaunchOptions {
     pub acp_agent: Option<String>,
     pub autonomy_mode: Option<AutonomyMode>,
     pub explicit_backend: bool,
+    /// Account folder for new chats, or `None` for the default account.
+    pub account: Option<String>,
     /// How to connect again after the daemon connection is lost. `None` ends the TUI then.
     pub reconnect: Option<TuiReconnectConfig>,
 }
@@ -737,7 +739,9 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                             app.session_id().map(str::to_string),
                             HANDOFF_OPTIONS.get(selected),
                         ) {
+                            let target_account = app.account_for(opt.backend);
                             return UiAction::SendCommand(ClientCommand::SwitchBackend {
+                                target_account,
                                 session_id: sid,
                                 target_backend: opt.backend,
                                 target_model: None,
@@ -1426,6 +1430,7 @@ fn create_session_command(opts: &TuiLaunchOptions) -> ClientCommand {
         autonomy_mode: opts.autonomy_mode,
         acp_agent: opts.acp_agent.clone(),
         reasoning_effort: None,
+        account: opts.account.clone(),
     }
 }
 
@@ -1845,6 +1850,7 @@ mod tests {
         assert_eq!(
             action,
             UiAction::SendCommand(ClientCommand::SwitchBackend {
+                target_account: None,
                 session_id: "s1".to_string(),
                 target_backend: BackendKind::Codex,
                 target_model: None,
@@ -2178,6 +2184,7 @@ mod tests {
             session_id: "s1".to_string(),
             seq: 1,
             event: ServerEvent::SessionUpdated {
+                account: None,
                 session_id: "s1".to_string(),
                 autonomy_mode: AutonomyMode::Supervised,
                 active_backend: BackendKind::Native,
@@ -2618,6 +2625,7 @@ mod tests {
         let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s-000".to_string()));
         let sessions: Vec<_> = (0..105)
             .map(|i| zeal_protocol::SessionSummary {
+                account: None,
                 session_id: format!("s-{i:03}"),
                 title: format!("session-{i:03}"),
                 workspace_root: ".".to_string(),
@@ -2906,6 +2914,7 @@ mod tests {
             .expect("connect client1");
         client1
             .send_command(ClientCommand::CreateSession {
+                account: None,
                 workspace_root: dir.path().to_string_lossy().into_owned(),
                 title: Some("Overlapping approvals".to_string()),
                 backend: Some(BackendKind::Echo),
@@ -3386,6 +3395,7 @@ mod tests {
             session_id: "s1".to_string(),
             seq: 1,
             event: ServerEvent::SessionUpdated {
+                account: None,
                 session_id: "s1".to_string(),
                 autonomy_mode: AutonomyMode::Supervised,
                 active_backend: BackendKind::Codex,
@@ -3501,6 +3511,7 @@ mod tests {
 
     fn default_launch_opts() -> TuiLaunchOptions {
         TuiLaunchOptions {
+            account: None,
             session_id: Some("s1".to_string()),
             workspace_root: ".".to_string(),
             backend: None,

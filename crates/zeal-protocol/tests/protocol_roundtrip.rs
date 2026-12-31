@@ -31,6 +31,7 @@ async fn roundtrip_hello_and_commands() {
     };
     let hello_resp = HelloResponse::Accepted { daemon_pid: 4242 };
     let create_cmd = ClientCommand::CreateSession {
+        account: None,
         workspace_root: "C:\\workspace\\demo".to_string(),
         title: Some("Initial session".to_string()),
         backend: Some(BackendKind::Claude),
@@ -76,7 +77,7 @@ async fn roundtrip_hello_and_commands() {
 async fn roundtrip_phase_1a_commands_and_events() {
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
 
     let commands = [
         ClientCommand::ListSessions,
@@ -106,6 +107,7 @@ async fn roundtrip_phase_1a_commands_and_events() {
     let events = [
         ServerEvent::SessionList {
             sessions: vec![SessionSummary {
+                account: None,
                 session_id: "sess-1".to_string(),
                 title: "Main".to_string(),
                 workspace_root: "C:\\repo".to_string(),
@@ -121,6 +123,7 @@ async fn roundtrip_phase_1a_commands_and_events() {
             }],
         },
         ServerEvent::SessionUpdated {
+            account: None,
             session_id: "sess-1".to_string(),
             autonomy_mode: AutonomyMode::AutoWorkspace,
             active_backend: BackendKind::Claude,
@@ -277,6 +280,7 @@ fn privileged_command_classification() {
             reasoning_effort: None,
         },
         ClientCommand::SwitchBackend {
+            target_account: None,
             session_id: "sess-1".to_string(),
             target_backend: BackendKind::Codex,
             target_model: None,
@@ -391,6 +395,7 @@ fn privileged_command_classification() {
 
     let unprivileged = [
         ClientCommand::CreateSession {
+            account: None,
             workspace_root: ".".to_string(),
             title: None,
             backend: None,
@@ -573,7 +578,7 @@ fn restricted_trust_states() {
 async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
     assert_eq!(BackendKind::Acp.as_str(), "acp");
 
     for mode in [CheckoutMode::Local, CheckoutMode::Worktree] {
@@ -620,6 +625,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
 
     let commands = [
         ClientCommand::CreateSession {
+            account: None,
             workspace_root: "C:\\repo".to_string(),
             title: Some("ACP".to_string()),
             backend: Some(BackendKind::Acp),
@@ -701,6 +707,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
     let events = [
         ServerEvent::SessionList {
             sessions: vec![SessionSummary {
+                account: None,
                 session_id: "sess-3a".to_string(),
                 title: "ACP".to_string(),
                 workspace_root: "C:\\repo".to_string(),
@@ -716,6 +723,7 @@ async fn roundtrip_phase_3a_acp_and_worktree_types() {
             }],
         },
         ServerEvent::SessionUpdated {
+            account: None,
             session_id: "sess-3a".to_string(),
             autonomy_mode: AutonomyMode::Supervised,
             active_backend: BackendKind::Acp,
@@ -770,7 +778,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
     assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
 
     for mode in [
@@ -904,6 +912,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 
     let commands = [
         ClientCommand::SwitchBackend {
+            target_account: None,
             session_id: "sess-3b".to_string(),
             target_backend: BackendKind::Codex,
             target_model: Some("o4-mini".to_string()),
@@ -948,7 +957,7 @@ async fn roundtrip_phase_3b_handoff_and_health_types() {
 async fn phase_2b2_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
 
     let commands = [
         ClientCommand::CompactSession {
@@ -1118,7 +1127,7 @@ async fn phase_2b2_types_round_trip() {
 async fn phase_2b3_types_round_trip() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
 
     let commands = [
         ClientCommand::SendPrompt {
@@ -1304,7 +1313,7 @@ fn redaction_takes_linear_time_for_repeated_markers() {
 async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
     assert_eq!(HookStage::PreMerge.as_str(), "pre_merge");
     assert_eq!(TaskIsolation::default(), TaskIsolation::Worktree);
 
@@ -1499,7 +1508,7 @@ async fn roundtrip_phase_3c_orchestration_queue_and_review_types() {
 async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
 
     let kinds = [
         MentionSuggestionKind::File,
@@ -1603,7 +1612,7 @@ async fn roundtrip_phase_4a_search_mentions_and_workspace_info() {
 async fn roundtrip_phase_4b_files_and_terminal_types() {
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
 
     let entries = vec![
         WorkspaceFileEntry {
@@ -1789,7 +1798,7 @@ fn run_terminal_input_debug_redacts_data() {
 async fn roundtrip_phase_4c_settings_profile_and_skills_types() {
     let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
 
     let commands: Vec<(ClientCommand, bool)> = vec![
         (ClientCommand::GetSettings, true),
@@ -2162,6 +2171,7 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 
     let cmds = vec![
         ClientCommand::CreateSession {
+            account: None,
             workspace_root: "/tmp/ws".to_string(),
             title: Some("t".to_string()),
             backend: Some(BackendKind::Native),
@@ -2178,6 +2188,7 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
             reasoning_effort: Some("xhigh".to_string()),
         },
         ClientCommand::SwitchBackend {
+            target_account: None,
             session_id: "s1".to_string(),
             target_backend: BackendKind::Codex,
             target_model: Some("gpt-5.4".to_string()),
@@ -2194,6 +2205,7 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 
     let evs = vec![
         ServerEvent::SessionUpdated {
+            account: None,
             session_id: "s1".to_string(),
             autonomy_mode: AutonomyMode::Supervised,
             active_backend: BackendKind::Native,
@@ -2253,7 +2265,7 @@ async fn roundtrip_reasoning_effort_and_backend_availability() {
 
 #[test]
 fn protocol_version_is_43() {
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
 }
 
 #[tokio::test]
@@ -2701,7 +2713,7 @@ async fn roundtrip_session_changes_command_and_event() {
         SessionChangesStatus, SessionCheckoutIdentity,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
     let cmd = ClientCommand::GetSessionChanges {
@@ -2853,7 +2865,7 @@ async fn roundtrip_session_pulls_and_validation() {
         PullSource, PullState, PullSuggestion, parse_pull_reference,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
 
     // Canonical URL parsing and rejections.
     assert_eq!(
@@ -3019,7 +3031,7 @@ async fn review_commands() {
         ReviewTarget, ReviewThread, SubmittedReview, WorkflowJobDetail,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
     assert_eq!(MAX_REVIEW_PAGE_SIZE, 50);
 
     let key = PullKey {
@@ -3571,7 +3583,7 @@ async fn roundtrip_tool_activity_and_output_paging() {
 async fn roundtrip_live_task_plan_and_subagent_v19() {
     use zeal_protocol::{PlanEntry, PlanEntryStatus};
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
     let (mut client, mut server) = tokio::io::duplex(32 * 1024);
 
     let cmds = [
@@ -3837,7 +3849,7 @@ async fn roundtrip_turn_summary_and_helpers() {
         TurnUsageSummary,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
 
     let (mut client, mut server) = tokio::io::duplex(16 * 1024);
 
@@ -4207,7 +4219,7 @@ fn usage_without_a_context_limit_still_decodes() {
 async fn roundtrip_terminal_info_and_window_focus() {
     use zeal_protocol::DetectedShell;
 
-    assert_eq!(PROTOCOL_VERSION, 43);
+    assert_eq!(PROTOCOL_VERSION, 44);
     let (mut client, mut server) = tokio::io::duplex(8 * 1024);
 
     let cmds = [

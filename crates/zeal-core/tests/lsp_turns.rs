@@ -295,6 +295,7 @@ impl LspHarness {
         engine
             .handle_command(
                 ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: ws.to_string_lossy().into_owned(),
                     title: None,
                     backend: Some(backend),
@@ -1199,6 +1200,7 @@ async fn no_server_runs_during_the_turn_of_an_external_agent() {
 
     // A native turn of another session cannot start one either.
     let create = ClientCommand::CreateSession {
+        account: None,
         workspace_root: h.ws.to_string_lossy().into_owned(),
         title: None,
         backend: Some(BackendKind::Native),

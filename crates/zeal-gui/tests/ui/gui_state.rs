@@ -795,6 +795,7 @@ fn summary(
     last_message_at: i64,
 ) -> zeal_protocol::SessionSummary {
     zeal_protocol::SessionSummary {
+        account: None,
         session_id: id.to_string(),
         title: format!("Session {id}"),
         workspace_root: workspace_root.to_string(),
@@ -895,6 +896,7 @@ fn setup_entry_precedence() {
     ));
     let create_commands: Vec<ClientCommand> = if clean.setup.deferred_launch_ready {
         vec![ClientCommand::CreateSession {
+            account: None,
             workspace_root: String::new(),
             title: None,
             backend: None,
@@ -3857,6 +3859,7 @@ fn replay_preserves_renamed_titles_palette_refreshes_and_blank_reuse_keeps_draft
     let ws = "C:\\repo".to_string();
     let mut state = GuiState::new(ws.clone());
     let mk = |id: &str, title: &str, pinned: bool| zeal_protocol::SessionSummary {
+        account: None,
         session_id: id.to_string(),
         title: title.to_string(),
         workspace_root: ws.clone(),
@@ -5171,4 +5174,27 @@ fn provider_models_for_named_accounts_are_ignored_in_default_list() {
     ));
     assert_eq!(state.provider_models.len(), 1);
     assert_eq!(state.provider_models[0].account, None);
+
+    // A chat bound to an account shows that account's list; Settings keeps the default.
+    state.active_session_id = Some("s1".to_string());
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::SessionUpdated {
+            session_id: "s1".to_string(),
+            autonomy_mode: zeal_protocol::AutonomyMode::Supervised,
+            active_backend: BackendKind::Codex,
+            model: None,
+            acp_agent: None,
+            reasoning_effort: None,
+            account: Some("C:\\Users\\me\\.codex-work".to_string()),
+        },
+    ));
+    assert_eq!(state.provider_models.len(), 1);
+    assert!(state.provider_models[0].account.is_some());
+    assert_eq!(state.default_provider_models()[0].account, None);
+    assert_eq!(
+        state.account_label().as_deref(),
+        Some("C:\\Users\\me\\.codex-work")
+    );
 }

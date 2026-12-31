@@ -271,6 +271,7 @@ impl Setup {
         let outcome = engine
             .handle_command(
                 ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: self.ws.to_string_lossy().into_owned(),
                     title: None,
                     backend: Some(backend),
@@ -1739,6 +1740,7 @@ async fn hub_discovery_is_inert() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Echo),
@@ -1949,6 +1951,7 @@ async fn hub_disconnect_reload() {
     } = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Native),

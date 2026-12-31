@@ -164,6 +164,7 @@ async fn handoff_bundle_is_deterministic_redacts_secrets_and_skips_superseded_ev
     let sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: Some("Handoff Test".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -244,6 +245,7 @@ async fn handoff_bundle_is_deterministic_redacts_secrets_and_skips_superseded_ev
     let switch_res = engine
         .handle_command(
             ClientCommand::SwitchBackend {
+                target_account: None,
                 session_id: sid.clone(),
                 target_backend: BackendKind::Codex,
                 target_model: Some("o4-mini".to_string()),
@@ -397,6 +399,7 @@ async fn switch_backend_while_turn_running_rejects_or_cancels_without_race() {
     let sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: Some("Race Test".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -432,6 +435,7 @@ async fn switch_backend_while_turn_running_rejects_or_cancels_without_race() {
     let switch_res = engine
         .handle_command(
             ClientCommand::SwitchBackend {
+                target_account: None,
                 session_id: sid.clone(),
                 target_backend: BackendKind::Codex,
                 target_model: None,
@@ -490,6 +494,7 @@ async fn rewind_clears_stale_handoff_seed_and_preserves_rewind_seed() {
     let sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: Some("Rewind Handoff Test".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -537,6 +542,7 @@ async fn rewind_clears_stale_handoff_seed_and_preserves_rewind_seed() {
     engine
         .handle_command(
             ClientCommand::SwitchBackend {
+                target_account: None,
                 session_id: sid.clone(),
                 target_backend: BackendKind::Codex,
                 target_model: None,
@@ -669,6 +675,7 @@ async fn failed_turn_preserves_handoff_seed_until_turn_completes() {
     let sid = match engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: Some("Seed Retry".to_string()),
                 backend: Some(BackendKind::Claude),
@@ -703,6 +710,7 @@ async fn failed_turn_preserves_handoff_seed_until_turn_completes() {
     engine
         .handle_command(
             ClientCommand::SwitchBackend {
+                target_account: None,
                 session_id: sid.clone(),
                 target_backend: BackendKind::Codex,
                 target_model: None,
@@ -788,6 +796,7 @@ async fn a_switch_is_privileged_checks_its_target_and_does_not_add_mentions() {
     let created = engine
         .handle_command(
             ClientCommand::CreateSession {
+                account: None,
                 workspace_root: ws.to_string_lossy().into_owned(),
                 title: None,
                 backend: Some(BackendKind::Claude),
@@ -811,6 +820,7 @@ async fn a_switch_is_privileged_checks_its_target_and_does_not_add_mentions() {
         content: content.to_string(),
     };
     let switch = |target_backend, agent: Option<&str>| ClientCommand::SwitchBackend {
+        target_account: None,
         session_id: sid.clone(),
         target_backend,
         target_model: None,

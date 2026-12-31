@@ -570,6 +570,8 @@ pub struct TuiApp {
     provider_health: Vec<ProviderHealthEntry>,
     /// Models each CLI listed, from the last `ProviderModelsUpdated`.
     provider_models: Vec<ProviderModels>,
+    /// CLI account folder of the session, or `None` for the default account.
+    account: Option<String>,
     items: Vec<TranscriptItem>,
     streaming_assistant: bool,
     streaming_thinking: bool,
@@ -679,6 +681,7 @@ impl TuiApp {
             rate_limit_notice: None,
             provider_health: Vec::new(),
             provider_models: Vec::new(),
+            account: None,
             items: Vec::new(),
             streaming_assistant: false,
             streaming_thinking: false,
@@ -977,12 +980,14 @@ impl TuiApp {
         self.session_backend_known = false;
         self.model = None;
         self.acp_agent = None;
+        self.account = None;
         if let Some(sid) = self.session_id.as_deref()
             && let Some(summary) = self.sessions.iter().find(|s| s.session_id == sid).cloned()
         {
             self.active_backend = summary.active_backend;
             self.model = summary.model;
             self.acp_agent = summary.acp_agent;
+            self.account = summary.account;
             self.autonomy_mode = summary.autonomy_mode;
             self.session_backend_known = true;
         }
@@ -1514,10 +1519,11 @@ impl TuiApp {
         backend: BackendKind,
         provider: Option<LlmProviderKind>,
     ) -> Option<(&[AdvertisedModel], &'static str)> {
+        let account = self.account_for(backend);
         let entry = self
             .provider_models
             .iter()
-            .find(|p| p.backend == backend && p.llm_provider == provider)?;
+            .find(|p| p.backend == backend && p.llm_provider == provider && p.account == account)?;
         match &entry.catalog {
             ModelCatalog::Live { models } => Some((models, "")),
             ModelCatalog::Stale { models } => Some((models, " (may be out of date)")),
@@ -1574,12 +1580,6 @@ impl TuiApp {
 
     /// Replaces the model lists. An open `Ctrl+P` keeps its row selected.
     fn set_provider_models(&mut self, providers: Vec<ProviderModels>) {
-        // Step 1: ignore per-account catalogs so the default list cannot show
-        // another account's models.
-        let providers: Vec<ProviderModels> = providers
-            .into_iter()
-            .filter(|p| p.account.is_none())
-            .collect();
         let ActiveModal::ModelMode { selected } = self.active_modal else {
             self.provider_models = providers;
             return;
@@ -1648,6 +1648,26 @@ impl TuiApp {
                 )
             }
         }
+    }
+
+    /// The account that the chat would use on `backend`: its own on its own agent,
+    /// otherwise the default account.
+    pub(crate) fn account_for(&self, backend: BackendKind) -> Option<String> {
+        self.account
+            .clone()
+            .filter(|_| backend == self.active_backend)
+    }
+
+    /// The name of the chat's account, or its folder if it is no longer set up.
+    fn account_label(&self) -> Option<String> {
+        let dir = self.account.as_deref()?;
+        let name = self.parsed_settings_config().and_then(|config| {
+            config
+                .accounts
+                .name_for_dir(self.active_backend, dir)
+                .map(str::to_string)
+        });
+        Some(escape_untrusted(name.as_deref().unwrap_or(dir)).to_string())
     }
 
     /// The model that survives `/backend`: naming the active backend again keeps it.
@@ -1730,6 +1750,7 @@ impl TuiApp {
                 target_acp_agent: acp_agent,
                 target_reasoning_effort: None,
                 reason: Some("manual handoff".to_string()),
+                target_account: None,
             });
         }
         Some(ClientCommand::SetSessionBackend {
@@ -2593,8 +2614,10 @@ impl TuiApp {
                 active_backend,
                 model,
                 acp_agent,
+                account,
                 ..
             } => {
+                self.account = account;
                 self.session_id = Some(session_id);
                 self.autonomy_mode = autonomy_mode;
                 self.active_backend = active_backend;
@@ -2618,6 +2641,7 @@ impl TuiApp {
                     self.active_backend = summary.active_backend;
                     self.model = summary.model;
                     self.acp_agent = summary.acp_agent;
+                    self.account = summary.account;
                     self.autonomy_mode = summary.autonomy_mode;
                     self.session_backend_known = true;
                 }
@@ -3544,6 +3568,14 @@ impl TuiApp {
     }
 
     fn status_backend_label(&self) -> String {
+        let label = self.status_model_label();
+        match self.account_label() {
+            Some(account) => format!("{label} @ {account}"),
+            None => label,
+        }
+    }
+
+    fn status_model_label(&self) -> String {
         if self.active_backend == BackendKind::Acp {
             return match self
                 .acp_agent
@@ -6292,6 +6324,7 @@ mod tests {
             event: ServerEvent::SessionList {
                 sessions: vec![
                     zeal_protocol::SessionSummary {
+                        account: None,
                         session_id: "s1".to_string(),
                         title: "First".to_string(),
                         workspace_root: ".".to_string(),
@@ -6306,6 +6339,7 @@ mod tests {
                         created_at: 1,
                     },
                     zeal_protocol::SessionSummary {
+                        account: None,
                         session_id: "s2".to_string(),
                         title: "Second".to_string(),
                         workspace_root: ".".to_string(),
@@ -6664,6 +6698,7 @@ mod tests {
             .expect("time")
             .as_secs() as i64;
         app.apply_event(live(ServerEvent::SessionUpdated {
+            account: None,
             session_id: "s1".to_string(),
             autonomy_mode: AutonomyMode::Supervised,
             active_backend: BackendKind::Codex,
@@ -7609,6 +7644,7 @@ mod tests {
             11,
             ServerEvent::SessionList {
                 sessions: vec![SessionSummary {
+                    account: None,
                     session_id: "s1".to_string(),
                     title: "Main Session".to_string(),
                     workspace_root: "/repo".to_string(),
@@ -7925,6 +7961,7 @@ mod tests {
 
     fn make_session(id: &str, title: &str) -> zeal_protocol::SessionSummary {
         zeal_protocol::SessionSummary {
+            account: None,
             session_id: id.to_string(),
             title: title.to_string(),
             workspace_root: ".".to_string(),
@@ -8692,6 +8729,7 @@ mod tests {
             event: ServerEvent::SessionList {
                 sessions: (0..4)
                     .map(|i| SessionSummary {
+                        account: None,
                         session_id: format!("s{i}"),
                         title: format!("Session {i}"),
                         workspace_root: "/repo".to_string(),
@@ -9486,6 +9524,7 @@ mod tests {
             session_id: "s1".to_string(),
             seq: 3,
             event: ServerEvent::SessionUpdated {
+                account: None,
                 session_id: "s1".to_string(),
                 autonomy_mode: AutonomyMode::Supervised,
                 active_backend: BackendKind::Codex,
@@ -9501,6 +9540,7 @@ mod tests {
             session_id: "s1".to_string(),
             seq: 4,
             event: ServerEvent::SessionUpdated {
+                account: None,
                 session_id: "s1".to_string(),
                 autonomy_mode: AutonomyMode::Supervised,
                 active_backend: BackendKind::Claude,
@@ -9549,6 +9589,7 @@ mod tests {
             seq: 0,
             event: ServerEvent::SessionList {
                 sessions: vec![SessionSummary {
+                    account: None,
                     session_id: "s2".to_string(),
                     title: "Resumed".to_string(),
                     workspace_root: "C:\\repo".to_string(),
@@ -9584,6 +9625,27 @@ mod tests {
         app.active_backend = BackendKind::Acp;
         app.acp_agent = Some("agy".to_string());
         assert_eq!(app.status_backend_label(), "acp/agy");
+    }
+
+    #[test]
+    fn a_chat_on_an_account_shows_it_and_stays_on_it() {
+        let mut app = TuiApp::new(ConnectionMode::Daemon, Some("s1".to_string()));
+        app.apply_event(live(ServerEvent::SessionUpdated {
+            session_id: "s1".to_string(),
+            autonomy_mode: AutonomyMode::Supervised,
+            active_backend: BackendKind::Claude,
+            model: None,
+            acp_agent: None,
+            reasoning_effort: None,
+            account: Some("work-folder".to_string()),
+        }));
+        assert_eq!(app.status_backend_label(), "claude/default @ work-folder");
+        // A handoff keeps the account only on the same agent.
+        assert_eq!(
+            app.account_for(BackendKind::Claude).as_deref(),
+            Some("work-folder")
+        );
+        assert_eq!(app.account_for(BackendKind::Codex), None);
     }
 
     #[test]

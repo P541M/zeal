@@ -1,5 +1,6 @@
 //! Core session state, event store, config, and orchestration engine for Zeal.
 
+mod account;
 pub mod acl;
 mod activity;
 pub mod bridge;

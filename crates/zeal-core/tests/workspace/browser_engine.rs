@@ -212,6 +212,7 @@ impl Harness {
         let outcome = engine
             .handle_command(
                 ClientCommand::CreateSession {
+                    account: None,
                     workspace_root: ws.to_string_lossy().into_owned(),
                     title: None,
                     backend: Some(backend),

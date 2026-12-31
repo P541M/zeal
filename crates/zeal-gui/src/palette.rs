@@ -1438,6 +1438,7 @@ mod tests {
     #[test]
     fn unchanged_background_refresh_does_not_overwrite_scroll_state() {
         let session = |id: &str, title: &str| SessionSummary {
+            account: None,
             session_id: id.to_string(),
             title: title.to_string(),
             workspace_root: "/repo".to_string(),

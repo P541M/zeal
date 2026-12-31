@@ -1,6 +1,6 @@
 //! Shared OS sandbox policy construction and temp-directory management (D20).
 
-use crate::config::SandboxSettings;
+use crate::config::{AccountsConfig, SandboxSettings};
 use crate::permissions::canonicalize_with_ancestors;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -375,6 +375,27 @@ pub(crate) fn build_terminal_sandbox_policy(
     session_id: &str,
 ) -> SandboxPolicy {
     build_sandbox_policy_with_mode(settings, settings.mode, None, cwd, state_dir, session_id)
+}
+
+/// Narrows the policy of an agent run to its CLI account (D20). With a named account, only
+/// that folder is agent state, not `~/.claude` or `~/.codex`. The folders of all other named
+/// accounts cannot be read.
+pub(crate) fn apply_account(
+    policy: &mut SandboxPolicy,
+    accounts: &AccountsConfig,
+    account: Option<&str>,
+) {
+    for (_, _, dir) in accounts.all_entries() {
+        if account.is_none_or(|own| dir.to_string_lossy() != own) {
+            policy.denied_read_paths.push(dir.to_path_buf());
+        }
+    }
+    if let Some(dir) = account.map(PathBuf::from) {
+        let state = std::mem::take(&mut policy.always_writable_roots);
+        policy.fixed_roots.retain(|root| !state.contains(root));
+        policy.fixed_roots.push(dir.clone());
+        policy.always_writable_roots.push(dir);
+    }
 }
 
 /// Builds a [`SandboxPolicy`] for a delegated subagent.
