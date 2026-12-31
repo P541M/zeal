@@ -1208,3 +1208,256 @@ async fn acp_parses_structured_plan_updates() {
     assert_eq!(entries[1].active_form.as_deref(), Some("Wiring replay"));
     assert_eq!(entries[2].status, PlanEntryStatus::Pending);
 }
+
+#[tokio::test(start_paused = true)]
+async fn acp_bounds_startup_stages_without_timing_out_prompt_or_permission() {
+    use zeal_agents::acp::run_acp_protocol_with_timeouts;
+
+    let startup_timeout = Duration::from_millis(120);
+
+    // 1. Silent during initialize and session both time out with stage label.
+    for (respond_init, expected_stage) in [(false, "initialize"), (true, "session")] {
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let (client_read, client_write) = tokio::io::split(client_io);
+
+        let mock = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let _ = read_json_line(&mut reader).await;
+            if respond_init {
+                server_write
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+                    .await
+                    .unwrap();
+                let _ = read_json_line(&mut reader).await;
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let on_perm: PermissionCallback = Arc::new(|_| {
+            Box::pin(async {
+                BackendPermissionReply::Deny {
+                    message: "unused".into(),
+                }
+            })
+        });
+        let err = run_acp_protocol_with_timeouts(
+            BufReader::new(client_read),
+            client_write,
+            sample_req(PathBuf::from("C:\\repo"), None),
+            ev_tx,
+            on_perm,
+            zeal_agents::acp::DEFAULT_ACP_PERMISSION_TIMEOUT,
+            startup_timeout,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expected ACP startup timeout");
+        mock.abort();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("timed out during startup") && msg.contains(expected_stage),
+            "expected timeout naming {expected_stage}, got: {msg}"
+        );
+    }
+
+    // 2. Long active session/prompt work and permission wait far beyond startup_timeout succeed.
+    let (client_io2, server_io2) = tokio::io::duplex(32 * 1024);
+    let (server_read2, mut server_write2) = tokio::io::split(server_io2);
+    let (client_read2, client_write2) = tokio::io::split(client_io2);
+    let mock2 = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read2);
+        let _ = read_json_line(&mut reader).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"run\"},\"options\":[{\"optionId\":\"allow\",\"kind\":\"allow_once\"},{\"optionId\":\"reject\",\"kind\":\"reject_once\"}]}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        server_write2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n")
+            .await
+            .unwrap();
+    });
+    let on_perm2: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            BackendPermissionReply::Allow {
+                updated_input: None,
+            }
+        })
+    });
+    let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+    run_acp_protocol_with_timeouts(
+        BufReader::new(client_read2),
+        client_write2,
+        sample_req(PathBuf::from("C:\\repo"), None),
+        ev_tx2,
+        on_perm2,
+        zeal_agents::acp::DEFAULT_ACP_PERMISSION_TIMEOUT,
+        startup_timeout,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("active ACP prompt and permission wait must not hit startup timeout");
+    mock2.await.expect("mock2");
+}
+
+#[tokio::test]
+async fn acp_cancels_promptly_on_blocked_write_and_silent_child() {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+    use zeal_agents::acp::run_acp_protocol_with_timeouts;
+
+    struct SwitchablePendingWriter {
+        block: Arc<std::sync::atomic::AtomicBool>,
+        inner: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    }
+    impl AsyncWrite for SwitchablePendingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.block.load(std::sync::atomic::Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.block.load(std::sync::atomic::Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    // 1. Blocked session/cancel write during active prompt cancels within ~250ms.
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let block_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let block_trig = Arc::clone(&block_flag);
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-block\"}}\n")
+            .await
+            .unwrap();
+        let _ = read_json_line(&mut reader).await;
+        let _ = ready_tx.send(());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    let cancel = CancellationToken::new();
+    let cancel_trig = cancel.clone();
+    tokio::spawn(async move {
+        let _ = ready_rx.await;
+        block_trig.store(true, std::sync::atomic::Ordering::SeqCst);
+        cancel_trig.cancel();
+    });
+    let (ev_tx, _ev_rx) = mpsc::channel(8);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let t0 = tokio::time::Instant::now();
+    let err = run_acp_protocol_with_timeouts(
+        BufReader::new(client_read),
+        SwitchablePendingWriter {
+            block: block_flag,
+            inner: client_write,
+        },
+        sample_req(PathBuf::from("C:\\repo"), None),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        cancel,
+    )
+    .await
+    .expect_err("blocked session/cancel must finish promptly");
+    mock.abort();
+    assert!(matches!(err, AgentError::Cancelled), "got {err:?}");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // 2. Controlled silent ACP child times out and cleans up promptly.
+    let ws = tempfile::TempDir::new().expect("ws tempdir");
+    let bin_dir = tempfile::TempDir::new().expect("bin tempdir");
+    #[cfg(windows)]
+    let script_path = {
+        let p = bin_dir.path().join("silent_acp.cmd");
+        std::fs::write(&p, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").expect("write");
+        p
+    };
+    #[cfg(not(windows))]
+    let script_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = bin_dir.path().join("silent_acp.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 30\n").expect("write");
+        let mut perms = std::fs::metadata(&p).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).expect("chmod");
+        p
+    };
+    let backend = AcpBackend::new(AcpAgentConfig {
+        name: "silent-acp".to_string(),
+        command: script_path,
+        args: Vec::new(),
+        env: Vec::new(),
+        permission_timeout: Duration::from_secs(5),
+    })
+    .with_startup_timeout(Duration::from_millis(150));
+    let (ev_tx2, _ev_rx2) = mpsc::channel(8);
+    let on_perm2: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let t1 = tokio::time::Instant::now();
+    let mut trusted_req = sample_req(ws.path().to_path_buf(), None);
+    trusted_req.project_config_trusted = true;
+    let err2 = backend
+        .run_turn(
+            trusted_req,
+            ev_tx2,
+            on_perm2,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("silent ACP child must time out");
+    assert!(
+        err2.to_string().contains("timed out during startup")
+            && err2.to_string().contains("initialize"),
+        "got {err2}"
+    );
+    assert!(t1.elapsed() < Duration::from_secs(5));
+}

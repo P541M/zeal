@@ -547,7 +547,9 @@ impl ZealGuiApp {
                             || app.pending_file_query.is_some()
                         {
                             ACTIVE_TICK_TIMEOUT
-                        } else if app.state.thinking_started_at.is_some() {
+                        } else if app.state.thinking_started_at.is_some()
+                            || (app.state.streaming && app.state.turn_started_at.is_some())
+                        {
                             if app.state.appearance.reduced_motion {
                                 REDUCED_MOTION_TICK_TIMEOUT
                             } else {
@@ -667,7 +669,10 @@ impl ZealGuiApp {
         if projects_listed {
             self.probe_projects(cx);
         }
-        if changed || self.state.thinking_started_at.is_some() {
+        if changed
+            || self.state.thinking_started_at.is_some()
+            || (self.state.streaming && self.state.turn_started_at.is_some())
+        {
             cx.notify();
         }
         left
@@ -952,9 +957,10 @@ impl ZealGuiApp {
 
     pub(crate) fn stop_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(command) = self.state.stop_turn()
-            && !self.send(command)
+            && !self.send(command.clone())
+            && let ClientCommand::CancelTurn { session_id } = command
         {
-            self.state.cancelling = false;
+            self.state.clear_pending_cancel(&session_id);
         }
         cx.notify();
     }

@@ -2462,8 +2462,8 @@ pub struct GuiState {
     pub reconnecting: bool,
     /// Why the daemon said that it stops.
     pub daemon_stopping: Option<String>,
-    /// The user stopped the turn, and it has not ended yet.
-    pub cancelling: bool,
+    /// Sessions where the user requested Stop and an authoritative ending has not arrived yet.
+    pending_cancels: HashSet<String>,
     /// A retry or continuation was sent and has not started yet.
     pub recovery_sent: bool,
     pub queued_messages: QueuedMessages,
@@ -2674,7 +2674,7 @@ impl GuiState {
             can_reconnect: true,
             reconnecting: false,
             daemon_stopping: None,
-            cancelling: false,
+            pending_cancels: HashSet::new(),
             recovery_sent: false,
             queued_messages: QueuedMessages::default(),
             pending_submission: None,
@@ -4430,10 +4430,52 @@ impl GuiState {
     }
 
     fn reset_turn_progress(&mut self) {
-        self.cancelling = false;
+        if let Some(active) = self.active_session_id.as_deref() {
+            self.pending_cancels.remove(active);
+        }
         self.recovery_sent = false;
         self.last_turn_error = None;
         self.queued_messages.clear();
+    }
+
+    /// Whether the active session has a pending Stop request awaiting an authoritative ending.
+    #[must_use]
+    pub fn is_cancelling(&self) -> bool {
+        self.active_session_id
+            .as_deref()
+            .is_some_and(|sid| self.pending_cancels.contains(sid))
+    }
+
+    /// Whether `session_id` has a pending Stop request awaiting an authoritative ending.
+    #[must_use]
+    pub fn is_session_cancelling(&self, session_id: &str) -> bool {
+        self.pending_cancels.contains(session_id)
+    }
+
+    /// Clears a pending Stop request for `session_id` (e.g. if sending `CancelTurn` failed).
+    pub fn clear_pending_cancel(&mut self, session_id: &str) {
+        self.pending_cancels.remove(session_id);
+    }
+
+    /// Whether the active turn is running and has not emitted any thinking, text, or tool output yet.
+    #[must_use]
+    pub fn waiting_for_first_event(&self) -> bool {
+        if !self.streaming || self.is_cancelling() || !self.pending_approvals.is_empty() {
+            return false;
+        }
+        !self
+            .blocks
+            .iter()
+            .rev()
+            .take_while(|block| !matches!(block, ChatBlock::User(_)))
+            .any(|block| {
+                matches!(
+                    block,
+                    ChatBlock::Assistant { .. }
+                        | ChatBlock::ToolGroup(_)
+                        | ChatBlock::SubagentCard { .. }
+                )
+            })
     }
 
     /// Records a prompt that was just sent, so that it is not lost if it does not arrive.
@@ -4622,11 +4664,11 @@ impl GuiState {
 
     /// The command that stops the running turn and what waits behind it.
     pub fn stop_turn(&mut self) -> Option<ClientCommand> {
-        if !self.streaming || self.cancelling || self.disconnected.is_some() {
+        if !self.streaming || self.is_cancelling() || self.disconnected.is_some() {
             return None;
         }
         let session_id = self.active_session_id.clone()?;
-        self.cancelling = true;
+        self.pending_cancels.insert(session_id.clone());
         Some(ClientCommand::CancelTurn { session_id })
     }
 
@@ -4711,6 +4753,7 @@ impl GuiState {
             None => reason,
         });
         self.reconnecting = false;
+        self.pending_cancels.clear();
         self.reset_turn_progress();
         self.restore_submission();
         self.pending_approvals.clear();
@@ -6785,7 +6828,7 @@ impl GuiState {
     #[must_use]
     pub fn live_thinking_block(&self) -> Option<usize> {
         self.thinking_started_at?;
-        if !self.streaming || self.cancelling || !self.pending_approvals.is_empty() {
+        if !self.streaming || self.is_cancelling() || !self.pending_approvals.is_empty() {
             return None;
         }
         self.blocks.iter().rposition(|block| {
@@ -9369,6 +9412,24 @@ impl GuiState {
                 | ServerEvent::UsageReport { .. }
         );
 
+        if !envelope.session_id.is_empty()
+            && matches!(
+                &envelope.event,
+                ServerEvent::TurnCompleted
+                    | ServerEvent::TurnCancelled
+                    | ServerEvent::TurnSummary { .. }
+                    | ServerEvent::TurnInterrupted { .. }
+                    | ServerEvent::Error { .. }
+            )
+            || (!envelope.session_id.is_empty()
+                && matches!(
+                    &envelope.event,
+                    ServerEvent::AgentStateChanged { state } if state == "idle"
+                ))
+        {
+            self.pending_cancels.remove(&envelope.session_id);
+        }
+
         if !is_global
             && !envelope.session_id.is_empty()
             && self.active_session_id.as_deref() != Some(envelope.session_id.as_str())
@@ -9508,6 +9569,8 @@ impl GuiState {
                 }
                 self.session_drafts
                     .retain(|sid, _| sessions.iter().any(|s| s.session_id == *sid));
+                self.pending_cancels
+                    .retain(|sid| sessions.iter().any(|s| s.session_id == *sid));
                 if let Some(active) = self.active_session_id.as_deref()
                     && let Some(s) = sessions.iter().find(|s| s.session_id == active)
                 {
@@ -9592,7 +9655,9 @@ impl GuiState {
                         self.turn_started_at = Some(Instant::now());
                     }
                 } else if state == "idle" {
-                    self.cancelling = false;
+                    if let Some(active) = self.active_session_id.as_deref() {
+                        self.pending_cancels.remove(active);
+                    }
                     self.streaming = false;
                     self.turn_started_at = None;
                     self.thinking_started_at = None;
@@ -9992,7 +10057,9 @@ impl GuiState {
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.thinking_started_at = None;
-                self.cancelling = false;
+                if let Some(active) = self.active_session_id.as_deref() {
+                    self.pending_cancels.remove(active);
+                }
                 self.recovery_sent = false;
                 self.turn_outcome = match kind {
                     zeal_protocol::TurnFailureKind::Interrupted
@@ -10043,7 +10110,9 @@ impl GuiState {
             }
             ServerEvent::CommandRejected { reason } => {
                 self.in_flight = None;
-                self.cancelling = false;
+                if let Some(active) = self.active_session_id.as_deref() {
+                    self.pending_cancels.remove(active);
+                }
                 self.recovery_sent = false;
                 if self.replaying || self.awaiting_session_create {
                     self.replaying = false;

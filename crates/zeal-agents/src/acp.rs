@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -67,13 +65,24 @@ pub fn builtin_acp_presets() -> Vec<AcpAgentConfig> {
 #[derive(Debug, Clone)]
 pub struct AcpBackend {
     config: AcpAgentConfig,
+    startup_timeout: Duration,
 }
 
 impl AcpBackend {
     /// Creates a new [`AcpBackend`] using `config`.
     #[must_use]
     pub fn new(config: AcpAgentConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            startup_timeout: crate::DEFAULT_STARTUP_TIMEOUT,
+        }
+    }
+
+    /// Overrides the startup handshake timeout (`initialize`, `session/new|load`).
+    #[must_use]
+    pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
+        self
     }
 
     /// Returns the agent configuration.
@@ -508,7 +517,8 @@ impl AgentBackend for AcpBackend {
                 })?;
             let mut stderr_pipe = managed.child_mut().stderr.take();
 
-            let stderr_task = tokio::spawn(async move {
+            let spawn_started = tokio::time::Instant::now();
+            let mut stderr_task = tokio::spawn(async move {
                 let mut buf = String::new();
                 if let Some(ref mut stderr) = stderr_pipe {
                     let _ = stderr.read_to_string(&mut buf).await;
@@ -516,20 +526,27 @@ impl AgentBackend for AcpBackend {
                 buf
             });
 
-            let proto_res = run_acp_protocol(
+            let proto_res = run_acp_protocol_with_timeouts(
                 BufReader::new(stdout),
                 stdin,
                 req,
                 event_tx,
                 on_permission,
                 self.config.permission_timeout,
+                self.startup_timeout,
                 cancel,
             )
             .await;
 
-            managed.kill_tree();
-            let _ = managed.wait().await;
-            let stderr_text = stderr_task.await.unwrap_or_default();
+            let cleanup_started = tokio::time::Instant::now();
+            let stderr_text =
+                crate::kill_wait_and_drain_stderr(&mut managed, &mut stderr_task, "ACP").await;
+            debug!(
+                total_ms = spawn_started.elapsed().as_millis() as u64,
+                cleanup_ms = cleanup_started.elapsed().as_millis() as u64,
+                ok = proto_res.is_ok(),
+                "acp turn cleanup complete"
+            );
 
             if let Err(err) = proto_res {
                 return Err(crate::with_redacted_stderr(err, &stderr_text));
@@ -546,10 +563,20 @@ enum AcpStage {
     Prompt,
 }
 
+impl AcpStage {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Init => "initialize",
+            Self::Session => "session",
+            Self::Prompt => "session/prompt",
+        }
+    }
+}
+
 /// Runs the bidirectional ACP v1 JSON-RPC 2.0 protocol over generic async streams.
 pub async fn run_acp_protocol<R, W>(
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     req: BackendTurnRequest,
     event_tx: mpsc::Sender<BackendEvent>,
     on_permission: PermissionCallback,
@@ -560,6 +587,45 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    run_acp_protocol_with_timeouts(
+        reader,
+        writer,
+        req,
+        event_tx,
+        on_permission,
+        permission_timeout,
+        crate::DEFAULT_STARTUP_TIMEOUT,
+        cancel,
+    )
+    .await
+}
+
+/// Runs the ACP v1 JSON-RPC 2.0 protocol with an explicit startup handshake timeout.
+///
+/// The startup deadline covers `initialize` and `session/new|load`. Once
+/// `session/prompt` is sent, reads are unbounded so active model work and tools
+/// never time out prematurely; permission waits respect `permission_timeout`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_acp_protocol_with_timeouts<R, W>(
+    mut reader: R,
+    mut writer: W,
+    req: BackendTurnRequest,
+    event_tx: mpsc::Sender<BackendEvent>,
+    on_permission: PermissionCallback,
+    permission_timeout: Duration,
+    startup_timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(), AgentError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let proto_started = tokio::time::Instant::now();
+    let startup_deadline = if startup_timeout == Duration::MAX {
+        None
+    } else {
+        proto_started.checked_add(startup_timeout)
+    };
     let init_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -573,7 +639,15 @@ where
             }
         }
     });
-    write_jsonrpc(&mut writer, &init_req).await?;
+    crate::write_json_line_cancellable(
+        &mut writer,
+        &init_req,
+        crate::remaining_deadline_timeout(startup_deadline),
+        &cancel,
+        "ACP",
+        "initialize",
+    )
+    .await?;
 
     let mut stage = AcpStage::Init;
     let mut active_session_id: Option<String> = None;
@@ -582,20 +656,59 @@ where
 
     loop {
         line.clear();
-        let read_res = tokio::select! {
-            () = cancel.cancelled() => {
-                if let Some(sid) = active_session_id.as_deref() {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        send_session_cancel(&mut writer, sid),
-                    ).await;
+        let read_res = if stage != AcpStage::Prompt
+            && let Some(deadline) = startup_deadline
+        {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    if let Some(sid) = active_session_id.as_deref() {
+                        best_effort_session_cancel(&mut writer, sid).await;
+                    }
+                    debug!(
+                        stage = stage.label(),
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "acp turn cancelled during startup"
+                    );
+                    return Err(AgentError::Cancelled);
                 }
-                return Err(AgentError::Cancelled);
+                () = tokio::time::sleep_until(deadline) => {
+                    debug!(
+                        stage = stage.label(),
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "acp startup timed out"
+                    );
+                    return Err(AgentError::Protocol(format!(
+                        "ACP timed out during startup waiting for {} response after {}",
+                        stage.label(),
+                        crate::format_timeout_duration(startup_timeout),
+                    )));
+                }
+                res = reader.read_line(&mut line) => res,
             }
-            res = reader.read_line(&mut line) => res,
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    if let Some(sid) = active_session_id.as_deref() {
+                        best_effort_session_cancel(&mut writer, sid).await;
+                    }
+                    debug!(
+                        stage = stage.label(),
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "acp turn cancelled"
+                    );
+                    return Err(AgentError::Cancelled);
+                }
+                res = reader.read_line(&mut line) => res,
+            }
         };
 
-        let bytes = read_res?;
+        let bytes = match read_res {
+            Ok(n) => n,
+            Err(_) if cancel.is_cancelled() => return Err(AgentError::Cancelled),
+            Err(err) => return Err(AgentError::Io(err)),
+        };
         if bytes == 0 {
             break;
         }
@@ -620,13 +733,24 @@ where
             && let Some(resp_id) = id
         {
             if let Some(err_obj) = msg.get("error") {
+                let raw = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err_obj.to_string());
+                let detail = zeal_protocol::redact_secrets(&raw);
                 return Err(AgentError::Protocol(format!(
-                    "ACP RPC error on id {resp_id}: {err_obj}"
+                    "ACP {} error: {detail}",
+                    stage.label()
                 )));
             }
             let result = msg.get("result").unwrap_or(&Value::Null);
             match (stage, resp_id.as_i64()) {
                 (AcpStage::Init, Some(1)) => {
+                    debug!(
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "acp initialize acknowledged"
+                    );
                     let supports_load = result
                         .pointer("/agentCapabilities/loadSession")
                         .and_then(Value::as_bool)
@@ -670,10 +794,22 @@ where
                             }
                         })
                     };
-                    write_jsonrpc(&mut writer, &session_req).await?;
+                    crate::write_json_line_cancellable(
+                        &mut writer,
+                        &session_req,
+                        crate::remaining_deadline_timeout(startup_deadline),
+                        &cancel,
+                        "ACP",
+                        "session",
+                    )
+                    .await?;
                     stage = AcpStage::Session;
                 }
                 (AcpStage::Session, Some(2)) => {
+                    debug!(
+                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                        "acp session acknowledged"
+                    );
                     let sid = result
                         .get("sessionId")
                         .and_then(Value::as_str)
@@ -699,7 +835,15 @@ where
                             "prompt": [{ "type": "text", "text": req.prompt }],
                         }
                     });
-                    write_jsonrpc(&mut writer, &prompt_req).await?;
+                    crate::write_json_line_cancellable(
+                        &mut writer,
+                        &prompt_req,
+                        crate::WRITE_TIMEOUT,
+                        &cancel,
+                        "ACP",
+                        "session/prompt",
+                    )
+                    .await?;
                     stage = AcpStage::Prompt;
                 }
                 (AcpStage::Prompt, Some(3)) => {
@@ -729,7 +873,15 @@ where
                         "message": format!("unsupported client method '{m}'"),
                     }
                 });
-                write_jsonrpc(&mut writer, &err_resp).await?;
+                crate::write_json_line_cancellable(
+                    &mut writer,
+                    &err_resp,
+                    crate::WRITE_TIMEOUT,
+                    &cancel,
+                    "ACP",
+                    "unsupported method error",
+                )
+                .await?;
                 continue;
             }
 
@@ -742,21 +894,16 @@ where
 
             let reply_fut = on_permission(query);
             let reply = tokio::select! {
+                biased;
                 () = cancel.cancelled() => {
                     let cancelled = json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": { "outcome": { "outcome": "cancelled" } },
                     });
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        write_jsonrpc(&mut writer, &cancelled),
-                    ).await;
+                    crate::best_effort_write_json_line(&mut writer, &cancelled, "ACP").await;
                     if let Some(sid) = active_session_id.as_deref() {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(250),
-                            send_session_cancel(&mut writer, sid),
-                        ).await;
+                        best_effort_session_cancel(&mut writer, sid).await;
                     }
                     return Err(AgentError::Cancelled);
                 }
@@ -769,15 +916,9 @@ where
                                 "id": req_id,
                                 "result": { "outcome": { "outcome": "cancelled" } },
                             });
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(250),
-                                write_jsonrpc(&mut writer, &cancelled),
-                            ).await;
+                            crate::best_effort_write_json_line(&mut writer, &cancelled, "ACP").await;
                             if let Some(sid) = active_session_id.as_deref() {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(250),
-                                    send_session_cancel(&mut writer, sid),
-                                ).await;
+                                best_effort_session_cancel(&mut writer, sid).await;
                             }
                             return Err(AgentError::PermissionTimeout);
                         }
@@ -791,7 +932,15 @@ where
                 "id": req_id,
                 "result": { "outcome": outcome },
             });
-            write_jsonrpc(&mut writer, &response).await?;
+            crate::write_json_line_cancellable(
+                &mut writer,
+                &response,
+                crate::WRITE_TIMEOUT,
+                &cancel,
+                "ACP",
+                "permission response",
+            )
+            .await?;
             continue;
         }
 
@@ -810,11 +959,15 @@ where
         }
     }
 
-    let _ = writer.shutdown().await;
+    crate::best_effort_shutdown(&mut writer).await;
     if !saw_completed {
-        return Err(AgentError::Protocol(
-            "ACP stream ended before session/prompt completed".to_string(),
-        ));
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        return Err(AgentError::Protocol(format!(
+            "ACP stream ended before session/prompt completed (stage: {})",
+            stage.label()
+        )));
     }
     Ok(())
 }
@@ -1062,31 +1215,17 @@ fn map_session_update(params: &Value) -> Vec<BackendEvent> {
     }
 }
 
-async fn send_session_cancel<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    session_id: &str,
-) -> Result<(), AgentError> {
-    write_jsonrpc(
+async fn best_effort_session_cancel<W: AsyncWrite + Unpin>(writer: &mut W, session_id: &str) {
+    crate::best_effort_write_json_line(
         writer,
         &json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
             "params": { "sessionId": session_id },
         }),
+        "ACP",
     )
-    .await
-}
-
-async fn write_jsonrpc<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    value: &Value,
-) -> Result<(), AgentError> {
-    let mut encoded = serde_json::to_string(value)
-        .map_err(|err| AgentError::Protocol(format!("failed to encode ACP JSON-RPC: {err}")))?;
-    encoded.push('\n');
-    writer.write_all(encoded.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
+    .await;
 }
 
 #[cfg(test)]
