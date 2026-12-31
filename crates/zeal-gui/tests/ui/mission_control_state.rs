@@ -6,9 +6,10 @@ use zeal_gui::actions::{
 };
 use zeal_gui::palette::PaletteAction;
 use zeal_gui::right_pane::{
-    DiffPanelState, FILE_PAGE_LINES, MAX_AUTO_EXPANDED_FILES, ReviewNoteTone, ReviewRow,
-    RightPaneTab, anchored_review_scroll_index, build_terminal_input_command,
-    file_diff_line_counts, numbered_lines, selected_diff_lines_mention, selected_diff_lines_text,
+    DiffPanelState, FILE_PAGE_LINES, MAX_AUTO_EXPANDED_FILES, MAX_HIGHLIGHT_LINE_BYTES,
+    ReviewNoteTone, ReviewRow, RightPaneTab, anchored_review_scroll_index,
+    build_terminal_input_command, file_diff_line_counts, numbered_lines,
+    selected_diff_lines_mention, selected_diff_lines_text, should_highlight_diff_line,
     whole_diff_text,
 };
 use zeal_gui::state::{AttachedFile, ChatBlock, GuiState, PendingWorktreePrompt};
@@ -5994,38 +5995,46 @@ fn review_rows_virtualize_large_and_multiple_expanded_files_with_wrapping_and_ex
     assert_eq!(large_diff_lines.len(), 1250);
     assert_eq!(second_diff_lines.len(), 2);
 
-    // The 600-char line is NOT truncated at 500 chars and is selected as widest_diff_row.
-    let widest_idx = rows
-        .widest_diff_row
-        .expect("widest row in horizontal scroll");
-    match &rows.rows[widest_idx] {
+    // The 600-char line is NOT truncated at 500 chars; widest_diff_cols covers it and measure_row
+    // points to a cheap HunkHeader row instead of shaping the longest diff line.
+    let widest_cols = rows
+        .widest_diff_cols
+        .expect("widest cols in horizontal scroll");
+    assert!(widest_cols > 600);
+    let measure_idx = rows.measure_row.expect("cheap measure row");
+    assert!(matches!(
+        rows.rows[measure_idx],
+        ReviewRow::HunkHeader { .. }
+    ));
+    let line_42 = rows
+        .rows
+        .iter()
+        .find(|r| matches!(r, ReviewRow::DiffLine { file_path, line_row: 42, .. } if file_path == "src/large.rs"))
+        .expect("line 42 present");
+    match line_42 {
         ReviewRow::DiffLine {
-            file_path,
-            line_row,
-            continued,
+            part,
             gutter_digits,
             text,
             ..
         } => {
-            assert_eq!(file_path, "src/large.rs");
-            assert_eq!(*line_row, 42);
-            assert!(!continued);
+            assert_eq!(*part, 0);
             assert_eq!(*gutter_digits, 4);
             assert!(text.starts_with("    let very_long_identifier = \""));
             assert!(text.len() > 600);
         }
-        other => panic!("expected DiffLine as widest row, got {other:?}"),
+        other => panic!("expected DiffLine, got {other:?}"),
     }
 
     // Protected failure and loading explanations are preserved as FileNote rows.
     assert!(rows.rows.iter().any(|r| matches!(
         r,
-        ReviewRow::FileNote { file_path, text, tone: ReviewNoteTone::Warning }
+        ReviewRow::FileNote { file_path, text, tone: ReviewNoteTone::Warning, .. }
             if file_path == "src/protected.env" && text.contains("Protected path")
     )));
     assert!(rows.rows.iter().any(|r| matches!(
         r,
-        ReviewRow::FileNote { file_path, text, tone: ReviewNoteTone::Muted }
+        ReviewRow::FileNote { file_path, text, tone: ReviewNoteTone::Muted, .. }
             if file_path == "src/loading.rs" && text == "Loading diff…"
     )));
     // Binary, oversized, and conflicted entries remain ChangeFile rows with their unavailable tags.
@@ -6043,12 +6052,12 @@ fn review_rows_virtualize_large_and_multiple_expanded_files_with_wrapping_and_ex
     assert!(std::sync::Arc::ptr_eq(&rows, &cached_again));
 
     // Enabling word wrap splits the long line into continuation rows sharing line_row 42,
-    // and clears widest_diff_row since FitList handles wrapped rows.
+    // and clears widest_diff_cols since FitList handles wrapped rows.
     prefs.word_wrap = true;
     prefs.tab_width = 2;
     let wrapped = diffs.review_rows(60, &prefs);
     assert!(!std::sync::Arc::ptr_eq(&rows, &wrapped));
-    assert_eq!(wrapped.widest_diff_row, None);
+    assert_eq!(wrapped.widest_diff_cols, None);
     let line_42_rows: Vec<_> = wrapped
         .rows
         .iter()
@@ -6063,17 +6072,14 @@ fn review_rows_virtualize_large_and_multiple_expanded_files_with_wrapping_and_ex
     assert!(matches!(
         line_42_rows[0],
         ReviewRow::DiffLine {
-            continued: false,
+            part: 0,
             new_line: Some(43),
             ..
         }
     ));
     assert!(matches!(
         line_42_rows[1],
-        ReviewRow::DiffLine {
-            continued: true,
-            ..
-        }
+        ReviewRow::DiffLine { part: 1, .. }
     ));
 
     // Collapse all collapses every file and keeps them closed on refresh even when expand_diffs is on.
@@ -6089,7 +6095,7 @@ fn review_rows_virtualize_large_and_multiple_expanded_files_with_wrapping_and_ex
     diffs.changes.open_new_files(true);
     assert!(diffs.changes.expanded.is_empty());
     let collapsed = diffs.review_rows(80, &FilesConfig::default());
-    assert_eq!(collapsed.widest_diff_row, None);
+    assert_eq!(collapsed.widest_diff_cols, None);
     assert_eq!(collapsed.rows.len(), 7);
 }
 
@@ -6227,7 +6233,7 @@ fn review_rows_worktree_hunks_findings_whole_lines_and_scroll_anchoring() {
             .expect("anchored across wrap toggle");
     assert!(matches!(
         &wrapped.rows[wrapped_line_idx],
-        ReviewRow::DiffLine { file_path, line_row: 1, continued: false, .. } if file_path == "src/a.rs"
+        ReviewRow::DiffLine { file_path, line_row: 1, part: 0, .. } if file_path == "src/a.rs"
     ));
 
     // Collapsing src/a.rs while scrolled inside it falls back to src/a.rs's file header row.
@@ -6240,4 +6246,263 @@ fn review_rows_worktree_hunks_findings_whole_lines_and_scroll_anchoring() {
         &collapsed.rows[fallback_idx],
         ReviewRow::WorktreeFile { path, .. } if path == "src/a.rs"
     ));
+}
+
+#[test]
+fn review_rows_mixed_unicode_width_part_anchors_wrapped_notes_keyboard_focus_and_huge_lines() {
+    // 1. Mixed ASCII (100 cols) and accented non-ASCII (60 chars -> 120 display cols):
+    // widest_diff_cols must cover the maximum display columns so the 100-char ASCII line is never
+    // clipped by measuring the narrower rendered accented line, and measure_row must stay on a cheap
+    // HunkHeader instead of shaping the huge line.
+    let mut diffs = DiffPanelState::default();
+    let checkout = SessionCheckoutIdentity {
+        mode: CheckoutMode::Local,
+        worktree_id: None,
+        path: None,
+        branch: Some("main".to_string()),
+        base_oid: None,
+        unborn: false,
+        baseline_known: true,
+    };
+    let entry = |path: &str, unavailable: Option<ChangeUnavailableReason>| SessionChangeEntry {
+        path: path.to_string(),
+        old_path: None,
+        kind: ChangeFileKind::Modified,
+        untracked: false,
+        index_only: false,
+        added_lines: unavailable.is_none().then_some(3),
+        removed_lines: unavailable.is_none().then_some(0),
+        unavailable,
+        attribution: ChangeAttribution::ChangedDuringSession,
+    };
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Summary {
+            files: vec![
+                entry("src/mixed.rs", None),
+                entry("assets/bin.dat", Some(ChangeUnavailableReason::Binary)),
+                entry("src/failed.rs", None),
+                entry("src/tail.rs", None),
+            ],
+            partial: false,
+        },
+    );
+    assert!(diffs.toggle_change_expand("src/mixed.rs"));
+    assert!(diffs.toggle_change_expand("src/failed.rs"));
+    let accented = "é".repeat(60); // 60 chars, 120 display cols (narrower in pixels than 100 ASCII)
+    let ascii = "a".repeat(100); // 100 ASCII chars, 100 display cols
+    diffs.apply_session_changes(
+        checkout.clone(),
+        SessionChangesStatus::Detail {
+            file: FileDiff {
+                path: "src/mixed.rs".to_string(),
+                status: FileDiffStatus::Modified,
+                hunks: vec![DiffHunk {
+                    id: "h-mix".to_string(),
+                    old_start: 1,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: 2,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Add,
+                            content: format!("{accented}\n"),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Add,
+                            content: format!("{ascii}\n"),
+                        },
+                    ],
+                }],
+            },
+            old_path: None,
+            index_only: false,
+            attribution: ChangeAttribution::ChangedDuringSession,
+        },
+    );
+    let long_reason = "Protected path outside allowed workspace scope: ".to_string()
+        + &"nested/secret/segment/".repeat(6);
+    diffs.changes.fail("src/failed.rs", long_reason.clone());
+
+    let mut prefs = FilesConfig::default();
+    let rows = diffs.review_rows(48, &prefs);
+    // Gutter = 2 * (3 + 1) = 8, sign = 2, max text display cols = 120 -> 130 cols.
+    assert_eq!(rows.widest_diff_cols, Some(130));
+    let measure_idx = rows.measure_row.expect("cheap measure row");
+    assert!(matches!(
+        rows.rows[measure_idx],
+        ReviewRow::HunkHeader { .. }
+    ));
+
+    // 5. Long file failure reasons wrap into multiple FileNote continuation rows (even when code wrap is off).
+    let failure_rows: Vec<_> = rows
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            ReviewRow::FileNote {
+                file_path,
+                text,
+                part,
+                tone: ReviewNoteTone::Warning,
+                ..
+            } if file_path == "src/failed.rs" => Some((*part, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(failure_rows.len() >= 3);
+    assert_eq!(failure_rows[0].0, 0);
+    assert_eq!(failure_rows[1].0, 1);
+    let joined: String = failure_rows.iter().map(|(_, t)| *t).collect();
+    assert_eq!(joined, long_reason);
+
+    // 3. Wrapped continuation scroll anchor preserves exact part index and falls back to closest.
+    prefs.word_wrap = true;
+    let narrow_wrapped = diffs.review_rows(40, &prefs);
+    let part_3_idx = narrow_wrapped
+        .rows
+        .iter()
+        .position(|r| matches!(
+            r,
+            ReviewRow::DiffLine { file_path, line_row: 1, part: 3, .. } if file_path == "src/mixed.rs"
+        ))
+        .expect("wrapped part 3 of 100-char ascii line");
+    // Refresh keeping same layout stays on exact part 3 (does not jump back to part 0).
+    let refreshed = diffs.review_rows(40, &prefs);
+    assert_eq!(
+        anchored_review_scroll_index(&narrow_wrapped.rows, &refreshed.rows, part_3_idx),
+        Some(part_3_idx)
+    );
+    // Widening viewport reduces parts to 2 (parts 0 and 1): falls back to closest part (1), not 0!
+    let wider_wrapped = diffs.review_rows(72, &prefs);
+    let closest_idx =
+        anchored_review_scroll_index(&narrow_wrapped.rows, &wider_wrapped.rows, part_3_idx)
+            .expect("fallback to closest part");
+    assert!(matches!(
+        &wider_wrapped.rows[closest_idx],
+        ReviewRow::DiffLine { file_path, line_row: 1, part: 1, .. } if file_path == "src/mixed.rs"
+    ));
+
+    // 4. Huge line highlight guard skips highlighting above MAX_HIGHLIGHT_LINE_BYTES.
+    assert!(should_highlight_diff_line("let x = 1;"));
+    assert!(should_highlight_diff_line(
+        &"a".repeat(MAX_HIGHLIGHT_LINE_BYTES)
+    ));
+    assert!(!should_highlight_diff_line(
+        &"a".repeat(MAX_HIGHLIGHT_LINE_BYTES + 1)
+    ));
+
+    // 2. Keyboard focus stepping visits all expandable files (skipping Binary) and exits cleanly.
+    let mut focus_diffs = DiffPanelState::default();
+    focus_diffs.apply_session_changes(
+        checkout,
+        SessionChangesStatus::Summary {
+            files: vec![
+                entry("src/first.rs", None),
+                entry("assets/bin.dat", Some(ChangeUnavailableReason::Binary)),
+                entry("src/last.rs", None),
+            ],
+            partial: false,
+        },
+    );
+    let focus_rows = focus_diffs.review_rows(80, &FilesConfig::default());
+    // Tab enters first focusable row (index 0: src/first.rs).
+    assert_eq!(
+        focus_diffs.step_review_focus(&focus_rows.rows, true),
+        Some(0)
+    );
+    // Next Tab skips Binary (index 1) and reaches src/last.rs (index 2).
+    assert_eq!(
+        focus_diffs.step_review_focus(&focus_rows.rows, true),
+        Some(2)
+    );
+    // Next Tab past the last row clears focus and returns None to exit the list.
+    assert_eq!(focus_diffs.step_review_focus(&focus_rows.rows, true), None);
+    assert_eq!(focus_diffs.focused_row, None);
+    // Shift+Tab entering from below lands on last focusable row (index 2).
+    assert_eq!(
+        focus_diffs.step_review_focus(&focus_rows.rows, false),
+        Some(2)
+    );
+    // Up arrow moves to index 0; another Up arrow clamps at index 0.
+    assert_eq!(
+        focus_diffs.move_review_focus_arrow(&focus_rows.rows, false),
+        Some(0)
+    );
+    assert_eq!(
+        focus_diffs.move_review_focus_arrow(&focus_rows.rows, false),
+        Some(0)
+    );
+    // Down arrow moves to index 2; another Down arrow clamps at index 2.
+    assert_eq!(
+        focus_diffs.move_review_focus_arrow(&focus_rows.rows, true),
+        Some(2)
+    );
+    assert_eq!(
+        focus_diffs.move_review_focus_arrow(&focus_rows.rows, true),
+        Some(2)
+    );
+
+    // 5b. Long worktree findings also wrap into continuation rows, and keyboard focus visits
+    // non-merged hunks while skipping merged ones.
+    let mut wt_diffs = DiffPanelState::default();
+    wt_diffs.expect_worktree(Some("wt-2".to_string()));
+    wt_diffs.apply_diff("wt-2".to_string(), sample_diff_files("h1", "h2"));
+    wt_diffs.record_merged(
+        "wt-2",
+        vec!["h1".to_string()],
+        &["src/lib.rs".to_string()],
+        1,
+    );
+    let long_comment = "This finding explains a subtle edge case in detail: ".to_string()
+        + &"important-context ".repeat(8);
+    wt_diffs.apply_review(CrossReviewSummary {
+        id: "rev-long".to_string(),
+        session_id: "s1".to_string(),
+        worktree_id: "wt-2".to_string(),
+        author_backend: BackendKind::Claude,
+        reviewer_backend: BackendKind::Codex,
+        status: "completed".to_string(),
+        findings: vec![ReviewFinding {
+            file: "src/lib.rs".to_string(),
+            line: Some(12),
+            severity: ReviewSeverity::Critical,
+            comment: long_comment.clone(),
+        }],
+        created_at: 0,
+    });
+    assert!(wt_diffs.toggle_worktree_expand("src/lib.rs"));
+    let wt_rows = wt_diffs.review_rows(48, &FilesConfig::default());
+    let finding_parts: Vec<_> = wt_rows
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            ReviewRow::Finding {
+                file_path: Some(p),
+                text,
+                part,
+                in_code_block: true,
+                ..
+            } if p == "src/lib.rs" => Some((*part, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(finding_parts.len() >= 3);
+    assert_eq!(finding_parts[0].0, 0);
+    let joined_finding: String = finding_parts.iter().map(|(_, t)| *t).collect();
+    assert!(joined_finding.contains(&long_comment));
+
+    // Keyboard focus: row 0 is WorktreeFile src/lib.rs; next skips merged h1 and lands on h2!
+    let file_row = wt_diffs
+        .step_review_focus(&wt_rows.rows, true)
+        .expect("file");
+    assert!(matches!(
+        wt_rows.rows[file_row],
+        ReviewRow::WorktreeFile { .. }
+    ));
+    let hunk_row = wt_diffs.step_review_focus(&wt_rows.rows, true).expect("h2");
+    assert!(matches!(
+        &wt_rows.rows[hunk_row],
+        ReviewRow::HunkHeader { hunk_id, .. } if hunk_id == "h2"
+    ));
+    assert_eq!(wt_diffs.step_review_focus(&wt_rows.rows, true), None);
 }
