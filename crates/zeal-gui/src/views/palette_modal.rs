@@ -408,6 +408,7 @@ pub(crate) fn render_confirmation_modal(
         pending,
         crate::actions::PendingConfirmation::HideProject { .. }
             | crate::actions::PendingConfirmation::RelocateProject { .. }
+            | crate::actions::PendingConfirmation::RemoveAccount { .. }
     );
     let offers_continue = matches!(
         pending,

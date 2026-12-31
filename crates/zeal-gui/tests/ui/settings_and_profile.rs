@@ -3174,3 +3174,41 @@ only_when_unfocused = true
             .any(|(sec, _)| *sec == SettingsSection::General)
     );
 }
+
+#[test]
+fn accounts_are_added_and_removed_through_the_saved_settings() {
+    use zeal_protocol::BackendKind;
+
+    let mut settings = zeal_gui::settings_model::SettingsViewState::default();
+    let apply = |settings: &mut zeal_gui::settings_model::SettingsViewState, raw: &str| {
+        settings.apply_settings_update(
+            SecretText::new(raw.to_string()),
+            "sha".to_string(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            false,
+        );
+    };
+    apply(&mut settings, "# mine\n");
+
+    settings.begin_account_form(BackendKind::Claude);
+    settings.account_form.name = "Work".to_string();
+    let Some(ClientCommand::UpdateSettings { raw_toml, .. }) = settings.build_add_account_command()
+    else {
+        panic!("one write");
+    };
+    assert!(raw_toml.expose().starts_with("# mine\n"));
+    assert!(raw_toml.expose().contains(".claude-work"));
+    // The form stays until the saved settings list the account.
+    assert!(settings.account_form.backend.is_some());
+    apply(&mut settings, raw_toml.expose());
+    assert!(settings.account_form.backend.is_none());
+
+    let Some(ClientCommand::UpdateSettings { raw_toml, .. }) =
+        settings.build_remove_account_command(BackendKind::Claude, "Work")
+    else {
+        panic!("one write");
+    };
+    assert!(!raw_toml.expose().contains("Work"));
+}

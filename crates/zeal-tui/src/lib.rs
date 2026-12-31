@@ -1019,11 +1019,25 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 }
                                 return UiAction::None;
                             }
-                            slash::SlashInput::ProviderLogin { backend, method } => {
+                            slash::SlashInput::ProviderLogin {
+                                backend,
+                                method,
+                                account,
+                            } => {
                                 app.take_input();
+                                let Ok(account) = app.account_named(backend, account.as_deref())
+                                else {
+                                    return UiAction::None;
+                                };
                                 return UiAction::SendCommand(
-                                    app.start_provider_login(backend, method),
+                                    app.start_provider_login(backend, method, account),
                                 );
+                            }
+                            slash::SlashInput::Account(command) => {
+                                app.take_input();
+                                return app
+                                    .run_account_command(command)
+                                    .map_or(UiAction::None, UiAction::SendCommand);
                             }
                             slash::SlashInput::ProviderLoginCancel => {
                                 app.take_input();
@@ -1033,9 +1047,12 @@ pub fn handle_terminal_event(app: &mut TuiApp, event: Event) -> UiAction {
                                 app.show_notice("No provider sign-in is active.");
                                 return UiAction::None;
                             }
-                            slash::SlashInput::ProviderLogout { backend } => {
+                            slash::SlashInput::ProviderLogout { backend, account } => {
                                 app.take_input();
-                                app.open_provider_logout_confirm(backend);
+                                if let Ok(account) = app.account_named(backend, account.as_deref())
+                                {
+                                    app.open_provider_logout_confirm(backend, account);
+                                }
                                 return UiAction::None;
                             }
                             slash::SlashInput::Usage(usage) => {
@@ -4179,7 +4196,7 @@ mod tests {
             Some("s1".to_string()),
             Theme::monochrome(),
         );
-        app.open_provider_logout_confirm(BackendKind::Codex);
+        app.open_provider_logout_confirm(BackendKind::Codex, None);
         // Ctrl or Alt with `y` is not the answer to the question.
         for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
             let action = handle_terminal_event(&mut app, press(KeyCode::Char('y'), modifiers));
@@ -4204,8 +4221,9 @@ mod tests {
         let _ = app.start_provider_login(
             BackendKind::Codex,
             zeal_protocol::ProviderLoginMethod::Browser,
+            None,
         );
-        app.open_provider_logout_confirm(BackendKind::Codex);
+        app.open_provider_logout_confirm(BackendKind::Codex, None);
         assert!(!app.is_confirming_provider_logout());
         let _ = draw_app(&app, 100, 30);
         let action =
@@ -4230,7 +4248,7 @@ mod tests {
             Some("s1".to_string()),
             Theme::monochrome(),
         );
-        let _ = app.start_provider_login(BackendKind::Codex, ProviderLoginMethod::Browser);
+        let _ = app.start_provider_login(BackendKind::Codex, ProviderLoginMethod::Browser, None);
         for (backend, login_id, phase) in [
             (BackendKind::Codex, "a", ProviderLoginPhase::Starting),
             (BackendKind::Claude, "b", ProviderLoginPhase::Starting),
@@ -4273,6 +4291,7 @@ mod tests {
             SlashInput::ProviderLogin {
                 backend: BackendKind::Claude,
                 method: ProviderLoginMethod::Browser,
+                account: None,
             }
         );
         assert_eq!(
@@ -4280,6 +4299,7 @@ mod tests {
             SlashInput::ProviderLogin {
                 backend: BackendKind::Codex,
                 method: ProviderLoginMethod::DeviceCode,
+                account: None,
             }
         );
         assert_eq!(
@@ -4290,6 +4310,7 @@ mod tests {
             parse("/logout codex", "s1", BackendKind::Codex),
             SlashInput::ProviderLogout {
                 backend: BackendKind::Codex,
+                account: None,
             }
         );
 
@@ -4298,7 +4319,8 @@ mod tests {
             Some("s1".to_string()),
             Theme::monochrome(),
         );
-        let cmd = app.start_provider_login(BackendKind::Codex, ProviderLoginMethod::DeviceCode);
+        let cmd =
+            app.start_provider_login(BackendKind::Codex, ProviderLoginMethod::DeviceCode, None);
         assert!(matches!(
             cmd,
             ClientCommand::StartProviderLogin {
@@ -4361,7 +4383,7 @@ mod tests {
         assert!(!after_close.contains("auth.example.test"), "{after_close}");
 
         // /logout opens confirmation defaulting to cancel on Esc / 'n'.
-        app.open_provider_logout_confirm(BackendKind::Claude);
+        app.open_provider_logout_confirm(BackendKind::Claude, None);
         let confirm = draw_app(&app, 80, 24);
         assert!(confirm.contains("Sign out of Claude Code"), "{confirm}");
         assert!(confirm.contains("Your Zeal chats stay"), "{confirm}");

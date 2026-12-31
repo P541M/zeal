@@ -58,6 +58,8 @@ pub struct BackendLoginState {
     pub host: Option<String>,
     pub user_code: Option<SecretText>,
     pub confirm_sign_out: bool,
+    /// Account folder the open sign-out confirmation is about. `None` is the default.
+    pub confirm_account: Option<String>,
     pub expanded: bool,
 }
 
@@ -127,16 +129,26 @@ impl ProviderLoginState {
         }
     }
 
-    /// Starts a sign-in flow for `backend` and queues `StartProviderLogin`.
+    /// Starts a sign-in flow for `account` of `backend` and queues `StartProviderLogin`.
     pub fn start_login(
         &mut self,
         backend: BackendKind,
         method: ProviderLoginMethod,
         session_id: Option<String>,
+        account: Option<String>,
     ) {
         let Some(slot) = self.slot_mut(backend) else {
             return;
         };
+        // One sign-in runs per CLI. Another account must not take over its panel.
+        if slot.is_active()
+            && slot
+                .status
+                .as_ref()
+                .is_some_and(|status| status.account != account)
+        {
+            return;
+        }
         slot.started_here = true;
         slot.opened_once = false;
         slot.pending_prompt_action = None;
@@ -149,7 +161,7 @@ impl ProviderLoginState {
                 backend,
                 method,
                 session_id,
-                account: None,
+                account,
             });
     }
 
@@ -163,9 +175,10 @@ impl ProviderLoginState {
     }
 
     /// Opens the inline sign-out confirmation for `backend`.
-    pub fn request_sign_out_confirm(&mut self, backend: BackendKind) {
+    pub fn request_sign_out_confirm(&mut self, backend: BackendKind, account: Option<String>) {
         if let Some(slot) = self.slot_mut(backend) {
             slot.confirm_sign_out = true;
+            slot.confirm_account = account;
             slot.expanded = true;
         }
     }
@@ -203,10 +216,11 @@ impl ProviderLoginState {
         slot.started_here = true;
         slot.user_code = None;
         slot.host = None;
+        let account = slot.confirm_account.take();
         self.pending_commands.push(ClientCommand::SignOutProvider {
             backend,
             session_id,
-            account: None,
+            account,
         });
     }
 
@@ -434,8 +448,13 @@ pub const fn failure_sentence(reason: ProviderLoginFailure, backend: BackendKind
 
 /// Sign-out confirmation body copy explaining machine-wide impact.
 #[must_use]
-pub fn sign_out_confirmation_text(backend: BackendKind) -> String {
+pub fn sign_out_confirmation_text(backend: BackendKind, account: Option<&str>) -> String {
     let name = provider_display_name(backend);
+    if let Some(account) = account {
+        return format!(
+            "Sign {name} account \"{account}\" out on this computer? Apps that use its folder will be signed out too, and running work on it may fail. Other accounts and your Zeal chats stay."
+        );
+    }
     format!(
         "Sign out of {name} on this computer? Terminals, editors and other apps that use this {name} account will be signed out too. Running {name} work may fail. Your Zeal chats stay."
     )

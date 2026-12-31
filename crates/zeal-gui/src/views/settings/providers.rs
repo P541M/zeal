@@ -9,7 +9,7 @@ use crate::icons::{Icon, lucide_icon, provider_brand_color, provider_logo};
 use crate::models::ProviderBrand;
 use crate::provider_login::{
     account_quota_detail, account_subtitle, cli_recovery_copy, format_relative_age,
-    provider_model_summary, quota_window_accessible_text,
+    format_reset_time, provider_model_summary, quota_window_accessible_text,
 };
 use crate::settings_model::{SettingsFocus, SettingsSection, provider_label};
 use crate::theme::{ThemeMode, ThemeTokens, font_size, radius};
@@ -18,7 +18,7 @@ use gpui::{
     Animation, AnimationExt, Context, FontWeight, IntoElement, ParentElement, Styled, anchored,
     deferred, div, point, prelude::*, px,
 };
-use zeal_core::{ProviderId, ProviderRow, provider_rows};
+use zeal_core::{ProviderId, ProviderRow, account_folder, provider_rows};
 use zeal_protocol::{
     ApiKeySource, BackendKind, CliInstallState, CliSignIn, ClientCommand, LlmProviderKind,
     ProviderAccountInfo, ProviderHealthEntry, ProviderHealthStatus, ProviderLoginMethod,
@@ -337,6 +337,7 @@ fn render_account_menu(
                         backend,
                         ProviderLoginMethod::Browser,
                         sid,
+                        None,
                     );
                     app.flush_provider_login_commands();
                     cx.notify();
@@ -362,7 +363,9 @@ fn render_account_menu(
                 move |app, _ev, window, cx| {
                     cx.stop_propagation();
                     app.dismiss_settings_menus();
-                    app.state.provider_login.request_sign_out_confirm(backend);
+                    app.state
+                        .provider_login
+                        .request_sign_out_confirm(backend, None);
                     app.sign_out_cancel_focus.focus(window);
                     cx.notify();
                 },
@@ -615,22 +618,34 @@ fn render_installed_provider_card(
             entry_sign_in,
             Some(CliSignIn::SignedOut | CliSignIn::Expired)
         );
-    let login_flow_visible = login_backend
-        .and_then(|b| app.state.provider_login.slot(b))
-        .is_some_and(|s| {
-            (s.is_active() && s.setup_status().is_none())
-                || s.confirm_sign_out
-                || s.status.as_ref().is_some_and(|st| {
-                    !st.action.is_setup()
-                        && !(st.phase == zeal_protocol::ProviderLoginPhase::Succeeded
-                            && st.action == zeal_protocol::ProviderLoginAction::SignIn
-                            && matches!(
-                                entry_sign_in,
-                                Some(CliSignIn::SignedOut | CliSignIn::Expired)
-                            ))
-                })
-        });
-    let show_inline_recovery = login_backend.is_some() && !show_branch && !login_flow_visible;
+    let slot = login_backend.and_then(|b| app.state.provider_login.slot(b));
+    // A flow of a named account must not hide the default account's sign-in.
+    let named_flow = slot.is_some_and(|s| {
+        if s.confirm_sign_out {
+            s.confirm_account.is_some()
+        } else {
+            s.status.as_ref().is_some_and(|st| st.account.is_some())
+        }
+    });
+    let login_flow_visible = slot.is_some_and(|s| {
+        (s.is_active() && s.setup_status().is_none())
+            || s.confirm_sign_out
+            || s.status.as_ref().is_some_and(|st| {
+                !st.action.is_setup()
+                    && !(st.account.is_none()
+                        && st.phase == zeal_protocol::ProviderLoginPhase::Succeeded
+                        && st.action == zeal_protocol::ProviderLoginAction::SignIn
+                        && matches!(
+                            entry_sign_in,
+                            Some(CliSignIn::SignedOut | CliSignIn::Expired)
+                        ))
+            })
+    });
+    let show_inline_recovery =
+        login_backend.is_some() && !show_branch && (!login_flow_visible || named_flow);
+    let named_accounts = login_backend.map(|backend| {
+        render_named_accounts(idx, backend, health, locked, now_unix, app, tokens, cx)
+    });
 
     let model_line = provider_model_summary(
         &row.id,
@@ -838,6 +853,20 @@ fn render_installed_provider_card(
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
+                .when_some(login_backend, |left, backend| {
+                    left.child(
+                        footer_ghost_action(
+                            ("provider-add-account", idx),
+                            Icon::Plus,
+                            "Add account".to_string(),
+                            tokens,
+                        )
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.settings.begin_account_form(backend);
+                            cx.notify();
+                        })),
+                    )
+                })
                 .when_some(paired_api, |left, api_provider| {
                     left.child(
                         footer_ghost_action(
@@ -957,6 +986,7 @@ fn render_installed_provider_card(
                                         backend,
                                         ProviderLoginMethod::Browser,
                                         sid,
+                                        None,
                                     );
                                     app.flush_provider_login_commands();
                                     cx.notify();
@@ -978,6 +1008,7 @@ fn render_installed_provider_card(
                                             backend,
                                             ProviderLoginMethod::DeviceCode,
                                             sid,
+                                            None,
                                         );
                                         app.flush_provider_login_commands();
                                         cx.notify();
@@ -1014,6 +1045,7 @@ fn render_installed_provider_card(
         .when_some(acp_detail, |card, el| card.child(el))
         .when_some(recovery_row, |card, el| card.child(el))
         .when_some(setup_panel, |card, panel| card.child(panel))
+        .when_some(named_accounts, |card, el| card.child(el))
         .when(login_flow_visible, |card| {
             if let Some(backend) = login_backend {
                 card.child(crate::views::provider_login::render_provider_login_panel(
@@ -1030,6 +1062,278 @@ fn render_installed_provider_card(
         })
         .child(div().pt(px(8.0)).child(row_divider(tokens)))
         .child(footer)
+}
+
+/// The named accounts of a CLI, each with its own sign-in, and the form that adds one.
+#[allow(clippy::too_many_arguments)]
+fn render_named_accounts(
+    card_idx: usize,
+    backend: BackendKind,
+    health: Option<&ProviderHealthEntry>,
+    locked: bool,
+    now_unix: i64,
+    app: &ZealGuiApp,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::Div {
+    let accounts = health.map_or(&[][..], |h| h.named_accounts.as_slice());
+    // One sign-in runs per CLI.
+    let busy = app
+        .state
+        .provider_login
+        .slot(backend)
+        .is_some_and(|slot| slot.is_active());
+    let muted = ThemeTokens::color(tokens.text_secondary);
+    let mut list = div().w_full().flex().flex_col();
+    for (a_idx, account) in accounts.iter().enumerate() {
+        let salt = card_idx * 100 + a_idx;
+        let signed_in = matches!(account.sign_in, Some(CliSignIn::SignedIn { .. }));
+        let mut status = if account.sign_in_checking {
+            "Checking…".to_string()
+        } else {
+            account
+                .sign_in
+                .unwrap_or(CliSignIn::Unknown)
+                .label()
+                .to_string()
+        };
+        if let Some(until) = account.rate_limited_until.filter(|until| *until > now_unix) {
+            status = format!(
+                "{status} · Rate limited · {}",
+                format_reset_time(until, now_unix)
+            );
+        }
+        let dir = account.dir.clone();
+        let name = account.name.clone();
+        let primary = if signed_in {
+            option_pill(("account-signout", salt), "Sign out", false, tokens).on_click(cx.listener(
+                {
+                    let dir = dir.clone();
+                    move |app, _ev, window, cx| {
+                        app.state
+                            .provider_login
+                            .request_sign_out_confirm(backend, Some(dir.clone()));
+                        app.sign_out_cancel_focus.focus(window);
+                        cx.notify();
+                    }
+                },
+            ))
+        } else {
+            let label = if account.sign_in == Some(CliSignIn::Expired) {
+                "Sign in again"
+            } else {
+                "Sign in"
+            };
+            option_pill(("account-signin", salt), label, true, tokens).on_click(cx.listener({
+                let dir = dir.clone();
+                move |app, _ev, _w, cx| {
+                    let sid = app.state.active_session_id.clone();
+                    app.state.provider_login.start_login(
+                        backend,
+                        ProviderLoginMethod::Browser,
+                        sid,
+                        Some(dir.clone()),
+                    );
+                    app.flush_provider_login_commands();
+                    cx.notify();
+                }
+            }))
+        };
+        let device = (backend == BackendKind::Codex && !signed_in).then(|| {
+            option_pill(("account-device", salt), "Use a device code", false, tokens)
+                .when(busy, |el| el.opacity(0.5))
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    let sid = app.state.active_session_id.clone();
+                    app.state.provider_login.start_login(
+                        backend,
+                        ProviderLoginMethod::DeviceCode,
+                        sid,
+                        Some(dir.clone()),
+                    );
+                    app.flush_provider_login_commands();
+                    cx.notify();
+                }))
+        });
+        list = list.child(row_divider(tokens)).child(
+            div()
+                .w_full()
+                .py(px(8.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(font_size::BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(app.state.shown_name(&sanitize_single_line(&name))),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(font_size::TRIGGER))
+                                .text_color(muted)
+                                .child(format!(
+                                    "{status} · {}",
+                                    app.state.shown_name(&sanitize_single_line(&account.dir))
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(primary.when(busy, |el| el.opacity(0.5)))
+                        .when_some(device, |row, el| row.child(el))
+                        .child(
+                            danger_pill(("account-remove", salt), "Remove", tokens).on_click(
+                                cx.listener(move |app, _ev, _w, cx| {
+                                    app.state.request_confirmation(
+                                        PendingConfirmation::RemoveAccount {
+                                            backend,
+                                            name: name.clone(),
+                                        },
+                                    );
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                ),
+        );
+    }
+
+    let form = &app.state.settings.account_form;
+    if form.backend != Some(backend) {
+        return list;
+    }
+    let focus = app.state.settings.focus;
+    let field = |id: &'static str, value: &str, placeholder: String, target: SettingsFocus| {
+        let focused = focus == target;
+        div()
+            .id((id, card_idx))
+            .cursor_text()
+            .w_full()
+            .h(px(32.0))
+            .px_2p5()
+            .rounded(px(radius::CONTROL))
+            .border_1()
+            .border_color(ThemeTokens::color(if focused {
+                tokens.border_focus
+            } else {
+                tokens.border_hairline
+            }))
+            .bg(ThemeTokens::color(tokens.surface_input_subtle))
+            .flex()
+            .items_center()
+            .text_size(px(font_size::TRIGGER))
+            .text_color(ThemeTokens::color(if value.is_empty() {
+                tokens.text_muted
+            } else {
+                tokens.text_primary
+            }))
+            .when(focused && value.is_empty(), |row| {
+                row.child(caret_bar(app.caret_visible, 13.0, tokens))
+            })
+            .child(div().min_w_0().truncate().child(if value.is_empty() {
+                placeholder
+            } else {
+                sanitize_single_line(value)
+            }))
+            .when(focused && !value.is_empty(), |row| {
+                row.child(caret_bar(app.caret_visible, 13.0, tokens))
+            })
+    };
+    let suggested = Some(form.name.trim())
+        .filter(|name| !name.is_empty())
+        .and_then(|name| account_folder(backend, name, ""))
+        .map_or_else(
+            || "Folder (suggested from the name)".to_string(),
+            |dir| app.state.shown_name(&dir.to_string_lossy()),
+        );
+    let name_field = field(
+        "account-name",
+        &form.name,
+        "Name, for example Work".to_string(),
+        SettingsFocus::AccountName,
+    )
+    .on_click(cx.listener(|app, _ev, _w, cx| {
+        app.state.settings.focus = SettingsFocus::AccountName;
+        cx.notify();
+    }));
+    let folder_field = field(
+        "account-folder",
+        &form.folder,
+        suggested,
+        SettingsFocus::AccountFolder,
+    )
+    .on_click(cx.listener(|app, _ev, _w, cx| {
+        app.state.settings.focus = SettingsFocus::AccountFolder;
+        cx.notify();
+    }));
+    list.child(row_divider(tokens)).child(
+        div()
+            .w_full()
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(font_size::TRIGGER))
+                    .text_color(muted)
+                    .child(
+                        "A new account has its own settings, instructions, plugins and history. A folder you already use keeps its sign-in.",
+                    ),
+            )
+            .child(name_field)
+            .child(folder_field)
+            .when_some(
+                app.state
+                    .settings
+                    .feedback_message
+                    .as_ref()
+                    .filter(|_| app.state.settings.feedback_is_error),
+                |col, message| {
+                    col.child(
+                        div()
+                            .text_size(px(font_size::TRIGGER))
+                            .text_color(ThemeTokens::color(tokens.danger))
+                            .child(app.state.shown(message)),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(
+                        option_pill(("account-add", card_idx), "Add account", true, tokens)
+                            .when(locked, |el| el.opacity(0.5))
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.submit_account_form(cx);
+                            })),
+                    )
+                    .child(
+                        option_pill(("account-cancel", card_idx), "Cancel", false, tokens)
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.state.settings.cancel_account_form();
+                                cx.notify();
+                            })),
+                    ),
+            ),
+    )
 }
 
 fn render_available_agents_list(

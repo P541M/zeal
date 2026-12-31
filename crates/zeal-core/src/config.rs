@@ -1705,6 +1705,52 @@ pub fn set_provider_enabled_toml(
     Ok(updated)
 }
 
+/// The folder of a new account: `typed` with a leading `~` resolved, or
+/// `~/.claude-<name>` / `~/.codex-<name>` when nothing is typed.
+#[must_use]
+pub fn account_folder(backend: BackendKind, name: &str, typed: &str) -> Option<PathBuf> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        let prefix = if backend == BackendKind::Codex {
+            ".codex"
+        } else {
+            ".claude"
+        };
+        let slug: String = name
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect();
+        return Some(dirs::home_dir()?.join(format!("{prefix}-{slug}")));
+    }
+    match typed.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            Some(dirs::home_dir()?.join(rest.trim_start_matches(['/', '\\'])))
+        }
+        _ => Some(PathBuf::from(typed)),
+    }
+}
+
+/// `raw` with a new named account. Never changes the folder of an existing name.
+pub fn add_account_toml(
+    raw: &str,
+    backend: BackendKind,
+    name: &str,
+    typed_dir: &str,
+) -> Result<String, String> {
+    let name = name.trim();
+    let config = ZealConfig::parse(Path::new("config.toml"), raw).map_err(|err| err.to_string())?;
+    if config.accounts.dir_for_name(backend, name).is_some() {
+        return Err(format!("an account named \"{name}\" already exists"));
+    }
+    let dir = account_folder(backend, name, typed_dir)
+        .ok_or_else(|| "no home folder found; type the account folder".to_string())?;
+    let updated = set_account_toml(raw, backend, name, Some(&dir))?;
+    ZealConfig::parse(Path::new("config.toml"), &updated).map_err(|err| err.to_string())?;
+    Ok(updated)
+}
+
 /// Adds, updates, or removes one named account under `[accounts.claude]` or `[accounts.codex]`,
 /// preserving comments, line endings, and unrelated settings.
 ///

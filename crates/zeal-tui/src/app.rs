@@ -9,6 +9,7 @@ use crate::markdown::render_markdown_lines_with_theme;
 use crate::queue_view::QueueDrawerState;
 use crate::settings_view::{SettingsContext, SettingsModalState, SettingsTab};
 use crate::side_view::SideChatView;
+use crate::slash::AccountCommand;
 use crate::slash::ExtensionSection;
 use crate::theme::{Theme, ThemePreset};
 use crate::trust_view::{TrustReview, escape_untrusted};
@@ -24,6 +25,7 @@ use zeal_core::config::{
     TUI_THEMES, ZealConfig, reset_tui_shortcuts_toml, set_default_backend_toml, set_tui_theme_toml,
 };
 use zeal_core::parse_provider_and_model;
+use zeal_core::{account_folder, add_account_toml, set_account_toml};
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt, reset_text};
 use zeal_protocol::{
     AdvertisedModel, ApiKeySource, AttachedItem, AutonomyMode, BackendAvailability, BackendKind,
@@ -2042,22 +2044,180 @@ impl TuiApp {
         &mut self,
         backend: BackendKind,
         method: zeal_protocol::ProviderLoginMethod,
+        account: Option<(String, String)>,
     ) -> ClientCommand {
-        let cmd = self
-            .provider_login
-            .begin_login(backend, method, self.session_id.clone());
+        let cmd =
+            self.provider_login
+                .begin_login(backend, method, self.session_id.clone(), account);
         self.active_modal = ActiveModal::ProviderLogin;
         cmd
     }
 
+    /// Folder and name of the account called `name`. `None` and `default` are the
+    /// default account. Says so and returns `Err` for an unknown name.
+    pub(crate) fn account_named(
+        &mut self,
+        backend: BackendKind,
+        name: Option<&str>,
+    ) -> Result<Option<(String, String)>, ()> {
+        let Some(name) = name.filter(|name| !name.eq_ignore_ascii_case("default")) else {
+            return Ok(None);
+        };
+        let dir = self.parsed_settings_config().and_then(|config| {
+            config
+                .accounts
+                .dir_for_name(backend, name)
+                .map(|dir| dir.to_string_lossy().into_owned())
+        });
+        match dir {
+            Some(dir) => Ok(Some((dir, escape_untrusted(name).to_string()))),
+            None => {
+                self.push_system(format!(
+                    "No {} account is named \"{}\". /account lists them.",
+                    backend.as_str(),
+                    escape_untrusted(name)
+                ));
+                Err(())
+            }
+        }
+    }
+
+    /// Runs `/account`: lists, switches, adds or removes CLI accounts.
+    pub(crate) fn run_account_command(&mut self, command: AccountCommand) -> Option<ClientCommand> {
+        match command {
+            AccountCommand::List => {
+                self.list_accounts();
+                None
+            }
+            AccountCommand::Switch(name) => {
+                let backend = self.active_backend;
+                if !matches!(backend, BackendKind::Claude | BackendKind::Codex) {
+                    self.show_notice("Accounts apply to Claude Code and Codex chats.");
+                    return None;
+                }
+                let account = self.account_named(backend, Some(&name)).ok()?;
+                let dir = account.as_ref().map(|(dir, _)| dir.clone());
+                if dir == self.account {
+                    self.show_notice("This chat already uses that account.");
+                    return None;
+                }
+                let session_id = self.session_id.clone()?;
+                let name = account.map_or_else(|| "the default account".to_string(), |(_, n)| n);
+                self.push_system(format!(
+                    "Switching to {name}. This chat continues there with a summary. The session of \
+                     the current account stays in its folder."
+                ));
+                Some(ClientCommand::SwitchBackend {
+                    session_id,
+                    target_backend: backend,
+                    target_model: self.model.clone(),
+                    target_acp_agent: None,
+                    target_reasoning_effort: None,
+                    reason: Some("Switched account".to_string()),
+                    target_account: dir,
+                })
+            }
+            AccountCommand::Add {
+                backend,
+                name,
+                folder,
+            } => {
+                let raw = self.settings_raw_toml.as_ref()?.expose();
+                let updated = add_account_toml(raw, backend, &name, &folder);
+                let shown = account_folder(backend, &name, &folder)
+                    .map(|dir| escape_untrusted(&dir.to_string_lossy()).to_string())
+                    .unwrap_or_default();
+                let name = escape_untrusted(&name).to_string();
+                self.save_accounts(
+                    updated,
+                    format!(
+                        "Adding account {name} in {shown}. It has its own settings, instructions, \
+                         plugins and history. Then run /login {} {name}.",
+                        backend.as_str()
+                    ),
+                )
+            }
+            AccountCommand::Remove { backend, name } => {
+                self.account_named(backend, Some(&name)).ok()??;
+                let raw = self.settings_raw_toml.as_ref()?.expose();
+                let updated = set_account_toml(raw, backend, &name, None);
+                let name = escape_untrusted(&name).to_string();
+                self.save_accounts(
+                    updated,
+                    format!(
+                        "Removing account {name}. Its folder, sign-in and chats stay. Chats that use \
+                         it cannot continue until you add the folder again or switch them. To sign \
+                         out too, add it again and run /logout."
+                    ),
+                )
+            }
+        }
+    }
+
+    fn save_accounts(
+        &mut self,
+        updated: Result<String, String>,
+        notice: String,
+    ) -> Option<ClientCommand> {
+        match updated {
+            Ok(updated) => {
+                self.push_system(notice);
+                Some(ClientCommand::UpdateSettings {
+                    raw_toml: SecretText::new(updated),
+                    expected_sha256: self.settings_sha256.clone(),
+                })
+            }
+            Err(err) => {
+                self.push_system(escape_untrusted(&err).to_string());
+                None
+            }
+        }
+    }
+
+    fn list_accounts(&mut self) {
+        let Some(config) = self.parsed_settings_config() else {
+            self.show_notice("Settings are not loaded yet.");
+            return;
+        };
+        let mut lines = Vec::new();
+        for (backend, label) in [
+            (BackendKind::Claude, "Claude Code"),
+            (BackendKind::Codex, "Codex"),
+        ] {
+            let own = (backend == self.active_backend).then_some(self.account.as_deref());
+            let mark = |used: bool| if used { " (this chat)" } else { "" };
+            lines.push(format!("{label} accounts:"));
+            lines.push(format!("  default{}", mark(own == Some(None))));
+            for (name, dir) in config.accounts.for_backend(backend).into_iter().flatten() {
+                let dir = dir.to_string_lossy();
+                lines.push(format!(
+                    "  {}  {}{}",
+                    escape_untrusted(name),
+                    escape_untrusted(&dir),
+                    mark(own == Some(Some(&dir)))
+                ));
+            }
+        }
+        lines.push(
+            "/account <name|default> switches this chat. /login and /logout take an account name. \
+             /account add|remove <claude|codex> <name>. Removing keeps folders, sign-ins and chats."
+                .to_string(),
+        );
+        self.push_system(lines.join("\n"));
+    }
+
     /// Opens the sign-out confirmation in the provider login modal.
-    pub fn open_provider_logout_confirm(&mut self, backend: BackendKind) {
+    pub fn open_provider_logout_confirm(
+        &mut self,
+        backend: BackendKind,
+        account: Option<(String, String)>,
+    ) {
         // The confirmation would open hidden and wait for a stray `y`.
         if !self.pending_approvals.is_empty() {
             self.show_notice("Answer the permission request first, then run /logout again.");
             return;
         }
-        self.provider_login.begin_sign_out_confirm(backend);
+        self.provider_login.begin_sign_out_confirm(backend, account);
         self.active_modal = ActiveModal::ProviderLogin;
     }
 
@@ -5416,7 +5576,7 @@ impl TuiApp {
                 "Restore a lost connection".to_string(),
             ),
             entry(
-                "/login <claude|codex> [device]".to_string(),
+                "/login <claude|codex> [account] [device]".to_string(),
                 "Sign in to Claude Code or Codex CLI".to_string(),
             ),
             entry(
@@ -5424,8 +5584,12 @@ impl TuiApp {
                 "Cancel an in-progress CLI sign-in".to_string(),
             ),
             entry(
-                "/logout <claude|codex>".to_string(),
+                "/logout <claude|codex> [account]".to_string(),
                 "Sign out of Claude Code or Codex CLI".to_string(),
+            ),
+            entry(
+                "/account [name]".to_string(),
+                "List, switch, add or remove CLI accounts".to_string(),
             ),
             entry(
                 "/settings".to_string(),
@@ -9646,6 +9810,35 @@ mod tests {
             Some("work-folder")
         );
         assert_eq!(app.account_for(BackendKind::Codex), None);
+
+        // `/account` switches only when asked, and resolves names to folders.
+        app.settings_raw_toml = Some(SecretText::new(
+            "[accounts.claude]\nWork = 'C:\\accounts\\work'\n".to_string(),
+        ));
+        assert_eq!(
+            app.run_account_command(AccountCommand::Switch("Nope".to_string())),
+            None
+        );
+        assert!(matches!(
+            app.run_account_command(AccountCommand::Switch("Work".to_string())),
+            Some(ClientCommand::SwitchBackend { target_account: Some(dir), .. })
+                if dir == "C:\\accounts\\work"
+        ));
+        assert!(matches!(
+            app.run_account_command(AccountCommand::Switch("default".to_string())),
+            Some(ClientCommand::SwitchBackend {
+                target_account: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            app.run_account_command(AccountCommand::Remove {
+                backend: BackendKind::Claude,
+                name: "Work".to_string(),
+            }),
+            Some(ClientCommand::UpdateSettings { raw_toml, .. })
+                if !raw_toml.expose().contains("Work")
+        ));
     }
 
     #[test]

@@ -2399,6 +2399,8 @@ pub struct GuiState {
     unassigned_draft: Option<ComposerDraft>,
     unassigned_adopted_by: Option<String>,
     pub autonomy_menu_open: bool,
+    /// The composer's account menu.
+    pub account_menu_open: bool,
     pub model_menu_open: bool,
     pub model_search_query: String,
     pub titlebar_renaming: bool,
@@ -2617,6 +2619,7 @@ impl GuiState {
             unassigned_draft: None,
             unassigned_adopted_by: None,
             autonomy_menu_open: false,
+            account_menu_open: false,
             model_menu_open: false,
             model_search_query: String::new(),
             titlebar_renaming: false,
@@ -3100,6 +3103,7 @@ impl GuiState {
         self.load_unassigned_composer_draft();
         self.pending_file_requests.clear();
         self.autonomy_menu_open = false;
+        self.account_menu_open = false;
         self.model_menu_open = false;
         self.model_search_query.clear();
         self.titlebar_renaming = false;
@@ -3340,7 +3344,7 @@ impl GuiState {
             _ => None,
         };
         if let Some(backend) = cli {
-            match self.setup.cli_health(backend, None).and_then(|e| e.sign_in) {
+            match self.cli_sign_in(backend) {
                 Some(CliSignIn::SignedOut) => return Some("Signed out"),
                 Some(CliSignIn::Expired) => return Some("Sign in again"),
                 _ => {}
@@ -3427,7 +3431,7 @@ impl GuiState {
                             BackendKind::Claude
                         };
                         let signed_in = !matches!(
-                            self.setup.cli_health(backend, None).and_then(|e| e.sign_in),
+                            self.cli_sign_in(backend),
                             Some(CliSignIn::SignedOut | CliSignIn::Expired)
                         );
                         (
@@ -4496,6 +4500,78 @@ impl GuiState {
             reasoning_effort: self.reasoning_effort.clone(),
             account: self.account.clone(),
         });
+    }
+
+    /// The sign-in state of the CLI account the chat would use on `backend`.
+    #[must_use]
+    pub fn cli_sign_in(&self, backend: BackendKind) -> Option<CliSignIn> {
+        let entry = self.setup.cli_health(backend, None)?;
+        match self.account.as_deref() {
+            Some(dir) if backend == self.active_backend => entry
+                .named_accounts
+                .iter()
+                .find(|account| account.dir == dir)
+                .and_then(|account| account.sign_in),
+            _ => entry.sign_in,
+        }
+    }
+
+    /// Whether the chat is bound to a folder that is no longer set up.
+    #[must_use]
+    pub fn account_missing(&self) -> bool {
+        self.settings.config_loaded
+            && self.account.as_deref().is_some_and(|dir| {
+                !self
+                    .settings
+                    .parsed_config
+                    .accounts
+                    .contains_dir(self.active_backend, dir)
+            })
+    }
+
+    /// The accounts the composer offers for this chat: the folder (`None` is the
+    /// default), the name as drawn, and whether it is the chat's own. Empty when
+    /// there is nothing to choose.
+    #[must_use]
+    pub fn account_choices(&self) -> Vec<(Option<String>, String, bool)> {
+        let backend = self.active_backend;
+        let Some(named) = self.settings.parsed_config.accounts.for_backend(backend) else {
+            return Vec::new();
+        };
+        if self.active_session_id.is_none() || (named.is_empty() && self.account.is_none()) {
+            return Vec::new();
+        }
+        std::iter::once((None, "Default".to_string()))
+            .chain(named.iter().map(|(name, dir)| {
+                (
+                    Some(dir.to_string_lossy().into_owned()),
+                    self.shown_name(name),
+                )
+            }))
+            .map(|(dir, name)| {
+                let current = dir == self.account;
+                (dir, name, current)
+            })
+            .collect()
+    }
+
+    /// Moves the chat to another account of its CLI. Only this command changes
+    /// the account of a chat.
+    pub fn switch_account_command(&mut self, account: Option<String>) -> Option<ClientCommand> {
+        if self.streaming || account == self.account {
+            return None;
+        }
+        let session_id = self.active_session_id.clone()?;
+        self.snapshot_backend();
+        Some(ClientCommand::SwitchBackend {
+            session_id,
+            target_backend: self.active_backend,
+            target_model: self.model.clone(),
+            target_acp_agent: None,
+            target_reasoning_effort: self.reasoning_effort.clone(),
+            reason: Some("Switched account".to_string()),
+            target_account: account,
+        })
     }
 
     /// Takes the chat's account and shows its model lists. Call after `active_backend`.
@@ -7778,6 +7854,13 @@ impl GuiState {
             PendingConfirmation::CleanupOrphanWorktrees { .. } => {
                 self.settings.cleaning_worktrees = true;
             }
+            PendingConfirmation::RemoveAccount { backend, name } => {
+                return self
+                    .settings
+                    .build_remove_account_command(*backend, name)
+                    .into_iter()
+                    .collect();
+            }
             PendingConfirmation::EnableAutoMode { .. } => {
                 self.auto_mode_acknowledged = true;
                 self.autonomy_mode = AutonomyMode::AutoWorkspace;
@@ -8809,6 +8892,7 @@ impl GuiState {
         let _ = self.dismiss_tool_chooser(false);
         self.search_open = false;
         self.autonomy_menu_open = false;
+        self.account_menu_open = false;
         self.model_menu_open = false;
         self.model_search_query.clear();
         self.titlebar_renaming = false;
@@ -8938,6 +9022,7 @@ impl GuiState {
         let _ = self.dismiss_tool_chooser(false);
         self.search_open = false;
         self.autonomy_menu_open = false;
+        self.account_menu_open = false;
         self.model_menu_open = false;
         self.model_search_query.clear();
         self.titlebar_renaming = false;

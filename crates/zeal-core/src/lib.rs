@@ -61,7 +61,7 @@ pub use config::{
     PluginSettings, PrivacyConfig, ProvidersConfig, QueueConfig, RepoMapConfig, ReviewConfig,
     RoutingConfig, SandboxSettings, SearchProvider, SendShortcut, SideChatConfig, SidebarGrouping,
     TerminalConfig, TerminalCursorStyle, UpdateChannel, UpdateSettings, WorktreeConfig, ZealConfig,
-    set_account_toml, set_provider_enabled_toml, web_link,
+    account_folder, add_account_toml, set_account_toml, set_provider_enabled_toml, web_link,
 };
 pub use engine::pull_requests::extract_created_pull;
 pub use engine::{BackendRegistry, BrowserWatcher, CommandOutcome, CoreEngine, EngineActivity};

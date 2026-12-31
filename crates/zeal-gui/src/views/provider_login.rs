@@ -82,6 +82,14 @@ pub(crate) fn render_provider_login_panel(
     }
     let mono_family = app.state.appearance.mono_font_family();
     let is_codex = backend == BackendKind::Codex;
+    // A flow of a named account says whose it is. `sign_in` is the default account's.
+    let status_account = slot.status.as_ref().and_then(|s| s.account.clone());
+    let account_name = |dir: &str| {
+        let accounts = &app.state.settings.parsed_config.accounts;
+        app.state
+            .shown_name(accounts.name_for_dir(backend, dir).unwrap_or(dir))
+    };
+    let sign_in = sign_in.filter(|_| status_account.is_none());
 
     // 1) Inline sign-out confirmation (Cancel emphasized by default).
     if slot.confirm_sign_out {
@@ -99,7 +107,10 @@ pub(crate) fn render_provider_login_panel(
                 div()
                     .text_size(px(font_size::TRIGGER))
                     .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(sign_out_confirmation_text(backend)),
+                    .child(sign_out_confirmation_text(
+                        backend,
+                        slot.confirm_account.as_deref().map(account_name).as_deref(),
+                    )),
             )
             .child(
                 div()
@@ -162,7 +173,10 @@ pub(crate) fn render_provider_login_panel(
                     ProviderLoginPhase::Unconfirmed => tokens.warning,
                     _ => tokens.text_primary,
                 }))
-                .child(summary),
+                .child(match status_account.as_deref() {
+                    Some(dir) => format!("{}: {summary}", account_name(dir)),
+                    None => summary,
+                }),
         );
 
         if matches!(phase, ProviderLoginPhase::Succeeded)
@@ -313,14 +327,18 @@ pub(crate) fn render_provider_login_panel(
             ProviderLoginPhase::Cancelled => {
                 if !is_sign_out {
                     let retry_method = status.method;
+                    let retry_account = status.account.clone();
                     has_actions = true;
                     actions = actions.child(
                         action_button(("pl-retry-cancel", id_salt), "Try again", true, tokens)
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 let sid = app.state.active_session_id.clone();
-                                app.state
-                                    .provider_login
-                                    .start_login(backend, retry_method, sid);
+                                app.state.provider_login.start_login(
+                                    backend,
+                                    retry_method,
+                                    sid,
+                                    retry_account.clone(),
+                                );
                                 app.flush_provider_login_commands();
                                 cx.notify();
                             })),
@@ -329,6 +347,7 @@ pub(crate) fn render_provider_login_panel(
             }
             ProviderLoginPhase::Failed { .. } => {
                 let retry_method = status.method;
+                let retry_account = status.account.clone();
                 let fallback = status.terminal_command.clone();
                 if !fallback.is_empty() {
                     let copy_cmd = fallback.clone();
@@ -388,9 +407,12 @@ pub(crate) fn render_provider_login_panel(
                         action_button(("pl-retry-failed", id_salt), "Try again", true, tokens)
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 let sid = app.state.active_session_id.clone();
-                                app.state
-                                    .provider_login
-                                    .start_login(backend, retry_method, sid);
+                                app.state.provider_login.start_login(
+                                    backend,
+                                    retry_method,
+                                    sid,
+                                    retry_account.clone(),
+                                );
                                 app.flush_provider_login_commands();
                                 cx.notify();
                             })),
@@ -403,8 +425,9 @@ pub(crate) fn render_provider_login_panel(
             container = container.child(actions);
         }
 
-        // While active, do not show idle sign-in/sign-out buttons below.
-        if is_active_phase(phase) {
+        // While active, do not show idle sign-in/sign-out buttons below. A named
+        // account has its own buttons on its row in Settings.
+        if is_active_phase(phase) || status_account.is_some() {
             return container.into_any_element();
         }
     }
@@ -430,6 +453,7 @@ pub(crate) fn render_provider_login_panel(
                                 backend,
                                 ProviderLoginMethod::Browser,
                                 sid,
+                                None,
                             );
                             app.flush_provider_login_commands();
                             cx.notify();
@@ -439,7 +463,9 @@ pub(crate) fn render_provider_login_panel(
                 .child(
                     action_button(("pl-signout", id_salt), "Sign out", false, tokens).on_click(
                         cx.listener(move |app, _ev, window, cx| {
-                            app.state.provider_login.request_sign_out_confirm(backend);
+                            app.state
+                                .provider_login
+                                .request_sign_out_confirm(backend, None);
                             app.sign_out_cancel_focus.focus(window);
                             cx.notify();
                         }),
@@ -455,6 +481,7 @@ pub(crate) fn render_provider_login_panel(
                             backend,
                             ProviderLoginMethod::Browser,
                             sid,
+                            None,
                         );
                         app.flush_provider_login_commands();
                         cx.notify();
@@ -470,6 +497,7 @@ pub(crate) fn render_provider_login_panel(
                             backend,
                             ProviderLoginMethod::Browser,
                             sid,
+                            None,
                         );
                         app.flush_provider_login_commands();
                         cx.notify();
@@ -490,6 +518,7 @@ pub(crate) fn render_provider_login_panel(
                             backend,
                             ProviderLoginMethod::DeviceCode,
                             sid,
+                            None,
                         );
                         app.flush_provider_login_commands();
                         cx.notify();
@@ -516,6 +545,7 @@ pub(crate) fn render_provider_login_panel(
                                 backend,
                                 ProviderLoginMethod::Browser,
                                 sid,
+                                None,
                             );
                             app.flush_provider_login_commands();
                             cx.notify();
