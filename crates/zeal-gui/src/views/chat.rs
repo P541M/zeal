@@ -143,79 +143,81 @@ pub(crate) fn render_chat_canvas(
             && conversation_focused
             && app.state.focused_message_seq == Some(this_seq);
         let reveal_scroll = needs_reveal.then(|| app.chat_scroll.clone());
-        column = column.child(match block {
+        let element: Option<gpui::AnyElement> = match block {
             ChatBlock::User(text) => {
                 let msg_text = text.clone();
                 let menu_text = text.clone();
                 let show_actions = !text.is_empty();
-                div()
-                    .id(("chat-msg-user", idx))
-                    .relative()
-                    .group(format!("msg-grp-{idx}"))
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(highlight_alpha.is_some() || is_focused_target, |el| {
-                        el.child(render_source_highlight_overlay(
-                            highlight_alpha,
-                            is_focused_target,
-                            app.state.appearance.reduced_motion,
-                            tokens,
-                        ))
-                    })
-                    .when_some(reveal_scroll, |el, scroll| {
-                        el.child(render_source_reveal_canvas(this_seq, scroll, cx))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |app, _ev, _w, cx| {
-                            cx.stop_propagation();
-                            app.state.message_menu = Some((this_seq, msg_text.clone()));
-                            cx.notify();
-                        }),
-                    )
-                    .child(render_user_bubble(text, bubble_max_w, tokens))
-                    .when(app.state.queued_messages.contains(this_seq), |el| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .justify_end()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(lucide_icon(Icon::Clock, 11.0, tokens.text_secondary))
-                                .child("Waits for the current turn"),
+                Some(
+                    div()
+                        .id(("chat-msg-user", idx))
+                        .relative()
+                        .group(format!("msg-grp-{idx}"))
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(highlight_alpha.is_some() || is_focused_target, |el| {
+                            el.child(render_source_highlight_overlay(
+                                highlight_alpha,
+                                is_focused_target,
+                                app.state.appearance.reduced_motion,
+                                tokens,
+                            ))
+                        })
+                        .when_some(reveal_scroll, |el, scroll| {
+                            el.child(render_source_reveal_canvas(this_seq, scroll, cx))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |app, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                app.state.message_menu = Some((this_seq, msg_text.clone()));
+                                cx.notify();
+                            }),
                         )
-                    })
-                    .when(show_actions, |el| {
-                        el.child(div().w_full().flex().justify_end().child(
-                            render_message_action_row(
+                        .child(render_user_bubble(text, bubble_max_w, tokens))
+                        .when(app.state.queued_messages.contains(this_seq), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .justify_end()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(lucide_icon(Icon::Clock, 11.0, tokens.text_secondary))
+                                    .child("Waits for the current turn"),
+                            )
+                        })
+                        .when(show_actions, |el| {
+                            el.child(div().w_full().flex().justify_end().child(
+                                render_message_action_row(
+                                    idx,
+                                    this_seq,
+                                    menu_text,
+                                    row_visible,
+                                    is_copied,
+                                    copy_focused,
+                                    side_focused,
+                                    tokens,
+                                    cx,
+                                ),
+                            ))
+                        })
+                        .when(menu_open, |el| {
+                            el.child(render_message_actions_popover(
                                 idx,
                                 this_seq,
-                                menu_text,
-                                row_visible,
-                                is_copied,
-                                copy_focused,
-                                side_focused,
+                                text.clone(),
                                 tokens,
                                 cx,
-                            ),
-                        ))
-                    })
-                    .when(menu_open, |el| {
-                        el.child(render_message_actions_popover(
-                            idx,
-                            this_seq,
-                            text.clone(),
-                            tokens,
-                            cx,
-                        ))
-                    })
-                    .into_any_element()
+                            ))
+                        })
+                        .into_any_element(),
+                )
             }
             ChatBlock::Assistant {
                 thinking,
@@ -223,140 +225,196 @@ pub(crate) fn render_chat_canvas(
                 markdown,
                 streaming,
             } => {
-                let msg_text = markdown.clone();
-                let menu_text = markdown.clone();
-                div()
-                    .id(("chat-msg-assistant", idx))
-                    .relative()
-                    .group(format!("msg-grp-{idx}"))
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(highlight_alpha.is_some() || is_focused_target, |el| {
-                        el.child(render_source_highlight_overlay(
-                            highlight_alpha,
-                            is_focused_target,
-                            app.state.appearance.reduced_motion,
-                            tokens,
-                        ))
-                    })
-                    .when_some(reveal_scroll, |el, scroll| {
-                        el.child(render_source_reveal_canvas(this_seq, scroll, cx))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |app, _ev, _w, cx| {
-                            cx.stop_propagation();
-                            app.state.message_menu = Some((this_seq, msg_text.clone()));
-                            cx.notify();
-                        }),
+                if is_empty_assistant_block(thinking, markdown, *streaming) && !menu_open {
+                    None
+                } else {
+                    let msg_text = markdown.clone();
+                    let menu_text = markdown.clone();
+                    Some(
+                        div()
+                            .id(("chat-msg-assistant", idx))
+                            .relative()
+                            .group(format!("msg-grp-{idx}"))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .when(highlight_alpha.is_some() || is_focused_target, |el| {
+                                el.child(render_source_highlight_overlay(
+                                    highlight_alpha,
+                                    is_focused_target,
+                                    app.state.appearance.reduced_motion,
+                                    tokens,
+                                ))
+                            })
+                            .when_some(reveal_scroll, |el, scroll| {
+                                el.child(render_source_reveal_canvas(this_seq, scroll, cx))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |app, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    app.state.message_menu = Some((this_seq, msg_text.clone()));
+                                    cx.notify();
+                                }),
+                            )
+                            .child(render_assistant_block(
+                                idx,
+                                thinking,
+                                *thinking_expanded,
+                                app.state.shown_reply(idx, markdown),
+                                live_thinking == Some(idx),
+                                app.state.thinking_started_at,
+                                &app.state.appearance,
+                                tokens,
+                                LinkUi::new(app, focused_action, cx),
+                                cx,
+                            ))
+                            .when(!*streaming && !markdown.trim().is_empty(), |el| {
+                                el.child(render_message_action_row(
+                                    idx,
+                                    this_seq,
+                                    menu_text,
+                                    row_visible,
+                                    is_copied,
+                                    copy_focused,
+                                    side_focused,
+                                    tokens,
+                                    cx,
+                                ))
+                            })
+                            .when(menu_open, |el| {
+                                el.child(render_message_actions_popover(
+                                    idx,
+                                    this_seq,
+                                    markdown.clone(),
+                                    tokens,
+                                    cx,
+                                ))
+                            })
+                            .into_any_element(),
                     )
-                    .child(render_assistant_block(
-                        idx,
-                        thinking,
-                        *thinking_expanded,
-                        app.state.shown_reply(idx, markdown),
-                        live_thinking == Some(idx),
-                        app.state.thinking_started_at,
-                        &app.state.appearance,
-                        tokens,
-                        LinkUi::new(app, focused_action, cx),
-                        cx,
-                    ))
-                    .when(!*streaming && !markdown.trim().is_empty(), |el| {
-                        el.child(render_message_action_row(
-                            idx,
-                            this_seq,
-                            menu_text,
-                            row_visible,
-                            is_copied,
-                            copy_focused,
-                            side_focused,
-                            tokens,
-                            cx,
-                        ))
-                    })
-                    .when(menu_open, |el| {
-                        el.child(render_message_actions_popover(
-                            idx,
-                            this_seq,
-                            markdown.clone(),
-                            tokens,
-                            cx,
-                        ))
-                    })
-                    .into_any_element()
+                }
             }
-            ChatBlock::ToolGroup(group) => render_tool_group(
-                idx,
-                group,
-                app.state
-                    .settings
-                    .parsed_config
-                    .desktop
-                    .compact_tool_summaries,
-                mono_family,
-                tokens,
-                cx,
-            )
-            .into_any_element(),
-            ChatBlock::SubagentCard { agent_id, expanded } => {
+            ChatBlock::ToolGroup(group) => Some(
+                render_tool_group(
+                    idx,
+                    group,
+                    app.state
+                        .settings
+                        .parsed_config
+                        .desktop
+                        .compact_tool_summaries,
+                    mono_family,
+                    tokens,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+            ChatBlock::SubagentCard { agent_id, expanded } => Some(
                 if let Some(agent) = app.state.active_session_subagent(agent_id) {
                     render_subagent_card(idx, agent, *expanded, mono_family, tokens, cx)
                         .into_any_element()
                 } else {
                     div().into_any_element()
-                }
-            }
+                },
+            ),
             ChatBlock::TurnSummary(block) => {
-                let explained =
-                    matches!(app.state.blocks.get(idx + 1), Some(ChatBlock::Recovery(_)));
-                render_turn_summary(app, idx, block, explained, mono_family, tokens, cx)
-                    .into_any_element()
+                if paired_stopped_recovery_for_summary(&app.state.blocks, idx, block).is_some() {
+                    None
+                } else if block.summary.outcome == zeal_protocol::TurnOutcome::Cancelled {
+                    Some(
+                        render_stopped_turn_row(
+                            app,
+                            idx,
+                            Some((idx, block.as_ref())),
+                            None,
+                            false,
+                            mono_family,
+                            tokens,
+                            cx,
+                        )
+                        .into_any_element(),
+                    )
+                } else {
+                    let explained =
+                        matches!(app.state.blocks.get(idx + 1), Some(ChatBlock::Recovery(_)));
+                    Some(
+                        render_turn_summary(app, idx, block, explained, mono_family, tokens, cx)
+                            .into_any_element(),
+                    )
+                }
             }
             ChatBlock::Recovery(block) => {
                 let can_act = app
                     .state
                     .actionable_recovery()
                     .is_some_and(|latest| std::ptr::eq(latest, block.as_ref()));
-                render_recovery(idx, block, can_act, app.state.active_backend, tokens, cx)
-                    .into_any_element()
+                if block.kind == zeal_protocol::TurnFailureKind::Interrupted {
+                    let paired =
+                        paired_stopped_summary_for_recovery(&app.state.blocks, idx, block.turn_seq)
+                            .map(|summary| (idx - 1, summary));
+                    Some(
+                        render_stopped_turn_row(
+                            app,
+                            idx,
+                            paired,
+                            Some(block.as_ref()),
+                            can_act,
+                            mono_family,
+                            tokens,
+                            cx,
+                        )
+                        .into_any_element(),
+                    )
+                } else {
+                    Some(
+                        render_recovery(idx, block, can_act, app.state.active_backend, tokens, cx)
+                            .into_any_element(),
+                    )
+                }
             }
-            ChatBlock::SystemNotice(notice) => div()
-                .px_3()
-                .py_1p5()
-                .rounded_md()
-                .bg(ThemeTokens::color(tokens.bg_surface_elevated))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(notice.clone())
-                .into_any_element(),
-            ChatBlock::HandoffDivider { from, to, reason } => div()
-                .flex()
-                .justify_center()
-                .gap_2()
-                .py_2()
-                .text_xs()
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_2p5()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .child(format!("Handoff: {}", from.as_str()))
-                        .child(lucide_icon(Icon::ArrowRight, 12.0, tokens.text_muted))
-                        .child(format!("{} ({reason})", to.as_str())),
-                )
-                .into_any_element(),
-        });
+            ChatBlock::SystemNotice(notice) => Some(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(ThemeTokens::color(tokens.bg_surface_elevated))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border_hairline))
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(notice.clone())
+                    .into_any_element(),
+            ),
+            ChatBlock::HandoffDivider { from, to, reason } => Some(
+                div()
+                    .flex()
+                    .justify_center()
+                    .gap_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .child(format!("Handoff: {}", from.as_str()))
+                            .child(lucide_icon(Icon::ArrowRight, 12.0, tokens.text_muted))
+                            .child(format!("{} ({reason})", to.as_str())),
+                    )
+                    .into_any_element(),
+            ),
+        };
+        if let Some(el) = element {
+            column = column.child(el);
+        }
 
         let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
         let next_seq = app
@@ -2773,13 +2831,285 @@ fn turn_outcome_visual(
         zeal_protocol::TurnOutcome::Failed => {
             (Icon::TriangleExclamationPoint, "Failed", tokens.danger)
         }
-        zeal_protocol::TurnOutcome::Cancelled => (Icon::X, "Cancelled", tokens.text_secondary),
+        zeal_protocol::TurnOutcome::Cancelled => (Icon::Square, "Stopped", tokens.text_secondary),
         zeal_protocol::TurnOutcome::Interrupted => (
             Icon::TriangleExclamationPoint,
             "Interrupted",
             tokens.warning,
         ),
     }
+}
+
+fn is_empty_assistant_block(thinking: &str, markdown: &str, streaming: bool) -> bool {
+    !streaming && thinking.trim().is_empty() && markdown.trim().is_empty()
+}
+
+fn paired_stopped_recovery_for_summary<'a>(
+    blocks: &'a [ChatBlock],
+    idx: usize,
+    summary: &crate::state::TurnSummaryBlock,
+) -> Option<&'a crate::state::RecoveryBlock> {
+    if summary.summary.outcome != zeal_protocol::TurnOutcome::Cancelled {
+        return None;
+    }
+    match blocks.get(idx + 1) {
+        Some(ChatBlock::Recovery(recovery))
+            if recovery.kind == TurnFailureKind::Interrupted
+                && recovery.turn_seq == summary.summary.turn_seq =>
+        {
+            Some(recovery.as_ref())
+        }
+        _ => None,
+    }
+}
+
+fn paired_stopped_summary_for_recovery(
+    blocks: &[ChatBlock],
+    idx: usize,
+    turn_seq: u64,
+) -> Option<&crate::state::TurnSummaryBlock> {
+    let prev = idx.checked_sub(1)?;
+    match blocks.get(prev) {
+        Some(ChatBlock::TurnSummary(summary))
+            if summary.summary.outcome == zeal_protocol::TurnOutcome::Cancelled
+                && summary.summary.turn_seq == turn_seq =>
+        {
+            Some(summary.as_ref())
+        }
+        _ => None,
+    }
+}
+
+fn stopped_row_detail(reason: &str) -> Option<String> {
+    let cleaned = sanitize_untrusted_text(reason);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "You stopped this response." {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Renders one quiet, assistant-axis inline row for a user-stopped turn.
+#[allow(clippy::too_many_arguments)]
+fn render_stopped_turn_row(
+    app: &ZealGuiApp,
+    block_idx: usize,
+    summary_pair: Option<(usize, &crate::state::TurnSummaryBlock)>,
+    recovery: Option<&crate::state::RecoveryBlock>,
+    can_act: bool,
+    mono_family: &'static str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let summary_idx = summary_pair.map(|(i, _)| i);
+    let summary_block = summary_pair.map(|(_, b)| b);
+    let elapsed_label = summary_block
+        .and_then(|b| b.summary.elapsed_ms)
+        .map(crate::state::format_duration_ms);
+    let checkpoint_id = summary_block.and_then(|b| b.summary.checkpoint_id.clone());
+    let checkpoint_failed = summary_block.and_then(|b| b.summary.checkpoint_failed.clone());
+    let detail_note = recovery.and_then(|r| stopped_row_detail(&r.reason));
+    let side_effects = recovery.filter(|r| r.had_side_effects).map(|r| {
+        let names = sanitize_single_line(&r.affected_tools.join(", "));
+        if r.ambiguous_tools {
+            format!("Check before you retry. These tools may not have finished: {names}")
+        } else {
+            format!("Tools already made changes: {names}")
+        }
+    });
+    let show_continue = can_act && recovery.is_some_and(crate::state::RecoveryBlock::can_continue);
+    let show_retry = can_act && recovery.is_some();
+    let has_coding_details = summary_block.is_some_and(|b| b.summary.is_meaningful_coding_turn());
+    let details_expanded = summary_block.is_some_and(|b| b.expanded);
+
+    let row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_2()
+        .gap_y_1()
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(lucide_icon(Icon::Square, 12.0, tokens.text_secondary))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("Stopped"),
+                )
+                .when_some(elapsed_label, |el, elapsed| {
+                    el.child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!("· {elapsed}")),
+                    )
+                }),
+        )
+        .when(show_retry, |el| {
+            el.child(
+                div()
+                    .id(("stopped-retry", block_idx))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(crate::theme::radius::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
+                    .focus(super::provider_login::focus_style(tokens))
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.retry_turn(cx);
+                    }))
+                    .child("Retry"),
+            )
+        })
+        .when(show_continue, |el| {
+            el.child(
+                div()
+                    .id(("stopped-continue", block_idx))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(crate::theme::radius::TRIGGER))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .hover(|s| {
+                        s.bg(ThemeTokens::color(tokens.surface_subtle))
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                    })
+                    .focus(super::provider_login::focus_style(tokens))
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.continue_turn(cx);
+                    }))
+                    .child("Continue"),
+            )
+        })
+        .when_some(checkpoint_id, |el, id| {
+            el.child(
+                div()
+                    .id(("stopped-checkpoint", block_idx))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(crate::theme::radius::TRIGGER))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .hover(|s| {
+                        s.bg(ThemeTokens::color(tokens.surface_active_item))
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                    })
+                    .focus(super::provider_login::focus_style(tokens))
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.open_checkpoint_in_history(id.clone(), cx);
+                    }))
+                    .child("View checkpoint"),
+            )
+        })
+        .when(has_coding_details, |el| {
+            if let Some(toggle_idx) = summary_idx {
+                el.child(
+                    div()
+                        .id(("stopped-details-toggle", toggle_idx))
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(crate::theme::radius::TRIGGER))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .hover(|s| {
+                            s.bg(ThemeTokens::color(tokens.surface_subtle))
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                        })
+                        .focus(super::provider_login::focus_style(tokens))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.state.toggle_turn_summary(toggle_idx);
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(
+                            if details_expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            11.0,
+                            tokens.text_secondary,
+                        ))
+                        .child("Details"),
+                )
+            } else {
+                el
+            }
+        });
+
+    let coding_details = if has_coding_details && details_expanded {
+        summary_pair.map(|(s_idx, block)| {
+            render_turn_summary_body(app, s_idx, &block.summary, mono_family, false, tokens, cx)
+        })
+    } else {
+        None
+    };
+
+    div()
+        .id(("turn-stopped", block_idx))
+        .w_full()
+        .min_w_0()
+        .py_0p5()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .text_xs()
+        .child(row)
+        .when_some(detail_note, |el, note| {
+            el.child(
+                div()
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(note),
+            )
+        })
+        .when_some(side_effects, |el, tools| {
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_color(ThemeTokens::color(tokens.text_primary))
+                    .child(lucide_icon(
+                        Icon::TriangleExclamationPoint,
+                        12.0,
+                        tokens.warning,
+                    ))
+                    .child(div().flex_1().min_w_0().child(tools)),
+            )
+        })
+        .when_some(checkpoint_failed, |el, reason| {
+            el.child(
+                div()
+                    .text_color(ThemeTokens::color(tokens.warning))
+                    .child(format!("Checkpoint unavailable: {reason}")),
+            )
+        })
+        .when_some(coding_details, |el, body| el.child(body))
 }
 
 fn category_chip_text_and_color(
@@ -3032,10 +3362,7 @@ fn render_turn_summary(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    use zeal_protocol::{
-        ChangeFileKind, ChangeUnavailableReason, TurnChangesScope, TurnCheckKind, TurnCheckOutcome,
-        TurnCheckSource, TurnOutcome, TurnPullRequestSource,
-    };
+    use zeal_protocol::{TurnChangesScope, TurnCheckKind, TurnOutcome};
 
     let summary = &block.summary;
     let meta_parts =
@@ -3230,322 +3557,8 @@ fn render_turn_summary(
         .child(header);
 
     if block.expanded {
-        let mut body = div()
-            .px_3()
-            .pt_1p5()
-            .pb_2()
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .text_xs();
-
-        // Outcome reason (Failed / Interrupted).
-        if let Some(reason) = &summary.reason {
-            let reason_col = if summary.outcome == TurnOutcome::Failed {
-                tokens.danger
-            } else {
-                tokens.warning
-            };
-            body = body.child(
-                div()
-                    .text_color(ThemeTokens::color(reason_col))
-                    .child(reason.clone()),
-            );
-        }
-
-        // Verification checks section.
-        if show_check_chips {
-            let mut cat_strip = div().flex().flex_wrap().items_center().gap_2();
-            for (cat_label, kind) in categories {
-                let status = summary.category_status(kind);
-                let (_, full_text, col) = category_chip_text_and_color(cat_label, status, tokens);
-                cat_strip = cat_strip.child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(ThemeTokens::color(tokens.bg_pill))
-                        .text_color(ThemeTokens::color(col))
-                        .child(full_text),
-                );
-            }
-            let mut checks_col = div().flex().flex_col().gap_1().child(cat_strip);
-            for check in &summary.checks {
-                let source_lbl = match check.source {
-                    TurnCheckSource::Shell => "shell",
-                    TurnCheckSource::Hook => "hook",
-                    TurnCheckSource::Lsp => "lsp",
-                };
-                let (status_lbl, status_col) = match check.outcome {
-                    TurnCheckOutcome::Passed if check.stale => ("Passed (stale)", tokens.warning),
-                    TurnCheckOutcome::Passed => ("Passed", tokens.success),
-                    TurnCheckOutcome::Failed => ("Failed", tokens.danger),
-                    TurnCheckOutcome::Aborted => ("Aborted", tokens.warning),
-                    TurnCheckOutcome::Inconclusive => ("Unknown", tokens.warning),
-                };
-                checks_col = checks_col.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .px_1p5()
-                                .rounded_sm()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(source_lbl),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono_family)
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(check.label.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_color(ThemeTokens::color(status_col))
-                                .child(status_lbl),
-                        ),
-                );
-            }
-            body = body.child(checks_col);
-        }
-
-        // Changed files section.
-        match &summary.changes.scope {
-            TurnChangesScope::Unavailable { reason } => {
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(format!("Changes unavailable: {reason}")),
-                        )
-                        .child(
-                            div()
-                                .id(("turn-summary-open-review-unavail", block_idx))
-                                .cursor_pointer()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.open_changes_review(None, cx);
-                                }))
-                                .child("Open in Review"),
-                        ),
-                );
-            }
-            TurnChangesScope::TurnDelta | TurnChangesScope::SessionCheckout
-                if !summary.changes.files.is_empty() =>
-            {
-                let heading = if matches!(summary.changes.scope, TurnChangesScope::SessionCheckout)
-                {
-                    "Session checkout changes"
-                } else {
-                    "Changes in this turn"
-                };
-                let mut files_col = div().flex().flex_col().gap_1().child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(heading),
-                        )
-                        .child(
-                            div()
-                                .id(("turn-summary-open-review", block_idx))
-                                .cursor_pointer()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                                .on_click(cx.listener(|app, _ev, _w, cx| {
-                                    app.open_changes_review(None, cx);
-                                }))
-                                .child("Open in Review"),
-                        ),
-                );
-
-                for (f_idx, file) in summary.changes.files.iter().take(8).enumerate() {
-                    let (badge, badge_col) = match file.kind {
-                        ChangeFileKind::Added => ("A", tokens.success),
-                        ChangeFileKind::Modified => ("M", tokens.accent),
-                        ChangeFileKind::Deleted => ("D", tokens.danger),
-                        ChangeFileKind::Renamed => ("R", tokens.warning),
-                        ChangeFileKind::Conflicted => ("!", tokens.danger),
-                    };
-                    let stat_text = if let Some(unavail) = file.unavailable {
-                        match unavail {
-                            ChangeUnavailableReason::Binary => "Binary".to_string(),
-                            ChangeUnavailableReason::Oversized => "Oversized".to_string(),
-                            ChangeUnavailableReason::UnsupportedText => "Non-UTF8".to_string(),
-                            ChangeUnavailableReason::Conflicted => "Conflicted".to_string(),
-                            ChangeUnavailableReason::MissingOrUnreadable => {
-                                "Unreadable".to_string()
-                            }
-                        }
-                    } else if let (Some(a), Some(r)) = (file.added_lines, file.removed_lines) {
-                        format!("+{a} −{r}")
-                    } else {
-                        String::new()
-                    };
-                    let click_path = file.path.clone();
-                    let display_path = match &file.old_path {
-                        Some(old) => format!("{old} → {}", file.path),
-                        None => file.path.clone(),
-                    };
-                    files_col = files_col.child(
-                        div()
-                            .id(("turn-summary-file", block_idx * 16 + f_idx))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                app.open_changes_review(Some(click_path.clone()), cx);
-                            }))
-                            .child(
-                                div()
-                                    .font_family(mono_family)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(badge_col))
-                                    .child(badge),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono_family)
-                                    .text_color(ThemeTokens::color(tokens.text_primary))
-                                    .child(display_path),
-                            )
-                            .when(!stat_text.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .font_family(mono_family)
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(stat_text),
-                                )
-                            }),
-                    );
-                }
-
-                let extra_count = summary.changes.total_files.saturating_sub(8);
-                if extra_count > 0 {
-                    files_col = files_col.child(
-                        div()
-                            .id(("turn-summary-more-files", block_idx))
-                            .cursor_pointer()
-                            .text_color(ThemeTokens::color(tokens.accent))
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                app.open_changes_review(None, cx);
-                            }))
-                            .child(format!("+{extra_count} more in Review")),
-                    );
-                }
-                body = body.child(files_col);
-            }
-            _ => {}
-        }
-
-        // Associated PRs section.
-        if !summary.pull_requests.is_empty() {
-            let mut prs_col = div().flex().flex_col().gap_1();
-            for (p_idx, pr) in summary.pull_requests.iter().enumerate() {
-                let pr_open = pr.clone();
-                let pr_copy = pr.clone();
-                let src_lbl = match pr.source {
-                    TurnPullRequestSource::Linked => "Linked",
-                    TurnPullRequestSource::ObservedInToolOutput => "From tool",
-                };
-                let repo = app.state.shown_name(&format!("{}/{}", pr.owner, pr.repo));
-                let mut label = format!("{repo}#{}", pr.number);
-                if let Some(title) = &pr.title {
-                    label.push_str(" · ");
-                    label.push_str(title);
-                }
-                prs_col = prs_col.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(ThemeTokens::color(tokens.text_primary))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .rounded_sm()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(src_lbl),
-                        )
-                        .child(
-                            div()
-                                .id(("turn-summary-pr-open", block_idx * 16 + p_idx))
-                                .cursor_pointer()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .text_color(ThemeTokens::color(tokens.accent))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    app.open_turn_pr_url(&pr_open, cx);
-                                }))
-                                .child("Open PR"),
-                        )
-                        .child(
-                            div()
-                                .id(("turn-summary-pr-copy", block_idx * 16 + p_idx))
-                                .cursor_pointer()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(ThemeTokens::color(tokens.bg_pill))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    app.copy_turn_pr_url(&pr_copy, cx);
-                                }))
-                                .child("Copy"),
-                        ),
-                );
-            }
-            body = body.child(prs_col);
-        }
-
-        // Checkpoints section.
+        let mut body =
+            render_turn_summary_body(app, block_idx, summary, mono_family, true, tokens, cx);
         if summary.checkpoint_id.is_some() || summary.checkpoint_failed.is_some() {
             let cp_row = div()
                 .flex()
@@ -3591,6 +3604,355 @@ fn render_turn_summary(
     }
 
     card.into_any_element()
+}
+
+fn render_turn_summary_body(
+    app: &ZealGuiApp,
+    block_idx: usize,
+    summary: &zeal_protocol::TurnSummary,
+    mono_family: &'static str,
+    inside_card: bool,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> gpui::Div {
+    use zeal_protocol::{
+        ChangeFileKind, ChangeUnavailableReason, TurnChangesScope, TurnCheckKind, TurnCheckOutcome,
+        TurnCheckSource, TurnOutcome, TurnPullRequestSource,
+    };
+
+    let show_check_chips = !summary.checks.is_empty() || summary.changes.total_files > 0;
+    let categories = [
+        ("Build", TurnCheckKind::Build),
+        ("Lint", TurnCheckKind::Lint),
+        ("Test", TurnCheckKind::Test),
+    ];
+
+    let mut body = if inside_card {
+        div()
+            .px_3()
+            .pt_1p5()
+            .pb_2()
+            .border_t_1()
+            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_xs()
+    } else {
+        div()
+            .pl_3()
+            .pt_0p5()
+            .pb_0p5()
+            .border_l_2()
+            .border_color(ThemeTokens::color(tokens.border_hairline))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_xs()
+    };
+
+    // Outcome reason (Failed / Interrupted).
+    if let Some(reason) = &summary.reason {
+        let reason_col = if summary.outcome == TurnOutcome::Failed {
+            tokens.danger
+        } else {
+            tokens.warning
+        };
+        body = body.child(
+            div()
+                .text_color(ThemeTokens::color(reason_col))
+                .child(reason.clone()),
+        );
+    }
+
+    // Verification checks section.
+    if show_check_chips {
+        let mut cat_strip = div().flex().flex_wrap().items_center().gap_2();
+        for (cat_label, kind) in categories {
+            let status = summary.category_status(kind);
+            let (_, full_text, col) = category_chip_text_and_color(cat_label, status, tokens);
+            cat_strip = cat_strip.child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(ThemeTokens::color(tokens.bg_pill))
+                    .text_color(ThemeTokens::color(col))
+                    .child(full_text),
+            );
+        }
+        let mut checks_col = div().flex().flex_col().gap_1().child(cat_strip);
+        for check in &summary.checks {
+            let source_lbl = match check.source {
+                TurnCheckSource::Shell => "shell",
+                TurnCheckSource::Hook => "hook",
+                TurnCheckSource::Lsp => "lsp",
+            };
+            let (status_lbl, status_col) = match check.outcome {
+                TurnCheckOutcome::Passed if check.stale => ("Passed (stale)", tokens.warning),
+                TurnCheckOutcome::Passed => ("Passed", tokens.success),
+                TurnCheckOutcome::Failed => ("Failed", tokens.danger),
+                TurnCheckOutcome::Aborted => ("Aborted", tokens.warning),
+                TurnCheckOutcome::Inconclusive => ("Unknown", tokens.warning),
+            };
+            checks_col = checks_col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded_sm()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(source_lbl),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_family)
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(check.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_color(ThemeTokens::color(status_col))
+                            .child(status_lbl),
+                    ),
+            );
+        }
+        body = body.child(checks_col);
+    }
+
+    // Changed files section.
+    match &summary.changes.scope {
+        TurnChangesScope::Unavailable { reason } => {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(format!("Changes unavailable: {reason}")),
+                    )
+                    .child(
+                        div()
+                            .id(("turn-summary-open-review-unavail", block_idx))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.open_changes_review(None, cx);
+                            }))
+                            .child("Open in Review"),
+                    ),
+            );
+        }
+        TurnChangesScope::TurnDelta | TurnChangesScope::SessionCheckout
+            if !summary.changes.files.is_empty() =>
+        {
+            let heading = if matches!(summary.changes.scope, TurnChangesScope::SessionCheckout) {
+                "Session checkout changes"
+            } else {
+                "Changes in this turn"
+            };
+            let mut files_col = div().flex().flex_col().gap_1().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .id(("turn-summary-open-review", block_idx))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                app.open_changes_review(None, cx);
+                            }))
+                            .child("Open in Review"),
+                    ),
+            );
+
+            for (f_idx, file) in summary.changes.files.iter().take(8).enumerate() {
+                let (badge, badge_col) = match file.kind {
+                    ChangeFileKind::Added => ("A", tokens.success),
+                    ChangeFileKind::Modified => ("M", tokens.accent),
+                    ChangeFileKind::Deleted => ("D", tokens.danger),
+                    ChangeFileKind::Renamed => ("R", tokens.warning),
+                    ChangeFileKind::Conflicted => ("!", tokens.danger),
+                };
+                let stat_text = if let Some(unavail) = file.unavailable {
+                    match unavail {
+                        ChangeUnavailableReason::Binary => "Binary".to_string(),
+                        ChangeUnavailableReason::Oversized => "Oversized".to_string(),
+                        ChangeUnavailableReason::UnsupportedText => "Non-UTF8".to_string(),
+                        ChangeUnavailableReason::Conflicted => "Conflicted".to_string(),
+                        ChangeUnavailableReason::MissingOrUnreadable => "Unreadable".to_string(),
+                    }
+                } else if let (Some(a), Some(r)) = (file.added_lines, file.removed_lines) {
+                    format!("+{a} −{r}")
+                } else {
+                    String::new()
+                };
+                let click_path = file.path.clone();
+                let display_path = match &file.old_path {
+                    Some(old) => format!("{old} → {}", file.path),
+                    None => file.path.clone(),
+                };
+                files_col = files_col.child(
+                    div()
+                        .id(("turn-summary-file", block_idx * 16 + f_idx))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            app.open_changes_review(Some(click_path.clone()), cx);
+                        }))
+                        .child(
+                            div()
+                                .font_family(mono_family)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(badge_col))
+                                .child(badge),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono_family)
+                                .text_color(ThemeTokens::color(tokens.text_primary))
+                                .child(display_path),
+                        )
+                        .when(!stat_text.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .font_family(mono_family)
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(stat_text),
+                            )
+                        }),
+                );
+            }
+
+            let extra_count = summary.changes.total_files.saturating_sub(8);
+            if extra_count > 0 {
+                files_col = files_col.child(
+                    div()
+                        .id(("turn-summary-more-files", block_idx))
+                        .cursor_pointer()
+                        .text_color(ThemeTokens::color(tokens.accent))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.open_changes_review(None, cx);
+                        }))
+                        .child(format!("+{extra_count} more in Review")),
+                );
+            }
+            body = body.child(files_col);
+        }
+        _ => {}
+    }
+
+    // Associated PRs section.
+    if !summary.pull_requests.is_empty() {
+        let mut prs_col = div().flex().flex_col().gap_1();
+        for (p_idx, pr) in summary.pull_requests.iter().enumerate() {
+            let pr_open = pr.clone();
+            let pr_copy = pr.clone();
+            let src_lbl = match pr.source {
+                TurnPullRequestSource::Linked => "Linked",
+                TurnPullRequestSource::ObservedInToolOutput => "From tool",
+            };
+            let repo = app.state.shown_name(&format!("{}/{}", pr.owner, pr.repo));
+            let mut label = format!("{repo}#{}", pr.number);
+            if let Some(title) = &pr.title {
+                label.push_str(" · ");
+                label.push_str(title);
+            }
+            prs_col = prs_col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded_sm()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(src_lbl),
+                    )
+                    .child(
+                        div()
+                            .id(("turn-summary-pr-open", block_idx * 16 + p_idx))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .text_color(ThemeTokens::color(tokens.accent))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.open_turn_pr_url(&pr_open, cx);
+                            }))
+                            .child("Open PR"),
+                    )
+                    .child(
+                        div()
+                            .id(("turn-summary-pr-copy", block_idx * 16 + p_idx))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                app.copy_turn_pr_url(&pr_copy, cx);
+                            }))
+                            .child("Copy"),
+                    ),
+            );
+        }
+        body = body.child(prs_col);
+    }
+
+    body
 }
 
 fn render_tool_group(
@@ -4772,5 +5134,115 @@ mod tests {
             compute_reveal_scroll_offset(0.0, 0.0, 100.0, 500.0, 250.0, 60.0),
             0.0
         );
+    }
+
+    #[test]
+    fn stopped_turn_composes_single_row_and_skips_empty_assistant() {
+        use super::{
+            is_empty_assistant_block, paired_stopped_recovery_for_summary,
+            paired_stopped_summary_for_recovery, stopped_row_detail,
+        };
+        use crate::state::{ChatBlock, RecoveryBlock, TurnSummaryBlock};
+        use zeal_protocol::{
+            TurnChangesSummary, TurnFailureKind, TurnOutcome, TurnSummary, TurnUsageSummary,
+        };
+
+        let make_summary =
+            |turn_seq, outcome, elapsed_ms, checkpoint_id: Option<&str>| TurnSummaryBlock {
+                summary: TurnSummary {
+                    turn_seq,
+                    outcome,
+                    reason: None,
+                    models: vec!["claude".into()],
+                    elapsed_ms,
+                    usage: TurnUsageSummary::default(),
+                    checks: Vec::new(),
+                    changes: TurnChangesSummary::empty_turn_delta(),
+                    mutating_tool_calls: 0,
+                    checkpoint_id: checkpoint_id.map(str::to_string),
+                    pre_shell_checkpoint_ids: Vec::new(),
+                    checkpoint_failed: None,
+                    pull_requests: Vec::new(),
+                },
+                expanded: false,
+            };
+        let make_recovery =
+            |turn_seq, kind, reason: &str, has_partial_output, had_side_effects| RecoveryBlock {
+                turn_seq,
+                kind,
+                reason: reason.to_string(),
+                hint: Some("Retry when you are ready.".to_string()),
+                reset_at_unix: None,
+                has_partial_output,
+                had_side_effects,
+                ambiguous_tools: false,
+                affected_tools: if had_side_effects {
+                    vec!["write_file".into()]
+                } else {
+                    Vec::new()
+                },
+                details_expanded: false,
+            };
+
+        // Paired user-stop (pre-output, mid-answer, or after tools) merges into one row.
+        let summary_1 = make_summary(1, TurnOutcome::Cancelled, Some(2_400), Some("cp-1"));
+        let blocks = vec![
+            ChatBlock::User("hi".into()),
+            ChatBlock::TurnSummary(Box::new(summary_1.clone())),
+            ChatBlock::Recovery(Box::new(make_recovery(
+                1,
+                TurnFailureKind::Interrupted,
+                "You stopped this response.",
+                true,
+                false,
+            ))),
+        ];
+        assert!(paired_stopped_recovery_for_summary(&blocks, 1, &summary_1).is_some());
+        let paired = paired_stopped_summary_for_recovery(&blocks, 2, 1)
+            .expect("recovery should pair with preceding cancelled summary");
+        assert_eq!(paired.summary.elapsed_ms, Some(2_400));
+        assert_eq!(paired.summary.checkpoint_id.as_deref(), Some("cp-1"));
+
+        // Mismatched turn_seq, DaemonRestarted, or Failed must stay distinct.
+        let mismatch_summary = make_summary(1, TurnOutcome::Cancelled, Some(500), None);
+        let mismatched = vec![
+            ChatBlock::TurnSummary(Box::new(mismatch_summary.clone())),
+            ChatBlock::Recovery(Box::new(make_recovery(
+                2,
+                TurnFailureKind::Interrupted,
+                "You stopped this response.",
+                false,
+                false,
+            ))),
+        ];
+        assert!(paired_stopped_recovery_for_summary(&mismatched, 0, &mismatch_summary).is_none());
+        assert!(paired_stopped_summary_for_recovery(&mismatched, 1, 2).is_none());
+
+        let restart_summary = make_summary(3, TurnOutcome::Interrupted, Some(900), None);
+        let restarted = vec![
+            ChatBlock::TurnSummary(Box::new(restart_summary.clone())),
+            ChatBlock::Recovery(Box::new(make_recovery(
+                3,
+                TurnFailureKind::DaemonRestarted,
+                "Zeal stopped while this response was in progress.",
+                false,
+                false,
+            ))),
+        ];
+        assert!(paired_stopped_recovery_for_summary(&restarted, 0, &restart_summary).is_none());
+        assert!(paired_stopped_summary_for_recovery(&restarted, 1, 3).is_none());
+
+        // Generic boilerplate reason is suppressed; specific queued-turn reason stays visible.
+        assert_eq!(stopped_row_detail("You stopped this response."), None);
+        assert_eq!(
+            stopped_row_detail("Stopped before this message was sent to the agent."),
+            Some("Stopped before this message was sent to the agent.".to_string())
+        );
+
+        // Empty finished assistant block is skipped; partial or streaming content is kept.
+        assert!(is_empty_assistant_block("", "  \n\t ", false));
+        assert!(!is_empty_assistant_block("", "", true));
+        assert!(!is_empty_assistant_block("thought", "", false));
+        assert!(!is_empty_assistant_block("", "partial", false));
     }
 }
