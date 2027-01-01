@@ -649,6 +649,8 @@ flowchart TD
 
 ## [BACKEND-AGENTS] External agent adapters
 
+Codex requests automatic provider summaries alongside explicit reasoning effort. Off and unset effort omit both overrides. Summary deltas remain separate from answer text.
+
 ### Turn lifecycle
 
 The common boundary is `crates/zeal-agents/src/lib.rs`. The core supplies a `BackendTurnRequest`, an event channel, a permission callback, an optional child-PID hook and a cancellation token to `AgentBackend::run_turn`. The request carries the workspace, external session ID, model and effort, current project trust decision, protected globs, sandbox policy and optional bridge endpoint. Backends report normalized `BackendEvent` values, including session IDs, text and thinking, tool activity, usage and rate limits. The core owns the permission decision and event persistence. `compact` and `answer` have unavailable defaults for backends that cannot perform those operations.
