@@ -12,7 +12,7 @@ use tokio::time::{Instant, timeout};
 use zeal_browser::BrowserError;
 use zeal_browser::manager::{BrowserManager, BrowserOptions, PageAction, PageEvent};
 use zeal_browser::url_policy::{Origin, PageUrl, parse_page_url};
-use zeal_protocol::{BrowserInput, BrowserMouseKind, BrowserPhase, SecretText};
+use zeal_protocol::{BrowserInput, BrowserKey, BrowserMouseKind, BrowserPhase, SecretText};
 
 /// Only guards against hanging.
 const WAIT: Duration = Duration::from_secs(60);
@@ -894,6 +894,199 @@ async fn user_input_needs_takeover() {
         .expect("timeout")
         .expect("typed");
     assert_eq!(f.browser().count("Input.insertText"), 1);
+}
+
+#[tokio::test]
+async fn deliberate_input_takes_control_and_hover_does_not() {
+    let f = Fixture::new();
+    let text = || BrowserInput::Text {
+        text: SecretText::new("hi"),
+    };
+    let mouse = |kind, click_count| BrowserInput::Mouse {
+        kind,
+        x: 10,
+        y: 20,
+        click_count,
+        page: (1280, 800),
+    };
+    // Without an open page, nothing claims control.
+    assert!(!f.manager.claim_for_input("s1", &text()).await);
+    assert!(!f.manager.has_user_control("s1"));
+
+    f.open("s1", LOCAL).await;
+    // Hover and button release never claim control.
+    for passive in [
+        mouse(BrowserMouseKind::Move, 0),
+        mouse(BrowserMouseKind::Up, 1),
+    ] {
+        assert!(!f.manager.claim_for_input("s1", &passive).await);
+        assert!(!f.manager.has_user_control("s1"));
+    }
+
+    // Reload is allowed without taking control.
+    assert!(f.manager.claim_for_input("s1", &BrowserInput::Reload).await);
+    assert!(!f.manager.has_user_control("s1"));
+
+    // Deliberate inputs each claim control.
+    let deliberate = [
+        mouse(BrowserMouseKind::Down, 1),
+        BrowserInput::Wheel {
+            x: 10,
+            y: 20,
+            dy: 80,
+            page: (1280, 800),
+        },
+        text(),
+        BrowserInput::Key {
+            key: BrowserKey::Enter,
+            shift: false,
+        },
+        BrowserInput::Back,
+    ];
+    for input in deliberate {
+        assert!(f.manager.claim_for_input("s1", &input).await);
+        assert!(f.manager.has_user_control("s1"));
+        f.manager
+            .set_takeover("s1", false)
+            .await
+            .expect("give back");
+        assert!(!f.manager.has_user_control("s1"));
+    }
+}
+
+#[tokio::test]
+async fn input_while_the_agent_leaves_a_public_page_stops_its_navigation() {
+    let f = Fixture::new();
+    local_server(&f).await;
+    f.open("s1", PUBLIC).await;
+    let browser = f.browser();
+    browser.hold("Page.navigate");
+    let leaves = browser.count("Page.navigate") + 1;
+    let manager = f.manager.clone();
+    let ws = f.ws();
+    let open = tokio::spawn(async move { manager.open("s1", &ws, &page(LOCAL), false).await });
+    browser.wait_count("Page.navigate", leaves).await;
+
+    assert!(f.manager.claim_for_input("s1", &BrowserInput::Back).await);
+    browser.release("Page.navigate");
+    let result = timeout(WAIT, open).await.expect("timeout").expect("join");
+    assert!(matches!(result, Err(BrowserError::TakenOver)), "{result:?}");
+    assert_eq!(browser.count("Page.navigate"), leaves);
+}
+
+#[tokio::test]
+async fn input_of_the_user_waits_for_a_started_click() {
+    let f = Fixture::new();
+    f.open("s1", PUBLIC).await;
+    f.act(PUBLIC, PageAction::Snapshot).await.expect("snapshot");
+    let browser = f.browser();
+    browser.hold("Input.dispatchMouseEvent");
+    let manager = f.manager.clone();
+    let click = tokio::spawn(async move {
+        manager
+            .act("s1", &origin(PUBLIC), PageAction::Click { r#ref: 7 })
+            .await
+    });
+    browser.wait_count("Input.dispatchMouseEvent", 1).await;
+
+    let frame_trees = browser.count("Page.getFrameTree");
+    browser.hold("Page.getFrameTree");
+    browser.release("Input.dispatchMouseEvent");
+    browser
+        .wait_count("Page.getFrameTree", frame_trees + 1)
+        .await;
+
+    browser.hold("Input.dispatchMouseEvent");
+    browser.release("Page.getFrameTree");
+    browser.wait_count("Input.dispatchMouseEvent", 2).await;
+
+    let text = BrowserInput::Text {
+        text: SecretText::new("after"),
+    };
+    assert!(f.manager.claim_for_input("s1", &text).await);
+    let user_fut = f.manager.user_input("s1", text);
+    tokio::pin!(user_fut);
+    assert!(
+        timeout(Duration::ZERO, &mut user_fut).await.is_err(),
+        "user input must wait for the in-flight click to finish"
+    );
+
+    browser.release("Input.dispatchMouseEvent");
+    let click_result = timeout(WAIT, click)
+        .await
+        .expect("click timeout")
+        .expect("join");
+    assert!(click_result.is_ok(), "{click_result:?}");
+    timeout(WAIT, user_fut)
+        .await
+        .expect("user input timeout")
+        .expect("user input");
+
+    let input_calls: Vec<String> = browser
+        .calls()
+        .into_iter()
+        .filter(|call| call.method.starts_with("Input."))
+        .map(|call| {
+            if call.method == "Input.dispatchMouseEvent" {
+                call.params["type"].as_str().unwrap_or_default().to_string()
+            } else {
+                call.method
+                    .strip_prefix("Input.")
+                    .unwrap_or(&call.method)
+                    .to_string()
+            }
+        })
+        .collect();
+    assert_eq!(
+        input_calls,
+        vec!["mouseMoved", "mousePressed", "mouseReleased", "insertText"]
+    );
+}
+
+#[tokio::test]
+async fn a_drag_keeps_the_button_down() {
+    let f = Fixture::new();
+    f.open("s1", LOCAL).await;
+    f.manager.set_takeover("s1", true).await.expect("take");
+    let mouse = |kind, x, click_count| BrowserInput::Mouse {
+        kind,
+        x,
+        y: 50,
+        click_count,
+        page: (1280, 800),
+    };
+    for input in [
+        mouse(BrowserMouseKind::Down, 10, 1),
+        mouse(BrowserMouseKind::Move, 40, 1),
+        mouse(BrowserMouseKind::Up, 40, 1),
+        mouse(BrowserMouseKind::Move, 60, 0),
+    ] {
+        timeout(WAIT, f.manager.user_input("s1", input))
+            .await
+            .expect("timeout")
+            .expect("input");
+    }
+    let moves: Vec<(String, i64)> = f
+        .browser()
+        .calls()
+        .into_iter()
+        .filter(|call| {
+            call.method == "Input.dispatchMouseEvent" && call.params["type"] == "mouseMoved"
+        })
+        .map(|call| {
+            (
+                call.params["button"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                call.params["clickCount"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect();
+    assert_eq!(
+        moves,
+        vec![("left".to_string(), 0), ("none".to_string(), 0)]
+    );
 }
 
 #[tokio::test]

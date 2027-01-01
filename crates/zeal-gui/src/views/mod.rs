@@ -52,6 +52,7 @@ use crate::text_cursor::{
     insert_at_selection, move_selection, selected_range,
 };
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb, radius};
+use crate::transcript_rows::TranscriptRows;
 use gpui::{
     Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
@@ -346,6 +347,7 @@ pub struct ZealGuiApp {
     /// Scroll position of the text editor in Settings.
     pub(crate) editor_scroll: ScrollHandle,
     pub(crate) chat_scroll: ScrollHandle,
+    pub(crate) transcript_rows: Rc<RefCell<TranscriptRows>>,
     pub(crate) palette_scroll: gpui::UniformListScrollHandle,
     settings_scroll: HashMap<Option<SettingsSection>, ScrollHandle>,
     settings_nav: ScrollHandle,
@@ -369,6 +371,7 @@ pub struct ZealGuiApp {
     pub(crate) branch_picker_scroll: ScrollHandle,
     /// Scroll handles and last rendered virtualized row sets for Review tabs,
     /// keyed by `(tab_id, ReviewListMode)`.
+    file_scrolls: HashMap<u64, gpui::UniformListScrollHandle>,
     pub(crate) review_list_scrolls:
         HashMap<(u64, crate::right_pane::ReviewListMode), ReviewScrollSlot>,
     pub(crate) opacity_dragging: bool,
@@ -602,6 +605,7 @@ impl ZealGuiApp {
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
+            transcript_rows: Rc::default(),
             palette_scroll: gpui::UniformListScrollHandle::new(),
             settings_scroll: SettingsSection::ALL
                 .into_iter()
@@ -627,6 +631,7 @@ impl ZealGuiApp {
             model_list_scroll: ScrollHandle::new(),
             branch_menu_scroll: ScrollHandle::new(),
             branch_picker_scroll: ScrollHandle::new(),
+            file_scrolls: HashMap::new(),
             review_list_scrolls: HashMap::new(),
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
@@ -792,6 +797,21 @@ impl ZealGuiApp {
         })
     }
 
+    /// One line per prompt with how long its reply took to show. Numbers only.
+    fn log_turn_timing(&mut self) {
+        let Some(t) = self.state.take_turn_timing() else {
+            return;
+        };
+        let ms = |at: Instant| u64::try_from((at - t.sent).as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            turn_seq = t.turn_seq,
+            first_text_ms = t.first_text.map(ms),
+            painted_ms = t.painted.map(ms),
+            completed_ms = t.completed.map(ms),
+            "chat timing"
+        );
+    }
+
     /// Processes events for a short time. Returns `true` if some are left. `unfinished` is
     /// what the call before returned.
     fn drain_bridge_events(&mut self, unfinished: bool, cx: &mut Context<Self>) -> bool {
@@ -825,6 +845,7 @@ impl ZealGuiApp {
                 }
             }
         };
+        self.log_turn_timing();
         self.flush_provider_login_effects(cx);
         if self.state.disconnected.is_none()
             && self.setup_check_started.elapsed() >= Duration::from_secs(10)
@@ -3950,6 +3971,59 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    fn open_chat_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Ok(key) = zeal_protocol::parse_pull_reference(url, None) {
+            let existing = self
+                .state
+                .right_pane
+                .pull_tabs
+                .iter()
+                .find(|(_, tab)| tab.key.identity_key() == key.identity_key())
+                .map(|(&id, _)| id);
+            if let Some(id) = existing {
+                self.activate_right_tab_id(id, cx);
+                self.load_pull_tab(id, zeal_protocol::PullTabSection::Summary, cx);
+                return;
+            }
+            let id = self.state.right_pane.open_new_tab(RightPaneTab::Pull);
+            let section = zeal_protocol::PullTabSection::Summary;
+            self.state.right_pane.pull_tabs.insert(
+                id,
+                crate::right_pane::PullTab {
+                    key,
+                    section,
+                    expanded_file: None,
+                    request_id: 0,
+                    summary: None,
+                    page: None,
+                },
+            );
+            self.activate_right_tab_id(id, cx);
+            self.load_pull_tab(id, section, cx);
+        } else if crate::markdown::file_reference(url).is_some() {
+            if let Some(cmd) = self.state.chat_file_request(url) {
+                self.send(cmd);
+            } else {
+                self.state.status_message = Some("File is outside this checkout.".into());
+            }
+            cx.notify();
+        } else {
+            self.open_web_link(url, cx);
+        }
+    }
+
+    fn load_pull_tab(
+        &mut self,
+        id: u64,
+        section: zeal_protocol::PullTabSection,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.state.request_pull_tab(id, section) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
     /// Opens a web link where the settings say.
     pub(crate) fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
         match self.state.web_link_action(url) {
@@ -4141,6 +4215,7 @@ impl ZealGuiApp {
             return;
         }
         if let Some(removed) = self.state.right_pane.close_tab_id(id) {
+            self.file_scrolls.remove(&id);
             self.review_list_scrolls
                 .retain(|(tab_id, _), _| *tab_id != id);
             if removed.kind == RightPaneTab::Terminal {
@@ -5622,7 +5697,7 @@ impl ZealGuiApp {
                                 if let Some(url) =
                                     self.state.message_links(focused.block_idx).get(n)
                                 {
-                                    self.open_web_link(url, cx);
+                                    self.open_chat_link(url, cx);
                                 }
                             }
                             crate::state::MessageActionKind::CopyLink(n) => {
@@ -5897,14 +5972,17 @@ impl ZealGuiApp {
                 crate::state::ChatBlock::Assistant { thinking, .. } => !thinking.trim().is_empty(),
                 _ => false,
             }) {
-                match self.state.blocks.get(idx) {
-                    Some(crate::state::ChatBlock::ToolGroup(_)) => {
-                        self.state.toggle_tool_group(idx);
+                // Work behind a closed row comes into view first.
+                if !self.state.reveal_work(idx) {
+                    match self.state.blocks.get(idx) {
+                        Some(crate::state::ChatBlock::ToolGroup(_)) => {
+                            self.state.toggle_tool_group(idx);
+                        }
+                        Some(crate::state::ChatBlock::Assistant { .. }) => {
+                            self.state.toggle_thinking(idx);
+                        }
+                        _ => {}
                     }
-                    Some(crate::state::ChatBlock::Assistant { .. }) => {
-                        self.state.toggle_thinking(idx);
-                    }
-                    _ => {}
                 }
             }
         } else if key == "tab" && plain {
@@ -6495,6 +6573,17 @@ impl Render for ZealGuiApp {
         self.reasoning_thumb_anim.settle_if_done(now);
         if self.state.advance_reply_reveal(now) || any_animating {
             window.request_animation_frame();
+        }
+        if self
+            .state
+            .turn_timing
+            .is_some_and(|t| t.first_text.is_some() && t.painted.is_none())
+        {
+            cx.on_next_frame(window, |app, _window, _cx| {
+                if app.state.mark_turn_painted() {
+                    app.log_turn_timing();
+                }
+            });
         }
         let is_resizing = self.resizing_pane.is_some();
         let resizing_left = self.resizing_pane == Some(PaneResizeSide::Left);

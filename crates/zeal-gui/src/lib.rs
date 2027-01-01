@@ -27,6 +27,7 @@ mod syntax;
 pub mod terminal_model;
 pub mod text_cursor;
 pub mod theme;
+mod transcript_rows;
 pub mod views;
 pub mod zeal_mark;
 

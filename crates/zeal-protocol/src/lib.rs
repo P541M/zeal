@@ -1118,6 +1118,53 @@ pub struct GitHubAccountSummary {
     pub last_error: Option<String>,
 }
 
+/// Read-only GitHub pages opened from chat, independent of session review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PullTabSection {
+    Summary,
+    Timeline,
+    Code,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PullTabPage {
+    Summary(Box<PullTabSummary>),
+    Timeline(Vec<PullTabEvent>),
+    Code(Vec<PullTabFile>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullTabSummary {
+    pub title: String,
+    pub author: String,
+    pub state: String,
+    pub updated: String,
+    pub base: String,
+    pub head: String,
+    pub files: u64,
+    pub additions: u64,
+    pub deletions: u64,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullTabEvent {
+    pub author: String,
+    pub action: String,
+    pub date: String,
+    pub text: String,
+    pub sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullTabFile {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub patch: String,
+    pub truncated: bool,
+}
+
 /// Detail section requested in [`ClientCommand::GetPullReviewDetails`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2705,7 +2752,7 @@ pub enum BrowserKey {
     SelectAll,
 }
 
-/// Interactive user input forwarded to the managed browser during takeover.
+/// Interactive user input forwarded to the managed browser.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BrowserInput {
@@ -2713,6 +2760,7 @@ pub enum BrowserInput {
         kind: BrowserMouseKind,
         x: i32,
         y: i32,
+        /// Click count for presses/releases; non-zero on a `Move` means the button is held (drag).
         click_count: u8,
         /// Size of the frame that the point was taken from.
         page: (u32, u32),
@@ -2970,6 +3018,12 @@ pub enum ClientCommand {
         account_id: String,
         #[serde(default)]
         role: Option<GitHubCredentialRole>,
+    },
+    /// Explicit read-only navigation. Does not associate a pull with a session.
+    GetPullTab {
+        request_id: u64,
+        pull: PullKey,
+        section: PullTabSection,
     },
     /// Fetches a requester-only page of checks or discussion details for a PR head.
     GetPullReviewDetails {
@@ -3391,7 +3445,8 @@ pub enum ClientCommand {
         query: SecretText,
     },
     /// Sends interactive pointer, wheel, text, or key input to `session_id`'s browser page.
-    /// All input but `Reload` needs control of the page.
+    /// Deliberate input (everything except hover, button release, and `Reload`) claims control
+    /// automatically before dispatching; `Reload` needs no takeover.
     BrowserUserInput {
         session_id: String,
         input: BrowserInput,
@@ -3525,6 +3580,7 @@ impl ClientCommand {
                 | Self::ConfigureGitHubAccount { .. }
                 | Self::SetGitHubWriteRepos { .. }
                 | Self::ForgetGitHubAccount { .. }
+                | Self::GetPullTab { .. }
                 | Self::GetPullReviewDetails { .. }
                 | Self::GetPullJobLogExcerpt { .. }
                 | Self::PreviewReviewFeedback { .. }
@@ -3904,6 +3960,10 @@ pub enum ServerEvent {
         accounts: Vec<GitHubAccountSummary>,
         #[serde(default)]
         error: Option<String>,
+    },
+    PullTab {
+        request_id: u64,
+        page: Result<PullTabPage, String>,
     },
     /// Requester-only PR review checks or discussion page (never persisted).
     PullReviewDetails {
@@ -4332,6 +4392,7 @@ impl ServerEvent {
             | Self::GitHubAccounts { .. }
             | Self::GitPreferences { .. }
             | Self::RepoPullDiscoveryUpdated { .. }
+            | Self::PullTab { .. }
             | Self::PullReviewDetails { .. }
             | Self::PullJobLogExcerpt { .. }
             | Self::ReviewFeedbackPreview { .. }

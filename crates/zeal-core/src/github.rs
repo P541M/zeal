@@ -1140,7 +1140,158 @@ pub struct GitHubAccountManager {
     disconnect_hooks: Mutex<Vec<AccountDisconnectHook>>,
 }
 
+fn pull_tab_page(
+    section: zeal_protocol::PullTabSection,
+    json: &serde_json::Value,
+) -> Result<zeal_protocol::PullTabPage, GitHubError> {
+    use zeal_protocol::{PullTabPage, PullTabSection::*};
+    let field = |v: &serde_json::Value, path: &str| {
+        let value = v.pointer(path);
+        let text = value
+            .and_then(|x| x.as_str())
+            .map(str::to_owned)
+            .or_else(|| value.and_then(|x| x.as_u64()).map(|n| n.to_string()))
+            .unwrap_or_default();
+        zeal_protocol::sanitize_single_line_text(&text)
+            .chars()
+            .take(300)
+            .collect::<String>()
+    };
+    if section == Summary {
+        let get = |path| field(json, path);
+        let title = get("/title");
+        if title.is_empty() {
+            return Err(GitHubError::InvalidInput("Invalid pull response".into()));
+        }
+        let mut body = sanitize_multiline_text(json["body"].as_str().unwrap_or_default(), 65536).0;
+        if body.trim().is_empty() {
+            body = "No description provided.".into();
+        }
+        let state = if json["merged"].as_bool() == Some(true) {
+            "Merged"
+        } else if get("/state") == "closed" {
+            "Closed"
+        } else if json["draft"].as_bool() == Some(true) {
+            "Draft"
+        } else {
+            "Open"
+        };
+        return Ok(PullTabPage::Summary(Box::new(
+            zeal_protocol::PullTabSummary {
+                title,
+                body,
+                state: state.into(),
+                author: get("/user/login"),
+                updated: get("/updated_at"),
+                base: get("/base/ref"),
+                head: get("/head/ref"),
+                files: json["changed_files"].as_u64().unwrap_or_default(),
+                additions: json["additions"].as_u64().unwrap_or_default(),
+                deletions: json["deletions"].as_u64().unwrap_or_default(),
+            },
+        )));
+    }
+    let rows = json
+        .as_array()
+        .ok_or_else(|| GitHubError::InvalidInput("Invalid pull response".into()))?;
+    let rows = rows.iter().take(30);
+    if section == Code {
+        return Ok(PullTabPage::Code(
+            rows.map(|row| {
+                let (patch, _) =
+                    sanitize_multiline_text(row["patch"].as_str().unwrap_or_default(), usize::MAX);
+                let (patch, truncated) = truncate_utf8_bytes(&patch, 12288);
+                zeal_protocol::PullTabFile {
+                    path: field(row, "/filename"),
+                    additions: row["additions"].as_u64().unwrap_or_default(),
+                    deletions: row["deletions"].as_u64().unwrap_or_default(),
+                    patch: patch.to_string(),
+                    truncated,
+                }
+            })
+            .collect(),
+        ));
+    }
+    Ok(PullTabPage::Timeline(
+        rows.map(|row| {
+            let first = |paths: &[&str]| {
+                paths
+                    .iter()
+                    .map(|path| field(row, path))
+                    .find(|v| !v.is_empty())
+                    .unwrap_or_default()
+            };
+            zeal_protocol::PullTabEvent {
+                author: first(&["/actor/login", "/user/login", "/author/name"]),
+                date: first(&["/created_at", "/author/date", "/submitted_at"]),
+                action: field(row, "/event").replace('_', " "),
+                text: first(&["/message", "/body", "/label/name", "/state"]),
+                sha: field(row, "/sha").chars().take(7).collect(),
+            }
+        })
+        .collect(),
+    ))
+}
+
 impl GitHubAccountManager {
+    /// Only an explicit tab activation can request these fixed, read-only GitHub routes.
+    pub async fn pull_tab(
+        &self,
+        key: &PullKey,
+        section: zeal_protocol::PullTabSection,
+    ) -> Result<zeal_protocol::PullTabPage, GitHubError> {
+        use zeal_protocol::PullTabSection::*;
+        let key = key
+            .validated()
+            .ok_or_else(|| GitHubError::InvalidInput("Invalid pull request".into()))?;
+        let mut path = vec![
+            "repos".into(),
+            key.owner,
+            key.repo,
+            if section == Timeline {
+                "issues"
+            } else {
+                "pulls"
+            }
+            .into(),
+            key.number.to_string(),
+        ];
+        match section {
+            Summary => {}
+            Timeline => path.push("timeline".into()),
+            Code => path.push("files".into()),
+        }
+        let accounts: Vec<_> = self
+            .summaries()
+            .into_iter()
+            .filter(|a| a.read_configured)
+            .collect();
+        let json = if let [account] = accounts.as_slice() {
+            self.read_client(&account.account_id)?
+                .get_json(path, vec![])
+                .await?
+        } else {
+            let response = self
+                .current_transport()
+                .send(GitHubRequest {
+                    method: GitHubMethod::Get,
+                    path_segments: path,
+                    query: vec![],
+                    body: None,
+                    bearer_token: None,
+                    accept: None,
+                    max_bytes: 2_000_000,
+                    timeout: std::time::Duration::from_secs(12),
+                })
+                .await?;
+            if response.status != 200 {
+                return Err(map_api_error(&response, self.now()));
+            }
+            response.json()?
+        };
+        pull_tab_page(section, &json)
+    }
+
     /// Creates a new manager storing non-secret metadata in `state_dir/github_accounts.json`.
     #[must_use]
     pub fn new(state_dir: &Path, secrets: Arc<dyn SecretStore>) -> Self {
@@ -3542,6 +3693,30 @@ mod tests {
             body: serde_json::to_vec(&value).unwrap(),
             truncated: false,
         }
+    }
+
+    #[test]
+    fn pull_tab_projects_only_readable_fields() {
+        use zeal_protocol::PullTabSection::*;
+        let page=pull_tab_page(Summary,&serde_json::json!({"title":"Fix","body":"## Notes\nDone","head":{"ref":"fix"},"base":{"ref":"main"}})).unwrap();
+        let zeal_protocol::PullTabPage::Summary(page) = page else {
+            panic!("expected summary")
+        };
+        assert_eq!(page.body, "## Notes\nDone");
+        assert_eq!(page.base, "main");
+        assert_eq!(page.head, "fix");
+        let files = pull_tab_page(
+            Code,
+            &serde_json::json!([{"filename":"a.rs","additions":3,"deletions":1}]),
+        )
+        .unwrap();
+        assert!(matches!(files,zeal_protocol::PullTabPage::Code(rows) if rows[0].path=="a.rs"));
+        assert!(pull_tab_page(Timeline, &serde_json::json!({})).is_err());
+        let long = serde_json::json!([{"patch":"x".repeat(12289)}]);
+        assert!(matches!(
+            pull_tab_page(Code, &long),
+            Ok(zeal_protocol::PullTabPage::Code(rows)) if rows[0].truncated
+        ));
     }
 
     #[tokio::test]

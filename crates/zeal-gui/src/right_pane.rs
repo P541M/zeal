@@ -36,6 +36,7 @@ pub enum RightPaneTab {
     Diffs,
     Files,
     Checkpoints,
+    Pull,
     Terminal,
     Browser,
 }
@@ -46,7 +47,7 @@ impl RightPaneTab {
     pub const fn allows_multiple(self) -> bool {
         matches!(
             self,
-            Self::Terminal | Self::SideChat | Self::Files | Self::Diffs
+            Self::Terminal | Self::SideChat | Self::Files | Self::Diffs | Self::Pull
         )
     }
 }
@@ -2456,6 +2457,7 @@ pub struct FileViewerState {
     /// Preserved tree scroll offset across compact tree/code toggles.
     pub tree_scroll_offset: u32,
     pub open_path: Option<String>,
+    pub(crate) reveal_line: Option<usize>,
     pub requested_file: Option<String>,
     pub start_line: usize,
     pub total_lines: usize,
@@ -2481,6 +2483,7 @@ impl Default for FileViewerState {
             wrap_override: None,
             tree_scroll_offset: 0,
             open_path: None,
+            reveal_line: None,
             requested_file: None,
             start_line: 0,
             total_lines: 0,
@@ -2504,6 +2507,7 @@ impl FileViewerState {
         self.expanded_dirs.clear();
         self.pending_dirs.clear();
         self.open_path = None;
+        self.reveal_line = None;
         self.requested_file = None;
         self.start_line = 0;
         self.total_lines = 0;
@@ -2748,6 +2752,7 @@ impl FileViewerState {
         self.content = content;
         self.rows = None;
         self.selected_lines = None;
+        self.reveal_line = None;
         self.requested_file = None;
     }
 
@@ -3580,6 +3585,7 @@ pub const fn right_pane_tab_base_label(tab: RightPaneTab) -> &'static str {
         RightPaneTab::Terminal => "Terminal",
         RightPaneTab::Browser => "Browser",
         RightPaneTab::SideChat => "Side Chat",
+        RightPaneTab::Pull => "PR",
         RightPaneTab::Checkpoints => "History",
     }
 }
@@ -3594,7 +3600,7 @@ pub const SPLIT_ENTER_SPARE_PX: f32 = 24.0;
 #[must_use]
 pub const fn tool_min_width(tab: RightPaneTab) -> f32 {
     match tab {
-        RightPaneTab::Diffs | RightPaneTab::Browser => 360.0,
+        RightPaneTab::Pull | RightPaneTab::Diffs | RightPaneTab::Browser => 360.0,
         RightPaneTab::Files
         | RightPaneTab::SideChat
         | RightPaneTab::Terminal
@@ -3688,6 +3694,16 @@ pub fn tab_strip_viewport_width(pane_width: f32, has_terminal_actions: bool) -> 
     (pane_width - reserve).max(0.0)
 }
 
+#[derive(Debug)]
+pub(crate) struct PullTab {
+    pub key: zeal_protocol::PullKey,
+    pub section: zeal_protocol::PullTabSection,
+    pub request_id: u64,
+    pub summary: Option<Box<zeal_protocol::PullTabSummary>>,
+    pub expanded_file: Option<usize>,
+    pub page: Option<Result<zeal_protocol::PullTabPage, String>>,
+}
+
 /// Aggregate state for the tabbed Right Pane, including per-session terminals
 /// and ID-keyed multi-instance tabs for Terminal, Side Chat, Files, and Review.
 #[derive(Debug)]
@@ -3730,6 +3746,7 @@ pub struct RightPaneState {
     pub checkpoints: CheckpointsPanelState,
     /// ID-keyed per-tab state for repeatable tools (never swapped on focus).
     side_chats: HashMap<u64, SideChatPanelState>,
+    pub(crate) pull_tabs: HashMap<u64, PullTab>,
     files_map: HashMap<u64, FileViewerState>,
     diffs_map: HashMap<u64, DiffPanelState>,
     /// Legacy/fallback owners used when no tab of that kind is open (e.g. legacy replay).
@@ -3766,6 +3783,7 @@ impl Default for RightPaneState {
             suppress_auto_split_after_close: false,
             checkpoints: CheckpointsPanelState::default(),
             side_chats: HashMap::new(),
+            pull_tabs: HashMap::new(),
             files_map: HashMap::new(),
             diffs_map: HashMap::new(),
             default_side_chat: SideChatPanelState::default(),
@@ -3808,7 +3826,10 @@ impl RightPaneState {
             RightPaneTab::Diffs => {
                 self.diffs_map.entry(entry.id).or_default();
             }
-            RightPaneTab::Terminal | RightPaneTab::Checkpoints | RightPaneTab::Browser => {}
+            RightPaneTab::Pull
+            | RightPaneTab::Terminal
+            | RightPaneTab::Checkpoints
+            | RightPaneTab::Browser => {}
         }
     }
 
@@ -4282,6 +4303,7 @@ impl RightPaneState {
         });
         let removed = self.tab_entries.remove(pos);
         self.side_chats.remove(&id);
+        self.pull_tabs.remove(&id);
         self.files_map.remove(&id);
         self.diffs_map.remove(&id);
         self.split_divider_fractions
@@ -4662,6 +4684,9 @@ impl RightPaneState {
     /// (e.g. `"Side Chat 2"`) and disambiguating duplicate open filenames.
     #[must_use]
     pub fn tab_display_label(&self, entry: RightPaneTabEntry) -> String {
+        if let Some(tab) = self.pull_tabs.get(&entry.id) {
+            return format!("#{}", tab.key.number);
+        }
         if entry.kind == RightPaneTab::Files
             && let Some(path) = self.open_file_path_for_tab(entry)
         {
@@ -4684,6 +4709,9 @@ impl RightPaneState {
     /// Returns the full tooltip name for `entry`.
     #[must_use]
     pub fn tab_full_tooltip(&self, entry: RightPaneTabEntry) -> String {
+        if let Some(tab) = self.pull_tabs.get(&entry.id) {
+            return tab.key.canonical_url();
+        }
         if entry.kind == RightPaneTab::Files
             && let Some(path) = self.open_file_path_for_tab(entry)
         {
@@ -4849,6 +4877,9 @@ impl RightPaneState {
     /// Clears session-scoped panel views when switching sessions while keeping
     /// per-session [`TerminalScreen`] buffers intact.
     pub fn reset_session_views(&mut self) {
+        for id in self.pull_tabs.keys().copied().collect::<Vec<_>>() {
+            self.close_tab_id(id);
+        }
         self.default_side_chat.reset_for_session();
         self.default_diffs.reset();
         self.default_files.reset();

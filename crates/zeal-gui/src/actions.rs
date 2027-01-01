@@ -872,6 +872,7 @@ pub fn commands_for_right_tab(
             );
             vec![cmd]
         }
+        RightPaneTab::Pull => Vec::new(),
         RightPaneTab::Checkpoints => vec![ClientCommand::ListCheckpoints { session_id }],
         RightPaneTab::Terminal => {
             if !state.has_workspace() {

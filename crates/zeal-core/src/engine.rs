@@ -72,6 +72,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -1153,6 +1154,48 @@ struct TurnScope {
     /// Limit that the provider reported, with its reset time if known. Cleared when the
     /// provider sends output again.
     rate_limit: std::sync::Mutex<Option<Option<i64>>>,
+    timings: std::sync::Mutex<TurnTimings>,
+}
+
+/// Where the wait for a turn goes, for the `turn timing` log line. It holds only clock
+/// readings, and each mark keeps its first value because a hook can run the backend again.
+#[derive(Clone, Copy)]
+struct TurnTimings {
+    received: Instant,
+    started: Instant,
+    checkpointed: Option<Instant>,
+    backend_started: Option<Instant>,
+    first_event: Option<Instant>,
+    first_text: Option<Instant>,
+}
+
+impl TurnScope {
+    fn mark(&self, set: impl FnOnce(&mut TurnTimings)) {
+        if let Ok(mut timings) = self.timings.lock() {
+            set(&mut timings);
+        }
+    }
+
+    /// Numbers and fixed words only: never text, names, paths or IDs.
+    fn log_timings(&self, resumed: bool, outcome: &'static str) {
+        let Ok(t) = self.timings.lock().map(|t| *t) else {
+            return;
+        };
+        let ms = |at: Instant| u64::try_from((at - t.received).as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            turn_seq = self.turn_seq,
+            backend = self.backend.as_str(),
+            resumed,
+            outcome,
+            started_ms = ms(t.started),
+            checkpointed_ms = t.checkpointed.map(ms),
+            backend_started_ms = t.backend_started.map(ms),
+            first_event_ms = t.first_event.map(ms),
+            first_text_ms = t.first_text.map(ms),
+            complete_ms = ms(Instant::now()),
+            "turn timing"
+        );
+    }
 }
 
 impl TurnScope {
@@ -1211,6 +1254,8 @@ struct QueuedTurn {
     /// Cancelled when the user stops the session, also while this turn still waits.
     user_stop: CancellationToken,
     work_guard: WorkGuard,
+    /// When the engine got the prompt.
+    received_at: Instant,
 }
 
 /// Where the prompt of a turn comes from.
@@ -2484,6 +2529,7 @@ impl CoreEngine {
         worktree: Option<(PathBuf, WorktreeUse)>,
         reject_if_busy: bool,
     ) -> Result<CommandOutcome, CoreError> {
+        let received_at = Instant::now();
         let store = Arc::clone(&self.store);
         let sid_check = session_id.clone();
         let session = tokio::task::spawn_blocking(move || store.get_session(&sid_check))
@@ -2686,6 +2732,7 @@ impl CoreEngine {
                 work_dir_override,
                 user_stop,
                 work_guard,
+                received_at,
             }))
             .map_err(|_| {
                 CoreError::Internal("session turn worker closed unexpectedly".to_string())
@@ -3307,6 +3354,21 @@ impl CoreEngine {
                 pull_requests::handle_forget_github_account(self, account_id, role).await
             }
 
+            ClientCommand::GetPullTab {
+                request_id,
+                pull,
+                section,
+            } => {
+                let page = self
+                    .github
+                    .pull_tab(&pull, section)
+                    .await
+                    .map_err(|err| crate::github::map_github_error(&err).1);
+                Ok(CommandOutcome::Direct(ServerEvent::PullTab {
+                    request_id,
+                    page,
+                }))
+            }
             ClientCommand::GetPullReviewDetails {
                 request_id,
                 generation,
@@ -4490,15 +4552,24 @@ impl CoreEngine {
                 let store = Arc::clone(&self.store);
                 let broker = Arc::clone(&self.broker);
                 let sid = session_id.clone();
+                let lookup = Arc::clone(&store);
+                let session = blocking(move || lookup.get_session(&sid)).await?;
+                let checkout = match self.resolve_session_worktree(&session).await {
+                    Ok(worktree) => worktree,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
                 let req_path = path.clone();
                 let result = blocking(move || {
-                    let session = store.get_session(&sid)?;
+                    let root = checkout.as_ref().map_or_else(
+                        || Path::new(&session.workspace_root),
+                        |(dir, _)| dir.as_path(),
+                    );
                     let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
                     let latest_globs =
                         store.latest_workspace_protected_globs(&session.workspace_root)?;
                     let globs = workspace_globs(&broker, &trust, latest_globs);
                     Ok(list_workspace_directory(
-                        Path::new(&session.workspace_root),
+                        root,
                         req_path.as_deref(),
                         &broker,
                         &trust.policy.overlay,
@@ -4529,15 +4600,24 @@ impl CoreEngine {
                 let store = Arc::clone(&self.store);
                 let broker = Arc::clone(&self.broker);
                 let sid = session_id.clone();
+                let lookup = Arc::clone(&store);
+                let session = blocking(move || lookup.get_session(&sid)).await?;
+                let checkout = match self.resolve_session_worktree(&session).await {
+                    Ok(worktree) => worktree,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
                 let req_path = path.clone();
                 let result = blocking(move || {
-                    let session = store.get_session(&sid)?;
+                    let root = checkout.as_ref().map_or_else(
+                        || Path::new(&session.workspace_root),
+                        |(dir, _)| dir.as_path(),
+                    );
                     let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
                     let latest_globs =
                         store.latest_workspace_protected_globs(&session.workspace_root)?;
                     let globs = workspace_globs(&broker, &trust, latest_globs);
                     Ok(read_workspace_file_bounded(
-                        Path::new(&session.workspace_root),
+                        root,
                         &req_path,
                         start_line,
                         end_line,
@@ -6009,6 +6089,7 @@ async fn run_single_turn(
     mut queued: QueuedTurn,
     cancel: CancellationToken,
 ) {
+    let started = Instant::now();
     let mut running_guard = RunningTurnGuard::enter(&shared.session_activity, &shared.tx, sid_task);
     let store = Arc::clone(&shared.store);
     let sid = sid_task.to_string();
@@ -6304,6 +6385,14 @@ async fn run_single_turn(
         recorder: std::sync::Mutex::new(TurnRecorder::new(queued.user_seq)),
         has_partial_output: AtomicBool::new(false),
         rate_limit: std::sync::Mutex::new(None),
+        timings: std::sync::Mutex::new(TurnTimings {
+            received: queued.received_at,
+            started,
+            checkpointed: None,
+            backend_started: None,
+            first_event: None,
+            first_text: None,
+        }),
     });
 
     changes::capture_checkout_baseline_if_absent(shared, &scope, has_work_dir_override).await;
@@ -6338,6 +6427,7 @@ async fn run_single_turn(
             }
         }
     }
+    scope.mark(|t| t.checkpointed = Some(Instant::now()));
 
     let cleanup_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6596,6 +6686,7 @@ async fn run_single_turn(
         ),
         None => latest.reasoning_effort,
     };
+    let resumed = latest.external_session_id.is_some();
     let request = BackendTurnRequest {
         session_id: sid_task.to_string(),
         workspace_root,
@@ -6631,8 +6722,19 @@ async fn run_single_turn(
     let end = if cancel.is_cancelled() {
         TurnEnd::Cancelled
     } else {
+        scope.mark(|t| {
+            t.backend_started.get_or_insert_with(Instant::now);
+        });
         run_until_verified(shared, &scope, &queued.backend, request, on_permission).await
     };
+    scope.log_timings(
+        resumed,
+        match &end {
+            TurnEnd::Completed => "completed",
+            TurnEnd::Cancelled => "cancelled",
+            TurnEnd::Failed(_) => "failed",
+        },
+    );
 
     // Ensure any dropped permission cleanup tasks complete before reporting `idle`.
     let pending_cleanups = cleanup_tasks
@@ -7129,6 +7231,9 @@ async fn run_backend(
         let mut in_flight: HashMap<String, InFlightTool> = HashMap::new();
 
         while let Some(ev) = ev_rx.recv().await {
+            forward_scope.mark(|t| {
+                t.first_event.get_or_insert_with(Instant::now);
+            });
             activity::record_event(&forward.store, &forward_sid, forward_backend, &ev).await;
             let emit = async |ev| {
                 if let Some(event) = background::client_event(ev) {
@@ -7141,6 +7246,9 @@ async fn run_backend(
                         forward_scope
                             .has_partial_output
                             .store(true, Ordering::Relaxed);
+                        forward_scope.mark(|t| {
+                            t.first_text.get_or_insert_with(Instant::now);
+                        });
                     }
                     if let Ok(mut limit) = forward_scope.rate_limit.lock() {
                         *limit = None;

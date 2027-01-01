@@ -2903,6 +2903,73 @@ fn a_refused_provider_change_shows_the_provider_that_still_runs() {
 }
 
 #[test]
+fn opening_one_command_shows_its_streamed_output_immediately() {
+    let mut state = recovery_state([
+        ServerEvent::ToolCallStarted {
+            call_id: "cmd".into(),
+            tool_name: "Bash".into(),
+            input_summary: "cargo check".into(),
+            target: None,
+            detail: None,
+        },
+        ServerEvent::ToolCallOutput {
+            call_id: "cmd".into(),
+            chunk: "Checking zeal".into(),
+            is_error: false,
+        },
+    ]);
+    state.toggle_tool_group(0);
+    let ChatBlock::ToolGroup(group) = &state.blocks[0] else {
+        panic!("expected work history")
+    };
+    assert!(group.expanded && group.items[0].expanded);
+    assert_eq!(group.items[0].output, "Checking zeal");
+}
+
+#[test]
+fn file_links_wait_for_a_valid_response_and_reuse_the_viewer() {
+    let mut state = recovery_state([]);
+    assert!(state.chat_file_request("../secret.rs").is_none());
+    let open = |state: &mut GuiState, line: usize| {
+        let ClientCommand::ReadWorkspaceFile {
+            request_id,
+            session_id,
+            path,
+            ..
+        } = state
+            .chat_file_request(&format!("src/main.rs:{line}"))
+            .unwrap()
+        else {
+            panic!("expected read")
+        };
+        state.apply_event(env(
+            "s1",
+            0,
+            ServerEvent::WorkspaceFileContent {
+                session_id,
+                path,
+                request_id,
+                start_line: 1,
+                total_lines: 2,
+                content: "one\ntwo".into(),
+                truncated: false,
+            },
+        ));
+    };
+    open(&mut state, 1);
+    let tab = state.right_pane.active_files_tab_id().unwrap();
+    // The new tab asks for its tree.
+    assert!(matches!(
+        state.take_backend_commands().as_slice(),
+        [ClientCommand::ListWorkspaceFiles { path: None, .. }]
+    ));
+    open(&mut state, 2);
+    open(&mut state, 3);
+    assert_eq!(state.right_pane.active_files_tab_id(), Some(tab));
+    assert_eq!(state.right_pane.active_files().selected_lines, Some((2, 2)));
+}
+
+#[test]
 fn a_message_during_a_turn_leaves_running_tools_alone_and_stop_is_sent_once() {
     let mut state = recovery_state([
         user("first"),
@@ -5861,4 +5928,253 @@ fn sidebar_session_activity_tracks_independent_chats_approvals_and_reconnect() {
     assert_eq!(state.session_activity("C"), SessionActivity::Paused);
     assert!(state.running_sessions.is_empty());
     assert!(state.approval_sessions.is_empty());
+}
+
+fn say(text: &str) -> ServerEvent {
+    ServerEvent::TokenDelta {
+        text: text.to_string(),
+    }
+}
+
+fn think(text: &str) -> ServerEvent {
+    ServerEvent::ThinkingDelta {
+        text: text.to_string(),
+    }
+}
+
+fn run_tool(call_id: &str, status: zeal_protocol::ToolCallStatus) -> [ServerEvent; 2] {
+    [
+        ServerEvent::ToolCallStarted {
+            call_id: call_id.to_string(),
+            tool_name: "shell".to_string(),
+            input_summary: "cargo test".to_string(),
+            target: None,
+            detail: None,
+        },
+        ServerEvent::ToolCallCompleted {
+            call_id: call_id.to_string(),
+            is_error: status == zeal_protocol::ToolCallStatus::Failed,
+            summary: String::new(),
+            status: Some(status),
+            duration_ms: Some(40),
+            output_preview: None,
+            total_output_bytes: None,
+            truncated: false,
+            has_more_output: false,
+        },
+    ]
+}
+
+fn turn_end(turn_seq: u64, outcome: zeal_protocol::TurnOutcome) -> ServerEvent {
+    ServerEvent::TurnSummary {
+        summary: Box::new(zeal_protocol::TurnSummary {
+            turn_seq,
+            outcome,
+            reason: None,
+            models: Vec::new(),
+            elapsed_ms: Some(945_000),
+            usage: zeal_protocol::TurnUsageSummary::default(),
+            checks: Vec::new(),
+            changes: zeal_protocol::TurnChangesSummary::empty_turn_delta(),
+            mutating_tool_calls: 1,
+            checkpoint_id: Some("cp".to_string()),
+            pre_shell_checkpoint_ids: Vec::new(),
+            checkpoint_failed: None,
+            pull_requests: Vec::new(),
+        }),
+    }
+}
+
+fn feed(state: &mut GuiState, events: impl IntoIterator<Item = ServerEvent>) {
+    for event in events {
+        let seq = state.last_seq + 1;
+        state.apply_event(env("s1", seq, event));
+    }
+}
+
+fn session() -> GuiState {
+    let mut state = GuiState::new("/repo".to_string());
+    state.active_session_id = Some("s1".to_string());
+    state
+}
+
+#[test]
+fn completed_turn_folds_its_work_behind_one_row() {
+    use zeal_protocol::{ToolCallStatus, TurnOutcome};
+    let done = ToolCallStatus::Completed;
+
+    let mut events = vec![user("fix it"), think("plan"), say("Looking first.")];
+    events.extend(run_tool("a", done));
+    events.push(say("Now checking."));
+    events.extend(run_tool("b", done));
+    events.extend([think("wrap up"), say("Fixed.")]);
+
+    // Progress stays visible while the turn runs.
+    let mut state = session();
+    feed(&mut state, events.clone());
+    assert!(state.work_folds().is_empty());
+
+    feed(&mut state, [turn_end(1, TurnOutcome::Completed)]);
+    let folds = state.work_folds();
+    assert_eq!(folds.len(), 1);
+    let fold = &folds[0];
+    assert_eq!((fold.summary, fold.answer), (6, 5));
+    assert_eq!(fold.blocks, [1, 2, 3, 4], "chronological, answer excluded");
+    assert!(!fold.expanded);
+    // Hidden messages take no keyboard focus.
+    assert_eq!(state.actionable_message_indices(), [0, 5]);
+
+    // Opening keeps the reader where the row is.
+    state.toggle_work(6);
+    assert!(state.work_folds()[0].expanded);
+    assert!(!state.chat_scroll_state.pinned_to_bottom);
+    assert_eq!(state.actionable_message_indices(), [0, 1, 3, 5]);
+    state.toggle_work(6);
+
+    // A jump to a hidden message opens the row, and so does `t` for the answer's reasoning.
+    let hidden_seq = state.block_seqs[1];
+    assert_eq!(state.return_to_source_message(hidden_seq), Some(1));
+    assert!(state.work_folds()[0].expanded);
+    state.toggle_work(6);
+    assert!(state.toggle_latest_thinking());
+    assert!(state.work_folds()[0].expanded);
+    assert!(matches!(
+        &state.blocks[5],
+        ChatBlock::Assistant {
+            thinking_expanded: true,
+            ..
+        }
+    ));
+
+    // A replayed session folds the same way.
+    let mut replayed = session();
+    replayed.replaying = true;
+    feed(&mut replayed, events.clone());
+    feed(&mut replayed, [turn_end(1, TurnOutcome::Completed)]);
+    assert_eq!(replayed.work_folds()[0].blocks, [1, 2, 3, 4]);
+    assert!(!replayed.work_folds()[0].expanded);
+
+    // Work does not close under a reader who scrolled up to follow it.
+    let mut reading = session();
+    feed(&mut reading, events);
+    reading.chat_scroll_state.pinned_to_bottom = false;
+    feed(&mut reading, [turn_end(1, TurnOutcome::Completed)]);
+    assert!(reading.work_folds()[0].expanded);
+}
+
+#[test]
+fn work_fold_never_hides_failures_or_unfinished_turns() {
+    use zeal_protocol::{ToolCallStatus, TurnOutcome};
+
+    // A short reply has no work to fold, reasoning included.
+    let mut state = session();
+    feed(&mut state, [user("hi"), think("greet"), say("Hello!")]);
+    feed(&mut state, [turn_end(1, TurnOutcome::Completed)]);
+    assert!(state.work_folds().is_empty());
+
+    for outcome in [
+        TurnOutcome::Failed,
+        TurnOutcome::Cancelled,
+        TurnOutcome::Interrupted,
+    ] {
+        let mut state = session();
+        feed(&mut state, [user("go")]);
+        feed(&mut state, run_tool("a", ToolCallStatus::Completed));
+        feed(&mut state, [say("Partial."), turn_end(1, outcome)]);
+        assert!(state.work_folds().is_empty(), "{outcome:?}");
+    }
+
+    // A failed, denied or cancelled call stays in view beside the row.
+    for status in [
+        ToolCallStatus::Failed,
+        ToolCallStatus::Denied,
+        ToolCallStatus::Cancelled,
+    ] {
+        let mut state = session();
+        feed(&mut state, [user("go")]);
+        feed(&mut state, run_tool("bad", status));
+        feed(&mut state, [say("Trying again.")]);
+        feed(&mut state, run_tool("good", ToolCallStatus::Completed));
+        feed(&mut state, [say("Done.")]);
+        feed(&mut state, [turn_end(1, TurnOutcome::Completed)]);
+        assert_eq!(state.work_folds()[0].blocks, [2, 3], "{status:?}");
+    }
+
+    // A message queued during the turn stays visible, and each turn folds its own work.
+    let mut state = session();
+    feed(&mut state, [user("first")]);
+    feed(&mut state, run_tool("a", ToolCallStatus::Completed));
+    feed(&mut state, [user("second")]);
+    feed(&mut state, run_tool("b", ToolCallStatus::Completed));
+    feed(
+        &mut state,
+        [say("One."), turn_end(1, TurnOutcome::Completed)],
+    );
+    feed(&mut state, run_tool("c", ToolCallStatus::Completed));
+    let second_seq = state.block_seqs[2];
+    feed(
+        &mut state,
+        [say("Two."), turn_end(second_seq, TurnOutcome::Completed)],
+    );
+    let folds = state.work_folds();
+    assert_eq!(folds[0].blocks, [1, 3]);
+    assert_eq!(folds[1].blocks, [6]);
+}
+
+#[test]
+fn chat_link_and_tree_reads_never_share_a_request_id() {
+    let mut state = recovery_state([]);
+    let id = |command: ClientCommand| match command {
+        ClientCommand::ReadWorkspaceFile { request_id, .. } => request_id,
+        _ => panic!("expected read"),
+    };
+    let link = state.chat_file_request("src/main.rs").unwrap();
+    let tree = state.track_file_command(None, link.clone());
+    assert_ne!(id(link), id(tree));
+}
+
+#[test]
+fn chat_timing_is_recorded_once_for_the_prompt_that_was_sent() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    let send = |state: &mut GuiState| {
+        state.track_submission("s1".to_string(), "hi".to_string(), "hi".to_string());
+    };
+    let reply = |state: &mut GuiState, seq: u64| {
+        let user = ServerEvent::UserMessage {
+            content: "hi".to_string(),
+        };
+        state.apply_event(env("s1", seq, user));
+        let delta = ServerEvent::TokenDelta {
+            text: "hello".to_string(),
+        };
+        state.apply_event(env("s1", seq + 1, delta));
+    };
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "t".to_string(),
+        },
+    ));
+
+    // A short reply can complete before its first paint.
+    send(&mut state);
+    reply(&mut state, 2);
+    state.apply_event(env("s1", 4, ServerEvent::TurnCompleted));
+    assert!(state.take_turn_timing().is_none(), "text not painted yet");
+    assert!(state.mark_turn_painted());
+    let timing = state.take_turn_timing().expect("complete record");
+    assert!(timing.turn_seq == Some(2) && timing.completed.is_some());
+    assert!(state.take_turn_timing().is_none() && !state.mark_turn_painted());
+
+    // A message queued behind a running reply is not credited with that reply.
+    state.streaming = true;
+    send(&mut state);
+    assert!(state.turn_timing.is_none());
+
+    state.streaming = false;
+    send(&mut state);
+    state.begin_new_session();
+    assert!(state.turn_timing.is_none(), "dropped with the chat");
 }

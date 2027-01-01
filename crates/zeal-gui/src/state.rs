@@ -5,7 +5,7 @@ use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_untrus
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
-use crate::browser_model::{AddressEntry, key_to_input, parse_address};
+use crate::browser_model::{AddressEntry, BrowserSubTab, key_to_input, parse_address};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::markdown::{MarkdownBlock, markdown_links, parse_streaming_markdown};
 use crate::models::{
@@ -38,13 +38,13 @@ use zeal_protocol::ProviderKeyStatus;
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
-    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserPhase,
-    CheckoutMode, CheckpointKind, CliSignIn, ClientCommand, ConnectionKey, EventEnvelope,
-    HookStage, LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind,
-    PermissionDecision, ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus,
-    PullChecksState, RepoPullDiscovery, ServerEvent, SessionActivity, SessionSearchMatch,
-    SessionSummary, SetupStatus, TaskStatus, UpdateState, WorkspaceTrustState, WorktreeStatus,
-    WorktreeSummary,
+    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserMouseKind,
+    BrowserPhase, CheckoutMode, CheckpointKind, CliSignIn, ClientCommand, ConnectionKey,
+    EventEnvelope, HookStage, LlmProviderKind, MemoryChange, MentionSuggestion,
+    MentionSuggestionKind, PermissionDecision, ProjectConfigFile, ProviderHealthEntry,
+    ProviderHealthStatus, PullChecksState, RepoPullDiscovery, ServerEvent, SessionActivity,
+    SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus, UpdateState, WorkspaceTrustState,
+    WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -703,6 +703,20 @@ pub struct BackendSnapshot {
 pub struct TurnSummaryBlock {
     pub summary: zeal_protocol::TurnSummary,
     pub expanded: bool,
+    /// Whether the turn's "Worked for" row is open.
+    pub work_expanded: bool,
+}
+
+/// The intermediate work of a completed turn, behind one "Worked for" row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkFold {
+    /// Block index of the turn summary.
+    pub summary: usize,
+    /// Blocks the closed row hides, in order. The row takes the place of the first.
+    pub blocks: Vec<usize>,
+    /// The final answer. Only its reasoning goes behind the row.
+    pub answer: usize,
+    pub expanded: bool,
 }
 
 /// Top-level renderable block in the centered ~720px chat canvas.
@@ -839,6 +853,17 @@ fn wrap_text_lines(raw: Vec<String>, cols: usize) -> Vec<String> {
         wrapped.push(cur);
     }
     wrapped
+}
+
+/// When the reply to the prompt that was just sent reached the window, for the
+/// `chat timing` log line. It holds only clock readings and the sequence number.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientTurnTiming {
+    pub sent: Instant,
+    pub turn_seq: Option<u64>,
+    pub first_text: Option<Instant>,
+    pub painted: Option<Instant>,
+    pub completed: Option<Instant>,
 }
 
 /// A newer release that the daemon found. `zeal update` installs it, never the window.
@@ -2449,6 +2474,7 @@ pub struct GuiState {
     pub focused_message_action: Option<MessageActionFocus>,
     pub copied_message: Option<CopiedMessageFeedback>,
     copied_message_generation: u64,
+    pending_chat_file: Option<(u64, Option<usize>)>,
     next_file_request_id: u64,
     pending_file_requests: HashMap<u64, PendingFileRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
@@ -2473,6 +2499,7 @@ pub struct GuiState {
     pub shortcuts: Shortcuts,
     pub last_seq: u64,
     pub replaying: bool,
+    pub turn_timing: Option<ClientTurnTiming>,
     /// True when the latest session switch or creation failed before confirming a destination.
     pub session_switch_failed: bool,
     pub disconnected: Option<String>,
@@ -2670,6 +2697,7 @@ impl GuiState {
             focused_message_action: None,
             copied_message: None,
             copied_message_generation: 0,
+            pending_chat_file: None,
             next_file_request_id: 1,
             pending_file_requests: HashMap::new(),
             pending_confirmation: None,
@@ -2696,6 +2724,7 @@ impl GuiState {
             shortcuts: Shortcuts::default(),
             last_seq: 0,
             replaying: false,
+            turn_timing: None,
             session_switch_failed: false,
             disconnected: None,
             can_reconnect: true,
@@ -3132,6 +3161,7 @@ impl GuiState {
         self.sync_context_window_for_active_model();
         self.load_unassigned_composer_draft();
         self.pending_file_requests.clear();
+        self.pending_chat_file = None;
         self.autonomy_menu_open = false;
         self.account_menu_open = false;
         self.model_menu_open = false;
@@ -3142,6 +3172,7 @@ impl GuiState {
         self.settings.reset_for_session(false);
         self.last_seq = 0;
         self.replaying = false;
+        self.turn_timing = None;
         self.status_message = None;
         self.last_checkpoint_failure = None;
         self.model_report = None;
@@ -3982,7 +4013,8 @@ impl GuiState {
             InputFocus::Terminal if shows(RightPaneTab::Terminal) => KeyTarget::Terminal,
             InputFocus::BrowserAddress if shows(RightPaneTab::Browser) => KeyTarget::BrowserAddress,
             InputFocus::BrowserPage
-                if shows(RightPaneTab::Browser) && self.right_pane.browser.taken_over =>
+                if shows(RightPaneTab::Browser)
+                    && self.right_pane.browser.sub_tab == BrowserSubTab::Page =>
             {
                 KeyTarget::BrowserPage
             }
@@ -4533,6 +4565,14 @@ impl GuiState {
 
     /// Records a prompt that was just sent, so that it is not lost if it does not arrive.
     pub fn track_submission(&mut self, session_id: String, content: String, raw_input: String) {
+        // A queued message would be credited with the reply that is still arriving.
+        self.turn_timing = (!self.streaming).then(|| ClientTurnTiming {
+            sent: Instant::now(),
+            turn_seq: None,
+            first_text: None,
+            painted: None,
+            completed: None,
+        });
         self.pending_submission = Some(PendingSubmission {
             session_id,
             content,
@@ -4541,6 +4581,39 @@ impl GuiState {
             baseline_seq: self.last_seq,
             restored: false,
         });
+    }
+
+    /// The timing of the sent prompt while it is shown live, once the chat confirmed it.
+    fn live_timing(&mut self) -> Option<&mut ClientTurnTiming> {
+        if self.replaying {
+            return None;
+        }
+        self.turn_timing.as_mut().filter(|t| t.turn_seq.is_some())
+    }
+
+    fn mark_turn_completed(&mut self) {
+        if let Some(timing) = self.live_timing() {
+            timing.completed.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Records that received reply text is on screen. Returns `false` if nothing waited.
+    pub fn mark_turn_painted(&mut self) -> bool {
+        let Some(timing) = self
+            .turn_timing
+            .as_mut()
+            .filter(|t| t.first_text.is_some() && t.painted.is_none())
+        else {
+            return false;
+        };
+        timing.painted = Some(Instant::now());
+        true
+    }
+
+    /// The finished record, once: the turn is complete and its text, if any, was painted.
+    pub fn take_turn_timing(&mut self) -> Option<ClientTurnTiming> {
+        self.turn_timing
+            .take_if(|t| t.completed.is_some() && (t.first_text.is_none() || t.painted.is_some()))
     }
 
     /// Puts a prompt that may not have arrived back into the composer, before any text that
@@ -4575,6 +4648,9 @@ impl GuiState {
         }) else {
             return;
         };
+        if let Some(timing) = &mut self.turn_timing {
+            timing.turn_seq = Some(seq);
+        }
         if pending.restored
             && self.composer_text == pending.raw_input
             && self.attached_files == pending.attached_files
@@ -4806,6 +4882,7 @@ impl GuiState {
             None => reason,
         });
         self.reconnecting = false;
+        self.turn_timing = None;
         self.pending_cancels.clear();
         self.reset_turn_progress();
         self.restore_submission();
@@ -6883,6 +6960,7 @@ impl GuiState {
         }
         self.last_seq = 0;
         self.replaying = true;
+        self.turn_timing = None;
         self.status_message = None;
         self.last_checkpoint_failure = None;
         self.focused_message_action = None;
@@ -7646,6 +7724,12 @@ impl GuiState {
     pub fn toggle_tool_group(&mut self, block_index: usize) {
         if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index) {
             group.expanded = !group.expanded;
+            if group.expanded
+                && let [item] = group.items.as_mut_slice()
+                && item.kind == ToolRowKind::Run
+            {
+                item.expanded = true;
+            }
             group.user_expanded = Some(group.expanded);
         }
     }
@@ -7672,7 +7756,114 @@ impl GuiState {
         ) else {
             return false;
         };
-        self.toggle_thinking(idx);
+        // Reasoning behind a closed row comes into view open.
+        if !self.reveal_work(idx)
+            || matches!(
+                self.blocks.get(idx),
+                Some(ChatBlock::Assistant {
+                    thinking_expanded: false,
+                    ..
+                })
+            )
+        {
+            self.toggle_thinking(idx);
+        }
+        true
+    }
+
+    /// The work each completed turn puts behind its row. Running, stopped and failed
+    /// turns keep everything in view, as do failed, denied and cancelled calls,
+    /// unfinished subagents and notices.
+    #[must_use]
+    pub fn work_folds(&self) -> Vec<WorkFold> {
+        let mut folds = Vec::new();
+        let mut start = 0;
+        for (idx, block) in self.blocks.iter().enumerate() {
+            let turn = match block {
+                ChatBlock::TurnSummary(turn) => turn,
+                ChatBlock::Recovery(_) => {
+                    start = idx + 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            let first = std::mem::replace(&mut start, idx + 1);
+            if turn.summary.outcome != zeal_protocol::TurnOutcome::Completed {
+                continue;
+            }
+            // A queued message can start the next turn's range inside this one.
+            let in_turn = |i: &usize| {
+                self.block_seqs
+                    .get(*i)
+                    .is_some_and(|&seq| seq > turn.summary.turn_seq)
+            };
+            let Some(answer) = (first..idx).filter(in_turn).rev().find(|&i| {
+                matches!(
+                    &self.blocks[i],
+                    ChatBlock::Assistant {
+                        markdown,
+                        streaming: false,
+                        ..
+                    } if !markdown.trim().is_empty()
+                )
+            }) else {
+                continue;
+            };
+            let blocks: Vec<usize> = (first..answer)
+                .filter(in_turn)
+                .filter(|&i| match &self.blocks[i] {
+                    ChatBlock::Assistant {
+                        thinking, markdown, ..
+                    } => !thinking.trim().is_empty() || !markdown.trim().is_empty(),
+                    ChatBlock::ToolGroup(group) => group
+                        .items
+                        .iter()
+                        .all(|item| item.status == zeal_protocol::ToolCallStatus::Completed),
+                    ChatBlock::SubagentCard { agent_id, .. } => {
+                        self.active_session_subagent(agent_id).is_some_and(|agent| {
+                            agent.status == zeal_protocol::SubagentStatus::Completed
+                        })
+                    }
+                    _ => false,
+                })
+                .collect();
+            if !blocks.is_empty() {
+                folds.push(WorkFold {
+                    summary: idx,
+                    blocks,
+                    answer,
+                    expanded: turn.work_expanded,
+                });
+            }
+        }
+        folds
+    }
+
+    /// Opens or closes the "Worked for" row of the turn summary at `summary_index`.
+    pub fn toggle_work(&mut self, summary_index: usize) {
+        if let Some(ChatBlock::TurnSummary(block)) = self.blocks.get_mut(summary_index) {
+            block.work_expanded = !block.work_expanded;
+            if block.work_expanded {
+                // The row stays where it was clicked and the work opens below it.
+                self.chat_scroll_state.pinned_to_bottom = false;
+            }
+        }
+    }
+
+    /// Opens the closed row that hides `block_index` or its reasoning.
+    /// Returns `true` if there was one.
+    pub fn reveal_work(&mut self, block_index: usize) -> bool {
+        let reasoning = matches!(
+            self.blocks.get(block_index),
+            Some(ChatBlock::Assistant { thinking, .. }) if !thinking.trim().is_empty()
+        );
+        let Some(fold) = self.work_folds().into_iter().find(|fold| {
+            !fold.expanded
+                && (fold.blocks.contains(&block_index) || reasoning && fold.answer == block_index)
+        }) else {
+            return false;
+        };
+        self.toggle_work(fold.summary);
         true
     }
 
@@ -7760,7 +7951,8 @@ impl GuiState {
             InputFocus::Terminal => shows(RightPaneTab::Terminal),
             InputFocus::BrowserAddress => shows(RightPaneTab::Browser),
             InputFocus::BrowserPage => {
-                shows(RightPaneTab::Browser) && self.right_pane.browser.taken_over
+                shows(RightPaneTab::Browser)
+                    && self.right_pane.browser.sub_tab == BrowserSubTab::Page
             }
             InputFocus::Search => self.search_open,
             InputFocus::ThreadFilter => self.left_pane_open,
@@ -8013,14 +8205,7 @@ impl GuiState {
     }
 
     fn apply_browser_event(&mut self, event: &ServerEvent) {
-        let had_control = self.right_pane.browser.taken_over;
         self.right_pane.browser.apply(event);
-        let browser = &mut self.right_pane.browser;
-        if browser.taken_over && !had_control && std::mem::take(&mut browser.takeover_requested) {
-            self.input_focus = InputFocus::BrowserPage;
-        } else if !browser.taken_over && self.input_focus == InputFocus::BrowserPage {
-            self.input_focus = InputFocus::Composer;
-        }
     }
 
     /// The session whose page is visible in the Browser tab.
@@ -8095,22 +8280,39 @@ impl GuiState {
         self.right_pane.reset_browser();
     }
 
-    /// Asks for control of the visible page (`take`), or gives it back.
-    pub fn take_control_command(&mut self, take: bool) -> Option<ClientCommand> {
+    /// Gives control of the visible page back to the agent.
+    pub fn give_back_command(&mut self) -> Option<ClientCommand> {
         let session_id = self.visible_browser_session()?.to_string();
-        self.right_pane.browser.takeover_requested = take;
-        Some(ClientCommand::BrowserTakeover { session_id, take })
+        if self.input_focus == InputFocus::BrowserPage {
+            self.input_focus = InputFocus::Composer;
+        }
+        Some(ClientCommand::BrowserTakeover {
+            session_id,
+            take: false,
+        })
     }
 
-    /// The command for input to the visible page. `None` until the daemon has confirmed
-    /// that the user has control.
+    /// The command for input to the visible page. Hover without control is ignored.
     #[must_use]
     pub fn browser_input(&self, input: BrowserInput) -> Option<ClientCommand> {
         let session_id = self.visible_browser_session()?.to_string();
-        self.right_pane
-            .browser
-            .taken_over
-            .then_some(ClientCommand::BrowserUserInput { session_id, input })
+        let browser = &self.right_pane.browser;
+        if !browser.has_page() {
+            return None;
+        }
+        if !browser.taken_over
+            && matches!(
+                input,
+                BrowserInput::Mouse {
+                    kind: BrowserMouseKind::Move,
+                    click_count: 0,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        Some(ClientCommand::BrowserUserInput { session_id, input })
     }
 
     /// The command for a key pressed for the page. The second `Escape` in a row gives
@@ -8124,7 +8326,10 @@ impl GuiState {
         held: bool,
         now: Instant,
     ) -> Option<ClientCommand> {
-        if !self.right_pane.browser.taken_over {
+        if self.right_pane.browser.frame.is_none() {
+            if key == "escape" && self.input_focus == InputFocus::BrowserPage {
+                self.input_focus = InputFocus::Composer;
+            }
             return None;
         }
         if self
@@ -8132,7 +8337,7 @@ impl GuiState {
             .browser
             .escape_twice(key == "escape", held, now)
         {
-            return self.take_control_command(false);
+            return self.give_back_command();
         }
         self.browser_input(key_to_input(key, key_char, ctrl, shift)?)
     }
@@ -8545,8 +8750,14 @@ impl GuiState {
     /// Indices of all transcript blocks that currently expose Copy / Open in Side Chat actions.
     #[must_use]
     pub fn actionable_message_indices(&self) -> Vec<usize> {
+        let hidden: HashSet<usize> = self
+            .work_folds()
+            .into_iter()
+            .filter(|fold| !fold.expanded)
+            .flat_map(|fold| fold.blocks)
+            .collect();
         (0..self.blocks.len())
-            .filter(|&idx| self.copyable_message_text(idx).is_some())
+            .filter(|idx| !hidden.contains(idx) && self.copyable_message_text(*idx).is_some())
             .collect()
     }
 
@@ -8577,9 +8788,12 @@ impl GuiState {
             self.blocks.get(block_idx),
             self.copyable_message_text(block_idx),
         ) {
-            (Some(ChatBlock::Assistant { .. }), Some(markdown)) => markdown_links(
-                &parse_streaming_markdown(&sanitize_untrusted_text(markdown)),
-            ),
+            (Some(ChatBlock::Assistant { .. }), Some(markdown)) => {
+                markdown_links(&crate::markdown::parse_chat(
+                    &sanitize_untrusted_text(markdown),
+                    self.pull_origin.as_ref(),
+                ))
+            }
             _ => Vec::new(),
         }
     }
@@ -8766,6 +8980,13 @@ impl GuiState {
     /// Returns `Some(idx)` when found; leaves focus, scroll, and reveal state untouched when missing.
     pub fn return_to_source_message(&mut self, source_seq: u64) -> Option<usize> {
         let idx = self.block_seqs.iter().position(|&s| s == source_seq)?;
+        if self
+            .work_folds()
+            .iter()
+            .any(|fold| fold.blocks.contains(&idx))
+        {
+            self.reveal_work(idx);
+        }
         if self.can_focus_conversation() {
             self.focus_conversation();
         } else {
@@ -8827,6 +9048,70 @@ impl GuiState {
         }
     }
 
+    pub fn chat_file_request(&mut self, raw: &str) -> Option<ClientCommand> {
+        let (path, line) = crate::markdown::file_reference(raw)?;
+        let path = path.replace('\\', "/");
+        let root = self.execution_directory().replace('\\', "/");
+        let path = std::path::Path::new(&path);
+        let relative = if path.is_absolute() {
+            path.strip_prefix(root).ok()?
+        } else {
+            path
+        };
+        if relative.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return None;
+        }
+        let path = relative
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let session_id = self.active_session_id.clone()?;
+        let start = line.unwrap_or(1).saturating_sub(20).max(1);
+        self.next_file_request_id = self.next_file_request_id.wrapping_add(1).max(1);
+        let id = self.next_file_request_id;
+        self.pending_chat_file = Some((id, line));
+        Some(ClientCommand::ReadWorkspaceFile {
+            session_id,
+            path,
+            start_line: Some(start),
+            end_line: Some(start.saturating_add(crate::right_pane::FILE_PAGE_LINES - 1)),
+            request_id: Some(id),
+        })
+    }
+
+    pub(crate) fn request_pull_tab(
+        &mut self,
+        id: u64,
+        section: zeal_protocol::PullTabSection,
+    ) -> Option<ClientCommand> {
+        let tab = self.right_pane.pull_tabs.get_mut(&id)?;
+        self.next_file_request_id = self.next_file_request_id.wrapping_add(1).max(1);
+        tab.request_id = self.next_file_request_id;
+        tab.section = section;
+        tab.expanded_file = None;
+        tab.page = None;
+        if section == zeal_protocol::PullTabSection::Summary
+            && let Some(page) = &tab.summary
+        {
+            tab.page = Some(Ok(zeal_protocol::PullTabPage::Summary(page.clone())));
+            return None;
+        }
+        Some(ClientCommand::GetPullTab {
+            request_id: tab.request_id,
+            pull: tab.key.clone(),
+            section,
+        })
+    }
+
     /// Stamps `request_id` on a `ListWorkspaceFiles` or `ReadWorkspaceFile` command
     /// and tracks its initiating session, tab, and generation so concurrent tabs never collide.
     pub fn track_file_command(&mut self, tab_id: Option<u64>, cmd: ClientCommand) -> ClientCommand {
@@ -8837,8 +9122,8 @@ impl GuiState {
             || self.right_pane.active_files().generation,
             |f| f.generation,
         );
-        let req_id = self.next_file_request_id;
         self.next_file_request_id = self.next_file_request_id.wrapping_add(1).max(1);
+        let req_id = self.next_file_request_id;
         match cmd {
             ClientCommand::ListWorkspaceFiles {
                 session_id: cmd_sid,
@@ -9640,6 +9925,7 @@ impl GuiState {
                 | ServerEvent::GitHubAccounts { .. }
                 | ServerEvent::GitPreferences { .. }
                 | ServerEvent::RepoPullDiscoveryUpdated { .. }
+                | ServerEvent::PullTab { .. }
                 | ServerEvent::PullReviewDetails { .. }
                 | ServerEvent::PullJobLogExcerpt { .. }
                 | ServerEvent::ReviewFeedbackPreview { .. }
@@ -10011,6 +10297,9 @@ impl GuiState {
                 self.context_gauge.note_unmeasured_bytes(text.len());
                 self.finish_thinking();
                 self.chat_scroll_state.mark_streaming_content();
+                if let Some(timing) = self.live_timing() {
+                    timing.first_text.get_or_insert_with(Instant::now);
+                }
                 if let Some(ChatBlock::Assistant {
                     markdown,
                     streaming: true,
@@ -10316,6 +10605,7 @@ impl GuiState {
                 }
             }
             ServerEvent::TurnCompleted => {
+                self.mark_turn_completed();
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Completed;
@@ -10323,6 +10613,7 @@ impl GuiState {
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
             }
             ServerEvent::TurnCancelled => {
+                self.mark_turn_completed();
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Cancelled;
@@ -10330,6 +10621,7 @@ impl GuiState {
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
             }
             ServerEvent::TurnSummary { summary } => {
+                self.mark_turn_completed();
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.finish_streaming_assistant();
@@ -10348,10 +10640,31 @@ impl GuiState {
                     zeal_protocol::TurnOutcome::Cancelled => SessionTurnOutcome::Cancelled,
                 };
                 let expanded = summary.should_auto_expand();
+                // Closing work the reader opened, or scrolled up to follow, would move
+                // what they are reading.
+                let work_expanded = !self.chat_scroll_state.pinned_to_bottom
+                    || self
+                        .blocks
+                        .iter()
+                        .zip(&self.block_seqs)
+                        .any(|(block, &seq)| {
+                            seq > summary.turn_seq
+                                && match block {
+                                    ChatBlock::Assistant {
+                                        thinking_expanded, ..
+                                    } => *thinking_expanded,
+                                    ChatBlock::ToolGroup(group) => {
+                                        group.user_expanded == Some(true)
+                                            || group.items.iter().any(|item| item.expanded)
+                                    }
+                                    _ => false,
+                                }
+                        });
                 self.blocks
                     .push(ChatBlock::TurnSummary(Box::new(TurnSummaryBlock {
                         summary: *summary,
                         expanded,
+                        work_expanded,
                     })));
             }
             ServerEvent::TurnQueued { .. } => {}
@@ -10942,6 +11255,63 @@ impl GuiState {
                 content,
                 request_id,
             } => {
+                if let Some((id, line)) = self.pending_chat_file
+                    && request_id == Some(id)
+                {
+                    self.pending_chat_file = None;
+                    if self.active_session_id.as_deref() != Some(&session_id) {
+                        return;
+                    }
+                    if line.is_some_and(|n| {
+                        n > total_lines
+                            || n < start_line
+                            || n - start_line >= content.lines().count()
+                    }) {
+                        self.status_message = Some("That line is unavailable in this file.".into());
+                        return;
+                    }
+                    let existing = self
+                        .right_pane
+                        .tab_entries
+                        .iter()
+                        .find(|entry| {
+                            self.right_pane.open_file_path_for_tab(**entry) == Some(path.as_str())
+                        })
+                        .map(|e| e.id);
+                    let tab_id = existing.unwrap_or_else(|| {
+                        self.right_pane
+                            .open_new_tab(crate::right_pane::RightPaneTab::Files)
+                    });
+                    self.right_pane.activate_tab_id(tab_id);
+                    self.right_pane_open = true;
+                    self.saved_panes_before_focus = None;
+                    if let Some(files) = self.right_pane.files_mut(tab_id) {
+                        files.generation = files.generation.wrapping_add(1);
+                        files.expect_file(path.clone());
+                        files.apply_file_content(path, start_line, total_lines, truncated, content);
+                        files.compact_show_code = true;
+                        files.reveal_line = Some(line.unwrap_or(1));
+                        if let Some(n) = line {
+                            files.select_lines(n, n);
+                        }
+                    }
+                    // A tab opened for this link has no tree yet.
+                    if existing.is_none() {
+                        if let Some(files) = self.right_pane.files_mut(tab_id) {
+                            files.expect_dir(None);
+                        }
+                        let command = self.track_file_command(
+                            Some(tab_id),
+                            ClientCommand::ListWorkspaceFiles {
+                                session_id,
+                                path: None,
+                                request_id: None,
+                            },
+                        );
+                        self.pending_backend_commands.push(command);
+                    }
+                    return;
+                }
                 let Some(target) = self.resolve_file_response_target(&session_id, request_id)
                 else {
                     return;
@@ -11502,6 +11872,21 @@ impl GuiState {
                 self.settings.github_error = error;
                 self.settings.github_saving = false;
                 self.sync_active_review_with_accounts();
+            }
+            ServerEvent::PullTab { request_id, page } => {
+                if let Some(tab) = self
+                    .right_pane
+                    .pull_tabs
+                    .values_mut()
+                    .find(|tab| tab.request_id == request_id)
+                {
+                    if tab.section == zeal_protocol::PullTabSection::Summary
+                        && let Ok(zeal_protocol::PullTabPage::Summary(summary)) = &page
+                    {
+                        tab.summary = Some(summary.clone());
+                    }
+                    tab.page = Some(page);
+                }
             }
             ServerEvent::PullReviewDetails {
                 request_id: _,
