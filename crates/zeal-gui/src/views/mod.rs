@@ -5953,14 +5953,17 @@ impl ZealGuiApp {
                 crate::state::ChatBlock::Assistant { thinking, .. } => !thinking.trim().is_empty(),
                 _ => false,
             }) {
-                match self.state.blocks.get(idx) {
-                    Some(crate::state::ChatBlock::ToolGroup(_)) => {
-                        self.state.toggle_tool_group(idx);
+                // Work behind a closed row comes into view first.
+                if !self.state.reveal_work(idx) {
+                    match self.state.blocks.get(idx) {
+                        Some(crate::state::ChatBlock::ToolGroup(_)) => {
+                            self.state.toggle_tool_group(idx);
+                        }
+                        Some(crate::state::ChatBlock::Assistant { .. }) => {
+                            self.state.toggle_thinking(idx);
+                        }
+                        _ => {}
                     }
-                    Some(crate::state::ChatBlock::Assistant { .. }) => {
-                        self.state.toggle_thinking(idx);
-                    }
-                    _ => {}
                 }
             }
         } else if key == "tab" && plain {

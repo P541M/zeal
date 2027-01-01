@@ -703,6 +703,20 @@ pub struct BackendSnapshot {
 pub struct TurnSummaryBlock {
     pub summary: zeal_protocol::TurnSummary,
     pub expanded: bool,
+    /// Whether the turn's "Worked for" row is open.
+    pub work_expanded: bool,
+}
+
+/// The intermediate work of a completed turn, behind one "Worked for" row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkFold {
+    /// Block index of the turn summary.
+    pub summary: usize,
+    /// Blocks the closed row hides, in order. The row takes the place of the first.
+    pub blocks: Vec<usize>,
+    /// The final answer. Only its reasoning goes behind the row.
+    pub answer: usize,
+    pub expanded: bool,
 }
 
 /// Top-level renderable block in the centered ~720px chat canvas.
@@ -7682,7 +7696,114 @@ impl GuiState {
         ) else {
             return false;
         };
-        self.toggle_thinking(idx);
+        // Reasoning behind a closed row comes into view open.
+        if !self.reveal_work(idx)
+            || matches!(
+                self.blocks.get(idx),
+                Some(ChatBlock::Assistant {
+                    thinking_expanded: false,
+                    ..
+                })
+            )
+        {
+            self.toggle_thinking(idx);
+        }
+        true
+    }
+
+    /// The work each completed turn puts behind its row. Running, stopped and failed
+    /// turns keep everything in view, as do failed, denied and cancelled calls,
+    /// unfinished subagents and notices.
+    #[must_use]
+    pub fn work_folds(&self) -> Vec<WorkFold> {
+        let mut folds = Vec::new();
+        let mut start = 0;
+        for (idx, block) in self.blocks.iter().enumerate() {
+            let turn = match block {
+                ChatBlock::TurnSummary(turn) => turn,
+                ChatBlock::Recovery(_) => {
+                    start = idx + 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            let first = std::mem::replace(&mut start, idx + 1);
+            if turn.summary.outcome != zeal_protocol::TurnOutcome::Completed {
+                continue;
+            }
+            // A queued message can start the next turn's range inside this one.
+            let in_turn = |i: &usize| {
+                self.block_seqs
+                    .get(*i)
+                    .is_some_and(|&seq| seq > turn.summary.turn_seq)
+            };
+            let Some(answer) = (first..idx).filter(in_turn).rev().find(|&i| {
+                matches!(
+                    &self.blocks[i],
+                    ChatBlock::Assistant {
+                        markdown,
+                        streaming: false,
+                        ..
+                    } if !markdown.trim().is_empty()
+                )
+            }) else {
+                continue;
+            };
+            let blocks: Vec<usize> = (first..answer)
+                .filter(in_turn)
+                .filter(|&i| match &self.blocks[i] {
+                    ChatBlock::Assistant {
+                        thinking, markdown, ..
+                    } => !thinking.trim().is_empty() || !markdown.trim().is_empty(),
+                    ChatBlock::ToolGroup(group) => group
+                        .items
+                        .iter()
+                        .all(|item| item.status == zeal_protocol::ToolCallStatus::Completed),
+                    ChatBlock::SubagentCard { agent_id, .. } => {
+                        self.active_session_subagent(agent_id).is_some_and(|agent| {
+                            agent.status == zeal_protocol::SubagentStatus::Completed
+                        })
+                    }
+                    _ => false,
+                })
+                .collect();
+            if !blocks.is_empty() {
+                folds.push(WorkFold {
+                    summary: idx,
+                    blocks,
+                    answer,
+                    expanded: turn.work_expanded,
+                });
+            }
+        }
+        folds
+    }
+
+    /// Opens or closes the "Worked for" row of the turn summary at `summary_index`.
+    pub fn toggle_work(&mut self, summary_index: usize) {
+        if let Some(ChatBlock::TurnSummary(block)) = self.blocks.get_mut(summary_index) {
+            block.work_expanded = !block.work_expanded;
+            if block.work_expanded {
+                // The row stays where it was clicked and the work opens below it.
+                self.chat_scroll_state.pinned_to_bottom = false;
+            }
+        }
+    }
+
+    /// Opens the closed row that hides `block_index` or its reasoning.
+    /// Returns `true` if there was one.
+    pub fn reveal_work(&mut self, block_index: usize) -> bool {
+        let reasoning = matches!(
+            self.blocks.get(block_index),
+            Some(ChatBlock::Assistant { thinking, .. }) if !thinking.trim().is_empty()
+        );
+        let Some(fold) = self.work_folds().into_iter().find(|fold| {
+            !fold.expanded
+                && (fold.blocks.contains(&block_index) || reasoning && fold.answer == block_index)
+        }) else {
+            return false;
+        };
+        self.toggle_work(fold.summary);
         true
     }
 
@@ -8569,8 +8690,14 @@ impl GuiState {
     /// Indices of all transcript blocks that currently expose Copy / Open in Side Chat actions.
     #[must_use]
     pub fn actionable_message_indices(&self) -> Vec<usize> {
+        let hidden: HashSet<usize> = self
+            .work_folds()
+            .into_iter()
+            .filter(|fold| !fold.expanded)
+            .flat_map(|fold| fold.blocks)
+            .collect();
         (0..self.blocks.len())
-            .filter(|&idx| self.copyable_message_text(idx).is_some())
+            .filter(|idx| !hidden.contains(idx) && self.copyable_message_text(*idx).is_some())
             .collect()
     }
 
@@ -8793,6 +8920,13 @@ impl GuiState {
     /// Returns `Some(idx)` when found; leaves focus, scroll, and reveal state untouched when missing.
     pub fn return_to_source_message(&mut self, source_seq: u64) -> Option<usize> {
         let idx = self.block_seqs.iter().position(|&s| s == source_seq)?;
+        if self
+            .work_folds()
+            .iter()
+            .any(|fold| fold.blocks.contains(&idx))
+        {
+            self.reveal_work(idx);
+        }
         if self.can_focus_conversation() {
             self.focus_conversation();
         } else {
@@ -10440,10 +10574,31 @@ impl GuiState {
                     zeal_protocol::TurnOutcome::Cancelled => SessionTurnOutcome::Cancelled,
                 };
                 let expanded = summary.should_auto_expand();
+                // Closing work the reader opened, or scrolled up to follow, would move
+                // what they are reading.
+                let work_expanded = !self.chat_scroll_state.pinned_to_bottom
+                    || self
+                        .blocks
+                        .iter()
+                        .zip(&self.block_seqs)
+                        .any(|(block, &seq)| {
+                            seq > summary.turn_seq
+                                && match block {
+                                    ChatBlock::Assistant {
+                                        thinking_expanded, ..
+                                    } => *thinking_expanded,
+                                    ChatBlock::ToolGroup(group) => {
+                                        group.user_expanded == Some(true)
+                                            || group.items.iter().any(|item| item.expanded)
+                                    }
+                                    _ => false,
+                                }
+                        });
                 self.blocks
                     .push(ChatBlock::TurnSummary(Box::new(TurnSummaryBlock {
                         summary: *summary,
                         expanded,
+                        work_expanded,
                     })));
             }
             ServerEvent::TurnQueued { .. } => {}
