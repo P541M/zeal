@@ -7649,6 +7649,12 @@ impl GuiState {
     pub fn toggle_tool_group(&mut self, block_index: usize) {
         if let Some(ChatBlock::ToolGroup(group)) = self.blocks.get_mut(block_index) {
             group.expanded = !group.expanded;
+            if group.expanded
+                && let [item] = group.items.as_mut_slice()
+                && item.kind == ToolRowKind::Run
+            {
+                item.expanded = true;
+            }
             group.user_expanded = Some(group.expanded);
         }
     }
