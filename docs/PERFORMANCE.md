@@ -51,12 +51,21 @@ Every frame builds the whole transcript again, also when only the input line cha
 
 The times are only a rough guide: the first build found 86 of the 572 crates already compiled and the second built all of them, and the load differed. The files of a release are built by `packaging/windows/build.ps1` with the same profile.
 
+## Wait for the first text
+
+Two `info` log lines split a slow reply. Both hold only numbers and fixed words.
+
+- `turn timing`, from the engine, counts milliseconds from when it received the prompt: `started_ms` (queueing), `checkpointed_ms`, `backend_started_ms`, `first_event_ms`, `first_text_ms` and `complete_ms`.
+- `chat timing`, from the desktop window, counts from when it sent the prompt: `first_text_ms`, `painted_ms` and `completed_ms`.
+
+`zeal gui` starts the daemon without a log, which drops `turn timing`. To see both, start `zeal gui --no-daemon` and read `gui.log` in the state folder, or run `zeal daemon` in a terminal first. Compare the first turn after a start, a second turn in the same chat and a turn in a long chat, all on one model.
+
 ## GPUI frame time, by hand
 
 `gui_deltas` only covers the state of the GUI; drawing needs a window and a GPU. To check it on Windows:
 
 1. Build with `cargo build --release -p zeal-cli` and start `target\release\zeal.exe gui`.
-2. Open a long conversation, about 500 messages.
+2. Open a long conversation, about 500 messages. Only the rows near the view are drawn, so the first frame after opening it or resizing the window is the slow one.
 3. Record the frames with [PresentMon](https://github.com/GameTechDev/PresentMon), limited to the process `zeal.exe`.
 4. While recording, type into the composer, scroll the conversation and let a long answer stream.
 5. Look at the CPU busy time per frame. Its 95th percentile should stay below 16 ms. The time between two frames says nothing here, because the window only draws when something changed.
