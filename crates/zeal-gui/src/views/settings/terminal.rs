@@ -101,7 +101,9 @@ pub(super) fn render_terminal_section(
         .map(|(_, label)| label.as_str())
         .unwrap_or("System default");
     let unavailable_shell = settings.unavailable_configured_shell().map(str::to_string);
-    let selected_shell_label = sanitize_single_line(&settings.selected_shell_label());
+    let selected_shell_label = app
+        .state
+        .shown(&sanitize_single_line(&settings.selected_shell_label()));
     let shell_choices = settings.shell_choices();
     let trigger_tooltip = shell_choices
         .iter()
@@ -111,7 +113,7 @@ pub(super) fn render_terminal_section(
                 format!(
                     "{} — {}",
                     sanitize_single_line(&choice.label),
-                    sanitize_single_line(path)
+                    app.state.shown_name(&sanitize_single_line(path))
                 )
             })
         })
@@ -119,7 +121,7 @@ pub(super) fn render_terminal_section(
             unavailable_shell.as_deref().map(|missing| {
                 format!(
                     "Saved shell \"{}\" is unavailable",
-                    sanitize_single_line(missing)
+                    app.state.shown(&sanitize_single_line(missing))
                 )
             })
         });
@@ -127,10 +129,10 @@ pub(super) fn render_terminal_section(
         .into_iter()
         .map(|choice| {
             let label = sanitize_single_line(&choice.label);
-            let tooltip = choice
-                .path
-                .as_deref()
-                .map(|path| format!("{label} — {}", sanitize_single_line(path)));
+            let tooltip = choice.path.as_deref().map(|path| {
+                let path = app.state.shown_name(&sanitize_single_line(path));
+                format!("{label} — {path}")
+            });
             PickerOption {
                 value: choice.id,
                 label,
@@ -173,7 +175,7 @@ pub(super) fn render_terminal_section(
         tokens,
     ));
     if let Some(missing) = unavailable_shell {
-        let missing = sanitize_single_line(&missing);
+        let missing = app.state.shown(&sanitize_single_line(&missing));
         shell_card = shell_card.child(
             div()
                 .w_full()
