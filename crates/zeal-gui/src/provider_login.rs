@@ -710,7 +710,7 @@ pub fn provider_model_summary(
         ProviderId::Native(provider) => {
             p.backend == BackendKind::Native && p.llm_provider == Some(*provider)
         }
-        ProviderId::Acp(_) => false,
+        ProviderId::Acp(agent) => agent == "agy" && p.backend == BackendKind::Acp,
     });
 
     let configured_default = match id {

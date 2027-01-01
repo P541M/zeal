@@ -271,6 +271,17 @@ pub(crate) fn render_chat_canvas(
                                 LinkUi::new(app, focused_action, cx),
                                 cx,
                             ))
+                            .when_some(inline_summary(&app.state.blocks, idx), |el, summary| {
+                                el.child(render_turn_summary(
+                                    app,
+                                    idx + 1,
+                                    summary,
+                                    false,
+                                    mono_family,
+                                    tokens,
+                                    cx,
+                                ))
+                            })
                             .when(!*streaming && !markdown.trim().is_empty(), |el| {
                                 el.child(render_message_action_row(
                                     idx,
@@ -322,7 +333,9 @@ pub(crate) fn render_chat_canvas(
                 },
             ),
             ChatBlock::TurnSummary(block) => {
-                if paired_stopped_recovery_for_summary(&app.state.blocks, idx, block).is_some() {
+                if (idx > 0 && inline_summary(&app.state.blocks, idx - 1).is_some())
+                    || paired_stopped_recovery_for_summary(&app.state.blocks, idx, block).is_some()
+                {
                     None
                 } else if block.summary.outcome == zeal_protocol::TurnOutcome::Cancelled {
                     Some(
@@ -2778,6 +2791,25 @@ fn render_tool_call_row(
     container
 }
 
+fn inline_summary(blocks: &[ChatBlock], index: usize) -> Option<&crate::state::TurnSummaryBlock> {
+    if let [
+        ChatBlock::Assistant {
+            streaming: false,
+            markdown,
+            ..
+        },
+        ChatBlock::TurnSummary(block),
+        ..,
+    ] = blocks.get(index..)?
+        && !markdown.trim().is_empty()
+        && block.summary.outcome == zeal_protocol::TurnOutcome::Completed
+        && !block.summary.is_meaningful_coding_turn()
+    {
+        return Some(block);
+    }
+    None
+}
+
 fn format_turn_usage_segments(
     models: &[String],
     elapsed_ms: Option<u64>,
@@ -2798,15 +2830,16 @@ fn format_turn_usage_segments(
     if let Some(ms) = elapsed_ms {
         parts.push(crate::state::format_duration_ms(ms));
     }
-    if let Some(total) = usage.total_tokens() {
-        let tok = if total >= 1_000_000 {
-            format!("{:.1}M tok", total as f64 / 1_000_000.0)
-        } else if total >= 1_000 {
-            format!("{:.1}k tok", total as f64 / 1_000.0)
-        } else {
-            format!("{total} tok")
-        };
-        parts.push(tok);
+    use crate::state::format_token_count;
+    if let Some(input) = usage.input_tokens {
+        let mut label = format!("{} in", format_token_count(input));
+        if let Some(cached) = usage.cached_tokens.filter(|n| *n > 0) {
+            label.push_str(&format!(" ({} cached)", format_token_count(cached)));
+        }
+        parts.push(label);
+    }
+    if let Some(output) = usage.output_tokens {
+        parts.push(format!("{} out", format_token_count(output)));
     }
     if let Some(micros) = usage.cost_micros
         && micros > 0

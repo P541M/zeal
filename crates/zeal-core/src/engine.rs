@@ -6391,12 +6391,20 @@ async fn run_single_turn(
     let events = {
         let store = Arc::clone(&shared.store);
         let sid = sid_task.to_string();
-        blocking(move || store.events_since(&sid, 0))
-            .await
-            .unwrap_or_else(|err| {
-                warn!(error = %err, "failed to load the conversation at the start of a turn");
-                Vec::new()
-            })
+        let turn_seq = queued.user_seq;
+        let rewind = latest.rewind_seed_pending && backend_kind != BackendKind::Native;
+        blocking(move || {
+            if rewind || store.pending_promotion(&sid, turn_seq)? {
+                store.events_since(&sid, 0)
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            warn!(error = %err, "failed to load the conversation at the start of a turn");
+            Vec::new()
+        })
     };
     let mut attachments = promoted_blocks(&events, queued.user_seq);
     if queued.resolve_mentions {

@@ -675,6 +675,18 @@ where
         // Handle notifications (has `method`, no `id`).
         if let Some(m) = method {
             let params = msg.get("params").unwrap_or(&Value::Null);
+            // A resumed thread can report the previous turn's usage during startup.
+            if m == "thread/tokenUsage/updated" {
+                let turn_id = params.get("turnId").and_then(Value::as_str);
+                if stage != ProtocolStage::Streaming
+                    || active_turn_id
+                        .as_deref()
+                        .zip(turn_id)
+                        .is_some_and(|(current, id)| current != id)
+                {
+                    continue;
+                }
+            }
             if m == "model/rerouted"
                 && params.get("threadId").and_then(Value::as_str) == active_thread_id.as_deref()
                 && let Some(to_model) = params
@@ -1290,6 +1302,7 @@ fn build_thread_request(req: &BackendTurnRequest) -> Value {
     if let Some(ext_id) = req.external_session_id.as_deref().filter(|s| !s.is_empty()) {
         let mut params = json!({
             "threadId": ext_id,
+            "excludeTurns": true,
             "approvalPolicy": "on-request",
             "sandbox": "read-only",
         });
@@ -1399,6 +1412,7 @@ mod tests {
         let req = mk_req(Some("gpt-5.4"), Some("high"), Some("thr_1"));
         let resume = build_thread_request(&req);
         assert_eq!(resume["method"], "thread/resume");
+        assert_eq!(resume["params"]["excludeTurns"], true);
         assert_eq!(resume["params"]["model"], "gpt-5.4");
 
         let turn = build_turn_start_request("thr_1", &req);

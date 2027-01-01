@@ -1420,6 +1420,22 @@ impl EventStore {
         self.query_events(session_id, last_seen_seq, false)
     }
 
+    /// Only a promotion after the preceding user message needs Side Chat history.
+    pub(crate) fn pending_promotion(
+        &self,
+        session_id: &str,
+        turn_seq: u64,
+    ) -> Result<bool, CoreError> {
+        Ok(self.lock_conn()?.query_row(
+            "SELECT COALESCE((SELECT event_type = 'side_chat_promoted' FROM events
+             WHERE session_id = ?1 AND seq < ?2 AND superseded_by_checkpoint_id IS NULL
+             AND event_type IN ('user_message', 'side_chat_promoted')
+             ORDER BY seq DESC LIMIT 1), 0)",
+            params![session_id, seq_to_i64(turn_seq)?],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Returns the sessions whose last agent state is still `streaming`.
     pub fn sessions_with_unfinished_turns(&self) -> Result<Vec<String>, CoreError> {
         let conn = self.lock_conn()?;

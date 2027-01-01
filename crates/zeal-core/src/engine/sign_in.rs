@@ -469,6 +469,10 @@ impl SignInService {
             return overrides.get(&backend).cloned();
         }
         match backend {
+            BackendKind::Acp => Some(CliProgram {
+                binary: PathBuf::from("agy"),
+                extra_args: Vec::new(),
+            }),
             BackendKind::Claude => Some(CliProgram {
                 binary: PathBuf::from("claude"),
                 extra_args: Vec::new(),
@@ -769,6 +773,11 @@ impl SignInService {
         }
         let cfg = self.live_config.current();
         let mut targets = Vec::new();
+        if !cfg.acp.agents.contains_key("agy")
+            && cfg.route_enabled(BackendKind::Acp, None, Some("agy"))
+        {
+            targets.push((BackendKind::Acp, None));
+        }
         for backend in [BackendKind::Claude, BackendKind::Codex] {
             targets.push((backend, None));
             if let Some(accounts) = cfg.accounts.for_backend(backend) {
@@ -906,7 +915,7 @@ impl SignInService {
                 let mut guard = service.lock_state();
                 guard.apply_version(backend, generation, probed.version.as_deref());
             }
-            let plan = if is_default {
+            let plan = if is_default && backend != BackendKind::Acp {
                 match &ctx {
                     Some(ctx) => service.build_plan(backend, ctx).await,
                     None => None,
@@ -1468,8 +1477,9 @@ fn create_owner_only_dir(path: &Path) -> Result<(), String> {
 
 fn apply_sign_in(state: &SignInState, providers: &mut [ProviderHealthEntry], now_unix: i64) {
     for entry in providers {
-        if entry.acp_agent.is_none()
-            && matches!(entry.backend, BackendKind::Claude | BackendKind::Codex)
+        if (entry.acp_agent.is_none()
+            && matches!(entry.backend, BackendKind::Claude | BackendKind::Codex))
+            || (entry.backend == BackendKind::Acp && entry.acp_agent.as_deref() == Some("agy"))
         {
             let default_key = (entry.backend, None);
             if let Some(sign_in) = state.cache.get(&default_key).copied() {
@@ -1561,7 +1571,7 @@ fn listed_effort(
 
 fn models_event_from(state: &SignInState) -> EventEnvelope {
     let mut providers = Vec::new();
-    for backend in [BackendKind::Claude, BackendKind::Codex] {
+    for backend in [BackendKind::Claude, BackendKind::Codex, BackendKind::Acp] {
         if let Some((_, catalog)) = state.models.get(&(backend, None)) {
             providers.push(ProviderModels {
                 backend,

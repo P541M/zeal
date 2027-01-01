@@ -663,6 +663,21 @@ pub fn curated_catalog(
     }
     acp_names.sort_by_key(|a| acp_agent_sort_key(a));
     for agent_name in acp_names {
+        if agent_name == "agy"
+            && let Some(
+                ModelCatalog::Live { models: listed } | ModelCatalog::Stale { models: listed },
+            ) = provider_models
+                .iter()
+                .find(|p| p.backend == BackendKind::Acp)
+                .map(|p| &p.catalog)
+            && !listed.is_empty()
+        {
+            models.extend(listed.iter().map(|m| ModelSpec {
+                acp_agent: Some(agent_name.clone()),
+                ..advertised_to_spec(BackendKind::Acp, m)
+            }));
+            continue;
+        }
         models.push(ModelSpec {
             id: agent_name.clone(),
             display_name: acp_agent_display_name(&agent_name),
@@ -710,7 +725,7 @@ pub fn acp_agent_display_name(agent: &str) -> String {
 #[must_use]
 pub fn acp_agent_protocol_detail(agent: &str) -> &'static str {
     match agent {
-        "agy" => "ACP protocol · Uses agent default (model discovery unsupported)",
+        "agy" => "ACP protocol · Models and limits from Antigravity CLI",
         "gemini" => {
             "ACP protocol · Experimental (--experimental-acp) · Uses agent default; separate from Direct API billing"
         }
@@ -759,7 +774,8 @@ pub(crate) fn model_matches_active(
         return false;
     }
     if active_backend == BackendKind::Acp {
-        return spec.acp_agent.as_deref() == active_acp_agent;
+        return spec.acp_agent.as_deref() == active_acp_agent
+            && (active_acp_agent != Some("agy") || spec.id == active_model.unwrap_or("agy"));
     }
     let Some(raw) = active_model.map(str::trim).filter(|s| !s.is_empty()) else {
         return spec.is_provider_default();
@@ -828,8 +844,11 @@ fn synthesize_fallback_spec(
             let agent = active_acp_agent.unwrap_or("acp");
             (
                 ProviderBrand::Acp,
-                acp_agent_display_name(agent),
-                agent.to_string(),
+                trimmed_model
+                    .filter(|m| agent == "agy" && *m != agent)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| acp_agent_display_name(agent)),
+                trimmed_model.unwrap_or(agent).to_string(),
             )
         }
         BackendKind::Echo => (
@@ -888,6 +907,9 @@ pub fn filter_provider_groups(groups: &[ProviderGroup], query: &str) -> Vec<Prov
                         name_lower.contains(tok)
                             || id_lower.contains(tok)
                             || provider_lower.contains(tok)
+                            || m.acp_agent.as_deref().is_some_and(|a| {
+                                acp_agent_display_name(a).to_ascii_lowercase().contains(tok)
+                            })
                     })
                 })
                 .cloned()
@@ -1283,6 +1305,36 @@ mod tests {
             cli(BackendKind::Acp, Some("a-custom"), true),
             cli(BackendKind::Acp, Some("opencode"), false),
         ];
+        let listed = ProviderModels {
+            backend: BackendKind::Acp,
+            llm_provider: None,
+            account: None,
+            catalog: ModelCatalog::Live {
+                models: vec![
+                    serde_json::from_str(r#"{"id":"neon","display_name":"Gemini Neon"}"#).unwrap(),
+                ],
+            },
+        };
+        let catalog = curated_catalog(&clis, &[listed]);
+        let neon = catalog.iter().find(|m| m.id == "neon").unwrap();
+        assert!(model_matches_active(
+            neon,
+            BackendKind::Acp,
+            Some("neon"),
+            Some("agy")
+        ));
+        assert!(!model_matches_active(
+            neon,
+            BackendKind::Acp,
+            Some("other"),
+            Some("agy")
+        ));
+        assert!(!model_matches_active(
+            neon,
+            BackendKind::Acp,
+            Some("neon"),
+            Some("a-custom")
+        ));
         let groups = visible_provider_groups(&[], &clis, &[], BackendKind::Acp, None, Some("agy"));
         let acp_group = groups
             .iter()
