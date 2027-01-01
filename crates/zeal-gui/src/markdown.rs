@@ -820,7 +820,8 @@ fn parse_inline_spans(input: &str, refs: Option<References<'_>>) -> Vec<InlineSp
         }
 
         // A streaming Markdown destination is inert until its closing parenthesis arrives.
-        if refs.is_some() && ch == '(' && input[..idx].ends_with(']') {
+        if refs.is_some() && ch == '(' && input[..idx].ends_with(']') && !input[idx..].contains(')')
+        {
             buf.push_str(&input[idx..]);
             break;
         }
@@ -864,6 +865,14 @@ fn flush_text(buf: &mut String, spans: &mut Vec<InlineSpan>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_after_a_linked_badge_keeps_its_links() {
+        let origin = ("owner".into(), "repo".into());
+        let doc = "[![CI](https://example.com/b.svg)](https://example.com/ci) Closes #7";
+        let links = markdown_links(&parse_pull_description(doc, &origin));
+        assert!(links.contains(&"https://github.com/owner/repo/issues/7".to_string()));
+    }
 
     #[test]
     fn chat_references_respect_fences_and_repository_context() {

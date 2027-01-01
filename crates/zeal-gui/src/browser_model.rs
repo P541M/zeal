@@ -183,8 +183,6 @@ pub struct BrowserView {
     /// What the user last asked this tab to load, for Retry. The URL bar cannot tell: the
     /// daemon redacts it.
     pub last_request: Option<AddressEntry>,
-    /// This window asked for control, so the page gets the keys once it has it.
-    pub takeover_requested: bool,
     /// What the user typed into the URL bar. `None` shows the URL of the page.
     address: Option<SecretText>,
     last_escape: Option<Instant>,
@@ -207,7 +205,6 @@ impl Default for BrowserView {
             overflow_open: false,
             home_navigated: false,
             last_request: None,
-            takeover_requested: false,
             address: None,
             last_escape: None,
         }
@@ -369,6 +366,12 @@ impl BrowserView {
     /// Takes the typed text out of the URL bar, if the user typed something.
     pub fn take_address(&mut self) -> Option<SecretText> {
         self.address.take()
+    }
+
+    /// Whether a page is open or visible in the Browser tab.
+    #[must_use]
+    pub fn has_page(&self) -> bool {
+        self.frame.is_some() || matches!(self.phase, BrowserPhase::Ready | BrowserPhase::Loading)
     }
 
     /// Classifies the current Browser page area into a display state.

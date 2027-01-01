@@ -37,8 +37,8 @@ use zeal_browser::detect::detect;
 use zeal_browser::manager::{BrowserManager, BrowserOptions, Launcher, PageAction, PageEvent};
 use zeal_browser::url_policy::{PageUrl, display_url, parse_page_url};
 use zeal_protocol::{
-    AutonomyMode, BrowserInput, ClientCommand, EventEnvelope, HookStage, PermissionDecision,
-    ServerEvent,
+    AutonomyMode, BrowserInput, BrowserMouseKind, ClientCommand, EventEnvelope, HookStage,
+    PermissionDecision, ServerEvent,
 };
 use zeal_sandbox::net_policy::{HostPattern, NetDefault};
 
@@ -72,6 +72,16 @@ pub(super) enum UserCommand {
     Input(BrowserInput),
     Watch(bool),
     Close,
+}
+
+fn is_move(command: &UserCommand) -> bool {
+    matches!(
+        command,
+        UserCommand::Input(BrowserInput::Mouse {
+            kind: BrowserMouseKind::Move,
+            ..
+        })
+    )
 }
 
 /// The browsers of one engine.
@@ -237,6 +247,11 @@ impl BrowserService {
             if close {
                 waiting.retain(|command| matches!(command, UserCommand::Watch(_)));
             }
+            // Only the last position counts. Moves over a loading page would fill the queue,
+            // and the click after them would be lost.
+            if is_move(&command) && waiting.back().is_some_and(is_move) {
+                waiting.pop_back();
+            }
             if waiting.len() >= COMMAND_CAPACITY {
                 return false;
             }
@@ -283,6 +298,11 @@ impl BrowserService {
 
     pub(super) fn has_user_control(&self, session: &str) -> bool {
         self.manager.has_user_control(session)
+    }
+
+    pub(super) async fn claim_for_input(&self, session: &str, input: &BrowserInput) -> bool {
+        self.start();
+        self.manager.claim_for_input(session, input).await
     }
 
     pub(super) async fn set_takeover(&self, session: &str, take: bool) -> Result<(), BrowserError> {
@@ -1553,8 +1573,10 @@ impl CoreEngine {
                 queued(session_id, UserCommand::Navigate(workspace, target))
             }
             ClientCommand::BrowserUserInput { session_id, input } => {
-                if input != BrowserInput::Reload && !service.has_user_control(&session_id) {
-                    return Ok(rejected("take control of the browser first"));
+                // Before it is queued: the agent must stop even while a page is loading.
+                if !service.claim_for_input(&session_id, &input).await {
+                    // Not a rejection: a client takes one for the answer to another command.
+                    return accepted(Some(session_id));
                 }
                 queued(session_id, UserCommand::Input(input))
             }
@@ -1794,6 +1816,49 @@ mod tests {
         })
         .await
         .expect("the queue is dropped");
+    }
+
+    #[tokio::test]
+    async fn pointer_moves_do_not_fill_the_queue() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let service = BrowserService::new(
+            dir.path().to_path_buf(),
+            LiveConfig::new(ZealConfig::default()),
+            Arc::new(NoBrowser),
+            broadcast::channel(EVENT_CAPACITY).0,
+            Arc::new(EventStore::open(&dir.path().join("zeal.db")).expect("db")),
+        );
+        let mouse = |kind, x| {
+            UserCommand::Input(BrowserInput::Mouse {
+                kind,
+                x,
+                y: 0,
+                click_count: 1,
+                page: (1280, 800),
+            })
+        };
+        // Nothing runs before the first await, as while a page loads.
+        assert!(service.queue("s1", mouse(BrowserMouseKind::Down, 0)));
+        for x in 0..200 {
+            assert!(service.queue("s1", mouse(BrowserMouseKind::Move, x)));
+        }
+        assert!(service.queue("s1", mouse(BrowserMouseKind::Up, 199)));
+        let queues = lock(&service.queues);
+        let kinds: Vec<_> = queues["s1"]
+            .iter()
+            .filter_map(|command| match command {
+                UserCommand::Input(BrowserInput::Mouse { kind, x, .. }) => Some((*kind, *x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (BrowserMouseKind::Down, 0),
+                (BrowserMouseKind::Move, 199),
+                (BrowserMouseKind::Up, 199),
+            ]
+        );
     }
 
     #[test]
