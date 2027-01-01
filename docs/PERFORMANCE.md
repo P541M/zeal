@@ -65,7 +65,7 @@ Two `info` log lines split a slow reply. Both hold only numbers and fixed words.
 `gui_deltas` only covers the state of the GUI; drawing needs a window and a GPU. To check it on Windows:
 
 1. Build with `cargo build --release -p zeal-cli` and start `target\release\zeal.exe gui`.
-2. Open a long conversation, about 500 messages. Only the rows near the view are drawn, so the first frame after opening it or resizing the window is the slow one.
+2. Open a long conversation, about 500 messages. Only the rows near the view are drawn, so the slow frame is the first one after opening it, resizing the window, or opening or closing a row.
 3. Record the frames with [PresentMon](https://github.com/GameTechDev/PresentMon), limited to the process `zeal.exe`.
 4. While recording, type into the composer, scroll the conversation and let a long answer stream.
 5. Look at the CPU busy time per frame. Its 95th percentile should stay below 16 ms. The time between two frames says nothing here, because the window only draws when something changed.

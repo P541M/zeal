@@ -17,7 +17,7 @@ use crate::state::{
 };
 use crate::syntax::{SyntaxLang, highlight_code_block};
 use crate::theme::{ThemeMode, ThemeTokens, font_size, radius, space};
-use crate::transcript_rows::{RowsKey, TranscriptRows};
+use crate::transcript_rows::{RowsKey, TranscriptRows, disclosed};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
 use crate::zeal_mark::ZealMark;
 use gpui::{
@@ -145,12 +145,13 @@ pub(crate) fn render_chat_canvas(
             width: (conversation_w - CHAT_HORIZONTAL_INSET).clamp(0.0, CHAT_COLUMN_MAX_WIDTH),
             appearance: app.state.appearance.clone(),
             compact_tools,
+            disclosed: disclosed(&app.state.blocks, &folds),
         },
         app.state.blocks.len(),
     );
     // Only rows within a screen of the view are drawn.
-    // shortcut: the first frame after a switch, resize or font change draws every row, use
-    // gpui::list if that hitch matters
+    // shortcut: the first frame after a switch, resize, font change or a row that opens or
+    // closes draws every row, use gpui::list if that hitch matters
     let view_h = f32::from(app.chat_scroll.bounds().size.height);
     let scroll_y = if app.state.chat_scroll_state.pinned_to_bottom
         && app.state.pending_source_reveal_seq.is_none()

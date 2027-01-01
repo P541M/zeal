@@ -1,15 +1,38 @@
 //! Row heights of the drawn transcript, so that rows far from the view are not laid out
 //! again on every frame. A run of far rows is drawn as one spacer.
 
+use crate::state::{ChatBlock, WorkFold};
 use crate::theme::GuiAppearance;
 
-/// Anything that changes the height of every row.
+/// Anything that changes the height of every row, or moves rows by more than a screen.
 #[derive(Clone, PartialEq)]
 pub(crate) struct RowsKey {
     pub session: Option<String>,
     pub width: f32,
     pub appearance: GuiAppearance,
     pub compact_tools: bool,
+    pub disclosed: (usize, usize),
+}
+
+/// Counts the rows behind closed "Worked for" rows and the open details. Closing one can
+/// bring rows from several screens away into view, and their spacer would show for a frame.
+pub(crate) fn disclosed(blocks: &[ChatBlock], folds: &[WorkFold]) -> (usize, usize) {
+    let closed = folds.iter().filter(|fold| !fold.expanded);
+    let open = blocks.iter().map(|block| match block {
+        ChatBlock::Assistant {
+            thinking_expanded, ..
+        } => usize::from(*thinking_expanded),
+        ChatBlock::ToolGroup(group) => {
+            usize::from(group.expanded)
+                + group.expanded_exploration_clusters.len()
+                + group.items.iter().filter(|item| item.expanded).count()
+        }
+        ChatBlock::SubagentCard { expanded, .. } => usize::from(*expanded),
+        ChatBlock::TurnSummary(turn) => usize::from(turn.expanded),
+        ChatBlock::Recovery(recovery) => usize::from(recovery.details_expanded),
+        _ => 0,
+    });
+    (closed.map(|fold| fold.blocks.len()).sum(), open.sum())
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +138,7 @@ mod tests {
             width,
             appearance: GuiAppearance::default(),
             compact_tools: false,
+            disclosed: (0, 0),
         }
     }
 
@@ -168,5 +192,37 @@ mod tests {
         assert!(rows.is_far(0, 0, 0, 5000.0, 500.0));
         rows.begin_frame(key(600.0), 4);
         assert!(!rows.is_far(0, 0, 0, 5000.0, 500.0));
+    }
+
+    #[test]
+    fn opening_or_closing_a_row_measures_again() {
+        let reasoning = |thinking_expanded| ChatBlock::Assistant {
+            thinking: "why".into(),
+            thinking_expanded,
+            markdown: "text".into(),
+            streaming: false,
+        };
+        let fold = |expanded| WorkFold {
+            summary: 2,
+            blocks: vec![0],
+            answer: 1,
+            expanded,
+        };
+        let open = disclosed(&[reasoning(true), reasoning(false)], &[fold(true)]);
+        let detail_closed = disclosed(&[reasoning(false), reasoning(false)], &[fold(true)]);
+        let fold_closed = disclosed(&[reasoning(true), reasoning(false)], &[fold(false)]);
+        for changed in [detail_closed, fold_closed] {
+            let mut rows = TranscriptRows::default();
+            let at = |disclosed| RowsKey {
+                disclosed,
+                ..key(700.0)
+            };
+            rows.begin_frame(at(open), 3);
+            rows.measured(0, 0, 0, 0.0, 100.0);
+            rows.begin_frame(at(open), 3);
+            assert!(rows.is_far(0, 0, 0, 5000.0, 500.0));
+            rows.begin_frame(at(changed), 3);
+            assert!(!rows.is_far(0, 0, 0, 5000.0, 500.0));
+        }
     }
 }
