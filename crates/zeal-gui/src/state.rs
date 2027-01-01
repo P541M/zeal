@@ -855,6 +855,17 @@ fn wrap_text_lines(raw: Vec<String>, cols: usize) -> Vec<String> {
     wrapped
 }
 
+/// When the reply to the prompt that was just sent reached the window, for the
+/// `chat timing` log line. It holds only clock readings and the sequence number.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientTurnTiming {
+    pub sent: Instant,
+    pub turn_seq: Option<u64>,
+    pub first_text: Option<Instant>,
+    pub painted: Option<Instant>,
+    pub completed: Option<Instant>,
+}
+
 /// A newer release that the daemon found. `zeal update` installs it, never the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateNotice {
@@ -2488,6 +2499,7 @@ pub struct GuiState {
     pub shortcuts: Shortcuts,
     pub last_seq: u64,
     pub replaying: bool,
+    pub turn_timing: Option<ClientTurnTiming>,
     /// True when the latest session switch or creation failed before confirming a destination.
     pub session_switch_failed: bool,
     pub disconnected: Option<String>,
@@ -2712,6 +2724,7 @@ impl GuiState {
             shortcuts: Shortcuts::default(),
             last_seq: 0,
             replaying: false,
+            turn_timing: None,
             session_switch_failed: false,
             disconnected: None,
             can_reconnect: true,
@@ -3159,6 +3172,7 @@ impl GuiState {
         self.settings.reset_for_session(false);
         self.last_seq = 0;
         self.replaying = false;
+        self.turn_timing = None;
         self.status_message = None;
         self.last_checkpoint_failure = None;
         self.model_report = None;
@@ -4551,6 +4565,14 @@ impl GuiState {
 
     /// Records a prompt that was just sent, so that it is not lost if it does not arrive.
     pub fn track_submission(&mut self, session_id: String, content: String, raw_input: String) {
+        // A queued message would be credited with the reply that is still arriving.
+        self.turn_timing = (!self.streaming).then(|| ClientTurnTiming {
+            sent: Instant::now(),
+            turn_seq: None,
+            first_text: None,
+            painted: None,
+            completed: None,
+        });
         self.pending_submission = Some(PendingSubmission {
             session_id,
             content,
@@ -4559,6 +4581,39 @@ impl GuiState {
             baseline_seq: self.last_seq,
             restored: false,
         });
+    }
+
+    /// The timing of the sent prompt while it is shown live, once the chat confirmed it.
+    fn live_timing(&mut self) -> Option<&mut ClientTurnTiming> {
+        if self.replaying {
+            return None;
+        }
+        self.turn_timing.as_mut().filter(|t| t.turn_seq.is_some())
+    }
+
+    fn mark_turn_completed(&mut self) {
+        if let Some(timing) = self.live_timing() {
+            timing.completed.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Records that received reply text is on screen. Returns `false` if nothing waited.
+    pub fn mark_turn_painted(&mut self) -> bool {
+        let Some(timing) = self
+            .turn_timing
+            .as_mut()
+            .filter(|t| t.first_text.is_some() && t.painted.is_none())
+        else {
+            return false;
+        };
+        timing.painted = Some(Instant::now());
+        true
+    }
+
+    /// The finished record, once: the turn is complete and its text, if any, was painted.
+    pub fn take_turn_timing(&mut self) -> Option<ClientTurnTiming> {
+        self.turn_timing
+            .take_if(|t| t.completed.is_some() && (t.first_text.is_none() || t.painted.is_some()))
     }
 
     /// Puts a prompt that may not have arrived back into the composer, before any text that
@@ -4593,6 +4648,9 @@ impl GuiState {
         }) else {
             return;
         };
+        if let Some(timing) = &mut self.turn_timing {
+            timing.turn_seq = Some(seq);
+        }
         if pending.restored
             && self.composer_text == pending.raw_input
             && self.attached_files == pending.attached_files
@@ -4824,6 +4882,7 @@ impl GuiState {
             None => reason,
         });
         self.reconnecting = false;
+        self.turn_timing = None;
         self.pending_cancels.clear();
         self.reset_turn_progress();
         self.restore_submission();
@@ -6901,6 +6960,7 @@ impl GuiState {
         }
         self.last_seq = 0;
         self.replaying = true;
+        self.turn_timing = None;
         self.status_message = None;
         self.last_checkpoint_failure = None;
         self.focused_message_action = None;
@@ -10237,6 +10297,9 @@ impl GuiState {
                 self.context_gauge.note_unmeasured_bytes(text.len());
                 self.finish_thinking();
                 self.chat_scroll_state.mark_streaming_content();
+                if let Some(timing) = self.live_timing() {
+                    timing.first_text.get_or_insert_with(Instant::now);
+                }
                 if let Some(ChatBlock::Assistant {
                     markdown,
                     streaming: true,
@@ -10542,6 +10605,7 @@ impl GuiState {
                 }
             }
             ServerEvent::TurnCompleted => {
+                self.mark_turn_completed();
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Completed;
@@ -10549,6 +10613,7 @@ impl GuiState {
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
             }
             ServerEvent::TurnCancelled => {
+                self.mark_turn_completed();
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Cancelled;
@@ -10556,6 +10621,7 @@ impl GuiState {
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
             }
             ServerEvent::TurnSummary { summary } => {
+                self.mark_turn_completed();
                 self.streaming = false;
                 self.turn_started_at = None;
                 self.finish_streaming_assistant();

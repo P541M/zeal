@@ -863,6 +863,15 @@ async fn typed_text_and_query_tokens_are_nowhere() {
     assert!(!format!("{:?}", native.stored()).contains("EXPRMARKER"));
     native.approve(request_id).await;
     native.turn_done().await;
+    let timing = log.0.lock().expect("log").clone();
+    for field in [
+        "turn timing",
+        "checkpointed_ms",
+        "first_event_ms",
+        "complete_ms",
+    ] {
+        assert!(timing.contains(field), "{field}: {timing}");
+    }
     let replayed = native
         .engine
         .events_since(&native.session_id, 0)

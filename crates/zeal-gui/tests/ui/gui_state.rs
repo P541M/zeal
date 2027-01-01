@@ -6132,3 +6132,49 @@ fn chat_link_and_tree_reads_never_share_a_request_id() {
     let tree = state.track_file_command(None, link.clone());
     assert_ne!(id(link), id(tree));
 }
+
+#[test]
+fn chat_timing_is_recorded_once_for_the_prompt_that_was_sent() {
+    let mut state = GuiState::new("C:\\repo".to_string());
+    let send = |state: &mut GuiState| {
+        state.track_submission("s1".to_string(), "hi".to_string(), "hi".to_string());
+    };
+    let reply = |state: &mut GuiState, seq: u64| {
+        let user = ServerEvent::UserMessage {
+            content: "hi".to_string(),
+        };
+        state.apply_event(env("s1", seq, user));
+        let delta = ServerEvent::TokenDelta {
+            text: "hello".to_string(),
+        };
+        state.apply_event(env("s1", seq + 1, delta));
+    };
+    state.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::SessionCreated {
+            session_id: "s1".to_string(),
+            title: "t".to_string(),
+        },
+    ));
+
+    // A short reply can complete before its first paint.
+    send(&mut state);
+    reply(&mut state, 2);
+    state.apply_event(env("s1", 4, ServerEvent::TurnCompleted));
+    assert!(state.take_turn_timing().is_none(), "text not painted yet");
+    assert!(state.mark_turn_painted());
+    let timing = state.take_turn_timing().expect("complete record");
+    assert!(timing.turn_seq == Some(2) && timing.completed.is_some());
+    assert!(state.take_turn_timing().is_none() && !state.mark_turn_painted());
+
+    // A message queued behind a running reply is not credited with that reply.
+    state.streaming = true;
+    send(&mut state);
+    assert!(state.turn_timing.is_none());
+
+    state.streaming = false;
+    send(&mut state);
+    state.begin_new_session();
+    assert!(state.turn_timing.is_none(), "dropped with the chat");
+}
