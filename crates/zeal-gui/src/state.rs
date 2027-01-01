@@ -8913,8 +8913,8 @@ impl GuiState {
             || self.right_pane.active_files().generation,
             |f| f.generation,
         );
-        let req_id = self.next_file_request_id;
         self.next_file_request_id = self.next_file_request_id.wrapping_add(1).max(1);
+        let req_id = self.next_file_request_id;
         match cmd {
             ClientCommand::ListWorkspaceFiles {
                 session_id: cmd_sid,
@@ -11058,6 +11058,21 @@ impl GuiState {
                         if let Some(n) = line {
                             files.select_lines(n, n);
                         }
+                    }
+                    // A tab opened for this link has no tree yet.
+                    if existing.is_none() {
+                        if let Some(files) = self.right_pane.files_mut(tab_id) {
+                            files.expect_dir(None);
+                        }
+                        let command = self.track_file_command(
+                            Some(tab_id),
+                            ClientCommand::ListWorkspaceFiles {
+                                session_id,
+                                path: None,
+                                request_id: None,
+                            },
+                        );
+                        self.pending_backend_commands.push(command);
                     }
                     return;
                 }
