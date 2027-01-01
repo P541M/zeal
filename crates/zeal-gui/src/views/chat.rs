@@ -1807,20 +1807,12 @@ fn render_assistant_block(
         } else {
             Icon::ChevronRight
         };
-        let border_color = if thinking_live {
-            tokens.accent
-        } else {
-            tokens.border_subtle
-        };
         container = container.child(
             div()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .rounded_md()
-                .border_l_2()
-                .border_color(ThemeTokens::color(border_color))
                 .child(
                     div()
                         .id(("thinking-toggle", block_idx))
@@ -1886,10 +1878,9 @@ fn render_assistant_block(
                             .min_w_0()
                             .max_h(px(220.0))
                             .overflow_y_scroll()
-                            .px_3()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_hairline))
+                            .pl(px(59.0))
+                            .pr_3()
+                            .pb_2()
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(format_thinking_detail(thinking)),
