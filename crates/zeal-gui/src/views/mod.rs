@@ -52,6 +52,7 @@ use crate::text_cursor::{
     insert_at_selection, move_selection, selected_range,
 };
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb, radius};
+use crate::transcript_rows::TranscriptRows;
 use gpui::{
     Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
@@ -346,6 +347,7 @@ pub struct ZealGuiApp {
     /// Scroll position of the text editor in Settings.
     pub(crate) editor_scroll: ScrollHandle,
     pub(crate) chat_scroll: ScrollHandle,
+    pub(crate) transcript_rows: Rc<RefCell<TranscriptRows>>,
     pub(crate) palette_scroll: gpui::UniformListScrollHandle,
     settings_scroll: HashMap<Option<SettingsSection>, ScrollHandle>,
     settings_nav: ScrollHandle,
@@ -603,6 +605,7 @@ impl ZealGuiApp {
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
+            transcript_rows: Rc::default(),
             palette_scroll: gpui::UniformListScrollHandle::new(),
             settings_scroll: SettingsSection::ALL
                 .into_iter()

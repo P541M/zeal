@@ -17,16 +17,19 @@ use crate::state::{
 };
 use crate::syntax::{SyntaxLang, highlight_code_block};
 use crate::theme::{ThemeMode, ThemeTokens, font_size, radius, space};
+use crate::transcript_rows::{RowsKey, TranscriptRows};
 use crate::views::{ZealGuiApp, composer, text_tooltip};
 use crate::zeal_mark::ZealMark;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, FontStyle, FontWeight, HighlightStyle,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, FontStyle, FontWeight, HighlightStyle,
     InteractiveText, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
     ScrollHandle, SharedString, Styled, StyledText, UnderlineStyle, Window, anchored, canvas,
     deferred, div, point, prelude::*, px, rems,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Instant;
 use zeal_protocol::permission::build_permission_view;
 use zeal_protocol::recovery::reset_text;
@@ -61,13 +64,14 @@ pub(crate) fn render_chat_canvas(
     let compact = app.state.appearance.density.is_compact();
     let mono_family = app.state.appearance.mono_font_family();
     let bubble_max_w = user_bubble_max_width(conversation_w);
+    let row_gap = if compact { 8.0 } else { 16.0 };
 
     let mut column = div()
         .w_full()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(if compact { 8.0 } else { 16.0 }))
+        .gap(px(row_gap))
         .py(px(if compact { 12.0 } else { 24.0 }));
 
     if app.state.replaying && app.state.blocks.is_empty() && app.state.disconnected.is_none() {
@@ -129,6 +133,33 @@ pub(crate) fn render_chat_canvas(
                 .map(move |&idx| (idx, fold))
         })
         .collect();
+    let compact_tools = app
+        .state
+        .settings
+        .parsed_config
+        .desktop
+        .compact_tool_summaries;
+    app.transcript_rows.borrow_mut().begin_frame(
+        RowsKey {
+            session: app.state.active_session_id.clone(),
+            width: (conversation_w - CHAT_HORIZONTAL_INSET).clamp(0.0, CHAT_COLUMN_MAX_WIDTH),
+            appearance: app.state.appearance.clone(),
+            compact_tools,
+        },
+        app.state.blocks.len(),
+    );
+    // Only rows within a screen of the view are drawn.
+    // shortcut: the first frame after a switch, resize or font change draws every row, use
+    // gpui::list if that hitch matters
+    let view_h = f32::from(app.chat_scroll.bounds().size.height);
+    let scroll_y = if app.state.chat_scroll_state.pinned_to_bottom
+        && app.state.pending_source_reveal_seq.is_none()
+    {
+        f32::from(app.chat_scroll.max_offset().height)
+    } else {
+        -f32::from(app.chat_scroll.offset().y)
+    };
+    let mut far: Vec<usize> = Vec::new();
     for (idx, block) in app.state.blocks.iter().enumerate() {
         let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
         let menu_open = app
@@ -158,6 +189,32 @@ pub(crate) fn render_chat_canvas(
         let fold = fold_of.get(&idx).copied();
         let is_answer = fold.is_some_and(|fold| fold.answer == idx);
         let hidden = fold.is_some_and(|fold| !fold.expanded) && !is_answer;
+        let timed_above = folds.iter().any(|fold| fold.summary == idx);
+        let summary_below = inline_summary(&app.state.blocks, idx).is_some();
+        // A row that draws nothing takes no height, however it was measured before.
+        let absent = hidden
+            || match block {
+                ChatBlock::Assistant {
+                    thinking,
+                    markdown,
+                    streaming,
+                    ..
+                } => {
+                    let thinking = if is_answer { "" } else { thinking.as_str() };
+                    is_empty_assistant_block(thinking, markdown, *streaming) && !menu_open
+                }
+                ChatBlock::TurnSummary(block) => {
+                    (idx > 0 && inline_summary(&app.state.blocks, idx - 1).is_some())
+                        || paired_stopped_recovery_for_summary(&app.state.blocks, idx, block)
+                            .is_some()
+                }
+                _ => false,
+            };
+        // What else can change a row's height while it is out of view.
+        let shape = u8::from(is_answer) | u8::from(timed_above) << 1 | u8::from(summary_below) << 2;
+        if fold.is_some_and(|fold| fold.blocks.first() == Some(&idx) || is_answer) {
+            column = push_spacer(column, &mut far, app, row_gap);
+        }
         if let Some(fold) = fold.filter(|fold| fold.blocks.first() == Some(&idx)) {
             column = column.child(render_work_row(app, fold, tokens, cx));
         }
@@ -194,8 +251,23 @@ pub(crate) fn render_chat_canvas(
                     .bg(ThemeTokens::color(tokens.border_hairline)),
             );
         }
+        let is_far = !absent
+            && idx + 1 < app.state.blocks.len()
+            && !row_visible
+            && !menu_open
+            && !is_focused_target
+            && !needs_reveal
+            && highlight_alpha.is_none()
+            && app
+                .pinned_link
+                .as_ref()
+                .is_none_or(|link| link.message.1 != idx as u64)
+            && app
+                .transcript_rows
+                .borrow()
+                .is_far(idx, this_seq, shape, scroll_y, view_h);
         let element: Option<gpui::AnyElement> = match block {
-            _ if hidden => None,
+            _ if absent || is_far => None,
             ChatBlock::User(text) => {
                 let msg_text = text.clone();
                 let menu_text = text.clone();
@@ -278,9 +350,7 @@ pub(crate) fn render_chat_canvas(
                 streaming,
             } => {
                 let thinking = if is_answer { "" } else { thinking.as_str() };
-                if is_empty_assistant_block(thinking, markdown, *streaming) && !menu_open {
-                    None
-                } else {
+                {
                     let msg_text = markdown.clone();
                     let menu_text = markdown.clone();
                     Some(
@@ -396,11 +466,7 @@ pub(crate) fn render_chat_canvas(
                 },
             ),
             ChatBlock::TurnSummary(block) => {
-                if (idx > 0 && inline_summary(&app.state.blocks, idx - 1).is_some())
-                    || paired_stopped_recovery_for_summary(&app.state.blocks, idx, block).is_some()
-                {
-                    None
-                } else if block.summary.outcome == zeal_protocol::TurnOutcome::Cancelled {
+                if block.summary.outcome == zeal_protocol::TurnOutcome::Cancelled {
                     Some(
                         render_stopped_turn_row(
                             app,
@@ -417,7 +483,6 @@ pub(crate) fn render_chat_canvas(
                 } else {
                     let explained =
                         matches!(app.state.blocks.get(idx + 1), Some(ChatBlock::Recovery(_)));
-                    let timed_above = folds.iter().any(|fold| fold.summary == idx);
                     Some(
                         render_turn_summary(
                             app,
@@ -499,8 +564,13 @@ pub(crate) fn render_chat_canvas(
                     .into_any_element(),
             ),
         };
-        if let Some(el) = element {
-            column = column.child(el);
+        if is_far {
+            far.push(idx);
+        } else if let Some(el) = element {
+            column = push_spacer(column, &mut far, app, row_gap);
+            column = column.child(render_measured_row(app, idx, this_seq, shape, el));
+        } else {
+            app.transcript_rows.borrow_mut().forget(idx);
         }
 
         let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
@@ -513,6 +583,7 @@ pub(crate) fn render_chat_canvas(
         for (p_idx, rec) in app.state.pulls.iter().enumerate() {
             if !placed[p_idx] && rec.link.first_seq >= this_seq && rec.link.first_seq < next_seq {
                 placed[p_idx] = true;
+                column = push_spacer(column, &mut far, app, row_gap);
                 column = column.child(render_pull_card(
                     p_idx,
                     rec,
@@ -524,6 +595,8 @@ pub(crate) fn render_chat_canvas(
             }
         }
     }
+
+    column = push_spacer(column, &mut far, app, row_gap);
 
     for (p_idx, rec) in app.state.pulls.iter().enumerate() {
         if !placed[p_idx] {
@@ -905,6 +978,80 @@ fn render_source_reveal_canvas(
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// Top of a transcript row within the scrolled content.
+fn content_top(row_y: Pixels, scroll: &ScrollHandle) -> f32 {
+    f32::from(row_y - scroll.bounds().origin.y - scroll.offset().y)
+}
+
+/// A drawn row, which remembers its height. It must not cap its own width, see `chat-scroll`.
+fn render_measured_row(
+    app: &ZealGuiApp,
+    idx: usize,
+    seq: u64,
+    shape: u8,
+    element: AnyElement,
+) -> impl IntoElement {
+    let rows: Rc<RefCell<TranscriptRows>> = app.transcript_rows.clone();
+    let scroll = app.chat_scroll.clone();
+    div().relative().w_full().min_w_0().child(element).child(
+        canvas(
+            move |bounds, _window, _cx| {
+                rows.borrow_mut().measured(
+                    idx,
+                    seq,
+                    shape,
+                    content_top(bounds.origin.y, &scroll),
+                    f32::from(bounds.size.height),
+                );
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
+}
+
+/// Draws the rows in `far`, if any, as one spacer of their height and empties it.
+fn push_spacer(column: Div, far: &mut Vec<usize>, app: &ZealGuiApp, gap: f32) -> Div {
+    if far.is_empty() {
+        return column;
+    }
+    let run = std::mem::take(far);
+    let height = app.transcript_rows.borrow().run_height(&run, gap);
+    let rows = app.transcript_rows.clone();
+    let scroll = app.chat_scroll.clone();
+    column.child(
+        div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(height))
+            .child(
+                canvas(
+                    move |bounds, window, _cx| {
+                        let near = rows.borrow_mut().run_moved(
+                            &run,
+                            content_top(bounds.origin.y, &scroll),
+                            gap,
+                            -f32::from(scroll.offset().y),
+                            f32::from(scroll.bounds().size.height),
+                        );
+                        if near {
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            ),
+    )
 }
 
 fn render_linked_task_strip(
