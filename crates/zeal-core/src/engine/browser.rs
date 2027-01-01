@@ -285,6 +285,11 @@ impl BrowserService {
         self.manager.has_user_control(session)
     }
 
+    pub(super) async fn claim_for_input(&self, session: &str, input: &BrowserInput) -> bool {
+        self.start();
+        self.manager.claim_for_input(session, input).await
+    }
+
     pub(super) async fn set_takeover(&self, session: &str, take: bool) -> Result<(), BrowserError> {
         self.start();
         self.manager.set_takeover(session, take).await
@@ -1553,8 +1558,10 @@ impl CoreEngine {
                 queued(session_id, UserCommand::Navigate(workspace, target))
             }
             ClientCommand::BrowserUserInput { session_id, input } => {
-                if input != BrowserInput::Reload && !service.has_user_control(&session_id) {
-                    return Ok(rejected("take control of the browser first"));
+                // Before it is queued: the agent must stop even while a page is loading.
+                if !service.claim_for_input(&session_id, &input).await {
+                    // Not a rejection: a client takes one for the answer to another command.
+                    return accepted(Some(session_id));
                 }
                 queued(session_id, UserCommand::Input(input))
             }

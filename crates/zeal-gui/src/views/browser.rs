@@ -1,5 +1,5 @@
 //! The Browser tab: URL bar, live picture of the page, its console and network lists, and
-//! taking control of the page.
+//! direct page input.
 
 use crate::actions::{InputFocus, KeyTarget};
 use crate::browser_model::{
@@ -96,10 +96,16 @@ impl ZealGuiApp {
             .map(|frame| Arc::clone(&frame.jpeg));
         let surface = &mut self.browser_surface;
         let mut old = None;
-        if source.is_none() || surface.session != self.state.active_session_id {
+        let session_changed = surface.session != self.state.active_session_id;
+        if source.is_none() || session_changed {
             old = surface.picture.take();
             surface.source = None;
             surface.session.clone_from(&self.state.active_session_id);
+        }
+        if session_changed {
+            surface.pressed = None;
+            surface.last_move = None;
+            surface.wheel = 0.0;
         }
         let decoded = surface
             .source
@@ -230,15 +236,12 @@ impl ZealGuiApp {
     }
 
     fn page_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if !self.state.right_pane.browser.taken_over {
-            return;
-        }
-        self.state.input_focus = InputFocus::BrowserPage;
         if let Some(point) = self.page_point(event.position) {
+            self.state.input_focus = InputFocus::BrowserPage;
             self.browser_surface.pressed = Some(point);
             self.send_mouse(BrowserMouseKind::Down, point, event.click_count);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn page_mouse_up(&mut self, event: &MouseUpEvent) {
@@ -250,9 +253,6 @@ impl ZealGuiApp {
     }
 
     fn page_mouse_move(&mut self, event: &MouseMoveEvent) {
-        if !self.state.right_pane.browser.taken_over {
-            return;
-        }
         let Some(point) = self.page_point(event.position) else {
             return;
         };
@@ -262,14 +262,12 @@ impl ZealGuiApp {
         });
         if due {
             self.browser_surface.last_move = Some((now, point));
-            self.send_mouse(BrowserMouseKind::Move, point, 0);
+            let dragging = usize::from(event.dragging() && self.browser_surface.pressed.is_some());
+            self.send_mouse(BrowserMouseKind::Move, point, dragging);
         }
     }
 
     fn page_wheel(&mut self, event: &ScrollWheelEvent) {
-        if !self.state.right_pane.browser.taken_over {
-            return;
-        }
         let Some((x, y)) = self.page_point(event.position) else {
             return;
         };
@@ -471,7 +469,7 @@ pub(crate) fn render_browser_tab(
 ) -> impl IntoElement {
     let view = &app.state.right_pane.browser;
     let taken_over = view.taken_over;
-    let has_page = matches!(view.phase, BrowserPhase::Ready | BrowserPhase::Loading);
+    let has_page = view.has_page();
     let display = view.display_state();
     let can_reload = taken_over
         || has_page
@@ -497,7 +495,7 @@ pub(crate) fn render_browser_tab(
             Icon::ArrowLeft,
             "Back",
             BrowserInput::Back,
-            taken_over,
+            has_page,
             tokens,
             cx,
         ))
@@ -506,7 +504,7 @@ pub(crate) fn render_browser_tab(
             Icon::ArrowRight,
             "Forward",
             BrowserInput::Forward,
-            taken_over,
+            has_page,
             tokens,
             cx,
         ))
@@ -531,17 +529,8 @@ pub(crate) fn render_browser_tab(
         )
         .child(url_bar(app, tokens, cx));
 
-    if taken_over || has_page {
-        let label = if taken_over {
-            "Give back"
-        } else {
-            "Take control"
-        };
-        let tip = if taken_over {
-            "Give control back to the agent"
-        } else {
-            "Take control of this page"
-        };
+    if taken_over {
+        let tip = "The agent can't use this page while you do. Click or press Escape twice to let it continue.";
         toolbar = toolbar.child(
             div()
                 .id("browser-control")
@@ -553,28 +542,14 @@ pub(crate) fn render_browser_tab(
                 .flex()
                 .items_center()
                 .text_xs()
-                .bg(ThemeTokens::color(if taken_over {
-                    tokens.accent_soft
-                } else {
-                    tokens.surface_button_secondary
-                }))
-                .text_color(ThemeTokens::color(if taken_over {
-                    tokens.accent_text
-                } else {
-                    tokens.text_primary
-                }))
-                .hover(|s| {
-                    s.bg(ThemeTokens::color(if taken_over {
-                        tokens.accent_soft
-                    } else {
-                        tokens.surface_button_secondary_hover
-                    }))
-                })
+                .bg(ThemeTokens::color(tokens.accent_soft))
+                .text_color(ThemeTokens::color(tokens.accent_text))
+                .hover(|s| s.bg(ThemeTokens::color(tokens.accent_soft)))
                 .tooltip(text_tooltip(tip, tokens))
-                .child(label)
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                .child("Resume agent")
+                .on_click(cx.listener(|app, _ev, _w, cx| {
                     app.state.right_pane.browser.overflow_open = false;
-                    if let Some(command) = app.state.take_control_command(!taken_over) {
+                    if let Some(command) = app.state.give_back_command() {
                         app.send(command);
                         cx.notify();
                     }
@@ -704,20 +679,6 @@ pub(crate) fn render_browser_tab(
         .flex()
         .flex_col()
         .child(toolbar)
-        .when(taken_over, |tab| {
-            tab.child(
-                div()
-                    .mx_2()
-                    .mb_1()
-                    .px_2p5()
-                    .py_1()
-                    .rounded(px(radius::CONTROL))
-                    .bg(ThemeTokens::color(tokens.accent_soft))
-                    .text_xs()
-                    .text_color(ThemeTokens::color(tokens.accent_text))
-                    .child("You control the browser. Press Escape twice to give it back."),
-            )
-        })
         // A message about a page that is shown, such as a refused link.
         .when_some(view.message.clone().filter(|_| has_page), |tab, message| {
             tab.child(
@@ -743,7 +704,7 @@ pub(crate) fn render_browser_tab(
         })
         .child(body)
         .when(overflow_open, |tab| {
-            let mut menu = div()
+            let menu = div()
                 .id("browser-overflow-menu")
                 .absolute()
                 .top(px(38.0))
@@ -837,29 +798,6 @@ pub(crate) fn render_browser_tab(
                         cx.notify();
                     })),
                 );
-            if taken_over || has_page {
-                let control_label = if taken_over {
-                    "Give back control"
-                } else {
-                    "Take control"
-                };
-                menu = menu.child(
-                    overflow_menu_row(
-                        "browser-menu-control",
-                        Icon::Shield,
-                        control_label.to_string(),
-                        false,
-                        tokens,
-                    )
-                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        app.state.right_pane.browser.overflow_open = false;
-                        if let Some(command) = app.state.take_control_command(!taken_over) {
-                            app.send(command);
-                        }
-                        cx.notify();
-                    })),
-                );
-            }
             tab.child(menu)
         })
 }

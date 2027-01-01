@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 use zeal_core::LinkTarget;
 use zeal_gui::actions::{InputFocus, KeyTarget, commands_for_right_tab, commands_for_session};
 use zeal_gui::browser_model::{
-    AddressEntry, BrowserDisplayState, BrowserView, DEFAULT_BROWSER_HOME_URL, MAX_FRAME_BYTES,
-    complete_url, from_page_point, key_to_input, pane_size, parse_address, to_page_point,
+    AddressEntry, BrowserDisplayState, BrowserSubTab, BrowserView, DEFAULT_BROWSER_HOME_URL,
+    MAX_FRAME_BYTES, complete_url, from_page_point, key_to_input, pane_size, parse_address,
+    to_page_point,
 };
 use zeal_gui::right_pane::RightPaneTab;
 use zeal_gui::state::{GuiState, WebLinkAction};
 use zeal_protocol::{
-    BrowserInput, BrowserKey, BrowserLogEntry, BrowserLogKind, BrowserPhase, ClientCommand,
-    EventEnvelope, SecretText, ServerEvent,
+    BrowserInput, BrowserKey, BrowserLogEntry, BrowserLogKind, BrowserMouseKind, BrowserPhase,
+    ClientCommand, EventEnvelope, SecretText, ServerEvent,
 };
 
 fn state() -> GuiState {
@@ -431,55 +432,109 @@ fn browser_events_leave_the_session_alone() {
 }
 
 #[test]
-fn input_is_only_sent_after_takeover() {
+fn input_reaches_the_visible_page_without_control_first() {
     let mut state = browsing();
     status(&mut state, false);
+    apply(&mut state, "s1", frame(1, &jpeg(1280, 800)));
+    state.input_focus = InputFocus::BrowserPage;
     let now = Instant::now();
+    assert_eq!(state.key_target(), KeyTarget::BrowserPage);
+
+    let down = BrowserInput::Mouse {
+        kind: BrowserMouseKind::Down,
+        x: 20,
+        y: 30,
+        click_count: 1,
+        page: (1280, 800),
+    };
+    let wheel = BrowserInput::Wheel {
+        x: 20,
+        y: 30,
+        dy: 80,
+        page: (1280, 800),
+    };
+    let text = BrowserInput::Text { text: "hi".into() };
+    let hover = BrowserInput::Mouse {
+        kind: BrowserMouseKind::Move,
+        x: 25,
+        y: 35,
+        click_count: 0,
+        page: (1280, 800),
+    };
+    let drag = BrowserInput::Mouse {
+        kind: BrowserMouseKind::Move,
+        x: 40,
+        y: 35,
+        click_count: 1,
+        page: (1280, 800),
+    };
+
+    for input in [down.clone(), wheel.clone(), text.clone(), drag.clone()] {
+        assert_eq!(
+            state.browser_input(input.clone()),
+            Some(ClientCommand::BrowserUserInput {
+                session_id: "s1".to_string(),
+                input,
+            })
+        );
+    }
     assert_eq!(
-        state.take_control_command(true),
-        Some(ClientCommand::BrowserTakeover {
+        state.browser_key("enter", None, false, false, false, now),
+        Some(ClientCommand::BrowserUserInput {
             session_id: "s1".to_string(),
-            take: true,
+            input: BrowserInput::Key {
+                key: BrowserKey::Enter,
+                shift: false,
+            },
         })
     );
-    // The click alone gives nothing.
-    assert_eq!(state.browser_input(BrowserInput::Reload), None);
+    // Hover without control does nothing.
+    assert_eq!(state.browser_input(hover), None);
+
+    // A late status(false) must not steal keyboard focus away from the page.
+    status(&mut state, false);
+    assert_eq!(state.key_target(), KeyTarget::BrowserPage);
+
+    // Files tab or Console sub-tab: the page does not take keys.
+    state.right_pane.open_tab(RightPaneTab::Files);
+    assert_ne!(state.key_target(), KeyTarget::BrowserPage);
+    assert_eq!(state.browser_input(down.clone()), None);
+    state.right_pane.open_tab(RightPaneTab::Browser);
+    state.right_pane.browser.sub_tab = BrowserSubTab::Console;
+    assert_ne!(state.key_target(), KeyTarget::BrowserPage);
+    state.right_pane.browser.sub_tab = BrowserSubTab::Page;
+    assert_eq!(state.key_target(), KeyTarget::BrowserPage);
+
+    // Disconnected: nothing is sent.
+    state.disconnect("gone".to_string());
+    assert_eq!(state.browser_input(down.clone()), None);
+    state.disconnected = None;
+
+    // After forget_browser(), keys give None until a new frame arrives.
+    state.forget_browser();
     assert_eq!(
         state.browser_key("a", Some("a"), false, false, false, now),
         None
     );
-    assert_eq!(state.key_target(), KeyTarget::Composer);
-
-    status(&mut state, true);
-    assert_eq!(state.key_target(), KeyTarget::BrowserPage);
-    assert_eq!(
-        state.browser_input(BrowserInput::Reload),
-        Some(ClientCommand::BrowserUserInput {
-            session_id: "s1".to_string(),
-            input: BrowserInput::Reload,
-        })
-    );
+    apply(&mut state, "s1", frame(1, &jpeg(1280, 800)));
     assert!(
         state
             .browser_key("a", Some("a"), false, false, false, now)
             .is_some()
     );
 
-    // A hidden page gets nothing.
-    state.right_pane.open_tab(RightPaneTab::Files);
-    assert_eq!(state.browser_input(BrowserInput::Reload), None);
-    assert_eq!(state.key_target(), KeyTarget::Composer);
-    state.right_pane.open_tab(RightPaneTab::Browser);
-
-    status(&mut state, false);
-    assert_eq!(state.browser_input(BrowserInput::Reload), None);
+    // Switching sessions returns focus to the composer and never sends to s1.
+    state.select_session("s2".to_string());
     assert_eq!(state.input_focus, InputFocus::Composer);
+    assert_eq!(state.browser_input(down), None);
 }
 
 #[test]
 fn escape_twice_gives_control_back() {
     let mut state = browsing();
     status(&mut state, true);
+    apply(&mut state, "s1", frame(1, &jpeg(1280, 800)));
+    state.input_focus = InputFocus::BrowserPage;
     let start = Instant::now();
     let escape = Some(ClientCommand::BrowserUserInput {
         session_id: "s1".to_string(),
@@ -500,6 +555,7 @@ fn escape_twice_gives_control_back() {
     // A held key is not a second press.
     assert_eq!(press(&mut state, "escape", true, 100), escape);
     assert_eq!(press(&mut state, "escape", false, 200), give_back);
+    assert_eq!(state.input_focus, InputFocus::Composer);
     // Another key in between, or a long pause, starts again.
     assert_eq!(press(&mut state, "escape", false, 5000), escape);
     assert!(press(&mut state, "enter", false, 5100).is_some());

@@ -5,7 +5,7 @@ use crate::actions::{InputFocus, KeyTarget, PendingConfirmation, sanitize_untrus
 use crate::activity_model::{
     SessionPlanState, SessionTurnOutcome, backend_display_label, first_line_preview,
 };
-use crate::browser_model::{AddressEntry, key_to_input, parse_address};
+use crate::browser_model::{AddressEntry, BrowserSubTab, key_to_input, parse_address};
 use crate::connections::{ConnectionsHubState, HubConfirmation, HubFocus, HubOrigin};
 use crate::markdown::{MarkdownBlock, markdown_links, parse_streaming_markdown};
 use crate::models::{
@@ -38,13 +38,13 @@ use zeal_protocol::ProviderKeyStatus;
 use zeal_protocol::TurnFailureKind;
 use zeal_protocol::recovery::{QueuedMessages, continue_prompt};
 use zeal_protocol::{
-    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserPhase,
-    CheckoutMode, CheckpointKind, CliSignIn, ClientCommand, ConnectionKey, EventEnvelope,
-    HookStage, LlmProviderKind, MemoryChange, MentionSuggestion, MentionSuggestionKind,
-    PermissionDecision, ProjectConfigFile, ProviderHealthEntry, ProviderHealthStatus,
-    PullChecksState, RepoPullDiscovery, ServerEvent, SessionActivity, SessionSearchMatch,
-    SessionSummary, SetupStatus, TaskStatus, UpdateState, WorkspaceTrustState, WorktreeStatus,
-    WorktreeSummary,
+    ApiKeySource, AutonomyMode, BackendAvailability, BackendKind, BrowserInput, BrowserMouseKind,
+    BrowserPhase, CheckoutMode, CheckpointKind, CliSignIn, ClientCommand, ConnectionKey,
+    EventEnvelope, HookStage, LlmProviderKind, MemoryChange, MentionSuggestion,
+    MentionSuggestionKind, PermissionDecision, ProjectConfigFile, ProviderHealthEntry,
+    ProviderHealthStatus, PullChecksState, RepoPullDiscovery, ServerEvent, SessionActivity,
+    SessionSearchMatch, SessionSummary, SetupStatus, TaskStatus, UpdateState, WorkspaceTrustState,
+    WorktreeStatus, WorktreeSummary,
 };
 
 /// Duration of the brief subtle highlight on a revealed main-transcript message.
@@ -3982,7 +3982,8 @@ impl GuiState {
             InputFocus::Terminal if shows(RightPaneTab::Terminal) => KeyTarget::Terminal,
             InputFocus::BrowserAddress if shows(RightPaneTab::Browser) => KeyTarget::BrowserAddress,
             InputFocus::BrowserPage
-                if shows(RightPaneTab::Browser) && self.right_pane.browser.taken_over =>
+                if shows(RightPaneTab::Browser)
+                    && self.right_pane.browser.sub_tab == BrowserSubTab::Page =>
             {
                 KeyTarget::BrowserPage
             }
@@ -7760,7 +7761,8 @@ impl GuiState {
             InputFocus::Terminal => shows(RightPaneTab::Terminal),
             InputFocus::BrowserAddress => shows(RightPaneTab::Browser),
             InputFocus::BrowserPage => {
-                shows(RightPaneTab::Browser) && self.right_pane.browser.taken_over
+                shows(RightPaneTab::Browser)
+                    && self.right_pane.browser.sub_tab == BrowserSubTab::Page
             }
             InputFocus::Search => self.search_open,
             InputFocus::ThreadFilter => self.left_pane_open,
@@ -8013,14 +8015,7 @@ impl GuiState {
     }
 
     fn apply_browser_event(&mut self, event: &ServerEvent) {
-        let had_control = self.right_pane.browser.taken_over;
         self.right_pane.browser.apply(event);
-        let browser = &mut self.right_pane.browser;
-        if browser.taken_over && !had_control && std::mem::take(&mut browser.takeover_requested) {
-            self.input_focus = InputFocus::BrowserPage;
-        } else if !browser.taken_over && self.input_focus == InputFocus::BrowserPage {
-            self.input_focus = InputFocus::Composer;
-        }
     }
 
     /// The session whose page is visible in the Browser tab.
@@ -8095,22 +8090,39 @@ impl GuiState {
         self.right_pane.reset_browser();
     }
 
-    /// Asks for control of the visible page (`take`), or gives it back.
-    pub fn take_control_command(&mut self, take: bool) -> Option<ClientCommand> {
+    /// Gives control of the visible page back to the agent.
+    pub fn give_back_command(&mut self) -> Option<ClientCommand> {
         let session_id = self.visible_browser_session()?.to_string();
-        self.right_pane.browser.takeover_requested = take;
-        Some(ClientCommand::BrowserTakeover { session_id, take })
+        if self.input_focus == InputFocus::BrowserPage {
+            self.input_focus = InputFocus::Composer;
+        }
+        Some(ClientCommand::BrowserTakeover {
+            session_id,
+            take: false,
+        })
     }
 
-    /// The command for input to the visible page. `None` until the daemon has confirmed
-    /// that the user has control.
+    /// The command for input to the visible page. Hover without control is ignored.
     #[must_use]
     pub fn browser_input(&self, input: BrowserInput) -> Option<ClientCommand> {
         let session_id = self.visible_browser_session()?.to_string();
-        self.right_pane
-            .browser
-            .taken_over
-            .then_some(ClientCommand::BrowserUserInput { session_id, input })
+        let browser = &self.right_pane.browser;
+        if !browser.has_page() {
+            return None;
+        }
+        if !browser.taken_over
+            && matches!(
+                input,
+                BrowserInput::Mouse {
+                    kind: BrowserMouseKind::Move,
+                    click_count: 0,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        Some(ClientCommand::BrowserUserInput { session_id, input })
     }
 
     /// The command for a key pressed for the page. The second `Escape` in a row gives
@@ -8124,7 +8136,10 @@ impl GuiState {
         held: bool,
         now: Instant,
     ) -> Option<ClientCommand> {
-        if !self.right_pane.browser.taken_over {
+        if self.right_pane.browser.frame.is_none() {
+            if key == "escape" && self.input_focus == InputFocus::BrowserPage {
+                self.input_focus = InputFocus::Composer;
+            }
             return None;
         }
         if self
@@ -8132,7 +8147,7 @@ impl GuiState {
             .browser
             .escape_twice(key == "escape", held, now)
         {
-            return self.take_control_command(false);
+            return self.give_back_command();
         }
         self.browser_input(key_to_input(key, key_char, ctrl, shift)?)
     }
