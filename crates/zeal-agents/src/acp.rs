@@ -104,7 +104,7 @@ fn acp_allowed_credentials(agent_name: &str) -> &'static [&'static str] {
     }
 }
 
-fn acp_child_env(
+pub(crate) fn acp_child_env(
     agent_name: &str,
     base_vars: Vec<(OsString, OsString)>,
     overrides: Vec<(String, String)>,
@@ -456,6 +456,10 @@ impl AgentBackend for AcpBackend {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move {
+            let mut req = req;
+            if self.config.name != "agy" || req.model.as_deref() == Some("agy") {
+                req.model = None;
+            }
             // ACP has no option that keeps an agent from loading project settings,
             // which can start programs before any permission prompt (D19).
             if !req.project_config_trusted {
@@ -560,6 +564,7 @@ impl AgentBackend for AcpBackend {
 enum AcpStage {
     Init,
     Session,
+    Model,
     Prompt,
 }
 
@@ -568,6 +573,7 @@ impl AcpStage {
         match self {
             Self::Init => "initialize",
             Self::Session => "session",
+            Self::Model => "session/set_model",
             Self::Prompt => "session/prompt",
         }
     }
@@ -805,27 +811,46 @@ where
                     .await?;
                     stage = AcpStage::Session;
                 }
-                (AcpStage::Session, Some(2)) => {
-                    debug!(
-                        elapsed_ms = proto_started.elapsed().as_millis() as u64,
-                        "acp session acknowledged"
-                    );
-                    let sid = result
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .or(req.external_session_id.as_deref())
-                        .ok_or_else(|| {
-                            AgentError::Protocol("ACP session response missing sessionId".into())
-                        })?
-                        .to_string();
-                    active_session_id = Some(sid.clone());
-                    if event_tx
-                        .send(BackendEvent::ExternalSessionId(sid.clone()))
-                        .await
-                        .is_err()
-                    {
-                        return Err(AgentError::Cancelled);
+                (AcpStage::Session, Some(2)) | (AcpStage::Model, Some(4)) => {
+                    if stage == AcpStage::Session {
+                        debug!(
+                            elapsed_ms = proto_started.elapsed().as_millis() as u64,
+                            "acp session acknowledged"
+                        );
+                        let sid = result
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .or(req.external_session_id.as_deref())
+                            .ok_or_else(|| {
+                                AgentError::Protocol(
+                                    "ACP session response missing sessionId".into(),
+                                )
+                            })?
+                            .to_string();
+                        active_session_id = Some(sid.clone());
+                        if event_tx
+                            .send(BackendEvent::ExternalSessionId(sid.clone()))
+                            .await
+                            .is_err()
+                        {
+                            return Err(AgentError::Cancelled);
+                        }
+                        if let Some(model) = req.model.as_deref().filter(|m| !m.is_empty()) {
+                            let select = json!({"jsonrpc":"2.0","id":4,"method":"session/set_model","params":{"sessionId":sid,"modelId":model}});
+                            crate::write_json_line_cancellable(
+                                &mut writer,
+                                &select,
+                                crate::remaining_deadline_timeout(startup_deadline),
+                                &cancel,
+                                "ACP",
+                                "session/set_model",
+                            )
+                            .await?;
+                            stage = AcpStage::Model;
+                            continue;
+                        }
                     }
+                    let sid = active_session_id.as_deref();
                     let prompt_req = json!({
                         "jsonrpc": "2.0",
                         "id": 3,
@@ -847,6 +872,22 @@ where
                     stage = AcpStage::Prompt;
                 }
                 (AcpStage::Prompt, Some(3)) => {
+                    if let Some(usage) = result.get("usage") {
+                        let input_tokens = usage["inputTokens"].as_u64();
+                        let output_tokens = usage["outputTokens"].as_u64();
+                        if input_tokens.is_some() || output_tokens.is_some() {
+                            event_tx
+                                .send(BackendEvent::UsageUpdated {
+                                    input_tokens,
+                                    output_tokens,
+                                    cached_tokens: usage["cachedReadTokens"].as_u64(),
+                                    cost_micros: None,
+                                    context_window_tokens: None,
+                                })
+                                .await
+                                .map_err(|_| AgentError::Cancelled)?;
+                        }
+                    }
                     if event_tx.send(BackendEvent::TurnCompleted).await.is_err() {
                         return Err(AgentError::Cancelled);
                     }

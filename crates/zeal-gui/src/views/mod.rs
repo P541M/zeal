@@ -1325,15 +1325,17 @@ impl ZealGuiApp {
         self.model_selected_provider = Some(self.picker_spec().provider);
         self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
         let needs_model_check = self.state.api_models_unchecked()
-            || [BackendKind::Claude, BackendKind::Codex]
-                .into_iter()
-                .any(|b| {
-                    self.state
-                        .available_backends
+            || self.state.available_backends.iter().any(|entry| {
+                entry.available
+                    && (matches!(entry.backend, BackendKind::Claude | BackendKind::Codex)
+                        || (entry.backend == BackendKind::Acp
+                            && entry.acp_agent.as_deref() == Some("agy")))
+                    && !self
+                        .state
+                        .provider_models
                         .iter()
-                        .any(|entry| entry.backend == b && entry.available)
-                        && !self.state.provider_models.iter().any(|p| p.backend == b)
-                });
+                        .any(|p| p.backend == entry.backend)
+            });
         if needs_model_check && !self.checking_providers {
             self.check_agents();
         }
@@ -7518,18 +7520,11 @@ pub(crate) struct VisibleModelRow {
 pub(crate) fn flatten_visible_models(groups: &[ProviderGroup]) -> Vec<VisibleModelRow> {
     let mut rows = Vec::new();
     let mut child_idx = 0usize;
-    let mut emitted_cli_header = false;
     for group in groups {
-        if group.brand.is_cli() {
-            if !emitted_cli_header {
+        for (index, spec) in group.models.iter().enumerate() {
+            if index == 0 || group.models[index - 1].acp_agent != spec.acp_agent {
                 child_idx += 1;
-                emitted_cli_header = true;
             }
-        } else {
-            // Skip header child for this API provider group.
-            child_idx += 1;
-        }
-        for spec in &group.models {
             rows.push(VisibleModelRow {
                 spec: spec.clone(),
                 list_child_index: child_idx,
@@ -7753,8 +7748,8 @@ mod model_picker_tests {
         let cli_rows = flatten_visible_models(&cli_groups);
         assert_eq!(cli_rows.len(), 3);
         assert_eq!(cli_rows[0].list_child_index, 1);
-        assert_eq!(cli_rows[1].list_child_index, 2);
-        assert_eq!(cli_rows[2].list_child_index, 3);
+        assert_eq!(cli_rows[1].list_child_index, 3);
+        assert_eq!(cli_rows[2].list_child_index, 5);
     }
 
     #[test]

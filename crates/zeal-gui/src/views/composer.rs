@@ -1694,72 +1694,48 @@ pub(crate) fn render_model_popover_anchored(
         );
     } else {
         let mut row_uid = 0usize;
-        let mut emitted_cli_header = false;
-        let mut emitted_any_header = false;
         for group in &visible_groups {
-            let is_cli = group.brand.is_cli();
-            if is_cli {
-                if !emitted_cli_header {
+            for (index, spec) in group.models.iter().enumerate() {
+                if index == 0 || group.models[index - 1].acp_agent != spec.acp_agent {
+                    let label = spec
+                        .acp_agent
+                        .as_deref()
+                        .map(crate::models::acp_agent_display_name)
+                        .unwrap_or_else(|| group.brand.label().to_string());
+                    let connection = if group.brand.is_cli() {
+                        "CLI"
+                    } else {
+                        group.brand.connection_label()
+                    };
                     model_list = model_list.child(
                         div()
                             .px_2()
-                            .pt(px(if !emitted_any_header { 2.0 } else { 7.0 }))
+                            .pt(px(if row_uid == 0 { 2. } else { 8. }))
                             .pb_0p5()
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(provider_logo(group.brand, 12., tokens.text_secondary))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(10.5))
+                                    .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("CLI"),
-                            ),
-                    );
-                    emitted_cli_header = true;
-                    emitted_any_header = true;
-                }
-            } else {
-                model_list = model_list.child(
-                    div()
-                        .px_2()
-                        .pt(px(if !emitted_any_header { 2.0 } else { 7.0 }))
-                        .pb_0p5()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(provider_logo(group.brand, 10.5, tokens.text_muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(format!(
-                                    "{} · {}",
-                                    group.brand.label(),
-                                    group.brand.connection_label()
-                                )),
-                        )
-                        .when_some(state.group_note(group.brand), |header, note| {
-                            header.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.0))
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child(note),
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(format!("{label} · {connection}")),
                             )
-                        }),
-                );
-                emitted_any_header = true;
-            }
-
-            for spec in &group.models {
+                            .when_some(state.group_note(group.brand), |header, note| {
+                                header.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(note),
+                                )
+                            }),
+                    );
+                }
                 let selected = spec.backend == active_spec.backend
                     && spec.id == active_spec.id
                     && spec.acp_agent == active_spec.acp_agent;
@@ -1776,7 +1752,8 @@ pub(crate) fn render_model_popover_anchored(
                         .when(streaming, |el| el.opacity(0.55))
                         .h(px(28.0))
                         .flex_shrink_0()
-                        .px_2()
+                        .pl(px(24.))
+                        .pr_2()
                         .rounded(px(radius::ROW))
                         .when(selected, |el| {
                             el.bg(ThemeTokens::color(tokens.surface_active_item))
@@ -1808,13 +1785,6 @@ pub(crate) fn render_model_popover_anchored(
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .when(is_cli, |row| {
-                                    row.child(provider_logo(
-                                        spec.provider,
-                                        12.0,
-                                        tokens.text_secondary,
-                                    ))
-                                })
                                 .child(
                                     div()
                                         .flex_1()

@@ -233,6 +233,8 @@ async fn resumes_existing_codex_thread_when_external_session_id_set() {
         let _ = read_json_line(&mut reader).await; // initialized
         let thread_req = read_json_line(&mut reader).await; // thread/resume
         *captured.lock().expect("lock") = thread_req;
+        let stale = b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"turnId\":\"old\",\"tokenUsage\":{\"last\":{\"inputTokens\":24000}}}}\n";
+        server_write.write_all(stale).await.unwrap();
         server_write
             .write_all(
                 b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_123\"}}}\n",
@@ -244,13 +246,14 @@ async fn resumes_existing_codex_thread_when_external_session_id_set() {
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"t1\"}}}\n")
             .await
             .expect("turn resp");
+        server_write.write_all(stale).await.unwrap();
         server_write
             .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{}}\n")
             .await
             .expect("completed");
     });
 
-    let (ev_tx, _ev_rx) = mpsc::channel(16);
+    let (ev_tx, mut ev_rx) = mpsc::channel(16);
     let on_perm: PermissionCallback = Arc::new(|_| {
         Box::pin(async {
             BackendPermissionReply::Deny {
@@ -271,6 +274,9 @@ async fn resumes_existing_codex_thread_when_external_session_id_set() {
     .expect("resume ok");
     mock_server.await.expect("mock");
 
+    while let Some(event) = ev_rx.recv().await {
+        assert!(!matches!(event, BackendEvent::UsageUpdated { .. }));
+    }
     let req = thread_method
         .lock()
         .expect("lock")
