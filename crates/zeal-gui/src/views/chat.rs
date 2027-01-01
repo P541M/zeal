@@ -2541,13 +2541,15 @@ fn tool_status_visual(
 fn render_tool_call_row(
     block_idx: usize,
     item_idx: usize,
-    item: &crate::state::ToolActivityItem,
+    group: &ToolActivityGroup,
     reduced_motion: bool,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let (status_icon, status_color, status_text) = tool_status_visual(item.status, tokens);
+    let item = &group.items[item_idx];
+    let standalone = group.items.len() == 1 && item.kind == crate::state::ToolRowKind::Run;
+    let (status_icon, status_color, _) = tool_status_visual(item.status, tokens);
     let item_chevron = if item.expanded {
         Icon::ChevronDown
     } else {
@@ -2561,63 +2563,57 @@ fn render_tool_call_row(
     let duration_label = item.formatted_duration();
     let row_id = ("tool-call-row", block_idx * 10_000 + item_idx);
 
-    let mut container = div().flex().flex_col().gap_1().child(
-        div()
-            .id(row_id)
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .text_xs()
-            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                app.state.toggle_tool_item(block_idx, item_idx);
-                cx.notify();
-            }))
-            .child(lucide_icon(item_chevron, 12.0, tokens.text_secondary))
-            .child(lucide_icon(status_icon, 12.0, status_color))
-            .child(
+    let header = div()
+        .id(row_id)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .text_xs()
+        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+        .on_click(cx.listener(move |app, _ev, _w, cx| {
+            app.state.toggle_tool_item(block_idx, item_idx);
+            cx.notify();
+        }))
+        .child(lucide_icon(item_chevron, 12.0, tokens.text_secondary))
+        .child(lucide_icon(status_icon, 12.0, status_color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(ThemeTokens::color(if item.is_error() {
+                    status_color
+                } else {
+                    tokens.text_primary
+                }))
+                .child(row_title),
+        )
+        .when_some(item.result_summary.clone(), |el, summary| {
+            el.child(
                 div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(ThemeTokens::color(tokens.bg_pill))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(item.kind.badge_label()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
+                    .max_w(px(220.0))
                     .truncate()
-                    .text_color(ThemeTokens::color(if item.is_error() {
-                        status_color
-                    } else {
-                        tokens.text_primary
-                    }))
-                    .child(row_title),
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(summary),
             )
-            .when_some(item.result_summary.clone(), |el, summary| {
-                el.child(
-                    div()
-                        .max_w(px(220.0))
-                        .truncate()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(summary),
-                )
-            })
-            .when_some(duration_label, |el, dur| {
-                el.child(
-                    div()
-                        .font_family(mono_family)
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(dur),
-                )
-            }),
-    );
+        })
+        .when_some(duration_label, |el, dur| {
+            el.child(
+                div()
+                    .font_family(mono_family)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(dur),
+            )
+        });
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .when(!standalone || !item.expanded, |el| el.child(header));
 
     if item.expanded {
         let total_lines = item.output_line_count();
@@ -2659,47 +2655,20 @@ fn render_tool_call_row(
         };
 
         let mut detail_box = div()
-            .ml_4()
-            .p_2()
-            .rounded_md()
-            .bg(ThemeTokens::color(tokens.bg_code))
+            .min_w_0()
+            .pl(px(if standalone { 44.0 } else { 48.0 }))
+            .pr_2()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_1()
             .text_xs()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_color(ThemeTokens::color(status_color))
-                            .child(lucide_icon(status_icon, 12.0, status_color))
-                            .child(status_text),
-                    )
-                    .when_some(item.formatted_duration(), |el, dur| {
-                        el.child(
-                            div()
-                                .font_family(mono_family)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(dur),
-                        )
-                    }),
-            );
+            .text_color(ThemeTokens::color(tokens.text_secondary));
 
-        if !item.target.is_empty() {
-            detail_box = detail_box.child(
-                div()
-                    .font_family(mono_family)
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(item.detail.clone().unwrap_or_else(|| item.target.clone())),
-            );
-        } else if let Some(detail) = &item.detail {
+        if let Some(detail) = item
+            .detail
+            .as_ref()
+            .or_else(|| (!item.target.is_empty()).then_some(&item.target))
+        {
             detail_box = detail_box.child(
                 div()
                     .font_family(mono_family)
@@ -2707,28 +2676,28 @@ fn render_tool_call_row(
                     .child(detail.clone()),
             );
         }
-
-        if let Some(summary) = &item.result_summary {
-            detail_box = detail_box.child(
-                div()
-                    .text_color(ThemeTokens::color(if item.is_error() {
-                        status_color
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .child(summary.clone()),
-            );
-        }
-
         if let Some(out) = visible_output {
+            detail_box = detail_box.child(div().font_family(mono_family).child(out));
+        } else if item.kind == crate::state::ToolRowKind::Run && !show_truncation_bar {
+            match item.status {
+                zeal_protocol::ToolCallStatus::Running => {
+                    detail_box = detail_box.child("Waiting for output\u{2026}")
+                }
+                zeal_protocol::ToolCallStatus::Completed => {
+                    detail_box = detail_box.child("No output reported")
+                }
+                _ => {}
+            }
+        }
+        if let Some(summary) = &item.result_summary
+            && (standalone || item.is_error())
+        {
             detail_box = detail_box.child(
                 div()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(ThemeTokens::color(tokens.border_hairline))
-                    .font_family(mono_family)
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(out),
+                    .when(item.is_error(), |el| {
+                        el.text_color(ThemeTokens::color(status_color))
+                    })
+                    .child(summary.clone()),
             );
         }
 
@@ -4036,55 +4005,41 @@ fn render_tool_group(
         .total_duration_ms()
         .map(crate::state::format_duration_ms);
 
-    let quiet_compact = compact && !group.expanded && !group.has_error();
-    let mut card = div()
-        .w_full()
-        .rounded_lg()
-        .when(!quiet_compact, |el| {
-            el.border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_surface))
-        })
-        .child(
-            div()
-                .id(("tool-group-header", block_idx))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_2()
-                .when(quiet_compact, |el| el.px_1().py_0p5().rounded_md())
-                .when(!quiet_compact, |el| el.px_3().py_1p5())
-                .text_xs()
-                .text_color(ThemeTokens::color(header_text_color))
-                .hover(|s| {
-                    s.bg(ThemeTokens::color(if quiet_compact {
-                        tokens.surface_subtle
-                    } else {
-                        tokens.bg_surface_elevated
-                    }))
-                })
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.state.toggle_tool_group(block_idx);
-                    cx.notify();
-                }))
-                .child(lucide_icon(chevron_icon, 13.0, tokens.text_secondary))
-                .child(lucide_icon(group_icon, 13.0, icon_color))
-                .child(
+    let mut card = div().w_full().child(
+        div()
+            .id(("tool-group-header", block_idx))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .when(compact, |el| el.py_0p5())
+            .when(!compact, |el| el.py_1())
+            .text_xs()
+            .text_color(ThemeTokens::color(header_text_color))
+            .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                app.state.toggle_tool_group(block_idx);
+                cx.notify();
+            }))
+            .child(lucide_icon(chevron_icon, 13.0, tokens.text_secondary))
+            .child(lucide_icon(group_icon, 13.0, icon_color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(group.summary_label()),
+            )
+            .when_some(total_dur, |el, dur| {
+                el.child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(group.summary_label()),
+                        .font_family(mono_family)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(dur),
                 )
-                .when_some(total_dur, |el, dur| {
-                    el.child(
-                        div()
-                            .font_family(mono_family)
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(dur),
-                    )
-                }),
-        );
+            }),
+    );
 
     // Keep actionable errors and denials visible directly under a collapsed group header.
     if !group.expanded {
@@ -4143,14 +4098,14 @@ fn render_tool_group(
     }
 
     if group.expanded {
-        let mut rows = div().flex().flex_col().gap_1().px_2().pt_1().pb_2();
+        let mut rows = div().flex().flex_col().gap_1().pt_1().pb_2();
         for entry in group.display_entries() {
             match entry {
                 crate::state::ToolDisplayEntry::Single(item_idx) => {
                     rows = rows.child(render_tool_call_row(
                         block_idx,
                         item_idx,
-                        &group.items[item_idx],
+                        group,
                         reduced_motion,
                         mono_family,
                         tokens,
@@ -4220,7 +4175,7 @@ fn render_tool_group(
                             nested = nested.child(render_tool_call_row(
                                 block_idx,
                                 idx,
-                                &group.items[idx],
+                                group,
                                 reduced_motion,
                                 mono_family,
                                 tokens,

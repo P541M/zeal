@@ -2903,6 +2903,30 @@ fn a_refused_provider_change_shows_the_provider_that_still_runs() {
 }
 
 #[test]
+fn opening_one_command_shows_its_streamed_output_immediately() {
+    let mut state = recovery_state([
+        ServerEvent::ToolCallStarted {
+            call_id: "cmd".into(),
+            tool_name: "Bash".into(),
+            input_summary: "cargo check".into(),
+            target: None,
+            detail: None,
+        },
+        ServerEvent::ToolCallOutput {
+            call_id: "cmd".into(),
+            chunk: "Checking zeal".into(),
+            is_error: false,
+        },
+    ]);
+    state.toggle_tool_group(0);
+    let ChatBlock::ToolGroup(group) = &state.blocks[0] else {
+        panic!("expected work history")
+    };
+    assert!(group.expanded && group.items[0].expanded);
+    assert_eq!(group.items[0].output, "Checking zeal");
+}
+
+#[test]
 fn a_message_during_a_turn_leaves_running_tools_alone_and_stop_is_sent_once() {
     let mut state = recovery_state([
         user("first"),
