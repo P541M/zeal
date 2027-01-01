@@ -29,7 +29,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
-use zeal_protocol::{BrowserInput, BrowserLogEntry, BrowserLogKind, BrowserPhase, redact_secrets};
+use zeal_protocol::{
+    BrowserInput, BrowserLogEntry, BrowserLogKind, BrowserMouseKind, BrowserPhase, redact_secrets,
+};
 use zeal_sandbox::SandboxRunner;
 use zeal_sandbox::net_policy::{
     AddressRule, HostPattern, HostVerdict, NetDefault, NetPolicy, check_address,
@@ -1072,6 +1074,10 @@ impl BrowserManager {
                         }
                         left = leave_public_page(&page) => left?,
                     }
+                    // The user may have taken control meanwhile.
+                    if !by_user && self.taken_over(session) {
+                        return Err(BrowserError::TakenOver);
+                    }
                 }
             } else {
                 page.update(|state| {
@@ -1219,6 +1225,15 @@ impl BrowserManager {
         let reports = matches!(action, PageAction::Click { .. } | PageAction::Type { .. });
         // A click is shown to whoever watches, until the page is another one or moves.
         let marks = matches!(action, PageAction::Click { .. } | PageAction::Scroll { .. });
+        // The user's input waits for a started click or key press, and for nothing longer.
+        let _input = if matches!(
+            action,
+            PageAction::Click { .. } | PageAction::Type { .. } | PageAction::Scroll { .. }
+        ) {
+            Some(page.input_turn.lock().await)
+        } else {
+            None
+        };
         let mut result = page.act(expected, action).await?;
         if marks {
             let phase = page.state().phase.unwrap_or(BrowserPhase::Ready);
@@ -1251,6 +1266,25 @@ impl BrowserManager {
 
     fn browser_of(&self, page: &Page) -> Option<Arc<Browser>> {
         self.home_of(page).map(|(_, browser)| browser)
+    }
+
+    /// Whether `input` may go to the page of `session`. Deliberate input takes control first, so
+    /// no action of the agent starts after it. Moving or releasing the pointer never does.
+    pub async fn claim_for_input(&self, session: &str, input: &BrowserInput) -> bool {
+        if matches!(input, BrowserInput::Reload) || self.taken_over(session) {
+            return true;
+        }
+        let passive = matches!(
+            input,
+            BrowserInput::Mouse {
+                kind: BrowserMouseKind::Move | BrowserMouseKind::Up,
+                ..
+            }
+        );
+        if passive || self.page(session).is_none() {
+            return false;
+        }
+        self.set_takeover(session, true).await.is_ok()
     }
 
     /// Passes input of the user to the page. The user must have control, except to reload:

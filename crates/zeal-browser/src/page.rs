@@ -547,13 +547,13 @@ impl Page {
                 if kind != BrowserMouseKind::Up && stale(page) {
                     return Ok(());
                 }
-                let (kind, button) = match kind {
-                    BrowserMouseKind::Move => ("mouseMoved", "none"),
-                    BrowserMouseKind::Down => ("mousePressed", "left"),
-                    BrowserMouseKind::Up => ("mouseReleased", "left"),
+                let (kind, button, clicks) = match kind {
+                    BrowserMouseKind::Move if click_count > 0 => ("mouseMoved", "left", 0),
+                    BrowserMouseKind::Move => ("mouseMoved", "none", 0),
+                    BrowserMouseKind::Down => ("mousePressed", "left", click_count),
+                    BrowserMouseKind::Up => ("mouseReleased", "left", click_count),
                 };
-                self.mouse(kind, x.into(), y.into(), button, click_count)
-                    .await?;
+                self.mouse(kind, x.into(), y.into(), button, clicks).await?;
             }
             BrowserInput::Wheel { x, y, dy, page } => {
                 if stale(page) {

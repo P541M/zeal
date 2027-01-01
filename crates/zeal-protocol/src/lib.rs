@@ -2752,7 +2752,7 @@ pub enum BrowserKey {
     SelectAll,
 }
 
-/// Interactive user input forwarded to the managed browser during takeover.
+/// Interactive user input forwarded to the managed browser.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BrowserInput {
@@ -2760,6 +2760,7 @@ pub enum BrowserInput {
         kind: BrowserMouseKind,
         x: i32,
         y: i32,
+        /// Click count for presses/releases; non-zero on a `Move` means the button is held (drag).
         click_count: u8,
         /// Size of the frame that the point was taken from.
         page: (u32, u32),
@@ -3444,7 +3445,8 @@ pub enum ClientCommand {
         query: SecretText,
     },
     /// Sends interactive pointer, wheel, text, or key input to `session_id`'s browser page.
-    /// All input but `Reload` needs control of the page.
+    /// Deliberate input (everything except hover, button release, and `Reload`) claims control
+    /// automatically before dispatching; `Reload` needs no takeover.
     BrowserUserInput {
         session_id: String,
         input: BrowserInput,

@@ -27,8 +27,8 @@ use zeal_core::{
 };
 use zeal_llm::{ContentBlock, LlmError, LlmProvider, LlmRequest, LlmStreamEvent};
 use zeal_protocol::{
-    AutonomyMode, BackendKind, BrowserPhase, ClientCommand, EventEnvelope, LlmProviderKind,
-    PermissionScope, SecretText, ServerEvent, TaskIsolation,
+    AutonomyMode, BackendKind, BrowserInput, BrowserPhase, ClientCommand, EventEnvelope,
+    LlmProviderKind, PermissionScope, SecretText, ServerEvent, TaskIsolation,
 };
 
 /// Only guards against hanging.
@@ -676,6 +676,44 @@ async fn takeover_while_a_question_is_open_does_nothing() {
         results[2].contains("the user has control of the browser"),
         "{results:?}"
     );
+}
+
+#[tokio::test]
+async fn the_first_input_of_the_user_pauses_the_agent_and_is_sent_once() {
+    let mut harness = Harness::new(BackendKind::Native, AutonomyMode::Supervised).await;
+    let request_id = open_then_ask_to_click(&mut harness).await;
+    let outcome = harness
+        .command(ClientCommand::BrowserUserInput {
+            session_id: harness.session_id.clone(),
+            input: BrowserInput::Text {
+                text: SecretText::new("hunter2"),
+            },
+        })
+        .await;
+    assert!(
+        matches!(outcome, CommandOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    harness
+        .launcher
+        .browser(0)
+        .wait_count("Input.insertText", 1)
+        .await;
+    harness.approve(request_id).await;
+    harness.turn_done().await;
+
+    assert_eq!(harness.commands_sent("Input.insertText"), 1);
+    assert_eq!(harness.commands_sent("Input.dispatchMouseEvent"), 0);
+    let results = harness.tool_results();
+    assert!(
+        results[2].contains("the user has control of the browser"),
+        "{results:?}"
+    );
+    let stored = format!("{:?}", harness.stored());
+    assert!(!stored.contains("hunter2"), "{stored}");
+    for record in harness.audit() {
+        assert!(!record.args_json.contains("hunter2"), "{record:?}");
+    }
 }
 
 #[tokio::test]
