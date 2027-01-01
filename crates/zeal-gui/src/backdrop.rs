@@ -3,7 +3,8 @@
 //! On Windows 11, applies official DWM system backdrop materials (`DWMSBT_TRANSIENTWINDOW`
 //! Acrylic for rich frosted glass, `DWMSBT_NONE` for solid) together with
 //! `DWMWA_USE_IMMERSIVE_DARK_MODE` and `DwmExtendFrameIntoClientArea` so translucent
-//! GPUI surfaces reveal real compositor blur behind the window.
+//! GPUI surfaces reveal real compositor blur behind the window. Zeal draws its own caption
+//! buttons, so the window drops `WS_DLGFRAME`: DWM would draw a second set into that frame.
 
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens};
 use gpui::{Window, WindowBackgroundAppearance};
@@ -46,6 +47,10 @@ fn apply_windows_dwm_backdrop(
         DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::UI::Controls::MARGINS;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_DLGFRAME,
+    };
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
@@ -54,6 +59,26 @@ fn apply_windows_dwm_backdrop(
         return;
     };
     let hwnd = win32.hwnd.get() as HWND;
+
+    // Windows gives every titled window `WS_CAPTION` (`WS_BORDER | WS_DLGFRAME`), and GPUI
+    // cannot ask for one without it. `WS_SYSMENU` stays, for Alt+Space.
+    // SAFETY: `hwnd` is a live native Win32 window handle obtained from GPUI, on its thread.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let custom = style & !(WS_DLGFRAME as isize);
+        if custom != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, custom);
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
 
     let dark_mode: u32 = match mode {
         ThemeMode::Dark => 1,

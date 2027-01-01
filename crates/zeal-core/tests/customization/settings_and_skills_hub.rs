@@ -450,6 +450,38 @@ async fn update_settings_validates_rejects_secrets_and_broadcasts_reloaded() {
 }
 
 #[tokio::test]
+async fn an_appearance_change_is_saved_without_probing_the_system_again() {
+    let hub = Hub::new();
+    let mut rx = hub.engine.subscribe_broadcast();
+    hub.direct(ClientCommand::GetSettings).await;
+    hub.secrets
+        .set_api_key(
+            LlmProviderKind::Anthropic,
+            &SecretString::new("sk-test".to_string()),
+        )
+        .expect("key");
+
+    let frosted = "[appearance]\nsurface_style = \"frosted\"\n";
+    let other = format!("{frosted}\n[llm]\nmax_steps = 7\n");
+    for (raw, source) in [
+        (frosted, ApiKeySource::None),
+        (other.as_str(), ApiKeySource::Keychain),
+    ] {
+        hub.update(raw).await;
+        match event_where(&mut rx, |_| true).await {
+            ServerEvent::SettingsReloaded { provider_keys, .. } => {
+                let anthropic = provider_keys
+                    .iter()
+                    .find(|key| key.provider == LlmProviderKind::Anthropic)
+                    .expect("anthropic");
+                assert_eq!(anthropic.source, source, "{raw}");
+            }
+            other => panic!("expected SettingsReloaded, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_settings_file_that_was_edited_by_hand_takes_effect_when_it_is_shown() {
     let hub = Hub::new();
     let path = hub.config_dir.join("config.toml");
