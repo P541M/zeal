@@ -4815,6 +4815,25 @@ fn streaming_reply_reveals_bursts_and_flushes_when_it_ends() {
     // A long code block of multi-scalar clusters, in one burst.
     let cluster = "👩‍👩‍👧e\u{301}";
     let burst = format!("```\n{}", cluster.repeat(2_000));
+    let mut reasoning = new_state();
+    reasoning.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::ThinkingDelta {
+            text: burst.clone(),
+        },
+    ));
+    assert!(frame(&mut reasoning));
+    let excerpt = reasoning.shown_reply(0, &burst);
+    assert!(excerpt.len() < burst.len());
+    reasoning.toggle_thinking(0);
+    reasoning.apply_event(env("s1", 2, token("Hello")));
+    assert_eq!(reasoning.live_thinking_block(), None);
+    assert!(reasoning.reply_reveal.is_none());
+    assert!(
+        matches!(&reasoning.blocks[0], ChatBlock::Assistant { thinking, thinking_expanded: true, markdown, .. } if thinking == &burst && markdown == "Hello")
+    );
+
     let mut state = new_state();
     state.apply_event(env("s1", 1, token(&burst)));
 
