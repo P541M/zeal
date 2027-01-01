@@ -2364,6 +2364,7 @@ pub struct GuiState {
     pub side_composer_docks: HashMap<u64, crate::anim::ComposerDockTransition>,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
+    pub(crate) thinking_durations: HashMap<u64, u64>,
     pub pending_approvals: VecDeque<PendingApproval>,
     /// Sessions currently observed as running a turn (for sidebar activity filtering).
     pub running_sessions: HashSet<String>,
@@ -2605,6 +2606,7 @@ impl GuiState {
             side_composer_docks: HashMap::new(),
             turn_started_at: None,
             thinking_started_at: None,
+            thinking_durations: HashMap::new(),
             pending_approvals: VecDeque::new(),
             running_sessions: HashSet::new(),
             failed_sessions: HashSet::new(),
@@ -3101,6 +3103,7 @@ impl GuiState {
         self.session_title = "New chat".to_string();
         self.blocks.clear();
         self.block_seqs.clear();
+        self.thinking_durations.clear();
         self.main_composer_dock
             .snap(crate::anim::ComposerDockMode::Launchpad);
         self.side_composer_docks.clear();
@@ -6850,6 +6853,7 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.blocks.clear();
         self.block_seqs.clear();
+        self.thinking_durations.clear();
         self.main_composer_dock
             .snap(crate::anim::ComposerDockMode::Launchpad);
         self.side_composer_docks.clear();
@@ -9971,7 +9975,6 @@ impl GuiState {
                     }
                     self.streaming = false;
                     self.turn_started_at = None;
-                    self.thinking_started_at = None;
                     self.finish_streaming_assistant();
                     self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
                 }
@@ -9984,6 +9987,7 @@ impl GuiState {
                 }
                 self.chat_scroll_state.mark_streaming_content();
                 if self.thinking_started_at.is_none() {
+                    self.reply_reveal = None;
                     self.thinking_started_at = Some(Instant::now());
                 }
                 if let Some(ChatBlock::Assistant {
@@ -10005,7 +10009,7 @@ impl GuiState {
             ServerEvent::TokenDelta { text } => {
                 self.streaming = true;
                 self.context_gauge.note_unmeasured_bytes(text.len());
-                self.thinking_started_at = None;
+                self.finish_thinking();
                 self.chat_scroll_state.mark_streaming_content();
                 if let Some(ChatBlock::Assistant {
                     markdown,
@@ -10314,7 +10318,6 @@ impl GuiState {
             ServerEvent::TurnCompleted => {
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Completed;
                 self.finish_streaming_assistant();
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
@@ -10322,7 +10325,6 @@ impl GuiState {
             ServerEvent::TurnCancelled => {
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Cancelled;
                 self.finish_streaming_assistant();
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
@@ -10330,7 +10332,6 @@ impl GuiState {
             ServerEvent::TurnSummary { summary } => {
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
                 self.finish_streaming_assistant();
                 let orphan_status = if summary.outcome == zeal_protocol::TurnOutcome::Failed {
                     zeal_protocol::ToolCallStatus::Failed
@@ -10367,7 +10368,7 @@ impl GuiState {
             } => {
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
+                self.finish_thinking();
                 if let Some(active) = self.active_session_id.as_deref() {
                     self.pending_cancels.remove(active);
                 }
@@ -10410,7 +10411,6 @@ impl GuiState {
                 self.in_flight = None;
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Failed {
                     message: message.clone(),
                 };
@@ -11615,11 +11615,16 @@ impl GuiState {
         match self.blocks.last() {
             Some(ChatBlock::Assistant {
                 markdown,
+                thinking,
                 streaming: true,
                 ..
             }) if self.streaming => Some((
                 self.block_seqs.last().copied().unwrap_or(0),
-                markdown.as_str(),
+                if self.thinking_started_at.is_some() {
+                    thinking.as_str()
+                } else {
+                    markdown.as_str()
+                },
             )),
             _ => None,
         }
@@ -11686,7 +11691,20 @@ impl GuiState {
         }
     }
 
+    fn finish_thinking(&mut self) {
+        if let Some(start) = self.thinking_started_at.take() {
+            self.reply_reveal = None;
+            if !self.replaying
+                && let Some(&seq) = self.block_seqs.last()
+            {
+                self.thinking_durations
+                    .insert(seq, start.elapsed().as_secs());
+            }
+        }
+    }
+
     fn finish_streaming_assistant(&mut self) {
+        self.finish_thinking();
         if let Some(ChatBlock::Assistant { streaming, .. }) = self.blocks.last_mut() {
             *streaming = false;
         }
