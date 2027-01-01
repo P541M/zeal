@@ -261,11 +261,20 @@ pub(crate) fn render_chat_canvas(
                             )
                             .child(render_assistant_block(
                                 idx,
-                                thinking,
+                                if live_thinking == Some(idx) {
+                                    app.state.shown_reply(idx, thinking)
+                                } else {
+                                    thinking
+                                },
                                 *thinking_expanded,
-                                app.state.shown_reply(idx, markdown),
+                                if app.state.thinking_started_at.is_some() {
+                                    markdown
+                                } else {
+                                    app.state.shown_reply(idx, markdown)
+                                },
                                 live_thinking == Some(idx),
                                 app.state.thinking_started_at,
+                                app.state.thinking_durations.get(&this_seq).copied(),
                                 &app.state.appearance,
                                 tokens,
                                 LinkUi::new(app, focused_action, cx),
@@ -1648,31 +1657,35 @@ fn build_thinking_row_presentation(
     if thinking.trim().is_empty() {
         return None;
     }
-    let mut non_empty_lines = thinking
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut lines = thinking
         .lines()
+        .rev()
         .map(sanitize_single_line)
         .map(|line| normalize_single_line_whitespace(&line))
         .filter(|line| !line.is_empty());
-    let first_line = non_empty_lines.next()?;
-    let has_more_lines = non_empty_lines.next().is_some();
-    let char_count = first_line.chars().count();
-    let preview = if char_count > THINKING_PREVIEW_MAX_CHARS
-        || (has_more_lines && char_count == THINKING_PREVIEW_MAX_CHARS)
-    {
-        let keep = THINKING_PREVIEW_MAX_CHARS.saturating_sub(1);
-        let mut out: String = first_line.chars().take(keep).collect();
-        out.push('…');
-        out
-    } else if has_more_lines {
-        format!("{first_line}…")
+    let latest = lines.next()?;
+    let preview = if latest.chars().count() > THINKING_PREVIEW_MAX_CHARS || lines.next().is_some() {
+        let mut remaining = THINKING_PREVIEW_MAX_CHARS - 1;
+        let mut start = latest.len();
+        for grapheme in latest.graphemes(true).rev() {
+            let Some(left) = remaining.checked_sub(grapheme.chars().count()) else {
+                break;
+            };
+            remaining = left;
+            start -= grapheme.len();
+        }
+        format!("…{}", &latest[start..])
     } else {
-        first_line
+        latest
     };
     let status_label = if streaming { "Thinking" } else { "Thought" };
-    let timer_label = if streaming && !reduced_motion {
-        Some(format!("{}s", elapsed_secs.unwrap_or(0)))
-    } else {
+    let timer_label = if reduced_motion {
         None
+    } else {
+        elapsed_secs
+            .or(streaming.then_some(0))
+            .map(|secs| format!("{secs}s"))
     };
     Some(ThinkingRowPresentation {
         status_label,
@@ -1710,6 +1723,7 @@ pub(crate) fn code_ref(block_idx: usize, ordinal: usize, code: String) -> LinkRe
 
 /// What the links and code blocks of one rendered message need to show state and act.
 pub(crate) struct LinkUi {
+    pub(super) origin: Option<(String, String)>,
     app: Entity<ZealGuiApp>,
     hovered: Option<(LinkRef, Point<Pixels>)>,
     pinned: Option<LinkRef>,
@@ -1728,6 +1742,7 @@ impl LinkUi {
     ) -> Self {
         Self {
             app: cx.entity(),
+            origin: app.state.pull_origin.clone(),
             hovered: app.hovered_link.clone(),
             pinned: app.pinned_link.clone(),
             focused,
@@ -1749,7 +1764,16 @@ pub(crate) fn render_sanitized_markdown_content(
     let mono_px = appearance.mono_px();
     let mono_family = appearance.mono_font_family();
     let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
-    for (block_idx, block) in parse_sanitized_markdown(markdown).iter().enumerate() {
+    let blocks = if id_prefix.0 == CHAT_MD_ID {
+        crate::markdown::parse_chat(&sanitize_untrusted_text(markdown), links.origin.as_ref())
+    } else if id_prefix.0 == "pull-description"
+        && let Some(origin) = &links.origin
+    {
+        crate::markdown::parse_pull_description(&sanitize_untrusted_text(markdown), origin)
+    } else {
+        parse_sanitized_markdown(markdown)
+    };
+    for (block_idx, block) in blocks.iter().enumerate() {
         container = container.child(render_markdown_block(
             block,
             mono_px,
@@ -1771,6 +1795,7 @@ fn render_assistant_block(
     markdown: &str,
     thinking_live: bool,
     thinking_started_at: Option<Instant>,
+    finished_secs: Option<u64>,
     appearance: &crate::theme::GuiAppearance,
     tokens: &ThemeTokens,
     links: LinkUi,
@@ -1778,7 +1803,11 @@ fn render_assistant_block(
 ) -> impl IntoElement {
     let mono_family = appearance.mono_font_family();
     let reduced_motion = appearance.reduced_motion;
-    let elapsed_secs = thinking_started_at.map(|t| t.elapsed().as_secs());
+    let elapsed_secs = if thinking_live {
+        thinking_started_at.map(|t| t.elapsed().as_secs())
+    } else {
+        finished_secs
+    };
     let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
     if let Some(pres) =
         build_thinking_row_presentation(thinking, thinking_live, elapsed_secs, reduced_motion)
@@ -1789,26 +1818,12 @@ fn render_assistant_block(
         } else {
             Icon::ChevronRight
         };
-        let border_color = if thinking_live {
-            tokens.accent
-        } else {
-            tokens.border_subtle
-        };
-        let tooltip_label = if show_detail {
-            "Hide reasoning (t)"
-        } else {
-            "Show reasoning (t)"
-        };
         container = container.child(
             div()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .rounded_md()
-                .bg(ThemeTokens::color(tokens.bg_surface))
-                .border_l_2()
-                .border_color(ThemeTokens::color(border_color))
                 .child(
                     div()
                         .id(("thinking-toggle", block_idx))
@@ -1821,9 +1836,10 @@ fn render_assistant_block(
                         .px_2p5()
                         .py_1()
                         .rounded_md()
-                        .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        .focus(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
-                        .tooltip(text_tooltip(tooltip_label, tokens))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .focus(|s| s.border_color(ThemeTokens::color(tokens.accent)))
+                        .tooltip(text_tooltip("Toggle reasoning (t)", tokens))
                         .on_click(cx.listener(move |app, _ev, _w, cx| {
                             app.state.toggle_thinking(block_idx);
                             cx.notify();
@@ -1873,10 +1889,9 @@ fn render_assistant_block(
                             .min_w_0()
                             .max_h(px(220.0))
                             .overflow_y_scroll()
-                            .px_3()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_hairline))
+                            .pl(px(59.0))
+                            .pr_3()
+                            .pb_2()
                             .text_xs()
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(format_thinking_detail(thinking)),
@@ -2281,7 +2296,7 @@ fn inline_content(
             let links = links.clone();
             move |ix, _w, cx| {
                 if let Some((_, link)) = links.get(ix) {
-                    app.update(cx, |app, cx| app.open_web_link(&link.url, cx));
+                    app.update(cx, |app, cx| app.open_chat_link(&link.url, cx));
                 }
             }
         })
@@ -2346,7 +2361,7 @@ fn inline_content(
                         .on_click(move |_ev, _w, cx| {
                             open_app.update(cx, |app, cx| {
                                 app.pinned_link = None;
-                                app.open_web_link(&open_url, cx);
+                                app.open_chat_link(&open_url, cx);
                             });
                         }),
                     )
@@ -5007,7 +5022,7 @@ mod tests {
         assert_eq!(streaming.timer_label.as_deref(), Some("7s"));
         assert!(streaming.has_detail);
         let streaming_preview = streaming.preview.expect("preview present");
-        assert!(streaming_preview.ends_with('…'));
+        assert!(streaming_preview.starts_with('…'));
         assert!(!streaming_preview.contains('\n'));
         assert!(streaming_preview.chars().count() <= THINKING_PREVIEW_MAX_CHARS);
         assert!(!streaming_preview.contains("chars"));
@@ -5022,7 +5037,7 @@ mod tests {
         let completed = build_thinking_row_presentation(&long, false, Some(7), false)
             .expect("completed thinking produces a row");
         assert_eq!(completed.status_label, "Thought");
-        assert_eq!(completed.timer_label, None);
+        assert_eq!(completed.timer_label.as_deref(), Some("7s"));
         assert_eq!(
             completed.preview.as_deref(),
             Some(streaming_preview.as_str())
@@ -5030,20 +5045,20 @@ mod tests {
     }
 
     #[test]
-    fn thinking_row_multiline_uses_first_non_empty_line_and_preserves_detail() {
+    fn thinking_row_multiline_uses_latest_non_empty_line_and_preserves_detail() {
         let raw = "\n   \n  First   check  \u{202E}here  \r\nSecond\tline\u{0007}\nThird line";
 
         let streaming = build_thinking_row_presentation(raw, true, Some(0), false)
             .expect("multiline thinking produces a row");
         assert_eq!(streaming.status_label, "Thinking");
         assert_eq!(streaming.timer_label.as_deref(), Some("0s"));
-        assert_eq!(streaming.preview.as_deref(), Some("First check here…"));
+        assert_eq!(streaming.preview.as_deref(), Some("…Third line"));
 
         let completed = build_thinking_row_presentation(raw, false, Some(12), false)
             .expect("completed multiline thinking produces a row");
         assert_eq!(completed.status_label, "Thought");
-        assert_eq!(completed.timer_label, None);
-        assert_eq!(completed.preview.as_deref(), Some("First check here…"));
+        assert_eq!(completed.timer_label.as_deref(), Some("12s"));
+        assert_eq!(completed.preview.as_deref(), Some("…Third line"));
 
         let detail = format_thinking_detail(raw);
         assert!(detail.contains("First   check  here  \nSecond\tline\nThird line"));
@@ -5068,11 +5083,11 @@ mod tests {
     #[test]
     fn thinking_row_exact_limit_multiline_stays_within_bound() {
         let first = "a".repeat(THINKING_PREVIEW_MAX_CHARS);
-        let text = format!("{first}\nsecond line");
+        let text = format!("first line\n{first}");
         let pres = build_thinking_row_presentation(&text, false, None, false)
             .expect("multiline exact-limit thinking produces a row");
         let preview = pres.preview.expect("preview present");
-        assert!(preview.ends_with('…'));
+        assert!(preview.starts_with('…'));
         assert_eq!(preview.chars().count(), THINKING_PREVIEW_MAX_CHARS);
     }
 

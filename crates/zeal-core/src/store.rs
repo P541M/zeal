@@ -3965,6 +3965,7 @@ fn insert_event(
             | ServerEvent::GitHubAccounts { .. }
             | ServerEvent::GitPreferences { .. }
             | ServerEvent::RepoPullDiscoveryUpdated { .. }
+            | ServerEvent::PullTab { .. }
             | ServerEvent::PullReviewDetails { .. }
             | ServerEvent::PullJobLogExcerpt { .. }
             | ServerEvent::ReviewFeedbackPreview { .. }
@@ -4887,6 +4888,7 @@ fn server_event_type(event: &ServerEvent) -> &'static str {
         ServerEvent::GitHubAccounts { .. } => "github_accounts",
         ServerEvent::GitPreferences { .. } => "git_preferences",
         ServerEvent::RepoPullDiscoveryUpdated { .. } => "repo_pull_discovery_updated",
+        ServerEvent::PullTab { .. } => "pull_tab",
         ServerEvent::PullReviewDetails { .. } => "pull_review_details",
         ServerEvent::PullJobLogExcerpt { .. } => "pull_job_log_excerpt",
         ServerEvent::ReviewFeedbackPreview { .. } => "review_feedback_preview",

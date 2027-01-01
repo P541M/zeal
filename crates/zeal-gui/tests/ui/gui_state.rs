@@ -2927,6 +2927,44 @@ fn opening_one_command_shows_its_streamed_output_immediately() {
 }
 
 #[test]
+fn file_links_wait_for_a_valid_response_and_reuse_the_viewer() {
+    let mut state = recovery_state([]);
+    assert!(state.chat_file_request("../secret.rs").is_none());
+    let open = |state: &mut GuiState, line: usize| {
+        let ClientCommand::ReadWorkspaceFile {
+            request_id,
+            session_id,
+            path,
+            ..
+        } = state
+            .chat_file_request(&format!("src/main.rs:{line}"))
+            .unwrap()
+        else {
+            panic!("expected read")
+        };
+        state.apply_event(env(
+            "s1",
+            0,
+            ServerEvent::WorkspaceFileContent {
+                session_id,
+                path,
+                request_id,
+                start_line: 1,
+                total_lines: 2,
+                content: "one\ntwo".into(),
+                truncated: false,
+            },
+        ));
+    };
+    open(&mut state, 1);
+    let tab = state.right_pane.active_files_tab_id().unwrap();
+    open(&mut state, 2);
+    open(&mut state, 3);
+    assert_eq!(state.right_pane.active_files_tab_id(), Some(tab));
+    assert_eq!(state.right_pane.active_files().selected_lines, Some((2, 2)));
+}
+
+#[test]
 fn a_message_during_a_turn_leaves_running_tools_alone_and_stop_is_sent_once() {
     let mut state = recovery_state([
         user("first"),
@@ -4839,6 +4877,25 @@ fn streaming_reply_reveals_bursts_and_flushes_when_it_ends() {
     // A long code block of multi-scalar clusters, in one burst.
     let cluster = "👩‍👩‍👧e\u{301}";
     let burst = format!("```\n{}", cluster.repeat(2_000));
+    let mut reasoning = new_state();
+    reasoning.apply_event(env(
+        "s1",
+        1,
+        ServerEvent::ThinkingDelta {
+            text: burst.clone(),
+        },
+    ));
+    assert!(frame(&mut reasoning));
+    let excerpt = reasoning.shown_reply(0, &burst);
+    assert!(excerpt.len() < burst.len());
+    reasoning.toggle_thinking(0);
+    reasoning.apply_event(env("s1", 2, token("Hello")));
+    assert_eq!(reasoning.live_thinking_block(), None);
+    assert!(reasoning.reply_reveal.is_none());
+    assert!(
+        matches!(&reasoning.blocks[0], ChatBlock::Assistant { thinking, thinking_expanded: true, markdown, .. } if thinking == &burst && markdown == "Hello")
+    );
+
     let mut state = new_state();
     state.apply_event(env("s1", 1, token(&burst)));
 

@@ -1370,6 +1370,7 @@ fn build_turn_start_request(tid: &str, req: &BackendTurnRequest) -> Value {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
     {
         params["effort"] = json!(effort);
+        params["summary"] = json!("auto");
     }
     json!({
         "jsonrpc": "2.0",
@@ -1419,10 +1420,15 @@ mod tests {
         assert_eq!(turn["method"], "turn/start");
         assert_eq!(turn["params"]["model"], "gpt-5.4");
         assert_eq!(turn["params"]["effort"], "high");
+        assert_eq!(turn["params"]["summary"], "auto");
 
         let off_req = mk_req(Some("gpt-5.4"), Some("off"), Some("thr_1"));
         let off_turn = build_turn_start_request("thr_1", &off_req);
         assert!(off_turn["params"].get("effort").is_none());
+        assert!(off_turn["params"].get("summary").is_none());
+
+        let unset = build_turn_start_request("thr_1", &mk_req(None, None, None));
+        assert!(unset["params"].get("summary").is_none());
 
         let future_start_req = mk_req(Some("gpt-9-future"), Some("ultra"), None);
         let start = build_thread_request(&future_start_req);

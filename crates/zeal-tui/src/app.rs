@@ -3628,6 +3628,7 @@ impl TuiApp {
             | ServerEvent::SessionPulls { .. }
             | ServerEvent::SessionPullsUpdated { .. }
             | ServerEvent::GitHubAccounts { .. }
+            | ServerEvent::PullTab { .. }
             | ServerEvent::PullReviewDetails { .. }
             | ServerEvent::PullJobLogExcerpt { .. }
             | ServerEvent::ReviewFeedbackPreview { .. }

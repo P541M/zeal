@@ -2364,6 +2364,7 @@ pub struct GuiState {
     pub side_composer_docks: HashMap<u64, crate::anim::ComposerDockTransition>,
     pub turn_started_at: Option<Instant>,
     pub thinking_started_at: Option<Instant>,
+    pub(crate) thinking_durations: HashMap<u64, u64>,
     pub pending_approvals: VecDeque<PendingApproval>,
     /// Sessions currently observed as running a turn (for sidebar activity filtering).
     pub running_sessions: HashSet<String>,
@@ -2448,6 +2449,7 @@ pub struct GuiState {
     pub focused_message_action: Option<MessageActionFocus>,
     pub copied_message: Option<CopiedMessageFeedback>,
     copied_message_generation: u64,
+    pending_chat_file: Option<(u64, Option<usize>)>,
     next_file_request_id: u64,
     pending_file_requests: HashMap<u64, PendingFileRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
@@ -2605,6 +2607,7 @@ impl GuiState {
             side_composer_docks: HashMap::new(),
             turn_started_at: None,
             thinking_started_at: None,
+            thinking_durations: HashMap::new(),
             pending_approvals: VecDeque::new(),
             running_sessions: HashSet::new(),
             failed_sessions: HashSet::new(),
@@ -2668,6 +2671,7 @@ impl GuiState {
             focused_message_action: None,
             copied_message: None,
             copied_message_generation: 0,
+            pending_chat_file: None,
             next_file_request_id: 1,
             pending_file_requests: HashMap::new(),
             pending_confirmation: None,
@@ -3101,6 +3105,7 @@ impl GuiState {
         self.session_title = "New chat".to_string();
         self.blocks.clear();
         self.block_seqs.clear();
+        self.thinking_durations.clear();
         self.main_composer_dock
             .snap(crate::anim::ComposerDockMode::Launchpad);
         self.side_composer_docks.clear();
@@ -3129,6 +3134,7 @@ impl GuiState {
         self.sync_context_window_for_active_model();
         self.load_unassigned_composer_draft();
         self.pending_file_requests.clear();
+        self.pending_chat_file = None;
         self.autonomy_menu_open = false;
         self.account_menu_open = false;
         self.model_menu_open = false;
@@ -6850,6 +6856,7 @@ impl GuiState {
         self.pending_worktree_prompt = None;
         self.blocks.clear();
         self.block_seqs.clear();
+        self.thinking_durations.clear();
         self.main_composer_dock
             .snap(crate::anim::ComposerDockMode::Launchpad);
         self.side_composer_docks.clear();
@@ -8579,9 +8586,12 @@ impl GuiState {
             self.blocks.get(block_idx),
             self.copyable_message_text(block_idx),
         ) {
-            (Some(ChatBlock::Assistant { .. }), Some(markdown)) => markdown_links(
-                &parse_streaming_markdown(&sanitize_untrusted_text(markdown)),
-            ),
+            (Some(ChatBlock::Assistant { .. }), Some(markdown)) => {
+                markdown_links(&crate::markdown::parse_chat(
+                    &sanitize_untrusted_text(markdown),
+                    self.pull_origin.as_ref(),
+                ))
+            }
             _ => Vec::new(),
         }
     }
@@ -8827,6 +8837,70 @@ impl GuiState {
         if index < self.attached_files.len() {
             self.attached_files.remove(index);
         }
+    }
+
+    pub fn chat_file_request(&mut self, raw: &str) -> Option<ClientCommand> {
+        let (path, line) = crate::markdown::file_reference(raw)?;
+        let path = path.replace('\\', "/");
+        let root = self.execution_directory().replace('\\', "/");
+        let path = std::path::Path::new(&path);
+        let relative = if path.is_absolute() {
+            path.strip_prefix(root).ok()?
+        } else {
+            path
+        };
+        if relative.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return None;
+        }
+        let path = relative
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let session_id = self.active_session_id.clone()?;
+        let start = line.unwrap_or(1).saturating_sub(20).max(1);
+        self.next_file_request_id = self.next_file_request_id.wrapping_add(1).max(1);
+        let id = self.next_file_request_id;
+        self.pending_chat_file = Some((id, line));
+        Some(ClientCommand::ReadWorkspaceFile {
+            session_id,
+            path,
+            start_line: Some(start),
+            end_line: Some(start.saturating_add(crate::right_pane::FILE_PAGE_LINES - 1)),
+            request_id: Some(id),
+        })
+    }
+
+    pub(crate) fn request_pull_tab(
+        &mut self,
+        id: u64,
+        section: zeal_protocol::PullTabSection,
+    ) -> Option<ClientCommand> {
+        let tab = self.right_pane.pull_tabs.get_mut(&id)?;
+        self.next_file_request_id = self.next_file_request_id.wrapping_add(1).max(1);
+        tab.request_id = self.next_file_request_id;
+        tab.section = section;
+        tab.expanded_file = None;
+        tab.page = None;
+        if section == zeal_protocol::PullTabSection::Summary
+            && let Some(page) = &tab.summary
+        {
+            tab.page = Some(Ok(zeal_protocol::PullTabPage::Summary(page.clone())));
+            return None;
+        }
+        Some(ClientCommand::GetPullTab {
+            request_id: tab.request_id,
+            pull: tab.key.clone(),
+            section,
+        })
     }
 
     /// Stamps `request_id` on a `ListWorkspaceFiles` or `ReadWorkspaceFile` command
@@ -9642,6 +9716,7 @@ impl GuiState {
                 | ServerEvent::GitHubAccounts { .. }
                 | ServerEvent::GitPreferences { .. }
                 | ServerEvent::RepoPullDiscoveryUpdated { .. }
+                | ServerEvent::PullTab { .. }
                 | ServerEvent::PullReviewDetails { .. }
                 | ServerEvent::PullJobLogExcerpt { .. }
                 | ServerEvent::ReviewFeedbackPreview { .. }
@@ -9977,7 +10052,6 @@ impl GuiState {
                     }
                     self.streaming = false;
                     self.turn_started_at = None;
-                    self.thinking_started_at = None;
                     self.finish_streaming_assistant();
                     self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
                 }
@@ -9990,6 +10064,7 @@ impl GuiState {
                 }
                 self.chat_scroll_state.mark_streaming_content();
                 if self.thinking_started_at.is_none() {
+                    self.reply_reveal = None;
                     self.thinking_started_at = Some(Instant::now());
                 }
                 if let Some(ChatBlock::Assistant {
@@ -10011,7 +10086,7 @@ impl GuiState {
             ServerEvent::TokenDelta { text } => {
                 self.streaming = true;
                 self.context_gauge.note_unmeasured_bytes(text.len());
-                self.thinking_started_at = None;
+                self.finish_thinking();
                 self.chat_scroll_state.mark_streaming_content();
                 if let Some(ChatBlock::Assistant {
                     markdown,
@@ -10320,7 +10395,6 @@ impl GuiState {
             ServerEvent::TurnCompleted => {
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Completed;
                 self.finish_streaming_assistant();
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
@@ -10328,7 +10402,6 @@ impl GuiState {
             ServerEvent::TurnCancelled => {
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Cancelled;
                 self.finish_streaming_assistant();
                 self.finalize_orphan_running_tools(zeal_protocol::ToolCallStatus::Cancelled);
@@ -10336,7 +10409,6 @@ impl GuiState {
             ServerEvent::TurnSummary { summary } => {
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
                 self.finish_streaming_assistant();
                 let orphan_status = if summary.outcome == zeal_protocol::TurnOutcome::Failed {
                     zeal_protocol::ToolCallStatus::Failed
@@ -10373,7 +10445,7 @@ impl GuiState {
             } => {
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
+                self.finish_thinking();
                 if let Some(active) = self.active_session_id.as_deref() {
                     self.pending_cancels.remove(active);
                 }
@@ -10416,7 +10488,6 @@ impl GuiState {
                 self.in_flight = None;
                 self.streaming = false;
                 self.turn_started_at = None;
-                self.thinking_started_at = None;
                 self.turn_outcome = SessionTurnOutcome::Failed {
                     message: message.clone(),
                 };
@@ -10948,6 +11019,48 @@ impl GuiState {
                 content,
                 request_id,
             } => {
+                if let Some((id, line)) = self.pending_chat_file
+                    && request_id == Some(id)
+                {
+                    self.pending_chat_file = None;
+                    if self.active_session_id.as_deref() != Some(&session_id) {
+                        return;
+                    }
+                    if line.is_some_and(|n| {
+                        n > total_lines
+                            || n < start_line
+                            || n - start_line >= content.lines().count()
+                    }) {
+                        self.status_message = Some("That line is unavailable in this file.".into());
+                        return;
+                    }
+                    let existing = self
+                        .right_pane
+                        .tab_entries
+                        .iter()
+                        .find(|entry| {
+                            self.right_pane.open_file_path_for_tab(**entry) == Some(path.as_str())
+                        })
+                        .map(|e| e.id);
+                    let tab_id = existing.unwrap_or_else(|| {
+                        self.right_pane
+                            .open_new_tab(crate::right_pane::RightPaneTab::Files)
+                    });
+                    self.right_pane.activate_tab_id(tab_id);
+                    self.right_pane_open = true;
+                    self.saved_panes_before_focus = None;
+                    if let Some(files) = self.right_pane.files_mut(tab_id) {
+                        files.generation = files.generation.wrapping_add(1);
+                        files.expect_file(path.clone());
+                        files.apply_file_content(path, start_line, total_lines, truncated, content);
+                        files.compact_show_code = true;
+                        files.reveal_line = Some(line.unwrap_or(1));
+                        if let Some(n) = line {
+                            files.select_lines(n, n);
+                        }
+                    }
+                    return;
+                }
                 let Some(target) = self.resolve_file_response_target(&session_id, request_id)
                 else {
                     return;
@@ -11509,6 +11622,21 @@ impl GuiState {
                 self.settings.github_saving = false;
                 self.sync_active_review_with_accounts();
             }
+            ServerEvent::PullTab { request_id, page } => {
+                if let Some(tab) = self
+                    .right_pane
+                    .pull_tabs
+                    .values_mut()
+                    .find(|tab| tab.request_id == request_id)
+                {
+                    if tab.section == zeal_protocol::PullTabSection::Summary
+                        && let Ok(zeal_protocol::PullTabPage::Summary(summary)) = &page
+                    {
+                        tab.summary = Some(summary.clone());
+                    }
+                    tab.page = Some(page);
+                }
+            }
             ServerEvent::PullReviewDetails {
                 request_id: _,
                 generation,
@@ -11621,11 +11749,16 @@ impl GuiState {
         match self.blocks.last() {
             Some(ChatBlock::Assistant {
                 markdown,
+                thinking,
                 streaming: true,
                 ..
             }) if self.streaming => Some((
                 self.block_seqs.last().copied().unwrap_or(0),
-                markdown.as_str(),
+                if self.thinking_started_at.is_some() {
+                    thinking.as_str()
+                } else {
+                    markdown.as_str()
+                },
             )),
             _ => None,
         }
@@ -11692,7 +11825,20 @@ impl GuiState {
         }
     }
 
+    fn finish_thinking(&mut self) {
+        if let Some(start) = self.thinking_started_at.take() {
+            self.reply_reveal = None;
+            if !self.replaying
+                && let Some(&seq) = self.block_seqs.last()
+            {
+                self.thinking_durations
+                    .insert(seq, start.elapsed().as_secs());
+            }
+        }
+    }
+
     fn finish_streaming_assistant(&mut self) {
+        self.finish_thinking();
         if let Some(ChatBlock::Assistant { streaming, .. }) = self.blocks.last_mut() {
             *streaming = false;
         }
