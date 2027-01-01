@@ -3490,19 +3490,12 @@ fn render_turn_summary(
             .into_any_element();
     }
 
-    // Tier 3: Meaningful coding turn — calm collapsible summary card.
+    // Tier 3: Meaningful coding turn — inline work summary.
     let chevron_icon = if block.expanded {
         Icon::ChevronDown
     } else {
         Icon::ChevronRight
     };
-    let border_col = match summary.outcome {
-        TurnOutcome::Failed => tokens.danger,
-        TurnOutcome::Interrupted => tokens.warning,
-        _ if summary.has_failed_checks() => tokens.warning,
-        _ => tokens.border_hairline,
-    };
-
     let diff_header = match &summary.changes.scope {
         TurnChangesScope::Unavailable { .. } => Some("Diff unavailable".to_string()),
         _ if summary.changes.total_files > 0 => {
@@ -3535,10 +3528,10 @@ fn render_turn_summary(
         .flex_wrap()
         .items_center()
         .gap_2()
-        .px_3()
-        .py_1p5()
+        .px_2p5()
+        .py_1()
         .text_xs()
-        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+        .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
         .on_click(cx.listener(move |app, _ev, _w, cx| {
             app.state.toggle_turn_summary(block_idx);
             cx.notify();
@@ -3567,18 +3560,17 @@ fn render_turn_summary(
             )
         });
 
-    if show_check_chips {
+    if show_check_chips && !block.expanded {
         for (cat_idx, (cat_label, kind)) in categories.iter().enumerate() {
             let status = summary.category_status(*kind);
+            if status == zeal_protocol::TurnCategoryStatus::Unrun {
+                continue;
+            }
             let (chip_text, chip_tip, chip_color) =
                 category_chip_text_and_color(cat_label, status, tokens);
             header = header.child(
                 div()
                     .id(("turn-summary-chip", block_idx * 4 + cat_idx))
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(ThemeTokens::color(tokens.bg_pill))
                     .text_color(ThemeTokens::color(chip_color))
                     .tooltip(super::text_tooltip(chip_tip, tokens))
                     .child(chip_text),
@@ -3586,13 +3578,7 @@ fn render_turn_summary(
         }
     }
 
-    let mut card = div()
-        .w_full()
-        .rounded_lg()
-        .border_1()
-        .border_color(ThemeTokens::color(border_col))
-        .bg(ThemeTokens::color(tokens.bg_surface))
-        .child(header);
+    let mut card = div().w_full().child(header);
 
     if block.expanded {
         let mut body =
@@ -3609,12 +3595,8 @@ fn render_turn_summary(
                         div()
                             .id(("turn-summary-cp", block_idx))
                             .cursor_pointer()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                            .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 app.open_checkpoint_in_history(id.clone(), cx);
                             }))
@@ -3649,45 +3631,23 @@ fn render_turn_summary_body(
     block_idx: usize,
     summary: &zeal_protocol::TurnSummary,
     mono_family: &'static str,
-    inside_card: bool,
+    standalone: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::Div {
     use zeal_protocol::{
-        ChangeFileKind, ChangeUnavailableReason, TurnChangesScope, TurnCheckKind, TurnCheckOutcome,
+        ChangeFileKind, ChangeUnavailableReason, TurnChangesScope, TurnCheckOutcome,
         TurnCheckSource, TurnOutcome, TurnPullRequestSource,
     };
 
-    let show_check_chips = !summary.checks.is_empty() || summary.changes.total_files > 0;
-    let categories = [
-        ("Build", TurnCheckKind::Build),
-        ("Lint", TurnCheckKind::Lint),
-        ("Test", TurnCheckKind::Test),
-    ];
-
-    let mut body = if inside_card {
-        div()
-            .px_3()
-            .pt_1p5()
-            .pb_2()
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .text_xs()
-    } else {
-        div()
-            .pl_3()
-            .pt_0p5()
-            .pb_0p5()
-            .border_l_2()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .text_xs()
-    };
+    let mut body = div()
+        .pl(px(if standalone { 52.0 } else { 12.0 }))
+        .pr_2()
+        .py_1()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_xs();
 
     // Outcome reason (Failed / Interrupted).
     if let Some(reason) = &summary.reason {
@@ -3704,25 +3664,11 @@ fn render_turn_summary_body(
     }
 
     // Verification checks section.
-    if show_check_chips {
-        let mut cat_strip = div().flex().flex_wrap().items_center().gap_2();
-        for (cat_label, kind) in categories {
-            let status = summary.category_status(kind);
-            let (_, full_text, col) = category_chip_text_and_color(cat_label, status, tokens);
-            cat_strip = cat_strip.child(
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(ThemeTokens::color(tokens.bg_pill))
-                    .text_color(ThemeTokens::color(col))
-                    .child(full_text),
-            );
-        }
-        let mut checks_col = div().flex().flex_col().gap_1().child(cat_strip);
+    if !summary.checks.is_empty() {
+        let mut checks_col = div().flex().flex_col().gap_1();
         for check in &summary.checks {
             let source_lbl = match check.source {
-                TurnCheckSource::Shell => "shell",
+                TurnCheckSource::Shell => "$",
                 TurnCheckSource::Hook => "hook",
                 TurnCheckSource::Lsp => "lsp",
             };
@@ -3740,9 +3686,7 @@ fn render_turn_summary_body(
                     .gap_2()
                     .child(
                         div()
-                            .px_1p5()
-                            .rounded_sm()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .font_family(mono_family)
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(source_lbl),
                     )
