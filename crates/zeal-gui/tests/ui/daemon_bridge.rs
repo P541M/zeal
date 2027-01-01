@@ -1,14 +1,19 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zeal_core::{BackendRegistry, CoreEngine, EventStore, ZealConfig, ZealPaths};
+use zeal_core::native_agent::NativeAgentBackend;
+use zeal_core::{BackendRegistry, CoreEngine, EventStore, LlmConfig, ZealConfig, ZealPaths};
 use zeal_daemon::{DaemonClient, DaemonServer};
 use zeal_gui::bridge::GuiBridge;
-use zeal_gui::state::GuiState;
+use zeal_gui::state::{ChatBlock, GuiState};
+use zeal_llm::{LlmError, LlmProvider, LlmRequest, LlmStreamEvent};
 use zeal_protocol::{
-    BackendKind, ClientCommand, ClientKind, EventEnvelope, MentionSuggestionKind, ServerEvent,
+    BackendKind, ClientCommand, ClientKind, EventEnvelope, LlmProviderKind, MentionSuggestionKind,
+    ServerEvent,
 };
 
 /// Upper limit for a wait. Waits end as soon as the event arrives; a busy machine
@@ -535,4 +540,155 @@ async fn settings_update_from_gui_hot_reloads_attached_tui_client() {
         .expect("server end")
         .expect("server join")
         .expect("server exit");
+}
+
+/// Streams the chunks that the test releases, until the turn is cancelled.
+struct Released(tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<&'static str>>);
+
+impl LlmProvider for Released {
+    fn kind(&self) -> LlmProviderKind {
+        LlmProviderKind::Anthropic
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _req: LlmRequest,
+        tx: tokio::sync::mpsc::Sender<LlmStreamEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), LlmError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut chunks = self.0.lock().await;
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => return Ok(()),
+                    chunk = chunks.recv() => {
+                        let Some(chunk) = chunk else { return Ok(()) };
+                        let _ = tx.send(LlmStreamEvent::TextDelta(chunk.into())).await;
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Applies events to `state` until `done` holds.
+fn apply_until(bridge: &GuiBridge, state: &mut GuiState, done: impl Fn(&GuiState) -> bool) {
+    recv_gui_until(bridge, EVENT_TIMEOUT, |env| {
+        state.apply_event(env.clone());
+        done(state)
+    });
+}
+
+fn replies(state: &GuiState) -> Vec<&str> {
+    state
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ChatBlock::Assistant { markdown, .. } => Some(markdown.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mid_stream_switch_reconnect_and_stop_keep_text_exact() {
+    let dir = TempDir::new().expect("temp dir");
+    let ws = TempDir::new().expect("ws dir");
+    let ws_str = ws.path().to_string_lossy().into_owned();
+    let paths = test_paths(&dir);
+    paths.ensure_dirs().expect("ensure dirs");
+    let store = Arc::new(EventStore::open(&paths.db_file).expect("open store"));
+    let (release, chunks) = tokio::sync::mpsc::unbounded_channel();
+    let mut registry = BackendRegistry::echo_only();
+    registry.register(Arc::new(NativeAgentBackend::with_provider_override(
+        Arc::clone(&store),
+        LlmConfig::default(),
+        paths.config_dir.clone(),
+        Arc::new(Released(tokio::sync::Mutex::new(chunks))),
+    )));
+    let engine = Arc::new(CoreEngine::with_shared_store(
+        store,
+        ZealConfig::default(),
+        paths.state_dir.clone(),
+        registry,
+        BackendKind::Native,
+    ));
+    let server = DaemonServer::bind(paths.clone(), engine).expect("bind daemon");
+    let shutdown = CancellationToken::new();
+    let server_task = tokio::spawn(server.serve(shutdown.clone()));
+
+    let bridge = GuiBridge::connect_daemon_existing(paths.clone()).expect("connect gui");
+    let create = |title: &str| ClientCommand::CreateSession {
+        account: None,
+        workspace_root: ws_str.clone(),
+        title: Some(title.to_string()),
+        backend: Some(BackendKind::Native),
+        model: None,
+        autonomy_mode: None,
+        acp_agent: None,
+        reasoning_effort: None,
+    };
+    let created = |bridge: &GuiBridge| {
+        let env = recv_gui_until(bridge, EVENT_TIMEOUT, |env| {
+            matches!(env.event, ServerEvent::SessionCreated { .. })
+        });
+        env.session_id
+    };
+    let open = |bridge: &GuiBridge, state: &mut GuiState, session_id: &str| {
+        state.select_session(session_id.to_string());
+        bridge
+            .send(ClientCommand::SubscribeSession {
+                session_id: session_id.to_string(),
+                last_seen_seq: 0,
+            })
+            .expect("subscribe");
+    };
+
+    bridge.send(create("Streaming")).expect("create");
+    let first = created(&bridge);
+    bridge.send(create("Other")).expect("create");
+    let second = created(&bridge);
+
+    let mut state = GuiState::new(ws_str.clone());
+    open(&bridge, &mut state, &first);
+    bridge
+        .send(ClientCommand::SendPrompt {
+            session_id: first.clone(),
+            content: "go".to_string(),
+        })
+        .expect("prompt");
+    release.send("one\n").expect("release");
+    apply_until(&bridge, &mut state, |s| replies(s) == ["one\n"]);
+
+    // Switch away while more arrives, then back.
+    open(&bridge, &mut state, &second);
+    release.send("two\n").expect("release");
+    // The connection still follows the chat, so the window asks for its history again.
+    state.select_session(first.clone());
+    bridge
+        .send(ClientCommand::ResyncSession {
+            session_id: first.clone(),
+        })
+        .expect("resync");
+    apply_until(&bridge, &mut state, |s| {
+        !s.replaying && replies(s) == ["one\ntwo\n"]
+    });
+
+    // A new window on the same running turn.
+    drop(bridge);
+    let bridge = GuiBridge::connect_daemon_existing(paths.clone()).expect("reconnect");
+    let mut state = GuiState::new(ws_str.clone());
+    open(&bridge, &mut state, &first);
+    release.send("three\n").expect("release");
+    apply_until(&bridge, &mut state, |s| {
+        !s.replaying && replies(s) == ["one\ntwo\nthree\n"]
+    });
+
+    let stop = state.stop_turn().expect("running turn");
+    bridge.send(stop).expect("stop");
+    apply_until(&bridge, &mut state, |s| !s.streaming && !s.is_cancelling());
+    assert_eq!(replies(&state), ["one\ntwo\nthree\n"]);
+
+    shutdown.cancel();
+    let _ = server_task.await;
 }
