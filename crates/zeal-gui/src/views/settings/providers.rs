@@ -173,16 +173,23 @@ fn avatar_fill(tone: u8, mode: ThemeMode) -> u32 {
 
 fn account_avatar(
     account: &ProviderAccountInfo,
-    mode: ThemeMode,
+    app: &ZealGuiApp,
     tokens: &ThemeTokens,
 ) -> gpui::Div {
-    let initial = account.avatar_initial.unwrap_or('A').to_string();
+    let initial = account
+        .avatar_initial
+        .filter(|_| !app.state.privacy_mode())
+        .unwrap_or('A')
+        .to_string();
     let circle = div()
         .w(px(20.0))
         .h(px(20.0))
         .flex_shrink_0()
         .rounded_full()
-        .bg(ThemeTokens::color(avatar_fill(account.avatar_tone, mode)))
+        .bg(ThemeTokens::color(avatar_fill(
+            account.avatar_tone,
+            app.state.theme_mode,
+        )))
         .flex()
         .items_center()
         .justify_center()
@@ -564,11 +571,12 @@ fn render_account_branch_row(
                             .flex()
                             .items_start()
                             .gap(px(12.0))
-                            .child(div().pt(px(1.0)).flex_shrink_0().child(account_avatar(
-                                account,
-                                app.state.theme_mode,
-                                tokens,
-                            )))
+                            .child(
+                                div()
+                                    .pt(px(1.0))
+                                    .flex_shrink_0()
+                                    .child(account_avatar(account, app, tokens)),
+                            )
                             .child(identity_block),
                     )
                     .child(right_controls),

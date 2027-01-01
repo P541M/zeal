@@ -58,7 +58,12 @@ pub(super) fn render_branch_picker(
     let unavailable = list.and_then(|list| list.unavailable.clone());
     let project = list.map_or_else(
         || "Branches".to_string(),
-        |list| sanitize_single_line(&list.project),
+        |list| {
+            app.state.shown_project(
+                &app.state.workspace_root,
+                &sanitize_single_line(&list.project),
+            )
+        },
     );
     let project_label = if list.is_some() {
         elide_middle(&project, HEADER_REPO_CHARS)

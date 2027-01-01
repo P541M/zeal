@@ -3,7 +3,7 @@
 //! Only drawn text changes. Commands, stored data and identities keep the real values.
 
 use crate::state::PullReviewState;
-use zeal_protocol::{PullIntent, PullMutationOutcome};
+use zeal_protocol::{PullIntent, PullMutationOutcome, RequestedReviewer};
 
 /// Stands in for a hidden value.
 pub const HIDDEN: &str = "••••";
@@ -45,8 +45,9 @@ pub fn mask_text(text: &str) -> String {
     out.into_iter().collect()
 }
 
-/// Hides account and repository names in the messages of a copy of `review` made for
-/// drawing. The fields its buttons send keep the real values.
+/// Hides account and repository names, reviewer and commenter logins, and the feedback
+/// preview's attributions in a copy of `review` made for drawing. The fields its
+/// buttons send keep the real values.
 pub(crate) fn mask_review_messages(review: &mut PullReviewState) {
     let mut repos: Vec<(String, String)> = review
         .target
@@ -94,6 +95,8 @@ pub(crate) fn mask_review_messages(review: &mut PullReviewState) {
     for error in [
         &mut review.draft.error,
         &mut review.feedback.error,
+        &mut review.checks.message,
+        &mut review.discussion.message,
         &mut mutation.prepare_error,
     ] {
         error.iter_mut().for_each(hide);
@@ -113,6 +116,63 @@ pub(crate) fn mask_review_messages(review: &mut PullReviewState) {
             | PullMutationOutcome::OutcomeUnknown { reason, .. },
         ) => hide(reason),
         None => {}
+    }
+    for log in review.job_logs.values_mut() {
+        log.message.iter_mut().for_each(hide);
+    }
+    if let Some(page) = &mut review.discussion.page {
+        for reviewer in &mut page.requested_reviewers {
+            match reviewer {
+                RequestedReviewer::User { login, .. } => *login = HIDDEN.to_string(),
+                RequestedReviewer::Team { name, slug, .. } => {
+                    *name = HIDDEN.to_string();
+                    *slug = HIDDEN.to_string();
+                }
+            }
+        }
+        let authors = page
+            .reviews
+            .iter_mut()
+            .map(|review| &mut review.author)
+            .chain(page.issue_comments.iter_mut().map(|c| &mut c.author))
+            .chain(
+                page.threads
+                    .iter_mut()
+                    .flat_map(|t| std::iter::once(&mut t.root).chain(&mut t.replies))
+                    .map(|c| &mut c.author),
+            );
+        for author in authors {
+            *author = HIDDEN.to_string();
+        }
+    }
+    if let Some(preview) = &mut review.feedback.preview {
+        for label in &mut preview.source_labels {
+            hide_author(label);
+            hide(label);
+        }
+        // Quoted comment lines start with `>`, so only the headers name an author.
+        preview.quoted_text = preview
+            .quoted_text
+            .split('\n')
+            .map(|line| {
+                let mut line = line.to_string();
+                if line.starts_with("Source: ") {
+                    hide_author(&mut line);
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        hide(&mut preview.quoted_text);
+    }
+}
+
+/// Hides the login after the first " by " of a feedback source label. Logins have no spaces.
+fn hide_author(label: &mut String) {
+    if let Some(at) = label.find(" by ") {
+        let start = at + " by ".len();
+        let end = label[start..].find(' ').map_or(label.len(), |n| start + n);
+        label.replace_range(start..end, HIDDEN);
     }
 }
 
@@ -190,10 +250,12 @@ fn path_end(chars: &[char], from: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{mask_review_messages, mask_text};
+    use super::{HIDDEN, mask_review_messages, mask_text};
     use crate::state::GuiState;
     use zeal_protocol::{
-        PendingPullPreview, PullIntent, PullKey, PullMergeMethod, PullMutationOutcome,
+        BackendKind, DiscussionPage, FeedbackPreview, IssueComment, PendingPullPreview, PullIntent,
+        PullKey, PullMergeMethod, PullMutationOutcome, RequestedReviewer, ReviewComment,
+        ReviewTarget, ReviewThread, SubmittedReview,
     };
 
     #[test]
@@ -222,6 +284,11 @@ mod tests {
         state.active_session_id = Some("s1".to_string());
         let _ = state.open_pull_review(pull.clone());
         let mut review = state.active_review().cloned().expect("review is open");
+        review.target = Some(ReviewTarget {
+            session_id: "s1".to_string(),
+            account_id: "a".to_string(),
+            pull: pull.clone(),
+        });
         let target = review.target.clone();
         review.mutation.preview = Some(PendingPullPreview {
             preview_id: "p".to_string(),
@@ -240,6 +307,95 @@ mod tests {
         review.mutation.last_outcome = Some(PullMutationOutcome::Rejected {
             reason: "A pull request already exists for alexdoe:fix.".to_string(),
         });
+        let reviewer_url = Some("https://github.com/sam-reviewer".to_string());
+        let team_url = Some("https://github.com/orgs/alexdoe/teams/core".to_string());
+        let review_url =
+            Some("https://github.com/alexdoe/atlas/pull/7#pullrequestreview-1".to_string());
+        let comment_url =
+            Some("https://github.com/alexdoe/atlas/pull/7#issuecomment-2".to_string());
+        let thread_root_url =
+            Some("https://github.com/alexdoe/atlas/pull/7#discussion_r3".to_string());
+        let thread_reply_url =
+            Some("https://github.com/alexdoe/atlas/pull/7#discussion_r4".to_string());
+        review.discussion.page = Some(DiscussionPage {
+            page: 1,
+            per_page: 20,
+            has_more: false,
+            truncated: false,
+            requested_reviewers: vec![
+                RequestedReviewer::User {
+                    login: "sam-reviewer".to_string(),
+                    safe_url: reviewer_url.clone(),
+                },
+                RequestedReviewer::Team {
+                    name: "Core Team".to_string(),
+                    slug: "core-team".to_string(),
+                    safe_url: team_url.clone(),
+                },
+            ],
+            reviews: vec![SubmittedReview {
+                id: 1,
+                author: "sam".to_string(),
+                state: "APPROVED".to_string(),
+                body: "Looks good".to_string(),
+                submitted_at: None,
+                dismissed: false,
+                safe_url: review_url.clone(),
+            }],
+            issue_comments: vec![IssueComment {
+                id: 2,
+                author: "sam-reviewer".to_string(),
+                body: "Please check edge cases".to_string(),
+                created_at: None,
+                updated_at: None,
+                safe_url: comment_url.clone(),
+            }],
+            threads: vec![ReviewThread {
+                root: ReviewComment {
+                    id: 3,
+                    in_reply_to_id: None,
+                    author: "sam-reviewer".to_string(),
+                    body: "Root comment".to_string(),
+                    path: "src/lib.rs".to_string(),
+                    line: Some(10),
+                    original_line: Some(10),
+                    outdated: false,
+                    created_at: None,
+                    safe_url: thread_root_url.clone(),
+                },
+                replies: vec![ReviewComment {
+                    id: 4,
+                    in_reply_to_id: Some(3),
+                    author: "sam".to_string(),
+                    body: "Reply comment".to_string(),
+                    path: "src/lib.rs".to_string(),
+                    line: Some(10),
+                    original_line: Some(10),
+                    outdated: false,
+                    created_at: None,
+                    safe_url: thread_reply_url.clone(),
+                }],
+            }],
+        });
+        review.discussion.message = Some("No access to alexdoe/atlas".to_string());
+        review.feedback.preview = Some(FeedbackPreview {
+            preview_id: "fp-1".to_string(),
+            target: target.clone().expect("review target"),
+            head_sha: "abc1234".to_string(),
+            destination_session_id: "s1".to_string(),
+            destination_backend: BackendKind::Claude,
+            destination_model: None,
+            quoted_text: "Source: alexdoe/atlas#7 @ abc1234 — Review by sam (APPROVED)\n\
+                          > Approved by design"
+                .to_string(),
+            source_labels: vec![
+                "Conversation comment by sam-reviewer".to_string(),
+                "Inline comment by sam on src/lib.rs:10".to_string(),
+            ],
+            disclosure: "Selected feedback will be sent to the agent.".to_string(),
+            truncated: false,
+            expires_at_unix: 0,
+        });
         mask_review_messages(&mut review);
 
         let preview = review.mutation.preview.expect("preview");
@@ -247,7 +403,7 @@ mod tests {
             preview.summary,
             "Merge ••••#7 into main via merge (head abc1234)"
         );
-        assert_eq!(preview.account_login, "••••");
+        assert_eq!(preview.account_login, HIDDEN);
         assert_eq!(
             review.mutation.last_outcome,
             Some(PullMutationOutcome::Rejected {
@@ -255,6 +411,59 @@ mod tests {
             })
         );
         assert_eq!(review.target, target);
+
+        let page = review.discussion.page.expect("discussion page");
+        assert_eq!(
+            page.requested_reviewers,
+            vec![
+                RequestedReviewer::User {
+                    login: HIDDEN.to_string(),
+                    safe_url: reviewer_url,
+                },
+                RequestedReviewer::Team {
+                    name: HIDDEN.to_string(),
+                    slug: HIDDEN.to_string(),
+                    safe_url: team_url,
+                },
+            ]
+        );
+        assert_eq!(page.reviews[0].id, 1);
+        assert_eq!(page.reviews[0].author, HIDDEN);
+        assert_eq!(page.reviews[0].safe_url, review_url);
+        assert_eq!(page.issue_comments[0].id, 2);
+        assert_eq!(page.issue_comments[0].author, HIDDEN);
+        assert_eq!(page.issue_comments[0].safe_url, comment_url);
+        assert_eq!(page.threads[0].root.id, 3);
+        assert_eq!(page.threads[0].root.author, HIDDEN);
+        assert_eq!(page.threads[0].root.safe_url, thread_root_url);
+        assert_eq!(page.threads[0].replies[0].id, 4);
+        assert_eq!(page.threads[0].replies[0].author, HIDDEN);
+        assert_eq!(page.threads[0].replies[0].safe_url, thread_reply_url);
+
+        let disc_msg = review.discussion.message.expect("discussion message");
+        assert!(!disc_msg.contains("alexdoe/atlas"), "got: {disc_msg}");
+
+        let feedback_preview = review.feedback.preview.expect("feedback preview");
+        assert_eq!(feedback_preview.preview_id, "fp-1");
+        assert_eq!(
+            feedback_preview.source_labels,
+            vec![
+                format!("Conversation comment by {HIDDEN}"),
+                format!("Inline comment by {HIDDEN} on src/lib.rs:10"),
+            ]
+        );
+        assert!(
+            !feedback_preview.quoted_text.contains("alexdoe")
+                && !feedback_preview.quoted_text.contains("sam"),
+            "got: {}",
+            feedback_preview.quoted_text
+        );
+        // Only the attribution is hidden, not the quoted comment.
+        assert!(
+            feedback_preview
+                .quoted_text
+                .ends_with("> Approved by design")
+        );
     }
 
     #[test]
