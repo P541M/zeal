@@ -12,7 +12,8 @@ use crate::icons::{Icon, lucide_icon};
 use crate::markdown::{CellAlign, InlineSpan, MarkdownBlock, parse_streaming_markdown};
 use crate::settings_model::SettingsSection;
 use crate::state::{
-    ChatBlock, MessageActionKind, ToolActivityGroup, WorkspaceTrustBanner, wrapped_permission_lines,
+    ChatBlock, MessageActionKind, ToolActivityGroup, WorkFold, WorkspaceTrustBanner,
+    wrapped_permission_lines,
 };
 use crate::syntax::{SyntaxLang, highlight_code_block};
 use crate::theme::{ThemeMode, ThemeTokens, font_size, radius, space};
@@ -24,6 +25,7 @@ use gpui::{
     ScrollHandle, SharedString, Styled, StyledText, UnderlineStyle, Window, anchored, canvas,
     deferred, div, point, prelude::*, px, rems,
 };
+use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
 use zeal_protocol::permission::build_permission_view;
@@ -117,6 +119,16 @@ pub(crate) fn render_chat_canvas(
     let now = Instant::now();
     let conversation_focused = app.state.key_target() == KeyTarget::Conversation;
     let live_thinking = app.state.live_thinking_block();
+    let folds = app.state.work_folds();
+    let fold_of: HashMap<usize, &WorkFold> = folds
+        .iter()
+        .flat_map(|fold| {
+            fold.blocks
+                .iter()
+                .chain([&fold.answer])
+                .map(move |&idx| (idx, fold))
+        })
+        .collect();
     for (idx, block) in app.state.blocks.iter().enumerate() {
         let this_seq = app.state.block_seqs.get(idx).copied().unwrap_or(0);
         let menu_open = app
@@ -143,7 +155,47 @@ pub(crate) fn render_chat_canvas(
             && conversation_focused
             && app.state.focused_message_seq == Some(this_seq);
         let reveal_scroll = needs_reveal.then(|| app.chat_scroll.clone());
+        let fold = fold_of.get(&idx).copied();
+        let is_answer = fold.is_some_and(|fold| fold.answer == idx);
+        let hidden = fold.is_some_and(|fold| !fold.expanded) && !is_answer;
+        if let Some(fold) = fold.filter(|fold| fold.blocks.first() == Some(&idx)) {
+            column = column.child(render_work_row(app, fold, tokens, cx));
+        }
+        if let Some(fold) = fold.filter(|_| is_answer) {
+            // The answer's own reasoning is part of the work, above the line.
+            if let ChatBlock::Assistant {
+                thinking,
+                thinking_expanded,
+                ..
+            } = block
+                && fold.expanded
+                && !thinking.trim().is_empty()
+            {
+                column = column.child(render_assistant_block(
+                    idx,
+                    thinking,
+                    *thinking_expanded,
+                    "",
+                    false,
+                    None,
+                    app.state.thinking_durations.get(&this_seq).copied(),
+                    &app.state.appearance,
+                    tokens,
+                    LinkUi::new(app, None, cx),
+                    cx,
+                ));
+            }
+            column = column.child(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .flex_shrink_0()
+                    .mt(px(if compact { -4.0 } else { -8.0 }))
+                    .bg(ThemeTokens::color(tokens.border_hairline)),
+            );
+        }
         let element: Option<gpui::AnyElement> = match block {
+            _ if hidden => None,
             ChatBlock::User(text) => {
                 let msg_text = text.clone();
                 let menu_text = text.clone();
@@ -225,6 +277,7 @@ pub(crate) fn render_chat_canvas(
                 markdown,
                 streaming,
             } => {
+                let thinking = if is_answer { "" } else { thinking.as_str() };
                 if is_empty_assistant_block(thinking, markdown, *streaming) && !menu_open {
                     None
                 } else {
@@ -286,6 +339,7 @@ pub(crate) fn render_chat_canvas(
                                     idx + 1,
                                     summary,
                                     false,
+                                    is_answer,
                                     mono_family,
                                     tokens,
                                     cx,
@@ -363,9 +417,19 @@ pub(crate) fn render_chat_canvas(
                 } else {
                     let explained =
                         matches!(app.state.blocks.get(idx + 1), Some(ChatBlock::Recovery(_)));
+                    let timed_above = folds.iter().any(|fold| fold.summary == idx);
                     Some(
-                        render_turn_summary(app, idx, block, explained, mono_family, tokens, cx)
-                            .into_any_element(),
+                        render_turn_summary(
+                            app,
+                            idx,
+                            block,
+                            explained,
+                            timed_above,
+                            mono_family,
+                            tokens,
+                            cx,
+                        )
+                        .into_any_element(),
                     )
                 }
             }
@@ -3406,11 +3470,65 @@ fn render_recovery(
         })
 }
 
+/// The one row that stands for a completed turn's intermediate work.
+fn render_work_row(
+    app: &ZealGuiApp,
+    fold: &WorkFold,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement {
+    let summary_idx = fold.summary;
+    let elapsed = match app.state.blocks.get(summary_idx) {
+        Some(ChatBlock::TurnSummary(turn)) => turn.summary.elapsed_ms,
+        _ => None,
+    };
+    let label = elapsed.map_or_else(
+        || "Worked".to_string(),
+        |ms| format!("Worked for {}", crate::state::format_duration_ms(ms)),
+    );
+    div().flex().child(
+        div()
+            .id(("work-toggle", summary_idx))
+            .tab_index(0)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_1()
+            // The label starts on the answer's text axis.
+            .ml(px(-5.0))
+            .px_1()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus(|s| s.border_color(ThemeTokens::color(tokens.border_focus)))
+            .text_xs()
+            .text_color(ThemeTokens::color(tokens.text_secondary))
+            .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                app.state.toggle_work(summary_idx);
+                cx.notify();
+            }))
+            .child(label)
+            .child(lucide_icon(
+                if fold.expanded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                12.0,
+                tokens.text_secondary,
+            )),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_turn_summary(
     app: &ZealGuiApp,
     block_idx: usize,
     block: &crate::state::TurnSummaryBlock,
     explained_below: bool,
+    timed_above: bool,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
@@ -3418,8 +3536,8 @@ fn render_turn_summary(
     use zeal_protocol::{TurnChangesScope, TurnCheckKind, TurnOutcome};
 
     let summary = &block.summary;
-    let meta_parts =
-        format_turn_usage_segments(&summary.models, summary.elapsed_ms, &summary.usage);
+    let elapsed_ms = summary.elapsed_ms.filter(|_| !timed_above);
+    let meta_parts = format_turn_usage_segments(&summary.models, elapsed_ms, &summary.usage);
     let meta_text = meta_parts.join(" · ");
 
     // Tier 1: Ordinary completed chat reply — quiet borderless single-line muted footer.
@@ -5151,6 +5269,7 @@ mod tests {
                     pull_requests: Vec::new(),
                 },
                 expanded: false,
+                work_expanded: false,
             };
         let make_recovery =
             |turn_seq, kind, reason: &str, has_partial_output, had_side_effects| RecoveryBlock {
