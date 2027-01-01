@@ -660,6 +660,51 @@ pub async fn probe_cli(
     let result = match backend {
         BackendKind::Codex => probe_codex_cli(program, ctx, on_sign_in).await,
         BackendKind::Claude => probe_claude_cli(program, ctx, on_sign_in).await,
+        BackendKind::Acp => {
+            let models_args = ["models".into()];
+            let usage_args = ["usage".into(), "--json".into()];
+            let (catalog, usage) = tokio::join!(
+                read_cli_output(backend, program, &models_args, ctx, Stdio::null()),
+                read_cli_output(backend, program, &usage_args, ctx, Stdio::null())
+            );
+            let models = catalog
+                .filter(|o| o.success)
+                .map(|o| agy_models(&o.stdout))
+                .filter(|m| !m.is_empty());
+            let windows = usage
+                .filter(|o| o.success)
+                .and_then(|o| serde_json::from_str::<Value>(&o.stdout).ok())
+                .and_then(|v| v["response"].as_str().map(agy_windows))
+                .unwrap_or_default();
+            let mut accounts = Vec::new();
+            let sign_in = if windows.is_empty() {
+                CliSignIn::Unknown
+            } else {
+                accounts.push(ProviderAccountInfo {
+                    masked_identity: "Antigravity".into(),
+                    avatar_initial: Some('A'),
+                    avatar_tone: 0,
+                    auth_method: CliAuthMethod::Other,
+                    plan: None,
+                    in_use: true,
+                    quota_status: ProviderQuotaStatus::Reported,
+                    quota_windows: windows,
+                    quota_updated_at_unix: Some(current_unix_secs()),
+                });
+                CliSignIn::SignedIn {
+                    method: CliAuthMethod::Other,
+                }
+            };
+            on_sign_in(sign_in, None);
+            CliProbe {
+                sign_in,
+                account: None,
+                accounts,
+                version: None,
+                incompatible: false,
+                models: Some(models.ok_or(ModelListError::Failed)),
+            }
+        }
         _ => CliProbe {
             sign_in: CliSignIn::Unknown,
             account: None,
@@ -770,6 +815,7 @@ pub(crate) fn build_cli_command(
     let env = match backend {
         BackendKind::Codex => codex_child_env(vars, ctx.config_dir.as_deref()),
         BackendKind::Claude => claude_child_env(vars, ctx.config_dir.as_deref()),
+        BackendKind::Acp => crate::acp::acp_child_env("agy", vars, Vec::new()),
         _ => vars,
     };
     cmd.env_clear();
@@ -2025,4 +2071,75 @@ const fn codex_succeeded() -> LoginOutcome {
     LoginOutcome::Succeeded(CliSignIn::SignedIn {
         method: CliAuthMethod::Subscription,
     })
+}
+
+fn agy_models(output: &str) -> Vec<AdvertisedModel> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (id, name) = line.split_once('\t')?;
+            if id.is_empty()
+                || id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
+                || name.trim().is_empty()
+                || name.len() > 160
+                || name.contains(char::is_control)
+            {
+                return None;
+            }
+            Some(AdvertisedModel {
+                id: id.into(),
+                display_name: name.into(),
+                description: String::new(),
+                is_default: false,
+                reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                input_modalities: vec![],
+                context_window_tokens: None,
+            })
+        })
+        .take(128)
+        .collect()
+}
+
+fn agy_windows(output: &str) -> Vec<ProviderQuotaWindow> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let pool = match fields.next()? {
+                "Gemini Models" => "Gemini",
+                "Claude and GPT models" => "Claude/GPT",
+                _ => return None,
+            };
+            let (period, minutes) = match fields.next()? {
+                "Weekly Limit Remaining" => ("week", 10080),
+                "Five Hour Limit Remaining" => ("5h", 300),
+                _ => return None,
+            };
+            let remaining = fields.next()?.strip_suffix('%')?.parse::<u8>().ok()?;
+            Some(ProviderQuotaWindow {
+                label: format!("{pool} {period}"),
+                used_percent: 100u8.checked_sub(remaining)?,
+                window_minutes: Some(minutes),
+                resets_at_unix: None,
+            })
+        })
+        .take(4)
+        .collect()
+}
+
+#[test]
+fn agy_parses_named_limits_and_rejects_invalid_percentages() {
+    assert_eq!(
+        agy_models("bad\ngemini-4-neon-high\tGemini Neon (High)")[0].id,
+        "gemini-4-neon-high"
+    );
+    let windows = agy_windows(
+        "Gemini Models\tWeekly Limit Remaining\t34%\t\nGemini Models\tFive Hour Limit Remaining\t101%\t",
+    );
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].used_percent, 66);
 }

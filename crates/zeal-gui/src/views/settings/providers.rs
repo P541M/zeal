@@ -218,7 +218,7 @@ fn render_quota_readout(
     tokens: &ThemeTokens,
 ) -> gpui::Div {
     let mut col = div().flex().flex_col().gap(px(4.0)).flex_shrink_0();
-    for (w_idx, window) in windows.iter().take(2).enumerate() {
+    for (w_idx, window) in windows.iter().take(4).enumerate() {
         let pct = window.used_percent.min(100);
         let fill_w = (QUOTA_TRACK_WIDTH * f32::from(pct) / 100.0).clamp(0.0, QUOTA_TRACK_WIDTH);
         let tip = quota_window_accessible_text(window, now_unix);
@@ -231,7 +231,11 @@ fn render_quota_readout(
                 .tooltip(crate::views::text_tooltip(tip, tokens))
                 .child(
                     div()
-                        .w(px(46.0))
+                        .w(px(if windows.iter().any(|w| w.label.len() > 8) {
+                            110.
+                        } else {
+                            46.
+                        }))
                         .truncate()
                         .text_size(px(font_size::TRIGGER))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
@@ -666,20 +670,40 @@ fn render_installed_provider_card(
         render_named_accounts(idx, backend, health, locked, now_unix, app, tokens, cx)
     });
 
-    let model_line = provider_model_summary(
-        &row.id,
-        &app.state.settings.parsed_config,
-        &app.state.default_provider_models(),
-    )
-    .or_else(|| {
-        if health.is_none() {
-            Some("Status not checked yet".to_string())
-        } else if login_backend.is_none() {
-            Some("Installed · Sign-in managed by agent CLI".to_string())
-        } else {
-            None
-        }
-    });
+    let catalogs = app.state.default_provider_models();
+    let model_names = catalogs
+        .iter()
+        .find(|p| match &row.id {
+            ProviderId::Claude => p.backend == BackendKind::Claude,
+            ProviderId::Codex => p.backend == BackendKind::Codex,
+            ProviderId::Acp(agent) => agent == "agy" && p.backend == BackendKind::Acp,
+            _ => false,
+        })
+        .and_then(|p| match &p.catalog {
+            zeal_protocol::ModelCatalog::Live { models }
+            | zeal_protocol::ModelCatalog::Stale { models }
+                if !models.is_empty() =>
+            {
+                Some(
+                    models
+                        .iter()
+                        .map(|m| sanitize_single_line(&m.display_name))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            }
+            _ => None,
+        });
+    let model_line = provider_model_summary(&row.id, &app.state.settings.parsed_config, &catalogs)
+        .or_else(|| {
+            if health.is_none() {
+                Some("Status not checked yet".to_string())
+            } else if login_backend.is_none() {
+                Some("Installed · Sign-in managed by agent CLI".to_string())
+            } else {
+                None
+            }
+        });
 
     let setup_panel = health.and_then(|entry| {
         crate::views::provider_login::render_cli_setup_panel(
@@ -802,6 +826,10 @@ fn render_installed_provider_card(
                         .when_some(model_line, |col, line| {
                             col.child(
                                 div()
+                                    .id(("provider-models", idx))
+                                    .when_some(model_names, |el, names| {
+                                        el.tooltip(crate::views::text_tooltip(names, tokens))
+                                    })
                                     .truncate()
                                     .text_size(px(font_size::TRIGGER))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
@@ -938,7 +966,7 @@ fn render_installed_provider_card(
         );
 
     let acp_detail = match &row.id {
-        ProviderId::Acp(agent) => {
+        ProviderId::Acp(agent) if agent != "agy" => {
             let protocol = crate::models::acp_agent_protocol_detail(agent);
             let detail_text = match health.and_then(|h| h.detail.as_deref()) {
                 Some(d) if !d.trim().is_empty() => {

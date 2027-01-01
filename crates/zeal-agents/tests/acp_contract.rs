@@ -93,6 +93,12 @@ async fn acp_client_streams_recorded_turn_and_ignores_unknown_updates() {
         if let Some(m) = read_json_line(&mut reader).await {
             sent_clone.lock().expect("lock").push(m);
         }
+        server_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}\n")
+            .await
+            .unwrap();
+        let prompt = read_json_line(&mut reader).await.unwrap();
+        sent_clone.lock().expect("lock").push(prompt);
         for line in &lines[2..] {
             server_write
                 .write_all(format!("{line}\n").as_bytes())
@@ -114,7 +120,10 @@ async fn acp_client_streams_recorded_turn_and_ignores_unknown_updates() {
     run_acp_protocol(
         BufReader::new(client_read),
         client_write,
-        sample_req(PathBuf::from("C:\\repo"), None),
+        BackendTurnRequest {
+            model: Some("gemini-test".into()),
+            ..sample_req(PathBuf::from("C:\\repo"), None)
+        },
         ev_tx,
         on_perm,
         Duration::from_secs(5),
@@ -133,8 +142,10 @@ async fn acp_client_streams_recorded_turn_and_ignores_unknown_updates() {
         sent_msgs[1].get("method").and_then(Value::as_str),
         Some("session/new")
     );
+    assert_eq!(sent_msgs[2]["method"], "session/set_model");
+    assert_eq!(sent_msgs[2]["params"]["modelId"], "gemini-test");
     assert_eq!(
-        sent_msgs[2].get("method").and_then(Value::as_str),
+        sent_msgs[3].get("method").and_then(Value::as_str),
         Some("session/prompt")
     );
 
@@ -156,6 +167,15 @@ async fn acp_client_streams_recorded_turn_and_ignores_unknown_updates() {
     )));
     assert!(events.contains(&BackendEvent::TokenDelta("All ".into())));
     assert!(events.contains(&BackendEvent::TokenDelta("green.".into())));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BackendEvent::UsageUpdated {
+            input_tokens: Some(80),
+            output_tokens: Some(6),
+            cached_tokens: Some(50),
+            ..
+        }
+    )));
     assert_eq!(events.last(), Some(&BackendEvent::TurnCompleted));
 }
 
