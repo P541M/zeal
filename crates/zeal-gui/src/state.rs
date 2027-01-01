@@ -2557,7 +2557,7 @@ pub struct GuiState {
     review_generation: u64,
 }
 
-/// Action buttons exposed on copyable transcript messages.
+/// Action buttons exposed on copyable transcript messages and work disclosures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageActionKind {
     Copy,
@@ -2568,6 +2568,8 @@ pub enum MessageActionKind {
     CopyLink(usize),
     /// Copies the body of the nth code block of the message.
     CopyCode(usize),
+    /// Toggles a completed turn's "Worked for" disclosure (`block_idx` is `fold.summary`).
+    ToggleWork,
 }
 
 /// Which transcript message action currently holds keyboard focus.
@@ -4041,7 +4043,7 @@ impl GuiState {
                 if !self.is_launchpad()
                     && self
                         .focused_message_action
-                        .is_some_and(|f| self.copyable_message_text(f.block_idx).is_some()) =>
+                        .is_some_and(|f| self.is_message_action_valid(f)) =>
             {
                 KeyTarget::MessageAction
             }
@@ -7970,7 +7972,7 @@ impl GuiState {
                 !self.is_launchpad()
                     && self
                         .focused_message_action
-                        .is_some_and(|f| self.copyable_message_text(f.block_idx).is_some())
+                        .is_some_and(|f| self.is_message_action_valid(f))
             }
         }
     }
@@ -8798,28 +8800,67 @@ impl GuiState {
         }
     }
 
-    /// Steps keyboard focus across each message's links, code blocks, Copy and Open in
-    /// Side Chat.
+    /// Whether `focus` still refers to a visible transcript action or work disclosure.
+    fn is_message_action_valid(&self, focus: MessageActionFocus) -> bool {
+        match focus.action {
+            MessageActionKind::ToggleWork => self
+                .work_folds()
+                .iter()
+                .any(|fold| fold.summary == focus.block_idx),
+            _ => self.copyable_message_text(focus.block_idx).is_some(),
+        }
+    }
+
+    /// Visible transcript rows that participate in keyboard action focus, in visual order:
+    /// `(block_idx, is_work_fold)` where `is_work_fold` uses `fold.summary` as `block_idx`.
+    fn focusable_transcript_rows(&self) -> Vec<(usize, bool)> {
+        let folds = self.work_folds();
+        let hidden: HashSet<usize> = folds
+            .iter()
+            .filter(|fold| !fold.expanded)
+            .flat_map(|fold| fold.blocks.iter().copied())
+            .collect();
+        let mut rows = Vec::new();
+        for idx in 0..self.blocks.len() {
+            if let Some(fold) = folds.iter().find(|fold| fold.blocks.first() == Some(&idx)) {
+                rows.push((fold.summary, true));
+            }
+            if !hidden.contains(&idx) && self.copyable_message_text(idx).is_some() {
+                rows.push((idx, false));
+            }
+        }
+        rows
+    }
+
+    /// Steps keyboard focus across each visible "Worked for" disclosure and each message's
+    /// links, code blocks, Copy and Open in Side Chat.
     /// Returns `false` when focus leaves message actions back to the composer.
     pub fn step_message_action_focus(&mut self, backwards: bool) -> bool {
-        let indices = self.actionable_message_indices();
-        if indices.is_empty() {
+        let rows = self.focusable_transcript_rows();
+        if rows.is_empty() {
             self.clear_message_action_focus();
             return false;
         }
-        let actions: Vec<MessageActionFocus> = indices
-            .iter()
-            .flat_map(|&block_idx| {
-                (0..self.message_links(block_idx).len())
-                    .flat_map(|n| [MessageActionKind::Link(n), MessageActionKind::CopyLink(n)])
-                    .chain(
-                        (0..self.message_code_blocks(block_idx).len())
-                            .map(MessageActionKind::CopyCode),
-                    )
-                    .chain([MessageActionKind::Copy, MessageActionKind::OpenInSideChat])
-                    .map(move |action| MessageActionFocus { block_idx, action })
-            })
-            .collect();
+        let mut actions = Vec::new();
+        for (block_idx, is_work) in rows {
+            if is_work {
+                actions.push(MessageActionFocus {
+                    block_idx,
+                    action: MessageActionKind::ToggleWork,
+                });
+            } else {
+                actions.extend(
+                    (0..self.message_links(block_idx).len())
+                        .flat_map(|n| [MessageActionKind::Link(n), MessageActionKind::CopyLink(n)])
+                        .chain(
+                            (0..self.message_code_blocks(block_idx).len())
+                                .map(MessageActionKind::CopyCode),
+                        )
+                        .chain([MessageActionKind::Copy, MessageActionKind::OpenInSideChat])
+                        .map(|action| MessageActionFocus { block_idx, action }),
+                );
+            }
+        }
         let current = self
             .focused_message_action
             .and_then(|cur| actions.iter().position(|&action| action == cur));
@@ -8840,35 +8881,47 @@ impl GuiState {
         }
     }
 
-    /// Moves focus between actionable messages while preserving the focused action kind.
+    /// Moves focus between actionable transcript rows (messages and "Worked for" disclosures)
+    /// while preserving the focused action kind when moving between messages.
     pub fn step_focused_message(&mut self, delta: isize) -> bool {
         let Some(cur) = self.focused_message_action else {
             return false;
         };
-        let indices = self.actionable_message_indices();
-        if indices.is_empty() {
+        let rows = self.focusable_transcript_rows();
+        if rows.is_empty() {
             self.clear_message_action_focus();
             return false;
         }
-        let Some(pos) = indices.iter().position(|&idx| idx == cur.block_idx) else {
+        let cur_is_work = cur.action == MessageActionKind::ToggleWork;
+        let Some(pos) = rows
+            .iter()
+            .position(|&(idx, is_work)| idx == cur.block_idx && is_work == cur_is_work)
+        else {
             self.clear_message_action_focus();
             return false;
         };
-        let next_pos = pos.saturating_add_signed(delta).min(indices.len() - 1);
+        let next_pos = pos.saturating_add_signed(delta).min(rows.len() - 1);
         if next_pos == pos {
             return false;
         }
-        let block_idx = indices[next_pos];
-        let action = match cur.action {
-            MessageActionKind::Link(n) | MessageActionKind::CopyLink(n)
-                if n >= self.message_links(block_idx).len() =>
-            {
-                MessageActionKind::Copy
+        let (block_idx, is_work) = rows[next_pos];
+        let action = if is_work {
+            MessageActionKind::ToggleWork
+        } else {
+            match cur.action {
+                MessageActionKind::ToggleWork => MessageActionKind::Copy,
+                MessageActionKind::Link(n) | MessageActionKind::CopyLink(n)
+                    if n >= self.message_links(block_idx).len() =>
+                {
+                    MessageActionKind::Copy
+                }
+                MessageActionKind::CopyCode(n)
+                    if n >= self.message_code_blocks(block_idx).len() =>
+                {
+                    MessageActionKind::Copy
+                }
+                action => action,
             }
-            MessageActionKind::CopyCode(n) if n >= self.message_code_blocks(block_idx).len() => {
-                MessageActionKind::Copy
-            }
-            action => action,
         };
         self.focused_message_action = Some(MessageActionFocus { block_idx, action });
         self.input_focus = InputFocus::MessageAction;

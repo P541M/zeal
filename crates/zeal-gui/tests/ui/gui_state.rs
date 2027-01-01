@@ -6000,6 +6000,8 @@ fn session() -> GuiState {
 
 #[test]
 fn completed_turn_folds_its_work_behind_one_row() {
+    use zeal_gui::actions::KeyTarget;
+    use zeal_gui::state::{MessageActionFocus, MessageActionKind};
     use zeal_protocol::{ToolCallStatus, TurnOutcome};
     let done = ToolCallStatus::Completed;
 
@@ -6021,15 +6023,89 @@ fn completed_turn_folds_its_work_behind_one_row() {
     assert_eq!((fold.summary, fold.answer), (6, 5));
     assert_eq!(fold.blocks, [1, 2, 3, 4], "chronological, answer excluded");
     assert!(!fold.expanded);
-    // Hidden messages take no keyboard focus.
+    // Hidden messages take no keyboard focus, while the Worked for row stays reachable in
+    // the default (Standard) preset via Tab / Shift+Tab and Up / Down.
     assert_eq!(state.actionable_message_indices(), [0, 5]);
+    assert_eq!(state.key_target(), KeyTarget::Composer);
+    let expected_collapsed = [
+        MessageActionFocus {
+            block_idx: 0,
+            action: MessageActionKind::Copy,
+        },
+        MessageActionFocus {
+            block_idx: 0,
+            action: MessageActionKind::OpenInSideChat,
+        },
+        MessageActionFocus {
+            block_idx: 6,
+            action: MessageActionKind::ToggleWork,
+        },
+        MessageActionFocus {
+            block_idx: 5,
+            action: MessageActionKind::Copy,
+        },
+        MessageActionFocus {
+            block_idx: 5,
+            action: MessageActionKind::OpenInSideChat,
+        },
+    ];
+    for expected in expected_collapsed {
+        assert!(state.step_message_action_focus(false));
+        assert_eq!(state.focused_message_action, Some(expected));
+        assert_eq!(state.key_target(), KeyTarget::MessageAction);
+    }
+    assert!(!state.step_message_action_focus(false));
+    assert_eq!(state.key_target(), KeyTarget::Composer);
 
-    // Opening keeps the reader where the row is.
+    // Shift+Tab from Composer steps back onto the Worked for row before the answer.
+    for expected in [
+        expected_collapsed[4],
+        expected_collapsed[3],
+        expected_collapsed[2],
+    ] {
+        assert!(state.step_message_action_focus(true));
+        assert_eq!(state.focused_message_action, Some(expected));
+        assert_eq!(state.key_target(), KeyTarget::MessageAction);
+    }
+
+    // Opening keeps the reader and keyboard focus where the row is, then Tab enters the work.
     state.toggle_work(6);
     assert!(state.work_folds()[0].expanded);
     assert!(!state.chat_scroll_state.pinned_to_bottom);
+    assert_eq!(state.focused_message_action, Some(expected_collapsed[2]));
+    assert_eq!(state.key_target(), KeyTarget::MessageAction);
     assert_eq!(state.actionable_message_indices(), [0, 1, 3, 5]);
+    assert!(state.step_message_action_focus(false));
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 1,
+            action: MessageActionKind::Copy,
+        })
+    );
+    assert!(state.step_focused_message(-1));
+    assert_eq!(state.focused_message_action, Some(expected_collapsed[2]));
+    assert!(state.step_focused_message(-1));
+    assert_eq!(state.focused_message_action, Some(expected_collapsed[0]));
+    assert!(state.step_focused_message(1));
+    assert_eq!(state.focused_message_action, Some(expected_collapsed[2]));
+    assert!(state.step_focused_message(1));
+    assert_eq!(
+        state.focused_message_action,
+        Some(MessageActionFocus {
+            block_idx: 1,
+            action: MessageActionKind::Copy,
+        })
+    );
+    // Collapsing skips hidden blocks again when stepping down from the Worked for row.
+    assert!(state.step_focused_message(-1));
     state.toggle_work(6);
+    assert!(!state.work_folds()[0].expanded);
+    assert_eq!(state.focused_message_action, Some(expected_collapsed[2]));
+    assert!(state.step_focused_message(1));
+    assert_eq!(state.focused_message_action, Some(expected_collapsed[3]));
+    state.clear_message_action_focus();
+    assert_eq!(state.key_target(), KeyTarget::Composer);
 
     // A jump to a hidden message opens the row, and so does `t` for the answer's reasoning.
     let hidden_seq = state.block_seqs[1];
