@@ -369,6 +369,7 @@ pub struct ZealGuiApp {
     pub(crate) branch_picker_scroll: ScrollHandle,
     /// Scroll handles and last rendered virtualized row sets for Review tabs,
     /// keyed by `(tab_id, ReviewListMode)`.
+    file_scrolls: HashMap<u64, gpui::UniformListScrollHandle>,
     pub(crate) review_list_scrolls:
         HashMap<(u64, crate::right_pane::ReviewListMode), ReviewScrollSlot>,
     pub(crate) opacity_dragging: bool,
@@ -627,6 +628,7 @@ impl ZealGuiApp {
             model_list_scroll: ScrollHandle::new(),
             branch_menu_scroll: ScrollHandle::new(),
             branch_picker_scroll: ScrollHandle::new(),
+            file_scrolls: HashMap::new(),
             review_list_scrolls: HashMap::new(),
             opacity_dragging: false,
             opacity_slider_bounds: Rc::new(RefCell::new(None)),
@@ -3950,6 +3952,59 @@ impl ZealGuiApp {
         cx.notify();
     }
 
+    fn open_chat_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Ok(key) = zeal_protocol::parse_pull_reference(url, None) {
+            let existing = self
+                .state
+                .right_pane
+                .pull_tabs
+                .iter()
+                .find(|(_, tab)| tab.key.identity_key() == key.identity_key())
+                .map(|(&id, _)| id);
+            if let Some(id) = existing {
+                self.activate_right_tab_id(id, cx);
+                self.load_pull_tab(id, zeal_protocol::PullTabSection::Summary, cx);
+                return;
+            }
+            let id = self.state.right_pane.open_new_tab(RightPaneTab::Pull);
+            let section = zeal_protocol::PullTabSection::Summary;
+            self.state.right_pane.pull_tabs.insert(
+                id,
+                crate::right_pane::PullTab {
+                    key,
+                    section,
+                    expanded_file: None,
+                    request_id: 0,
+                    summary: None,
+                    page: None,
+                },
+            );
+            self.activate_right_tab_id(id, cx);
+            self.load_pull_tab(id, section, cx);
+        } else if crate::markdown::file_reference(url).is_some() {
+            if let Some(cmd) = self.state.chat_file_request(url) {
+                self.send(cmd);
+            } else {
+                self.state.status_message = Some("File is outside this checkout.".into());
+            }
+            cx.notify();
+        } else {
+            self.open_web_link(url, cx);
+        }
+    }
+
+    fn load_pull_tab(
+        &mut self,
+        id: u64,
+        section: zeal_protocol::PullTabSection,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.state.request_pull_tab(id, section) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
     /// Opens a web link where the settings say.
     pub(crate) fn open_web_link(&mut self, url: &str, cx: &mut Context<Self>) {
         match self.state.web_link_action(url) {
@@ -4141,6 +4196,7 @@ impl ZealGuiApp {
             return;
         }
         if let Some(removed) = self.state.right_pane.close_tab_id(id) {
+            self.file_scrolls.remove(&id);
             self.review_list_scrolls
                 .retain(|(tab_id, _), _| *tab_id != id);
             if removed.kind == RightPaneTab::Terminal {
@@ -5622,7 +5678,7 @@ impl ZealGuiApp {
                                 if let Some(url) =
                                     self.state.message_links(focused.block_idx).get(n)
                                 {
-                                    self.open_web_link(url, cx);
+                                    self.open_chat_link(url, cx);
                                 }
                             }
                             crate::state::MessageActionKind::CopyLink(n) => {

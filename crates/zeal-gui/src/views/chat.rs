@@ -1723,6 +1723,7 @@ pub(crate) fn code_ref(block_idx: usize, ordinal: usize, code: String) -> LinkRe
 
 /// What the links and code blocks of one rendered message need to show state and act.
 pub(crate) struct LinkUi {
+    pub(super) origin: Option<(String, String)>,
     app: Entity<ZealGuiApp>,
     hovered: Option<(LinkRef, Point<Pixels>)>,
     pinned: Option<LinkRef>,
@@ -1741,6 +1742,7 @@ impl LinkUi {
     ) -> Self {
         Self {
             app: cx.entity(),
+            origin: app.state.pull_origin.clone(),
             hovered: app.hovered_link.clone(),
             pinned: app.pinned_link.clone(),
             focused,
@@ -1762,7 +1764,16 @@ pub(crate) fn render_sanitized_markdown_content(
     let mono_px = appearance.mono_px();
     let mono_family = appearance.mono_font_family();
     let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
-    for (block_idx, block) in parse_sanitized_markdown(markdown).iter().enumerate() {
+    let blocks = if id_prefix.0 == CHAT_MD_ID {
+        crate::markdown::parse_chat(&sanitize_untrusted_text(markdown), links.origin.as_ref())
+    } else if id_prefix.0 == "pull-description"
+        && let Some(origin) = &links.origin
+    {
+        crate::markdown::parse_pull_description(&sanitize_untrusted_text(markdown), origin)
+    } else {
+        parse_sanitized_markdown(markdown)
+    };
+    for (block_idx, block) in blocks.iter().enumerate() {
         container = container.child(render_markdown_block(
             block,
             mono_px,
@@ -2285,7 +2296,7 @@ fn inline_content(
             let links = links.clone();
             move |ix, _w, cx| {
                 if let Some((_, link)) = links.get(ix) {
-                    app.update(cx, |app, cx| app.open_web_link(&link.url, cx));
+                    app.update(cx, |app, cx| app.open_chat_link(&link.url, cx));
                 }
             }
         })
@@ -2350,7 +2361,7 @@ fn inline_content(
                         .on_click(move |_ev, _w, cx| {
                             open_app.update(cx, |app, cx| {
                                 app.pinned_link = None;
-                                app.open_web_link(&open_url, cx);
+                                app.open_chat_link(&open_url, cx);
                             });
                         }),
                     )
