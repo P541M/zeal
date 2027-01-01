@@ -871,7 +871,14 @@ pub(super) fn setting_row(
         .gap_x_3()
         .gap_y_2()
         .child(left)
-        .child(div().flex_shrink_0().max_w_full().child(control))
+        // A value that may wrap is laid out one letter wide.
+        .child(
+            div()
+                .flex_shrink_0()
+                .max_w_full()
+                .whitespace_nowrap()
+                .child(control),
+        )
 }
 
 pub(crate) fn segmented_group(tokens: &ThemeTokens) -> gpui::Div {
