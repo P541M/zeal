@@ -52,6 +52,7 @@ use crate::text_cursor::{
     insert_at_selection, move_selection, selected_range,
 };
 use crate::theme::{SurfaceStyle, ThemeMode, ThemeTokens, parse_hex_rgb, radius};
+use crate::transcript_rows::TranscriptRows;
 use gpui::{
     Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
@@ -346,6 +347,7 @@ pub struct ZealGuiApp {
     /// Scroll position of the text editor in Settings.
     pub(crate) editor_scroll: ScrollHandle,
     pub(crate) chat_scroll: ScrollHandle,
+    pub(crate) transcript_rows: Rc<RefCell<TranscriptRows>>,
     pub(crate) palette_scroll: gpui::UniformListScrollHandle,
     settings_scroll: HashMap<Option<SettingsSection>, ScrollHandle>,
     settings_nav: ScrollHandle,
@@ -603,6 +605,7 @@ impl ZealGuiApp {
             code_cell_width: 7.0,
             editor_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
+            transcript_rows: Rc::default(),
             palette_scroll: gpui::UniformListScrollHandle::new(),
             settings_scroll: SettingsSection::ALL
                 .into_iter()
@@ -794,6 +797,21 @@ impl ZealGuiApp {
         })
     }
 
+    /// One line per prompt with how long its reply took to show. Numbers only.
+    fn log_turn_timing(&mut self) {
+        let Some(t) = self.state.take_turn_timing() else {
+            return;
+        };
+        let ms = |at: Instant| u64::try_from((at - t.sent).as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            turn_seq = t.turn_seq,
+            first_text_ms = t.first_text.map(ms),
+            painted_ms = t.painted.map(ms),
+            completed_ms = t.completed.map(ms),
+            "chat timing"
+        );
+    }
+
     /// Processes events for a short time. Returns `true` if some are left. `unfinished` is
     /// what the call before returned.
     fn drain_bridge_events(&mut self, unfinished: bool, cx: &mut Context<Self>) -> bool {
@@ -827,6 +845,7 @@ impl ZealGuiApp {
                 }
             }
         };
+        self.log_turn_timing();
         self.flush_provider_login_effects(cx);
         if self.state.disconnected.is_none()
             && self.setup_check_started.elapsed() >= Duration::from_secs(10)
@@ -6554,6 +6573,17 @@ impl Render for ZealGuiApp {
         self.reasoning_thumb_anim.settle_if_done(now);
         if self.state.advance_reply_reveal(now) || any_animating {
             window.request_animation_frame();
+        }
+        if self
+            .state
+            .turn_timing
+            .is_some_and(|t| t.first_text.is_some() && t.painted.is_none())
+        {
+            cx.on_next_frame(window, |app, _window, _cx| {
+                if app.state.mark_turn_painted() {
+                    app.log_turn_timing();
+                }
+            });
         }
         let is_resizing = self.resizing_pane.is_some();
         let resizing_left = self.resizing_pane == Some(PaneResizeSide::Left);
