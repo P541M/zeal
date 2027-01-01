@@ -65,6 +65,16 @@ pub(super) struct SettingsSource {
     /// skills that is made at a time.
     applied: Arc<Mutex<String>>,
     changed: Arc<AtomicBool>,
+    /// The last probes of keys and programs. An appearance change reuses them.
+    probes: Arc<Mutex<Option<Probes>>>,
+}
+
+/// What of the settings state is slow to find out: it searches `PATH` and reads the keychain.
+#[derive(Clone)]
+struct Probes {
+    provider_keys: Vec<ProviderKeyStatus>,
+    available_backends: Vec<BackendAvailability>,
+    provider_health: Vec<ProviderHealthEntry>,
 }
 
 impl SettingsSource {
@@ -82,6 +92,7 @@ impl SettingsSource {
             started,
             applied: Arc::new(Mutex::new(applied)),
             changed: Arc::default(),
+            probes: Arc::default(),
         }
     }
 
@@ -238,7 +249,7 @@ impl SettingsChange {
         Ok(self.state(raw, sha256, problem))
     }
 
-    fn state(&self, raw: String, sha256: String, problem: Option<String>) -> SettingsState {
+    fn probe(&self, current_cfg: &ZealConfig) -> Probes {
         let provider_keys = PROVIDERS
             .iter()
             .map(|provider| ProviderKeyStatus {
@@ -253,14 +264,13 @@ impl SettingsChange {
                     }),
             })
             .collect();
-        let current_cfg = self.live.current();
-        let available_backends = probe_available_backends(&current_cfg, &self.source.config_dir);
+        let available_backends = probe_available_backends(current_cfg, &self.source.config_dir);
         let default_backend = current_cfg
             .routing
             .default_backend
             .unwrap_or(self.default_backend);
         let mut provider_health = evaluate_provider_health(
-            &current_cfg,
+            current_cfg,
             default_backend,
             Some(self.source.secrets.as_ref()),
             &self.rate_limits,
@@ -270,6 +280,37 @@ impl SettingsChange {
         if let Some(sign_in) = &self.sign_in {
             sign_in.apply_cached_sign_in(&mut provider_health);
         }
+        Probes {
+            provider_keys,
+            available_backends,
+            provider_health,
+        }
+    }
+
+    fn state(&self, raw: String, sha256: String, problem: Option<String>) -> SettingsState {
+        self.state_with(raw, sha256, problem, None)
+    }
+
+    /// `reuse` are earlier probes that are still good. Without them, this probes.
+    fn state_with(
+        &self,
+        raw: String,
+        sha256: String,
+        problem: Option<String>,
+        reuse: Option<Probes>,
+    ) -> SettingsState {
+        let current_cfg = self.live.current();
+        let probes = reuse.unwrap_or_else(|| self.probe(&current_cfg));
+        *self
+            .source
+            .probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(probes.clone());
+        let Probes {
+            provider_keys,
+            available_backends,
+            provider_health,
+        } = probes;
         let has_prior_sessions = self.store.has_any_sessions().unwrap_or_else(|err| {
             warn!(error = %err, "could not check for existing sessions");
             false
@@ -339,10 +380,19 @@ impl SettingsChange {
             }
         }
         let config = settings::save(&self.path(), raw, expected)?;
+        let mut only_appearance = self.live.current().as_ref().clone();
+        only_appearance.appearance = config.appearance.clone();
+        // Looks change nothing that is probed, and the user waits to see them.
+        let reuse = (only_appearance == config)
+            .then(|| {
+                let probes = self.source.probes.lock();
+                probes.unwrap_or_else(PoisonError::into_inner).clone()
+            })
+            .flatten();
         self.apply(config);
         *applied = sha256_hex(raw.as_bytes());
         // Not read again: the change is made, and clients wait for this.
-        self.announce(self.state(raw.to_string(), applied.clone(), None));
+        self.announce(self.state_with(raw.to_string(), applied.clone(), None, reuse));
         Ok(())
     }
 
