@@ -91,6 +91,14 @@ const RIGHT_PANE_OPTIONS: &[RightPaneOptionMeta] = &[
 ];
 
 fn tab_meta(tab: RightPaneTab) -> &'static RightPaneOptionMeta {
+    if tab == RightPaneTab::Pull {
+        return &RightPaneOptionMeta {
+            tab: RightPaneTab::Pull,
+            icon: Icon::GitBranch,
+            launcher_label: "Pull request",
+            keycap: "",
+        };
+    }
     RIGHT_PANE_OPTIONS
         .iter()
         .find(|meta| meta.tab == tab)
@@ -862,6 +870,404 @@ pub(crate) fn render_right_pane(
         .into_any_element()
 }
 
+fn render_pull_tab(
+    app: &ZealGuiApp,
+    id: u64,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ZealGuiApp>,
+) -> impl IntoElement + use<> {
+    use zeal_protocol::{PullTabPage, PullTabSection::*};
+    let Some(tab) = app.state.right_pane.pull_tabs.get(&id) else {
+        return div();
+    };
+    let url = tab.key.canonical_url();
+    let section = tab.section;
+    let color = ThemeTokens::color;
+    let muted = color(tokens.text_secondary);
+    let mono = app.state.appearance.mono_font_family();
+    let counts = |added: u64, removed: u64| {
+        div()
+            .flex()
+            .flex_none()
+            .gap_1p5()
+            .font_family(mono)
+            .text_xs()
+            .child(
+                div()
+                    .text_color(color(tokens.success))
+                    .child(format!("+{added}")),
+            )
+            .child(
+                div()
+                    .text_color(color(tokens.danger))
+                    .child(format!("-{removed}")),
+            )
+    };
+    let mut source = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .child(
+            div()
+                .id(("pr-source", id))
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .cursor_pointer()
+                .text_color(muted)
+                .hover(|s| s.text_color(color(tokens.accent)))
+                .child(lucide_icon(Icon::GitBranch, 13.0, tokens.accent))
+                .child(div().truncate().child(format!(
+                    "{}/{} #{} \u{2197}",
+                    tab.key.owner, tab.key.repo, tab.key.number
+                )))
+                .on_click(cx.listener(move |app, _, _, cx| app.open_web_link(&url, cx))),
+        );
+    let mut pane = div()
+        .size_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .text_sm();
+    if let Some(meta) = &tab.summary {
+        let tint = match meta.state.as_str() {
+            "Merged" => tokens.accent,
+            "Open" => tokens.success,
+            "Closed" => tokens.danger,
+            _ => tokens.text_secondary,
+        };
+        source = source.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_color(color(tint))
+                .child(div().size(px(6.)).rounded_full().bg(color(tint)))
+                .child(meta.state.clone()),
+        );
+        let branch = |name: String| {
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(mono)
+                .text_xs()
+                .text_color(muted)
+                .child(name)
+        };
+        pane = pane
+            .child(source)
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(meta.title.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("@{}", meta.author)),
+                    )
+                    .child(div().text_color(muted).child(format!(
+                        "Updated {}",
+                        meta.updated.split('T').next().unwrap_or_default()
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(branch(meta.base.clone()))
+                    .child(lucide_icon(Icon::ArrowLeft, 12., tokens.text_muted))
+                    .child(branch(meta.head.clone()))
+                    .child(div().flex_1())
+                    .child(counts(meta.additions, meta.deletions)),
+            );
+    } else {
+        pane = pane.child(source);
+    }
+    let mut strip = div()
+        .flex()
+        .flex_none()
+        .p_0p5()
+        .rounded_md()
+        .bg(color(tokens.surface_subtle))
+        .text_xs();
+    for (label, target) in [("Summary", Summary), ("Timeline", Timeline), ("Code", Code)] {
+        let text = if target == Code
+            && let Some(meta) = &tab.summary
+        {
+            format!("Code  {}", meta.files)
+        } else {
+            label.into()
+        };
+        strip = strip.child(
+            div()
+                .id((label, id))
+                .flex_1()
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .py_1()
+                .rounded_md()
+                .text_color(muted)
+                .hover(|s| s.text_color(color(tokens.text_primary)))
+                .when(section == target, |el| {
+                    el.bg(color(tokens.surface_active_item))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(tokens.text_primary))
+                })
+                .child(text)
+                .on_click(cx.listener(move |app, _, _, cx| app.load_pull_tab(id, target, cx))),
+        );
+    }
+    let mut body = div()
+        .id((
+            match section {
+                Summary => "pr-summary",
+                Code => "pr-code",
+                Timeline => "pr-timeline",
+            },
+            id,
+        ))
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .pt_1();
+    let more = div()
+        .text_xs()
+        .text_color(muted)
+        .py_2()
+        .child("First 30 entries shown. Open GitHub for the full list.");
+    match &tab.page {
+        None => {
+            body = body.child(
+                super::Loading::inline(
+                    "Loading\u{2026}",
+                    tokens,
+                    app.state.appearance.reduced_motion,
+                )
+                .key(format!("pull-{id}")),
+            )
+        }
+        Some(Err(msg)) => {
+            body = body.child(div().child(msg.clone())).child(
+                div()
+                    .id(("retry-pr", id))
+                    .cursor_pointer()
+                    .text_color(color(tokens.accent))
+                    .child("Retry")
+                    .on_click(cx.listener(move |app, _, _, cx| app.load_pull_tab(id, section, cx))),
+            )
+        }
+        Some(Ok(PullTabPage::Summary(meta))) => {
+            let mut links = chat::LinkUi::new(app, None, cx);
+            links.origin = Some((tab.key.owner.clone(), tab.key.repo.clone()));
+            body = body
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(lucide_icon(Icon::FileText, 13., tokens.text_secondary))
+                        .child("Description"),
+                )
+                .child(chat::render_sanitized_markdown_content(
+                    &meta.body,
+                    &app.state.appearance,
+                    tokens,
+                    ("pull-description", id),
+                    links,
+                ));
+        }
+        Some(Ok(PullTabPage::Timeline(events))) => {
+            if events.is_empty() {
+                body = body.child("No activity yet.");
+            }
+            for event in events {
+                let icon = match event.action.as_str() {
+                    "committed" | "merged" => Icon::GitBranch,
+                    "closed" | "reviewed" => Icon::Check,
+                    _ => Icon::Clock,
+                };
+                let date = event
+                    .date
+                    .replace('T', " ")
+                    .chars()
+                    .take(16)
+                    .collect::<String>();
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .pt_0p5()
+                                .child(lucide_icon(icon, 14., tokens.accent))
+                                .child(
+                                    div()
+                                        .w(px(1.))
+                                        .flex_1()
+                                        .mb_1()
+                                        .bg(color(tokens.border_subtle)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .pb_4()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(event.author.clone()),
+                                        )
+                                        .child(div().text_color(muted).child(event.action.clone())),
+                                )
+                                .when(!event.text.is_empty(), |el| el.child(event.text.clone()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .when(!event.sha.is_empty(), |el| {
+                                            el.child(
+                                                div().font_family(mono).child(event.sha.clone()),
+                                            )
+                                        })
+                                        .child(date),
+                                ),
+                        ),
+                );
+            }
+            if events.len() == 30 {
+                body = body.child(more);
+            }
+        }
+        Some(Ok(PullTabPage::Code(files))) => {
+            if files.is_empty() {
+                body = body.child("No changed files.");
+            }
+            for (idx, file) in files.iter().enumerate() {
+                let open = tab.expanded_file == Some(idx);
+                let (dir, name) = file
+                    .path
+                    .rsplit_once('/')
+                    .unwrap_or(("", file.path.as_str()));
+                body = body.child(
+                    div()
+                        .id(("pr-file", idx))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .gap_2()
+                        .px_1()
+                        .py_2()
+                        .rounded_md()
+                        .hover(|s| s.bg(color(tokens.surface_row_hover)))
+                        .tooltip(text_tooltip(file.path.clone(), tokens))
+                        .child(lucide_icon(
+                            if open {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            12.,
+                            tokens.text_secondary,
+                        ))
+                        .child(lucide_icon(Icon::FileDiff, 14., tokens.accent))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .child(div().truncate().child(name.to_string()))
+                                .when(!dir.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(dir.to_string()),
+                                    )
+                                }),
+                        )
+                        .child(counts(file.additions, file.deletions))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(tab) = app.state.right_pane.pull_tabs.get_mut(&id) {
+                                tab.expanded_file = (!open).then_some(idx);
+                            }
+                            cx.notify();
+                        })),
+                );
+                if open {
+                    let mut patch = div()
+                        .id(("pull-patch", idx))
+                        .overflow_x_scroll()
+                        .font_family(mono)
+                        .text_xs()
+                        .pl_2()
+                        .pb_2();
+                    for line in file.patch.lines().take(160) {
+                        let tint = match line.as_bytes().first() {
+                            Some(b'+') => tokens.success,
+                            Some(b'-') => tokens.danger,
+                            Some(b'@') => tokens.accent,
+                            _ => tokens.text_secondary,
+                        };
+                        patch = patch.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(color(tint))
+                                .child(line.to_string()),
+                        );
+                    }
+                    if file.patch.is_empty() || file.truncated || file.patch.lines().count() > 160 {
+                        patch = patch.child(
+                            div()
+                                .text_color(muted)
+                                .child("Full diff available on GitHub."),
+                        );
+                    }
+                    body = body.child(patch);
+                }
+            }
+            if files.len() == 30 {
+                body = body.child(more);
+            }
+        }
+    }
+    pane.child(strip).child(body)
+}
 fn render_tool_cell(
     app: &mut ZealGuiApp,
     tab_id: u64,
@@ -887,6 +1293,7 @@ fn render_tool_cell(
         RightPaneTab::Files => {
             render_files_tab(app, tab_id, cell_width, tokens, cx).into_any_element()
         }
+        RightPaneTab::Pull => render_pull_tab(app, tab_id, tokens, cx).into_any_element(),
         RightPaneTab::Checkpoints => render_checkpoints_tab(app, tokens, cx).into_any_element(),
         RightPaneTab::Terminal => render_terminal_tab(app, tab_id, tokens, cx).into_any_element(),
         RightPaneTab::Browser => render_browser_tab(app, tokens, cx).into_any_element(),
@@ -4631,6 +5038,37 @@ fn render_files_tab(
     else {
         return div().flex_1().into_any_element();
     };
+    let file_scroll = app.file_scrolls.entry(tab_id).or_default();
+    if let Some(line) = app
+        .state
+        .right_pane
+        .files_mut(tab_id)
+        .and_then(|f| f.reveal_line.take())
+        && let Some(pos) = rows.iter().position(|row| row.line == line)
+    {
+        file_scroll.scroll_to_item(pos, gpui::ScrollStrategy::Center);
+        if let Some(files) = app.state.right_pane.files(tab_id)
+            && files.selected_lines.is_some()
+        {
+            let generation = files.generation;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(files) = app.state.right_pane.files_mut(tab_id)
+                        && files.generation == generation
+                        && files.selected_lines == Some((line, line))
+                    {
+                        files.selected_lines = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+    let file_scroll = file_scroll.clone();
     let app = &*app;
     let Some(files) = app.state.right_pane.files(tab_id) else {
         return div().flex_1().into_any_element();
@@ -5229,7 +5667,7 @@ fn render_files_tab(
 
     let viewer_body = if open_path.is_some() {
         uniform_list(
-            "file-content-list",
+            ("file-content-list", tab_id),
             line_count,
             cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
                 let code_row_height = app.state.appearance.mono_row_height_px();
@@ -5320,6 +5758,7 @@ fn render_files_tab(
                     .collect()
             }),
         )
+        .track_scroll(file_scroll)
         .when_some(widest_row, |list, widest| {
             list.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .with_width_from_item(widest)

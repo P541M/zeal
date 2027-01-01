@@ -59,6 +59,151 @@ type OpenFence = (char, usize, usize, Option<String>, Vec<String>);
 /// multi-byte UTF-8 prefixes.
 #[must_use]
 pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
+    parse_document(input, None)
+}
+
+/// Parse a local reference without interpreting a URL or filesystem escape.
+pub(crate) fn file_reference(raw: &str) -> Option<(&str, Option<usize>)> {
+    let (mut path, mut line) = (raw, None);
+    if let Some((p, n)) = raw.rsplit_once("#L") {
+        path = p;
+        line = Some(n.parse().ok()?);
+    } else {
+        for _ in 0..2 {
+            let Some((p, n)) = path.rsplit_once(':') else {
+                break;
+            };
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                break;
+            }
+            line = Some(n.parse().ok()?);
+            path = p;
+        }
+    }
+    let tail = if path.as_bytes().get(1) == Some(&b':')
+        && matches!(path.as_bytes().get(2), Some(b'/' | b'\\'))
+    {
+        &path[2..]
+    } else {
+        path
+    };
+    if line.is_some_and(|n| n == 0 || n > u32::MAX as usize)
+        || tail.starts_with("//")
+        || tail.starts_with("\\\\")
+        || tail.contains([':', '?', '#', '<', '>', '|', '"', '*', '(', ')', '[', ']'])
+        || tail.chars().any(char::is_control)
+        || tail.split(['/', '\\']).any(|p| p == "..")
+    {
+        return None;
+    }
+    let name = tail.rsplit(['/', '\\']).next()?;
+    if matches!(name, "Dockerfile" | "Makefile" | "LICENSE" | "README") {
+        return Some((path, line));
+    }
+    let (_, ext) = name.rsplit_once('.')?;
+    if ext.is_empty() || ext.len() > 16 || !ext.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if !tail.contains(['/', '\\'])
+        && !matches!(
+            ext,
+            "rs" | "toml"
+                | "md"
+                | "js"
+                | "ts"
+                | "tsx"
+                | "jsx"
+                | "json"
+                | "py"
+                | "css"
+                | "html"
+                | "yaml"
+                | "yml"
+                | "go"
+                | "txt"
+                | "lock"
+                | "sh"
+                | "ps1"
+                | "c"
+                | "cpp"
+                | "h"
+        )
+    {
+        return None;
+    }
+    Some((path, line))
+}
+
+#[derive(Clone, Copy)]
+struct References<'a> {
+    origin: Option<&'a (String, String)>,
+    local: bool,
+}
+impl References<'_> {
+    fn link(self, word: &str, prefix: &str) -> Option<String> {
+        use zeal_protocol::PullKey;
+        if word.starts_with("https://github.com/") {
+            return zeal_core::web_link(word);
+        }
+        if self.local && file_reference(word).is_some() {
+            return Some(word.into());
+        }
+        if let Some((slug, num)) = word.split_once('#') {
+            let number: u64 = num.parse().ok()?;
+            if number == 0 {
+                return None;
+            }
+            let (owner, repo) = if slug.is_empty() {
+                let (o, r) = self.origin?;
+                (o.as_str(), r.as_str())
+            } else {
+                slug.split_once('/')?
+            };
+            if !PullKey::is_valid_segment(owner) || !PullKey::is_valid_segment(repo) {
+                return None;
+            }
+            let route = match prefix.to_ascii_lowercase().as_str() {
+                "pr" | "pull" => "pull",
+                "issue" => "issues",
+                _ if !slug.is_empty() || !self.local => "issues",
+                _ => return None,
+            };
+            return Some(format!(
+                "https://github.com/{owner}/{repo}/{route}/{number}"
+            ));
+        }
+        if (7..=40).contains(&word.len())
+            && word.bytes().all(|c| c.is_ascii_hexdigit())
+            && (word.len() == 40 || prefix.eq_ignore_ascii_case("commit"))
+        {
+            let (o, r) = self.origin?;
+            return Some(format!("https://github.com/{o}/{r}/commit/{word}"));
+        }
+        None
+    }
+}
+
+pub(crate) fn parse_chat(input: &str, origin: Option<&(String, String)>) -> Vec<MarkdownBlock> {
+    parse_document(
+        input,
+        Some(References {
+            origin,
+            local: true,
+        }),
+    )
+}
+
+pub(crate) fn parse_pull_description(input: &str, origin: &(String, String)) -> Vec<MarkdownBlock> {
+    parse_document(
+        input,
+        Some(References {
+            origin: Some(origin),
+            local: false,
+        }),
+    )
+}
+
+fn parse_document(input: &str, refs: Option<References<'_>>) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut paragraph_lines: Vec<&str> = Vec::new();
     let mut fence: Option<OpenFence> = None;
@@ -84,7 +229,7 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
         }
 
         if let Some((fence_char, fence_len, lang)) = parse_opening_fence(line) {
-            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_paragraph(&mut paragraph_lines, &mut blocks, refs);
             fence = Some((
                 fence_char,
                 fence_len,
@@ -102,13 +247,18 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
             && cells.len() <= header.len()
         {
             cells.resize(header.len(), String::new());
-            rows.push(cells.iter().map(|cell| parse_inline_spans(cell)).collect());
+            rows.push(
+                cells
+                    .iter()
+                    .map(|cell| parse_inline_spans(cell, refs))
+                    .collect(),
+            );
             in_table = true;
             continue;
         }
 
         if trimmed.is_empty() {
-            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_paragraph(&mut paragraph_lines, &mut blocks, refs);
             continue;
         }
 
@@ -118,10 +268,13 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
             && header.len() == alignments.len()
         {
             paragraph_lines.pop();
-            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_paragraph(&mut paragraph_lines, &mut blocks, refs);
             blocks.push(MarkdownBlock::Table {
                 alignments,
-                header: header.iter().map(|cell| parse_inline_spans(cell)).collect(),
+                header: header
+                    .iter()
+                    .map(|cell| parse_inline_spans(cell, refs))
+                    .collect(),
                 rows: Vec::new(),
             });
             in_table = true;
@@ -129,29 +282,31 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
         }
 
         if is_horizontal_rule(line) {
-            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_paragraph(&mut paragraph_lines, &mut blocks, refs);
             blocks.push(MarkdownBlock::HorizontalRule);
             continue;
         }
 
         if let Some((level, text)) = parse_heading(line) {
-            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_paragraph(&mut paragraph_lines, &mut blocks, refs);
             blocks.push(MarkdownBlock::Heading {
                 level,
-                spans: parse_inline_spans(text),
+                spans: parse_inline_spans(text, refs),
             });
             continue;
         }
 
         if let Some(quote_text) = parse_blockquote(line) {
-            flush_paragraph(&mut paragraph_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Blockquote(parse_inline_spans(quote_text)));
+            flush_paragraph(&mut paragraph_lines, &mut blocks, refs);
+            blocks.push(MarkdownBlock::Blockquote(parse_inline_spans(
+                quote_text, refs,
+            )));
             continue;
         }
 
         if let Some((indent_level, item_text)) = parse_bullet(line) {
-            flush_paragraph(&mut paragraph_lines, &mut blocks);
-            let mut spans = parse_inline_spans(item_text);
+            flush_paragraph(&mut paragraph_lines, &mut blocks, refs);
+            let mut spans = parse_inline_spans(item_text, refs);
             if indent_level > 0 {
                 let prefix = "\u{00a0}\u{00a0}".repeat(indent_level);
                 match spans.first_mut() {
@@ -164,10 +319,10 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
         }
 
         if let Some((number, item_text)) = parse_numbered_item(line) {
-            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            flush_paragraph(&mut paragraph_lines, &mut blocks, refs);
             blocks.push(MarkdownBlock::NumberedItem {
                 number,
-                spans: parse_inline_spans(item_text),
+                spans: parse_inline_spans(item_text, refs),
             });
             continue;
         }
@@ -190,13 +345,17 @@ pub fn parse_streaming_markdown(input: &str) -> Vec<MarkdownBlock> {
             closed: false,
         });
     } else {
-        flush_paragraph(&mut paragraph_lines, &mut blocks);
+        flush_paragraph(&mut paragraph_lines, &mut blocks, refs);
     }
 
     blocks
 }
 
-fn flush_paragraph(lines: &mut Vec<&str>, blocks: &mut Vec<MarkdownBlock>) {
+fn flush_paragraph(
+    lines: &mut Vec<&str>,
+    blocks: &mut Vec<MarkdownBlock>,
+    refs: Option<References<'_>>,
+) {
     if lines.is_empty() {
         return;
     }
@@ -204,7 +363,7 @@ fn flush_paragraph(lines: &mut Vec<&str>, blocks: &mut Vec<MarkdownBlock>) {
     lines.clear();
     let trimmed = joined.trim();
     if !trimmed.is_empty() {
-        blocks.push(MarkdownBlock::Paragraph(parse_inline_spans(trimmed)));
+        blocks.push(MarkdownBlock::Paragraph(parse_inline_spans(trimmed, refs)));
     }
 }
 
@@ -546,7 +705,7 @@ fn parse_inline_link(input: &str, start: usize) -> Option<(String, String, usize
     Some((label.to_string(), url.to_string(), start + consumed))
 }
 
-fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
+fn parse_inline_spans(input: &str, refs: Option<References<'_>>) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
     let mut buf = String::new();
     let mut iter = input.char_indices().peekable();
@@ -579,7 +738,19 @@ fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
                 {
                     inner = &inner[1..inner.len() - 1];
                 }
-                spans.push(InlineSpan::Code(inner.to_string()));
+                if let Some(url) = refs.filter(|r| r.local).and_then(|r| {
+                    r.link(
+                        inner,
+                        input[..idx].split_whitespace().next_back().unwrap_or(""),
+                    )
+                }) {
+                    spans.push(InlineSpan::Link {
+                        label: inner.into(),
+                        url,
+                    });
+                } else {
+                    spans.push(InlineSpan::Code(inner.to_string()));
+                }
                 advance_to(&mut iter, close_idx + tick_len);
                 continue;
             }
@@ -595,6 +766,8 @@ fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
             flush_text(&mut buf, &mut spans);
             if let Some(link) = actionable_link(label.clone(), &url) {
                 spans.push(link);
+            } else if refs.is_some_and(|r| r.local) && file_reference(&url).is_some() {
+                spans.push(InlineSpan::Link { label, url });
             } else if is_safe_markdown_url(&url) {
                 // Relative, mail and credentialed targets stay visible and inert.
                 spans.push(InlineSpan::Text(format!("{label} ({url})")));
@@ -646,6 +819,35 @@ fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
             continue;
         }
 
+        // A streaming Markdown destination is inert until its closing parenthesis arrives.
+        if refs.is_some() && ch == '(' && input[..idx].ends_with(']') {
+            buf.push_str(&input[idx..]);
+            break;
+        }
+        if let Some(r) = refs
+            && !ch.is_whitespace()
+            && (idx == 0
+                || input[..idx]
+                    .ends_with(|c: char| c.is_whitespace() || matches!(c, '(' | '\'' | '"')))
+        {
+            let word = input[idx..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(['.', ',', ')', ';', ':', '!', '?', '\'', '"']);
+            let prefix = input[..idx].split_whitespace().next_back().unwrap_or("");
+            if !word.contains(['[', ']', '`'])
+                && let Some(url) = r.link(word, prefix)
+            {
+                flush_text(&mut buf, &mut spans);
+                spans.push(InlineSpan::Link {
+                    label: word.into(),
+                    url,
+                });
+                advance_to(&mut iter, idx + word.len());
+                continue;
+            }
+        }
         buf.push(ch);
     }
 
@@ -662,6 +864,38 @@ fn flush_text(buf: &mut String, spans: &mut Vec<InlineSpan>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_references_respect_fences_and_repository_context() {
+        let origin = ("owner".into(), "repo".into());
+        assert_eq!(
+            markdown_links(&parse_pull_description("Closes #355. src/main.rs", &origin)),
+            ["https://github.com/owner/repo/issues/355"]
+        );
+        let doc = "PR #42, issue #9. commit abcdef0 in src/main.rs:42:3 and [notes](docs/my notes.md) or \x60src/lib.rs\x60\n\x60\x60\x60\nsrc/no.rs\n\x60\x60\x60";
+        assert_eq!(
+            markdown_links(&parse_chat(doc, Some(&origin))),
+            [
+                "https://github.com/owner/repo/pull/42",
+                "https://github.com/owner/repo/issues/9",
+                "https://github.com/owner/repo/commit/abcdef0",
+                "src/main.rs:42:3",
+                "docs/my notes.md",
+                "src/lib.rs"
+            ]
+        );
+        assert_eq!(
+            file_reference(r"C:\repo\src\main.rs:42:3"),
+            Some((r"C:\repo\src\main.rs", Some(42)))
+        );
+        assert!(
+            markdown_links(&parse_chat(
+                "PR #42 #1 ../bad.rs file:///bad.rs [x](src/half.rs",
+                None
+            ))
+            .is_empty()
+        );
+    }
 
     #[test]
     fn parses_headings_lists_bold_code_and_fenced_blocks() {

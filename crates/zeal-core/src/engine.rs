@@ -3307,6 +3307,21 @@ impl CoreEngine {
                 pull_requests::handle_forget_github_account(self, account_id, role).await
             }
 
+            ClientCommand::GetPullTab {
+                request_id,
+                pull,
+                section,
+            } => {
+                let page = self
+                    .github
+                    .pull_tab(&pull, section)
+                    .await
+                    .map_err(|err| crate::github::map_github_error(&err).1);
+                Ok(CommandOutcome::Direct(ServerEvent::PullTab {
+                    request_id,
+                    page,
+                }))
+            }
             ClientCommand::GetPullReviewDetails {
                 request_id,
                 generation,
@@ -4490,15 +4505,24 @@ impl CoreEngine {
                 let store = Arc::clone(&self.store);
                 let broker = Arc::clone(&self.broker);
                 let sid = session_id.clone();
+                let lookup = Arc::clone(&store);
+                let session = blocking(move || lookup.get_session(&sid)).await?;
+                let checkout = match self.resolve_session_worktree(&session).await {
+                    Ok(worktree) => worktree,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
                 let req_path = path.clone();
                 let result = blocking(move || {
-                    let session = store.get_session(&sid)?;
+                    let root = checkout.as_ref().map_or_else(
+                        || Path::new(&session.workspace_root),
+                        |(dir, _)| dir.as_path(),
+                    );
                     let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
                     let latest_globs =
                         store.latest_workspace_protected_globs(&session.workspace_root)?;
                     let globs = workspace_globs(&broker, &trust, latest_globs);
                     Ok(list_workspace_directory(
-                        Path::new(&session.workspace_root),
+                        root,
                         req_path.as_deref(),
                         &broker,
                         &trust.policy.overlay,
@@ -4529,15 +4553,24 @@ impl CoreEngine {
                 let store = Arc::clone(&self.store);
                 let broker = Arc::clone(&self.broker);
                 let sid = session_id.clone();
+                let lookup = Arc::clone(&store);
+                let session = blocking(move || lookup.get_session(&sid)).await?;
+                let checkout = match self.resolve_session_worktree(&session).await {
+                    Ok(worktree) => worktree,
+                    Err(reason) => return Ok(CommandOutcome::Rejected { reason }),
+                };
                 let req_path = path.clone();
                 let result = blocking(move || {
-                    let session = store.get_session(&sid)?;
+                    let root = checkout.as_ref().map_or_else(
+                        || Path::new(&session.workspace_root),
+                        |(dir, _)| dir.as_path(),
+                    );
                     let trust = WorkspaceTrust::evaluate(&store, &session.workspace_root);
                     let latest_globs =
                         store.latest_workspace_protected_globs(&session.workspace_root)?;
                     let globs = workspace_globs(&broker, &trust, latest_globs);
                     Ok(read_workspace_file_bounded(
-                        Path::new(&session.workspace_root),
+                        root,
                         &req_path,
                         start_line,
                         end_line,

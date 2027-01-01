@@ -2903,6 +2903,44 @@ fn a_refused_provider_change_shows_the_provider_that_still_runs() {
 }
 
 #[test]
+fn file_links_wait_for_a_valid_response_and_reuse_the_viewer() {
+    let mut state = recovery_state([]);
+    assert!(state.chat_file_request("../secret.rs").is_none());
+    let open = |state: &mut GuiState, line: usize| {
+        let ClientCommand::ReadWorkspaceFile {
+            request_id,
+            session_id,
+            path,
+            ..
+        } = state
+            .chat_file_request(&format!("src/main.rs:{line}"))
+            .unwrap()
+        else {
+            panic!("expected read")
+        };
+        state.apply_event(env(
+            "s1",
+            0,
+            ServerEvent::WorkspaceFileContent {
+                session_id,
+                path,
+                request_id,
+                start_line: 1,
+                total_lines: 2,
+                content: "one\ntwo".into(),
+                truncated: false,
+            },
+        ));
+    };
+    open(&mut state, 1);
+    let tab = state.right_pane.active_files_tab_id().unwrap();
+    open(&mut state, 2);
+    open(&mut state, 3);
+    assert_eq!(state.right_pane.active_files_tab_id(), Some(tab));
+    assert_eq!(state.right_pane.active_files().selected_lines, Some((2, 2)));
+}
+
+#[test]
 fn a_message_during_a_turn_leaves_running_tools_alone_and_stop_is_sent_once() {
     let mut state = recovery_state([
         user("first"),
