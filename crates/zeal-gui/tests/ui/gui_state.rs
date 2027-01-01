@@ -2958,6 +2958,11 @@ fn file_links_wait_for_a_valid_response_and_reuse_the_viewer() {
     };
     open(&mut state, 1);
     let tab = state.right_pane.active_files_tab_id().unwrap();
+    // The new tab asks for its tree.
+    assert!(matches!(
+        state.take_backend_commands().as_slice(),
+        [ClientCommand::ListWorkspaceFiles { path: None, .. }]
+    ));
     open(&mut state, 2);
     open(&mut state, 3);
     assert_eq!(state.right_pane.active_files_tab_id(), Some(tab));
@@ -5923,4 +5928,16 @@ fn sidebar_session_activity_tracks_independent_chats_approvals_and_reconnect() {
     assert_eq!(state.session_activity("C"), SessionActivity::Paused);
     assert!(state.running_sessions.is_empty());
     assert!(state.approval_sessions.is_empty());
+}
+
+#[test]
+fn chat_link_and_tree_reads_never_share_a_request_id() {
+    let mut state = recovery_state([]);
+    let id = |command: ClientCommand| match command {
+        ClientCommand::ReadWorkspaceFile { request_id, .. } => request_id,
+        _ => panic!("expected read"),
+    };
+    let link = state.chat_file_request("src/main.rs").unwrap();
+    let tree = state.track_file_command(None, link.clone());
+    assert_ne!(id(link), id(tree));
 }

@@ -1198,13 +1198,14 @@ fn pull_tab_page(
     if section == Code {
         return Ok(PullTabPage::Code(
             rows.map(|row| {
-                let (patch, truncated) =
-                    sanitize_multiline_text(row["patch"].as_str().unwrap_or_default(), 12288);
+                let (patch, _) =
+                    sanitize_multiline_text(row["patch"].as_str().unwrap_or_default(), usize::MAX);
+                let (patch, truncated) = truncate_utf8_bytes(&patch, 12288);
                 zeal_protocol::PullTabFile {
                     path: field(row, "/filename"),
                     additions: row["additions"].as_u64().unwrap_or_default(),
                     deletions: row["deletions"].as_u64().unwrap_or_default(),
-                    patch,
+                    patch: patch.to_string(),
                     truncated,
                 }
             })
@@ -3711,6 +3712,11 @@ mod tests {
         .unwrap();
         assert!(matches!(files,zeal_protocol::PullTabPage::Code(rows) if rows[0].path=="a.rs"));
         assert!(pull_tab_page(Timeline, &serde_json::json!({})).is_err());
+        let long = serde_json::json!([{"patch":"x".repeat(12289)}]);
+        assert!(matches!(
+            pull_tab_page(Code, &long),
+            Ok(zeal_protocol::PullTabPage::Code(rows)) if rows[0].truncated
+        ));
     }
 
     #[tokio::test]
