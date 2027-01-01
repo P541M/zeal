@@ -955,6 +955,26 @@ async fn deliberate_input_takes_control_and_hover_does_not() {
 }
 
 #[tokio::test]
+async fn input_while_the_agent_leaves_a_public_page_stops_its_navigation() {
+    let f = Fixture::new();
+    local_server(&f).await;
+    f.open("s1", PUBLIC).await;
+    let browser = f.browser();
+    browser.hold("Page.navigate");
+    let leaves = browser.count("Page.navigate") + 1;
+    let manager = f.manager.clone();
+    let ws = f.ws();
+    let open = tokio::spawn(async move { manager.open("s1", &ws, &page(LOCAL), false).await });
+    browser.wait_count("Page.navigate", leaves).await;
+
+    assert!(f.manager.claim_for_input("s1", &BrowserInput::Back).await);
+    browser.release("Page.navigate");
+    let result = timeout(WAIT, open).await.expect("timeout").expect("join");
+    assert!(matches!(result, Err(BrowserError::TakenOver)), "{result:?}");
+    assert_eq!(browser.count("Page.navigate"), leaves);
+}
+
+#[tokio::test]
 async fn input_of_the_user_waits_for_a_started_click() {
     let f = Fixture::new();
     f.open("s1", PUBLIC).await;

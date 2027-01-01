@@ -1074,6 +1074,10 @@ impl BrowserManager {
                         }
                         left = leave_public_page(&page) => left?,
                     }
+                    // The user may have taken control meanwhile.
+                    if !by_user && self.taken_over(session) {
+                        return Err(BrowserError::TakenOver);
+                    }
                 }
             } else {
                 page.update(|state| {

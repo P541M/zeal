@@ -706,6 +706,8 @@ pub(crate) fn render_browser_tab(
         .when(overflow_open, |tab| {
             let menu = div()
                 .id("browser-overflow-menu")
+                // The page below takes any click that reaches it.
+                .occlude()
                 .absolute()
                 .top(px(38.0))
                 .right(px(8.0))

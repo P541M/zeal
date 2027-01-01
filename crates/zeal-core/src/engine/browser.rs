@@ -37,8 +37,8 @@ use zeal_browser::detect::detect;
 use zeal_browser::manager::{BrowserManager, BrowserOptions, Launcher, PageAction, PageEvent};
 use zeal_browser::url_policy::{PageUrl, display_url, parse_page_url};
 use zeal_protocol::{
-    AutonomyMode, BrowserInput, ClientCommand, EventEnvelope, HookStage, PermissionDecision,
-    ServerEvent,
+    AutonomyMode, BrowserInput, BrowserMouseKind, ClientCommand, EventEnvelope, HookStage,
+    PermissionDecision, ServerEvent,
 };
 use zeal_sandbox::net_policy::{HostPattern, NetDefault};
 
@@ -72,6 +72,16 @@ pub(super) enum UserCommand {
     Input(BrowserInput),
     Watch(bool),
     Close,
+}
+
+fn is_move(command: &UserCommand) -> bool {
+    matches!(
+        command,
+        UserCommand::Input(BrowserInput::Mouse {
+            kind: BrowserMouseKind::Move,
+            ..
+        })
+    )
 }
 
 /// The browsers of one engine.
@@ -236,6 +246,11 @@ impl BrowserService {
         if let Some(waiting) = queues.get_mut(session) {
             if close {
                 waiting.retain(|command| matches!(command, UserCommand::Watch(_)));
+            }
+            // Only the last position counts. Moves over a loading page would fill the queue,
+            // and the click after them would be lost.
+            if is_move(&command) && waiting.back().is_some_and(is_move) {
+                waiting.pop_back();
             }
             if waiting.len() >= COMMAND_CAPACITY {
                 return false;
@@ -1801,6 +1816,49 @@ mod tests {
         })
         .await
         .expect("the queue is dropped");
+    }
+
+    #[tokio::test]
+    async fn pointer_moves_do_not_fill_the_queue() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let service = BrowserService::new(
+            dir.path().to_path_buf(),
+            LiveConfig::new(ZealConfig::default()),
+            Arc::new(NoBrowser),
+            broadcast::channel(EVENT_CAPACITY).0,
+            Arc::new(EventStore::open(&dir.path().join("zeal.db")).expect("db")),
+        );
+        let mouse = |kind, x| {
+            UserCommand::Input(BrowserInput::Mouse {
+                kind,
+                x,
+                y: 0,
+                click_count: 1,
+                page: (1280, 800),
+            })
+        };
+        // Nothing runs before the first await, as while a page loads.
+        assert!(service.queue("s1", mouse(BrowserMouseKind::Down, 0)));
+        for x in 0..200 {
+            assert!(service.queue("s1", mouse(BrowserMouseKind::Move, x)));
+        }
+        assert!(service.queue("s1", mouse(BrowserMouseKind::Up, 199)));
+        let queues = lock(&service.queues);
+        let kinds: Vec<_> = queues["s1"]
+            .iter()
+            .filter_map(|command| match command {
+                UserCommand::Input(BrowserInput::Mouse { kind, x, .. }) => Some((*kind, *x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (BrowserMouseKind::Down, 0),
+                (BrowserMouseKind::Move, 199),
+                (BrowserMouseKind::Up, 199),
+            ]
+        );
     }
 
     #[test]
