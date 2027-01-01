@@ -2548,7 +2548,8 @@ fn render_tool_call_row(
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
     let item = &group.items[item_idx];
-    let standalone = group.items.len() == 1 && item.kind == crate::state::ToolRowKind::Run;
+    let command = item.kind == crate::state::ToolRowKind::Run;
+    let standalone = group.items.len() == 1 && command;
     let (status_icon, status_color, _) = tool_status_visual(item.status, tokens);
     let item_chevron = if item.expanded {
         Icon::ChevronDown
@@ -2656,8 +2657,15 @@ fn render_tool_call_row(
 
         let mut detail_box = div()
             .min_w_0()
-            .pl(px(if standalone { 44.0 } else { 48.0 }))
-            .pr_2()
+            .ml(px(if standalone { 52.0 } else { 48.0 }))
+            .mr_2()
+            .when(command, |el| {
+                el.rounded_md()
+                    .bg(ThemeTokens::color(tokens.bg_code))
+                    .px_3()
+                    .py_2()
+                    .font_family(mono_family)
+            })
             .flex()
             .flex_col()
             .gap_1()
@@ -2669,16 +2677,37 @@ fn render_tool_call_row(
             .as_ref()
             .or_else(|| (!item.target.is_empty()).then_some(&item.target))
         {
+            let mut input = detail.as_str();
+            if command
+                && input.starts_with("cwd: ")
+                && let Some((cwd, line)) = input.split_once('\n')
+            {
+                detail_box = detail_box.child(cwd.to_owned());
+                input = line;
+            }
             detail_box = detail_box.child(
                 div()
+                    .flex()
+                    .gap_2()
                     .font_family(mono_family)
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(detail.clone()),
+                    .when(command, |el| {
+                        el.child(
+                            div()
+                                .text_color(ThemeTokens::color(tokens.accent))
+                                .child("$"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(input.to_owned()),
+                    ),
             );
         }
         if let Some(out) = visible_output {
             detail_box = detail_box.child(div().font_family(mono_family).child(out));
-        } else if item.kind == crate::state::ToolRowKind::Run && !show_truncation_bar {
+        } else if command && !show_truncation_bar {
             match item.status {
                 zeal_protocol::ToolCallStatus::Running => {
                     detail_box = detail_box.child("Waiting for output\u{2026}")
