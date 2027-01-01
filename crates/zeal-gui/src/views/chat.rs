@@ -1723,6 +1723,7 @@ pub(crate) fn code_ref(block_idx: usize, ordinal: usize, code: String) -> LinkRe
 
 /// What the links and code blocks of one rendered message need to show state and act.
 pub(crate) struct LinkUi {
+    pub(super) origin: Option<(String, String)>,
     app: Entity<ZealGuiApp>,
     hovered: Option<(LinkRef, Point<Pixels>)>,
     pinned: Option<LinkRef>,
@@ -1741,6 +1742,7 @@ impl LinkUi {
     ) -> Self {
         Self {
             app: cx.entity(),
+            origin: app.state.pull_origin.clone(),
             hovered: app.hovered_link.clone(),
             pinned: app.pinned_link.clone(),
             focused,
@@ -1762,7 +1764,16 @@ pub(crate) fn render_sanitized_markdown_content(
     let mono_px = appearance.mono_px();
     let mono_family = appearance.mono_font_family();
     let mut container = div().w_full().min_w_0().flex().flex_col().gap_2();
-    for (block_idx, block) in parse_sanitized_markdown(markdown).iter().enumerate() {
+    let blocks = if id_prefix.0 == CHAT_MD_ID {
+        crate::markdown::parse_chat(&sanitize_untrusted_text(markdown), links.origin.as_ref())
+    } else if id_prefix.0 == "pull-description"
+        && let Some(origin) = &links.origin
+    {
+        crate::markdown::parse_pull_description(&sanitize_untrusted_text(markdown), origin)
+    } else {
+        parse_sanitized_markdown(markdown)
+    };
+    for (block_idx, block) in blocks.iter().enumerate() {
         container = container.child(render_markdown_block(
             block,
             mono_px,
@@ -2285,7 +2296,7 @@ fn inline_content(
             let links = links.clone();
             move |ix, _w, cx| {
                 if let Some((_, link)) = links.get(ix) {
-                    app.update(cx, |app, cx| app.open_web_link(&link.url, cx));
+                    app.update(cx, |app, cx| app.open_chat_link(&link.url, cx));
                 }
             }
         })
@@ -2350,7 +2361,7 @@ fn inline_content(
                         .on_click(move |_ev, _w, cx| {
                             open_app.update(cx, |app, cx| {
                                 app.pinned_link = None;
-                                app.open_web_link(&open_url, cx);
+                                app.open_chat_link(&open_url, cx);
                             });
                         }),
                     )
@@ -2545,13 +2556,16 @@ fn tool_status_visual(
 fn render_tool_call_row(
     block_idx: usize,
     item_idx: usize,
-    item: &crate::state::ToolActivityItem,
+    group: &ToolActivityGroup,
     reduced_motion: bool,
     mono_family: &'static str,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    let (status_icon, status_color, status_text) = tool_status_visual(item.status, tokens);
+    let item = &group.items[item_idx];
+    let command = item.kind == crate::state::ToolRowKind::Run;
+    let standalone = group.items.len() == 1 && command;
+    let (status_icon, status_color, _) = tool_status_visual(item.status, tokens);
     let item_chevron = if item.expanded {
         Icon::ChevronDown
     } else {
@@ -2565,63 +2579,57 @@ fn render_tool_call_row(
     let duration_label = item.formatted_duration();
     let row_id = ("tool-call-row", block_idx * 10_000 + item_idx);
 
-    let mut container = div().flex().flex_col().gap_1().child(
-        div()
-            .id(row_id)
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .text_xs()
-            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
-            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                app.state.toggle_tool_item(block_idx, item_idx);
-                cx.notify();
-            }))
-            .child(lucide_icon(item_chevron, 12.0, tokens.text_secondary))
-            .child(lucide_icon(status_icon, 12.0, status_color))
-            .child(
+    let header = div()
+        .id(row_id)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .text_xs()
+        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+        .on_click(cx.listener(move |app, _ev, _w, cx| {
+            app.state.toggle_tool_item(block_idx, item_idx);
+            cx.notify();
+        }))
+        .child(lucide_icon(item_chevron, 12.0, tokens.text_secondary))
+        .child(lucide_icon(status_icon, 12.0, status_color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(ThemeTokens::color(if item.is_error() {
+                    status_color
+                } else {
+                    tokens.text_primary
+                }))
+                .child(row_title),
+        )
+        .when_some(item.result_summary.clone(), |el, summary| {
+            el.child(
                 div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(ThemeTokens::color(tokens.bg_pill))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(item.kind.badge_label()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
+                    .max_w(px(220.0))
                     .truncate()
-                    .text_color(ThemeTokens::color(if item.is_error() {
-                        status_color
-                    } else {
-                        tokens.text_primary
-                    }))
-                    .child(row_title),
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(summary),
             )
-            .when_some(item.result_summary.clone(), |el, summary| {
-                el.child(
-                    div()
-                        .max_w(px(220.0))
-                        .truncate()
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(summary),
-                )
-            })
-            .when_some(duration_label, |el, dur| {
-                el.child(
-                    div()
-                        .font_family(mono_family)
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(dur),
-                )
-            }),
-    );
+        })
+        .when_some(duration_label, |el, dur| {
+            el.child(
+                div()
+                    .font_family(mono_family)
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(dur),
+            )
+        });
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .when(!standalone || !item.expanded, |el| el.child(header));
 
     if item.expanded {
         let total_lines = item.output_line_count();
@@ -2663,76 +2671,77 @@ fn render_tool_call_row(
         };
 
         let mut detail_box = div()
-            .ml_4()
-            .p_2()
-            .rounded_md()
-            .bg(ThemeTokens::color(tokens.bg_code))
+            .min_w_0()
+            .ml(px(if standalone { 52.0 } else { 48.0 }))
+            .mr_2()
+            .when(command, |el| {
+                el.rounded_md()
+                    .bg(ThemeTokens::color(tokens.bg_code))
+                    .px_3()
+                    .py_2()
+                    .font_family(mono_family)
+            })
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_1()
             .text_xs()
-            .child(
+            .text_color(ThemeTokens::color(tokens.text_secondary));
+
+        if let Some(detail) = item
+            .detail
+            .as_ref()
+            .or_else(|| (!item.target.is_empty()).then_some(&item.target))
+        {
+            let mut input = detail.as_str();
+            if command
+                && input.starts_with("cwd: ")
+                && let Some((cwd, line)) = input.split_once('\n')
+            {
+                detail_box = detail_box.child(cwd.to_owned());
+                input = line;
+            }
+            detail_box = detail_box.child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_color(ThemeTokens::color(status_color))
-                            .child(lucide_icon(status_icon, 12.0, status_color))
-                            .child(status_text),
-                    )
-                    .when_some(item.formatted_duration(), |el, dur| {
+                    .font_family(mono_family)
+                    .when(command, |el| {
                         el.child(
                             div()
-                                .font_family(mono_family)
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(dur),
+                                .text_color(ThemeTokens::color(tokens.accent))
+                                .child("$"),
                         )
-                    }),
-            );
-
-        if !item.target.is_empty() {
-            detail_box = detail_box.child(
-                div()
-                    .font_family(mono_family)
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(item.detail.clone().unwrap_or_else(|| item.target.clone())),
-            );
-        } else if let Some(detail) = &item.detail {
-            detail_box = detail_box.child(
-                div()
-                    .font_family(mono_family)
-                    .text_color(ThemeTokens::color(tokens.text_primary))
-                    .child(detail.clone()),
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(ThemeTokens::color(tokens.text_primary))
+                            .child(input.to_owned()),
+                    ),
             );
         }
-
-        if let Some(summary) = &item.result_summary {
-            detail_box = detail_box.child(
-                div()
-                    .text_color(ThemeTokens::color(if item.is_error() {
-                        status_color
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .child(summary.clone()),
-            );
-        }
-
         if let Some(out) = visible_output {
+            detail_box = detail_box.child(div().font_family(mono_family).child(out));
+        } else if command && !show_truncation_bar {
+            match item.status {
+                zeal_protocol::ToolCallStatus::Running => {
+                    detail_box = detail_box.child("Waiting for output\u{2026}")
+                }
+                zeal_protocol::ToolCallStatus::Completed => {
+                    detail_box = detail_box.child("No output reported")
+                }
+                _ => {}
+            }
+        }
+        if let Some(summary) = &item.result_summary
+            && (standalone || item.is_error())
+        {
             detail_box = detail_box.child(
                 div()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(ThemeTokens::color(tokens.border_hairline))
-                    .font_family(mono_family)
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(out),
+                    .when(item.is_error(), |el| {
+                        el.text_color(ThemeTokens::color(status_color))
+                    })
+                    .child(summary.clone()),
             );
         }
 
@@ -3496,19 +3505,12 @@ fn render_turn_summary(
             .into_any_element();
     }
 
-    // Tier 3: Meaningful coding turn — calm collapsible summary card.
+    // Tier 3: Meaningful coding turn — inline work summary.
     let chevron_icon = if block.expanded {
         Icon::ChevronDown
     } else {
         Icon::ChevronRight
     };
-    let border_col = match summary.outcome {
-        TurnOutcome::Failed => tokens.danger,
-        TurnOutcome::Interrupted => tokens.warning,
-        _ if summary.has_failed_checks() => tokens.warning,
-        _ => tokens.border_hairline,
-    };
-
     let diff_header = match &summary.changes.scope {
         TurnChangesScope::Unavailable { .. } => Some("Diff unavailable".to_string()),
         _ if summary.changes.total_files > 0 => {
@@ -3541,10 +3543,10 @@ fn render_turn_summary(
         .flex_wrap()
         .items_center()
         .gap_2()
-        .px_3()
-        .py_1p5()
+        .px_2p5()
+        .py_1()
         .text_xs()
-        .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+        .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
         .on_click(cx.listener(move |app, _ev, _w, cx| {
             app.state.toggle_turn_summary(block_idx);
             cx.notify();
@@ -3573,18 +3575,17 @@ fn render_turn_summary(
             )
         });
 
-    if show_check_chips {
+    if show_check_chips && !block.expanded {
         for (cat_idx, (cat_label, kind)) in categories.iter().enumerate() {
             let status = summary.category_status(*kind);
+            if status == zeal_protocol::TurnCategoryStatus::Unrun {
+                continue;
+            }
             let (chip_text, chip_tip, chip_color) =
                 category_chip_text_and_color(cat_label, status, tokens);
             header = header.child(
                 div()
                     .id(("turn-summary-chip", block_idx * 4 + cat_idx))
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(ThemeTokens::color(tokens.bg_pill))
                     .text_color(ThemeTokens::color(chip_color))
                     .tooltip(super::text_tooltip(chip_tip, tokens))
                     .child(chip_text),
@@ -3592,13 +3593,7 @@ fn render_turn_summary(
         }
     }
 
-    let mut card = div()
-        .w_full()
-        .rounded_lg()
-        .border_1()
-        .border_color(ThemeTokens::color(border_col))
-        .bg(ThemeTokens::color(tokens.bg_surface))
-        .child(header);
+    let mut card = div().w_full().child(header);
 
     if block.expanded {
         let mut body =
@@ -3615,12 +3610,8 @@ fn render_turn_summary(
                         div()
                             .id(("turn-summary-cp", block_idx))
                             .cursor_pointer()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_surface_elevated)))
+                            .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
                             .on_click(cx.listener(move |app, _ev, _w, cx| {
                                 app.open_checkpoint_in_history(id.clone(), cx);
                             }))
@@ -3655,45 +3646,23 @@ fn render_turn_summary_body(
     block_idx: usize,
     summary: &zeal_protocol::TurnSummary,
     mono_family: &'static str,
-    inside_card: bool,
+    standalone: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> gpui::Div {
     use zeal_protocol::{
-        ChangeFileKind, ChangeUnavailableReason, TurnChangesScope, TurnCheckKind, TurnCheckOutcome,
+        ChangeFileKind, ChangeUnavailableReason, TurnChangesScope, TurnCheckOutcome,
         TurnCheckSource, TurnOutcome, TurnPullRequestSource,
     };
 
-    let show_check_chips = !summary.checks.is_empty() || summary.changes.total_files > 0;
-    let categories = [
-        ("Build", TurnCheckKind::Build),
-        ("Lint", TurnCheckKind::Lint),
-        ("Test", TurnCheckKind::Test),
-    ];
-
-    let mut body = if inside_card {
-        div()
-            .px_3()
-            .pt_1p5()
-            .pb_2()
-            .border_t_1()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .text_xs()
-    } else {
-        div()
-            .pl_3()
-            .pt_0p5()
-            .pb_0p5()
-            .border_l_2()
-            .border_color(ThemeTokens::color(tokens.border_hairline))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .text_xs()
-    };
+    let mut body = div()
+        .pl(px(if standalone { 52.0 } else { 12.0 }))
+        .pr_2()
+        .py_1()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_xs();
 
     // Outcome reason (Failed / Interrupted).
     if let Some(reason) = &summary.reason {
@@ -3710,25 +3679,11 @@ fn render_turn_summary_body(
     }
 
     // Verification checks section.
-    if show_check_chips {
-        let mut cat_strip = div().flex().flex_wrap().items_center().gap_2();
-        for (cat_label, kind) in categories {
-            let status = summary.category_status(kind);
-            let (_, full_text, col) = category_chip_text_and_color(cat_label, status, tokens);
-            cat_strip = cat_strip.child(
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(ThemeTokens::color(tokens.bg_pill))
-                    .text_color(ThemeTokens::color(col))
-                    .child(full_text),
-            );
-        }
-        let mut checks_col = div().flex().flex_col().gap_1().child(cat_strip);
+    if !summary.checks.is_empty() {
+        let mut checks_col = div().flex().flex_col().gap_1();
         for check in &summary.checks {
             let source_lbl = match check.source {
-                TurnCheckSource::Shell => "shell",
+                TurnCheckSource::Shell => "$",
                 TurnCheckSource::Hook => "hook",
                 TurnCheckSource::Lsp => "lsp",
             };
@@ -3746,9 +3701,7 @@ fn render_turn_summary_body(
                     .gap_2()
                     .child(
                         div()
-                            .px_1p5()
-                            .rounded_sm()
-                            .bg(ThemeTokens::color(tokens.bg_pill))
+                            .font_family(mono_family)
                             .text_color(ThemeTokens::color(tokens.text_secondary))
                             .child(source_lbl),
                     )
@@ -4040,55 +3993,41 @@ fn render_tool_group(
         .total_duration_ms()
         .map(crate::state::format_duration_ms);
 
-    let quiet_compact = compact && !group.expanded && !group.has_error();
-    let mut card = div()
-        .w_full()
-        .rounded_lg()
-        .when(!quiet_compact, |el| {
-            el.border_1()
-                .border_color(ThemeTokens::color(tokens.border_hairline))
-                .bg(ThemeTokens::color(tokens.bg_surface))
-        })
-        .child(
-            div()
-                .id(("tool-group-header", block_idx))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_2()
-                .when(quiet_compact, |el| el.px_1().py_0p5().rounded_md())
-                .when(!quiet_compact, |el| el.px_3().py_1p5())
-                .text_xs()
-                .text_color(ThemeTokens::color(header_text_color))
-                .hover(|s| {
-                    s.bg(ThemeTokens::color(if quiet_compact {
-                        tokens.surface_subtle
-                    } else {
-                        tokens.bg_surface_elevated
-                    }))
-                })
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.state.toggle_tool_group(block_idx);
-                    cx.notify();
-                }))
-                .child(lucide_icon(chevron_icon, 13.0, tokens.text_secondary))
-                .child(lucide_icon(group_icon, 13.0, icon_color))
-                .child(
+    let mut card = div().w_full().child(
+        div()
+            .id(("tool-group-header", block_idx))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .when(compact, |el| el.py_0p5())
+            .when(!compact, |el| el.py_1())
+            .text_xs()
+            .text_color(ThemeTokens::color(header_text_color))
+            .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
+            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                app.state.toggle_tool_group(block_idx);
+                cx.notify();
+            }))
+            .child(lucide_icon(chevron_icon, 13.0, tokens.text_secondary))
+            .child(lucide_icon(group_icon, 13.0, icon_color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(group.summary_label()),
+            )
+            .when_some(total_dur, |el, dur| {
+                el.child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(group.summary_label()),
+                        .font_family(mono_family)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(dur),
                 )
-                .when_some(total_dur, |el, dur| {
-                    el.child(
-                        div()
-                            .font_family(mono_family)
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(dur),
-                    )
-                }),
-        );
+            }),
+    );
 
     // Keep actionable errors and denials visible directly under a collapsed group header.
     if !group.expanded {
@@ -4147,14 +4086,14 @@ fn render_tool_group(
     }
 
     if group.expanded {
-        let mut rows = div().flex().flex_col().gap_1().px_2().pt_1().pb_2();
+        let mut rows = div().flex().flex_col().gap_1().pt_1().pb_2();
         for entry in group.display_entries() {
             match entry {
                 crate::state::ToolDisplayEntry::Single(item_idx) => {
                     rows = rows.child(render_tool_call_row(
                         block_idx,
                         item_idx,
-                        &group.items[item_idx],
+                        group,
                         reduced_motion,
                         mono_family,
                         tokens,
@@ -4224,7 +4163,7 @@ fn render_tool_group(
                             nested = nested.child(render_tool_call_row(
                                 block_idx,
                                 idx,
-                                &group.items[idx],
+                                group,
                                 reduced_motion,
                                 mono_family,
                                 tokens,
