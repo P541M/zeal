@@ -26,6 +26,8 @@ const POINTER_INTERVAL: Duration = Duration::from_millis(40);
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 /// Pixels of a page that one line of a mouse wheel scrolls.
 const WHEEL_LINE_PX: f32 = 40.0;
+/// Pane width under which the toolbar has no room for every button during a takeover.
+const CROWDED_TOOLBAR_PX: u32 = 360;
 /// Size of the ring around the point that the agent clicked last.
 const CLICK_MARK_PX: f32 = 18.0;
 
@@ -46,9 +48,36 @@ pub(crate) struct BrowserSurface {
     /// Page point of a pressed button.
     pressed: Option<(i32, i32)>,
     last_move: Option<(Instant, (i32, i32))>,
-    last_wheel: Option<Instant>,
-    /// Wheel distance that was not sent yet.
-    wheel: f32,
+    wheel: Wheel,
+    /// Sends what the wheel turned since the last step.
+    wheel_flush: Option<Task<()>>,
+}
+
+/// Collects wheel steps, so that a page gets one at most every `POINTER_INTERVAL`.
+#[derive(Default)]
+struct Wheel {
+    /// Distance that was not sent yet.
+    distance: f32,
+    sent_at: Option<Instant>,
+}
+
+impl Wheel {
+    /// How long until the next step may be sent.
+    fn wait(&self, now: Instant) -> Duration {
+        self.sent_at.map_or(Duration::ZERO, |at| {
+            POINTER_INTERVAL.saturating_sub(now.saturating_duration_since(at))
+        })
+    }
+
+    fn take(&mut self, now: Instant) -> Option<i32> {
+        let dy = self.distance as i32;
+        if dy == 0 {
+            return None;
+        }
+        self.distance = 0.0;
+        self.sent_at = Some(now);
+        Some(dy)
+    }
 }
 
 impl ZealGuiApp {
@@ -105,7 +134,8 @@ impl ZealGuiApp {
         if session_changed {
             surface.pressed = None;
             surface.last_move = None;
-            surface.wheel = 0.0;
+            surface.wheel = Wheel::default();
+            surface.wheel_flush = None;
         }
         let decoded = surface
             .source
@@ -267,21 +297,27 @@ impl ZealGuiApp {
         }
     }
 
-    fn page_wheel(&mut self, event: &ScrollWheelEvent) {
-        let Some((x, y)) = self.page_point(event.position) else {
+    fn page_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let Some(point) = self.page_point(event.position) else {
             return;
         };
         // A page scrolls down for a positive distance, the window for a negative one.
-        self.browser_surface.wheel -= f32::from(event.delta.pixel_delta(px(WHEEL_LINE_PX)).y);
-        let now = Instant::now();
-        let due = self
-            .browser_surface
-            .last_wheel
-            .is_none_or(|at| now.saturating_duration_since(at) >= POINTER_INTERVAL);
-        let dy = self.browser_surface.wheel as i32;
-        if due && dy != 0 {
-            self.browser_surface.last_wheel = Some(now);
-            self.browser_surface.wheel = 0.0;
+        self.browser_surface.wheel.distance -=
+            f32::from(event.delta.pixel_delta(px(WHEEL_LINE_PX)).y);
+        let wait = self.browser_surface.wheel.wait(Instant::now());
+        if wait.is_zero() {
+            self.send_wheel(point);
+        } else if self.browser_surface.wheel_flush.is_none() {
+            self.browser_surface.wheel_flush = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |app, _cx| app.send_wheel(point));
+            }));
+        }
+    }
+
+    fn send_wheel(&mut self, (x, y): (i32, i32)) {
+        self.browser_surface.wheel_flush = None;
+        if let Some(dy) = self.browser_surface.wheel.take(Instant::now()) {
             let page = self.frame_size();
             self.send_page_input(BrowserInput::Wheel { x, y, dy, page });
         }
@@ -557,65 +593,74 @@ pub(crate) fn render_browser_tab(
         );
     }
 
-    toolbar = toolbar
-        .child(
-            tool_icon_button(
-                "browser-tab-console",
-                Icon::SquareTerminal,
-                "Console",
-                sub_tab == BrowserSubTab::Console,
-                true,
-                Some(console_count),
-                tokens,
+    // Both are in the overflow menu too, which must stay in view beside "Resume agent".
+    let crowded = taken_over
+        && app
+            .browser_surface
+            .measured
+            .is_some_and(|(width, _, _)| width < CROWDED_TOOLBAR_PX);
+    if !crowded {
+        toolbar = toolbar
+            .child(
+                tool_icon_button(
+                    "browser-tab-console",
+                    Icon::SquareTerminal,
+                    "Console",
+                    sub_tab == BrowserSubTab::Console,
+                    true,
+                    Some(console_count),
+                    tokens,
+                )
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    let browser = &mut app.state.right_pane.browser;
+                    browser.overflow_open = false;
+                    browser.sub_tab = if browser.sub_tab == BrowserSubTab::Console {
+                        BrowserSubTab::Page
+                    } else {
+                        BrowserSubTab::Console
+                    };
+                    cx.notify();
+                })),
             )
-            .on_click(cx.listener(|app, _ev, _w, cx| {
-                let browser = &mut app.state.right_pane.browser;
-                browser.overflow_open = false;
-                browser.sub_tab = if browser.sub_tab == BrowserSubTab::Console {
-                    BrowserSubTab::Page
-                } else {
-                    BrowserSubTab::Console
-                };
-                cx.notify();
-            })),
+            .child(
+                tool_icon_button(
+                    "browser-tab-network",
+                    Icon::Activity,
+                    "Network",
+                    sub_tab == BrowserSubTab::Network,
+                    true,
+                    Some(network_count),
+                    tokens,
+                )
+                .on_click(cx.listener(|app, _ev, _w, cx| {
+                    let browser = &mut app.state.right_pane.browser;
+                    browser.overflow_open = false;
+                    browser.sub_tab = if browser.sub_tab == BrowserSubTab::Network {
+                        BrowserSubTab::Page
+                    } else {
+                        BrowserSubTab::Network
+                    };
+                    cx.notify();
+                })),
+            );
+    }
+
+    toolbar = toolbar.child(
+        tool_icon_button(
+            "browser-overflow",
+            Icon::Ellipsis,
+            "More browser actions",
+            overflow_open,
+            true,
+            None,
+            tokens,
         )
-        .child(
-            tool_icon_button(
-                "browser-tab-network",
-                Icon::Activity,
-                "Network",
-                sub_tab == BrowserSubTab::Network,
-                true,
-                Some(network_count),
-                tokens,
-            )
-            .on_click(cx.listener(|app, _ev, _w, cx| {
-                let browser = &mut app.state.right_pane.browser;
-                browser.overflow_open = false;
-                browser.sub_tab = if browser.sub_tab == BrowserSubTab::Network {
-                    BrowserSubTab::Page
-                } else {
-                    BrowserSubTab::Network
-                };
-                cx.notify();
-            })),
-        )
-        .child(
-            tool_icon_button(
-                "browser-overflow",
-                Icon::Ellipsis,
-                "More browser actions",
-                overflow_open,
-                true,
-                None,
-                tokens,
-            )
-            .on_click(cx.listener(|app, _ev, _w, cx| {
-                app.state.right_pane.browser.overflow_open =
-                    !app.state.right_pane.browser.overflow_open;
-                cx.notify();
-            })),
-        );
+        .on_click(cx.listener(|app, _ev, _w, cx| {
+            app.state.right_pane.browser.overflow_open =
+                !app.state.right_pane.browser.overflow_open;
+            cx.notify();
+        })),
+    );
 
     let mono_family = app.state.appearance.mono_font_family();
     let body = match sub_tab {
@@ -1048,7 +1093,7 @@ fn render_page(
             cx.listener(|app, ev, _w, _cx| app.page_mouse_up(ev)),
         )
         .on_mouse_move(cx.listener(|app, ev, _w, _cx| app.page_mouse_move(ev)))
-        .on_scroll_wheel(cx.listener(|app, ev, _w, _cx| app.page_wheel(ev)))
+        .on_scroll_wheel(cx.listener(|app, ev, _w, cx| app.page_wheel(ev, cx)))
         .into_any_element()
 }
 
@@ -1108,4 +1153,30 @@ fn render_log(
         );
     }
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fast_wheel_loses_no_distance() {
+        let start = Instant::now();
+        let mut wheel = Wheel::default();
+        let mut sent = Vec::new();
+        // Four steps in 30 ms, as from one flick. The timer sends what they left.
+        for ms in [0, 10, 20, 30] {
+            let now = start + Duration::from_millis(ms);
+            wheel.distance += 120.0;
+            if wheel.wait(now).is_zero() {
+                sent.extend(wheel.take(now));
+            }
+        }
+        assert_eq!(sent, [120]);
+        let last = start + Duration::from_millis(30);
+        assert_eq!(wheel.wait(last), Duration::from_millis(10));
+        sent.extend(wheel.take(last + wheel.wait(last)));
+        assert_eq!(sent, [120, 360]);
+        assert_eq!(wheel.take(last), None);
+    }
 }
