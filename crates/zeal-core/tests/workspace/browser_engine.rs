@@ -834,7 +834,9 @@ impl tracing::Subscriber for Log {
 async fn typed_text_and_query_tokens_are_nowhere() {
     const MARKERS: [&str; 3] = ["TYPEDMARKER", "EXPRMARKER", "QUERYMARKER"];
     let log = Log::default();
-    let _logging = tracing::subscriber::set_default(log.clone());
+    // For the whole process: a subscriber of this thread alone can miss a call site that a
+    // parallel test reached first, which leaves the log empty.
+    tracing::subscriber::set_global_default(log.clone()).expect("only subscriber");
     let url = json!({ "url": "http://a.test/?q=QUERYMARKER#QUERYMARKER" });
     let typed = json!({ "ref": 1, "text": "TYPEDMARKER", "submit": true });
     let script = json!({ "expression": "'EXPRMARKER'" });
