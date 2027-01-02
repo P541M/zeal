@@ -77,6 +77,7 @@ use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, broadcast, mpsc, oneshot}
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
+use zeal_agents::process::resolve_outside_workspaces;
 use zeal_agents::{
     AcpAgentConfig, AcpBackend, AgentBackend, AgentError, BackendEvent, BackendPermissionQuery,
     BackendPermissionReply, BackendTurnRequest, ChildPidCallback, ClaudeCodeBackend,
@@ -159,6 +160,55 @@ impl CliLocks {
     }
 }
 
+/// Runs each turn with the current `[claude]` settings.
+struct ConfiguredClaude {
+    config: LiveConfig,
+    base: ClaudeCodeConfig,
+}
+
+impl AgentBackend for ConfiguredClaude {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Claude
+    }
+
+    fn for_config_dir(&self, dir: &Path) -> Option<Arc<dyn AgentBackend>> {
+        let mut base = self.base.clone();
+        base.config_dir = Some(dir.to_path_buf());
+        Some(Arc::new(Self {
+            config: self.config.clone(),
+            base,
+        }))
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        on_spawn: Option<ChildPidCallback>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let settings = self.config.current();
+        let mut config = self.base.clone();
+        Box::pin(async move {
+            if let Some(binary) = settings.custom_cli_binary(BackendKind::Claude) {
+                // A turn runs in the workspace, so a relative path could start a file from
+                // the repository. Sign-in refuses the same programs.
+                config.binary = resolve_outside_workspaces(
+                    Path::new(binary),
+                    std::slice::from_ref(&req.workspace_root),
+                )
+                .map_err(|err| {
+                    AgentError::SpawnFailed(format!("failed to spawn '{binary}': {err}"))
+                })?;
+            }
+            ClaudeCodeBackend::new(config)
+                .run_turn(req, event_tx, on_permission, on_spawn, cancel)
+                .await
+        })
+    }
+}
+
 /// Runs each turn with the current `[codex]` settings.
 struct ConfiguredCodex {
     config: LiveConfig,
@@ -225,7 +275,8 @@ impl BackendRegistry {
 
     /// Creates a registry pre-populated with [`NativeAgentBackend`],
     /// [`ClaudeCodeBackend`], [`CodexBackend`], and [`EchoBackend`]. They follow changes of
-    /// `config`, whose `[codex]` section applies on top of `codex_config`.
+    /// `config`, whose `[claude]` and `[codex]` sections apply on top of `claude_config`
+    /// and `codex_config`.
     #[must_use]
     pub fn default_all(
         store: Arc<EventStore>,
@@ -243,7 +294,10 @@ impl BackendRegistry {
                 .with_live_config(config.clone(), Arc::clone(&reg.plugin_skills))
                 .with_symbol_indexes(Arc::clone(&reg.symbol_indexes)),
         ));
-        reg.register(Arc::new(ClaudeCodeBackend::new(claude_config)));
+        reg.register(Arc::new(ConfiguredClaude {
+            config: config.clone(),
+            base: claude_config,
+        }));
         reg.register(Arc::new(ConfiguredCodex {
             config: config.clone(),
             base: codex_config,
@@ -8680,6 +8734,65 @@ fn read_workspace_file_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs one turn with `binary` as `[claude] binary` and returns its error.
+    async fn claude_turn_error(binary: &str, workspace: &Path) -> String {
+        let mut config = ZealConfig::default();
+        config.claude.binary = Some(binary.to_string());
+        let backend = ConfiguredClaude {
+            config: LiveConfig::new(config),
+            base: ClaudeCodeConfig::default(),
+        };
+        let req = BackendTurnRequest {
+            session_id: "s".to_string(),
+            workspace_root: workspace.to_path_buf(),
+            prompt: "hi".to_string(),
+            external_session_id: None,
+            model: None,
+            effort: None,
+            project_config_trusted: true,
+            after_tool: None,
+            sandbox_policy: None,
+            protected_globs: Vec::new(),
+            turn_seq: 1,
+            allow_auto_compact: false,
+            external_tools: None,
+            attachments: Vec::new(),
+            bridge_endpoint: None,
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        let deny: PermissionCallback = Arc::new(|_| {
+            Box::pin(async {
+                BackendPermissionReply::Deny {
+                    message: String::new(),
+                }
+            })
+        });
+        backend
+            .run_turn(req, tx, deny, None, CancellationToken::new())
+            .await
+            .expect_err("the program must be refused")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_claude_turn_uses_the_binary_setting_but_never_a_workspace_file() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let planted = workspace.join("claude.exe");
+        std::fs::write(&planted, "").expect("planted");
+        let missing = dir.path().join("missing.exe");
+
+        for (binary, reason) in [
+            (format!(" {} ", missing.display()), "not a file"),
+            ("./claude.exe".to_string(), "relative program path"),
+            (planted.display().to_string(), "inside the workspace"),
+        ] {
+            let err = claude_turn_error(&binary, &workspace).await;
+            assert!(err.contains(binary.trim()) && err.contains(reason), "{err}");
+        }
+    }
 
     #[test]
     fn one_line_redacts_secrets_crossing_the_truncation_boundary() {

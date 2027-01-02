@@ -3,7 +3,7 @@ use crate::fake_login::{
     FAKE_EMAIL, claude_program, codex_program,
 };
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2645,6 +2645,224 @@ async fn account_folder_save_rules_reject_unsafe_paths() {
     ))
     .await;
     assert!(matches!(out, CommandOutcome::Accepted { .. }), "{out:?}");
+
+    engine.shutdown().await;
+}
+
+/// Writes a script that runs `program` with its arguments, since `[claude]` names only a
+/// program.
+fn claude_script(path: &Path, program: &CliProgram) -> PathBuf {
+    let command: String = std::iter::once(program.binary.to_string_lossy().into_owned())
+        .chain(program.extra_args.iter().cloned())
+        .map(|arg| format!("\"{arg}\" "))
+        .collect();
+    #[cfg(windows)]
+    {
+        let path = path.with_extension("cmd");
+        std::fs::write(&path, format!("@{command}%*\r\n")).expect("script");
+        path
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, format!("#!/bin/sh\nexec {command}\"$@\"\n")).expect("script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path.to_path_buf()
+    }
+}
+
+#[tokio::test]
+async fn claude_binary_setting_controls_provider_probes_sign_in_and_updates() {
+    let dir = TempDir::new().unwrap();
+    let config_dir = dir.path().join("config");
+    let state_dir = dir.path().join("state");
+    let db = dir.path().join("events.db");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let missing_claude = dir.path().join("missing-claude-binary");
+    let missing_codex = dir.path().join("missing-codex-binary");
+    let initial_toml = format!(
+        "{DEAD_LLM}\
+         [providers]\ndisabled = [\"acp/agy\"]\n\
+         [claude]\nbinary = {}\n\
+         [codex]\nbinary = {}\n",
+        toml::Value::String(missing_claude.to_string_lossy().into_owned()),
+        toml::Value::String(missing_codex.to_string_lossy().into_owned()),
+    );
+    std::fs::write(config_dir.join("config.toml"), &initial_toml).unwrap();
+    let config = ZealConfig::parse(&config_dir.join("config.toml"), &initial_toml).unwrap();
+
+    let store = EventStore::open(&db).expect("open store");
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let engine = CoreEngine::with_shared_store(
+        Arc::new(store),
+        config,
+        state_dir,
+        BackendRegistry::echo_only(),
+        BackendKind::Claude,
+    )
+    .with_extensions(config_dir.clone(), secrets)
+    .with_cli_sign_in(config_dir);
+
+    let caller = engine.register_caller();
+    let mut rx = engine.subscribe_broadcast();
+
+    // 1) Opening Settings > Providers with [claude] binary pointing to a missing path
+    //    must report Claude unavailable and must never run an installed `claude` on PATH.
+    let CommandOutcome::Direct(ServerEvent::SettingsSnapshot {
+        sha256,
+        available_backends,
+        provider_health,
+        ..
+    }) = engine
+        .handle_command_from_caller(ClientCommand::GetSettings, true, caller.id())
+        .await
+        .expect("get settings")
+    else {
+        panic!("expected SettingsSnapshot");
+    };
+
+    let claude_avail = available_backends
+        .iter()
+        .find(|b| b.backend == BackendKind::Claude)
+        .expect("claude availability");
+    assert!(
+        !claude_avail.available,
+        "missing [claude] binary must not report available"
+    );
+
+    let claude_health = provider_health
+        .iter()
+        .find(|e| e.backend == BackendKind::Claude)
+        .expect("claude health entry");
+    assert!(
+        matches!(
+            claude_health.status,
+            ProviderHealthStatus::Unavailable { .. }
+        ),
+        "expected Unavailable for missing [claude] binary, got {:?}",
+        claude_health.status
+    );
+    assert!(
+        claude_health.accounts.is_empty(),
+        "missing [claude] binary must not report accounts: {:?}",
+        claude_health.accounts
+    );
+    let claude_setup = claude_health.setup.as_ref().expect("claude setup");
+    assert_eq!(claude_setup.state, CliInstallState::Missing);
+    assert!(
+        !claude_setup.runnable,
+        "custom [claude] binary should not offer a generic install"
+    );
+
+    // 2) Pointing [claude] binary at our fake CLI must invalidate cache, run the
+    //    configured binary, and report its account and models.
+    let log = dir.path().join("fake-claude.log");
+    let models_file = dir.path().join("claude-models.json");
+    std::fs::write(
+        &models_file,
+        r#"{"models":[{"value":"claude-fake-custom","displayName":"Fake Custom"}]}"#,
+    )
+    .unwrap();
+    let fake_claude = claude_program(
+        "claude_signed_in",
+        &log,
+        &[("models", models_file.to_string_lossy().into_owned())],
+    );
+    let script = claude_script(&dir.path().join("fake claude"), &fake_claude);
+    let updated_toml = format!(
+        "{DEAD_LLM}\
+         [providers]\ndisabled = [\"acp/agy\"]\n\
+         [claude]\nbinary = {}\n\
+         [codex]\nbinary = {}\n",
+        toml::Value::String(script.to_string_lossy().into_owned()),
+        toml::Value::String(missing_codex.to_string_lossy().into_owned()),
+    );
+    let update_out = engine
+        .handle_command_from_caller(
+            ClientCommand::UpdateSettings {
+                raw_toml: updated_toml.into(),
+                expected_sha256: Some(sha256),
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("update settings");
+    assert!(
+        matches!(update_out, CommandOutcome::Accepted { .. }),
+        "{update_out:?}"
+    );
+
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderModelsUpdated { providers }
+                if providers.iter().any(|p| {
+                    p.backend == BackendKind::Claude
+                        && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "claude-fake-custom"))
+                })
+        )
+    })
+    .await;
+
+    let logged = fake_login::read_log(&log);
+    assert!(
+        logged.iter().any(|entry| entry["is_claude_status"] == true),
+        "expected fake [claude] binary to be invoked for auth status: {logged:?}"
+    );
+    assert!(
+        logged.iter().any(|entry| entry["is_claude_models"] == true),
+        "expected fake [claude] binary to be invoked for models: {logged:?}"
+    );
+
+    // 3) Sign-out uses the configured [claude] binary and formats terminal_command with it.
+    let sign_out_res = engine
+        .handle_command_from_caller(
+            ClientCommand::SignOutProvider {
+                backend: BackendKind::Claude,
+                session_id: None,
+                account: None,
+            },
+            true,
+            caller.id(),
+        )
+        .await
+        .expect("sign out");
+    let CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status }) = sign_out_res else {
+        panic!("expected ProviderLoginUpdated, got {sign_out_res:?}");
+    };
+    let expected_bin = script.to_string_lossy();
+    assert!(
+        status.terminal_command.contains(expected_bin.as_ref()),
+        "expected custom [claude] binary in terminal_command, got {:?}",
+        status.terminal_command
+    );
+
+    recv_until(&mut rx, |env| {
+        matches!(
+            &env.event,
+            ServerEvent::ProviderLoginUpdated { status }
+                if status.backend == BackendKind::Claude
+                    && status.action == ProviderLoginAction::SignOut
+                    && matches!(
+                        status.phase,
+                        ProviderLoginPhase::Succeeded
+                            | ProviderLoginPhase::Unconfirmed
+                            | ProviderLoginPhase::Failed { .. }
+                            | ProviderLoginPhase::Cancelled
+                    )
+        )
+    })
+    .await;
+    let logged_after = fake_login::read_log(&log);
+    assert!(
+        logged_after
+            .iter()
+            .any(|entry| entry["is_claude_logout"] == true),
+        "expected fake [claude] binary to be invoked for logout: {logged_after:?}"
+    );
 
     engine.shutdown().await;
 }

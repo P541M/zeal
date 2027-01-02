@@ -161,17 +161,13 @@ impl SettingsState {
 
 fn probe_available_backends(config: &ZealConfig, probe_dir: &Path) -> Vec<BackendAvailability> {
     let mut out = Vec::new();
+    let claude_bin = config.cli_binary(BackendKind::Claude).unwrap_or("claude");
     out.push(BackendAvailability {
         backend: BackendKind::Claude,
         acp_agent: None,
-        available: find_cli(Path::new("claude"), probe_dir).is_ok(),
+        available: find_cli(Path::new(claude_bin), probe_dir).is_ok(),
     });
-    let codex_bin = config
-        .codex
-        .binary
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("codex");
+    let codex_bin = config.cli_binary(BackendKind::Codex).unwrap_or("codex");
     out.push(BackendAvailability {
         backend: BackendKind::Codex,
         acp_agent: None,
@@ -402,6 +398,7 @@ impl SettingsChange {
         let catalog = load_plugins(&config, &self.source.config_dir);
         self.backends.set_plugin_skills(plugin_skill_dirs(&catalog));
         let previous = self.live.current();
+        let claude_changed = previous.claude != config.claude;
         let codex_changed = previous.codex != config.codex;
         let old_accounts = previous.accounts.clone();
         self.live.replace(config.clone());
@@ -409,8 +406,11 @@ impl SettingsChange {
         if let Some(sign_in) = &self.sign_in {
             sign_in.refresh_api_models(self, false);
         }
+        if claude_changed && let Some(sign_in) = &self.sign_in {
+            sign_in.cli_settings_changed(BackendKind::Claude, Some(self.clone()));
+        }
         if codex_changed && let Some(sign_in) = &self.sign_in {
-            sign_in.codex_changed(Some(self.clone()));
+            sign_in.cli_settings_changed(BackendKind::Codex, Some(self.clone()));
         }
         if old_accounts != config.accounts
             && let Some(sign_in) = &self.sign_in

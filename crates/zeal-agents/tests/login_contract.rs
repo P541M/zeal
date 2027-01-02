@@ -155,6 +155,21 @@ fn terminal_command_formatting() {
         ),
         "claude auth login"
     );
+    let custom_claude = terminal_command(
+        BackendKind::Claude,
+        ProviderLoginMethod::Browser,
+        Some(r"C:\Program Files\Claude\claude.exe"),
+        None,
+    );
+    assert!(custom_claude.contains(r"C:\Program Files\Claude\claude.exe"));
+    assert!(custom_claude.ends_with(" auth login"));
+    let custom_claude_logout = zeal_agents::login::logout_terminal_command(
+        BackendKind::Claude,
+        Some(r"C:\Program Files\Claude\claude.exe"),
+        None,
+    );
+    assert!(custom_claude_logout.contains(r"C:\Program Files\Claude\claude.exe"));
+    assert!(custom_claude_logout.ends_with(" auth logout"));
     assert_eq!(
         terminal_command(BackendKind::Codex, ProviderLoginMethod::Browser, None, None),
         "codex login"
