@@ -1236,61 +1236,98 @@ async fn codex_parses_turn_plan_updated_notifications() {
     assert_eq!(entries[2].status, PlanEntryStatus::Pending);
 }
 
+/// Plays `lines` as the server: one reply each for `initialize` and the thread request, then the
+/// rest after `turn/start`. Returns the result, the events and everything Zeal sent.
+async fn run_codex_script(
+    ext_id: Option<&str>,
+    lines: &[&str],
+) -> (Result<(), AgentError>, Vec<BackendEvent>, Vec<Value>) {
+    let script: Vec<String> = lines.iter().map(|s| format!("{s}\n")).collect();
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let mock = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_read);
+        let mut sent = Vec::new();
+        sent.extend(read_json_line(&mut reader).await); // initialize
+        server_write.write_all(script[0].as_bytes()).await.unwrap();
+        sent.extend(read_json_line(&mut reader).await); // initialized
+        sent.extend(read_json_line(&mut reader).await); // thread/start or thread/resume
+        server_write.write_all(script[1].as_bytes()).await.unwrap();
+        if let Some(turn) = read_json_line(&mut reader).await {
+            sent.push(turn);
+            server_write
+                .write_all(script[2..].concat().as_bytes())
+                .await
+                .unwrap();
+            let _ = server_write.shutdown().await;
+            while let Some(msg) = read_json_line(&mut reader).await {
+                sent.push(msg);
+            }
+        }
+        sent
+    });
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    let on_perm: PermissionCallback = Arc::new(|_| {
+        Box::pin(async {
+            BackendPermissionReply::Deny {
+                message: "unused".into(),
+            }
+        })
+    });
+    let res = run_jsonrpc_protocol(
+        BufReader::new(client_read),
+        client_write,
+        sample_req(ext_id),
+        ev_tx,
+        on_perm,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await;
+    let sent = mock.await.expect("mock");
+    let mut events = Vec::new();
+    while let Some(ev) = ev_rx.recv().await {
+        events.push(ev);
+    }
+    (res, events, sent)
+}
+
+/// D6: the user's own `approvals_reviewer` must not answer approvals in place of Zeal's broker.
+#[tokio::test]
+async fn codex_keeps_approvals_with_zeal_or_fails_closed() {
+    let refused = read_fixture("codex_other_reviewer_thread.ndjson");
+    let refused: Vec<&str> = refused.lines().collect();
+    for ext_id in [None, Some("thr_rev")] {
+        let (res, events, sent) = run_codex_script(ext_id, &refused).await;
+        let thread = &sent[2]["params"];
+        assert_eq!(thread["approvalsReviewer"], "user");
+        // Codex before 0.115 has no reviewer field and uses this feature instead.
+        assert_eq!(thread["config"]["features.guardian_approval"], false);
+        let err = res.expect_err("another reviewer is refused").to_string();
+        assert!(err.contains("auto_review"), "{err}");
+        assert_eq!(sent.len(), 3, "the prompt must not be sent: {sent:?}");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    // Reported as the user at first, but Codex still reviews an action itself.
+    let reviewed = read_fixture("codex_auto_review_turn.ndjson");
+    let reviewed: Vec<&str> = reviewed.lines().collect();
+    let (res, events, sent) = run_codex_script(None, &reviewed).await;
+    assert_eq!(sent[3]["method"], "turn/start");
+    assert_eq!(sent[3]["params"]["approvalsReviewer"], "user");
+    res.expect_err("a Codex review ends the turn");
+    assert_eq!(sent[4]["method"], "turn/interrupt");
+    assert!(!events.contains(&BackendEvent::TurnCompleted));
+}
+
 #[tokio::test]
 async fn codex_reports_reroutes_and_never_a_rejected_model() {
     // Handwritten fixtures based on openai/codex JSON-RPC types (not live-recorded).
     async fn run_script(lines: &[&str]) -> (Result<(), AgentError>, Vec<BackendEvent>) {
-        let script: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
-        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
-        let (server_read, mut server_write) = tokio::io::split(server_io);
-        let (client_read, client_write) = tokio::io::split(client_io);
-
-        let mock = tokio::spawn(async move {
-            let mut reader = BufReader::new(server_read);
-            let _ = read_json_line(&mut reader).await; // initialize
-            server_write
-                .write_all(format!("{}\n", script[0]).as_bytes())
-                .await
-                .unwrap();
-            let _ = read_json_line(&mut reader).await; // initialized
-            let _ = read_json_line(&mut reader).await; // thread/start
-            server_write
-                .write_all(format!("{}\n", script[1]).as_bytes())
-                .await
-                .unwrap();
-            let _ = read_json_line(&mut reader).await; // turn/start
-            for line in &script[2..] {
-                server_write
-                    .write_all(format!("{line}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-            let _ = server_write.shutdown().await;
-        });
-
-        let (ev_tx, mut ev_rx) = mpsc::channel(64);
-        let on_perm: PermissionCallback = Arc::new(|_| {
-            Box::pin(async {
-                BackendPermissionReply::Deny {
-                    message: "unused".into(),
-                }
-            })
-        });
-        let res = run_jsonrpc_protocol(
-            BufReader::new(client_read),
-            client_write,
-            sample_req(None),
-            ev_tx,
-            on_perm,
-            Duration::from_secs(5),
-            CancellationToken::new(),
-        )
-        .await;
-        mock.await.expect("mock");
-        let mut events = Vec::new();
-        while let Some(ev) = ev_rx.recv().await {
-            events.push(ev);
-        }
+        let (res, events, _) = run_codex_script(None, lines).await;
         (res, events)
     }
 

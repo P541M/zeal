@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","id":1,"result":{"userAgent":"zeal/0.180.0"}}
+{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_rev"},"model":"gpt-5.4","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly"}}}
+{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn_rev","status":"inProgress"}}}
+{"jsonrpc":"2.0","method":"item/autoApprovalReview/started","params":{"threadId":"thr_rev","turnId":"turn_rev","startedAtMs":1,"reviewId":"rev_1","targetItemId":"cmd_1","review":{"status":"inProgress","riskLevel":null,"userAuthorization":null,"rationale":null},"action":{"type":"command","source":"shell","command":"cargo publish","cwd":"C:\\repo"}}}
+{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_rev","turn":{"id":"turn_rev","status":"completed"}}}
