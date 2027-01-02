@@ -14,6 +14,42 @@ Zeal is a fast, local-first coding assistant workspace written in pure Rust. It 
 
 > **Status:** Early development — **Phases 0–5 built** (browser automation, network policies, packaging & release are the newest); no prebuilt release is published yet. Until the first release is tagged, [build from source](#build-from-source-linux-macos-or-windows).
 
+## Product Gallery & Walkthrough
+
+The screenshots below are real captures of the desktop app (`zeal gui`) and terminal UI (`zeal`) running against a local demo repository (`pulse`).
+
+![Zeal desktop workspace showing a prompt-to-diff workflow with the Review pane open](docs/images/desktop-prompt-diff.png)
+
+### 1. Onboarding & Provider Selection
+
+On first launch, Zeal guides you through connecting an existing subscribed coding-agent CLI (**Claude Code**, **Codex CLI**, or an ACP agent) or saving a direct API key for the built-in native agent. Local checks verify installed CLIs without making paid requests.
+
+![Zeal desktop onboarding showing Coding agent and API key provider selection](docs/images/desktop-onboarding.png)
+
+### 2. Supervised Permission Approval
+
+In **Supervised** mode (the default), read-only file inspection runs automatically while file edits and shell commands pause at Zeal's Permission Broker. The inline approval card names the tool, target path, scope, and arguments so you can **Review full request**, **Allow once**, **Allow session**, or **Deny**.
+
+![Zeal inline permission approval card for edit_file in Supervised mode](docs/images/desktop-permission.png)
+
+### 3. Prompt-to-Diff & Activity
+
+Once approved, Zeal applies the edit, streams the summary, and updates the **Review** tab with the unified diff alongside the conversation (shown at the top of this section). Click the **Activity** icon in the title bar to inspect live turn status, checkout and branch, changed-file counts, Terminal, **Link PR**, and session context usage. *(Pull-request tracking requires a live GitHub remote and account, so it is omitted from these offline captures.)*
+
+![Zeal Activity popover showing checkout, branch, changed files, and context usage](docs/images/desktop-activity.png)
+
+### 4. Checkpoint Recovery
+
+Before modifying files, Zeal records a shadow Git checkpoint. Open **History** in the right pane (or run `/rewind` / `Ctrl+R` in the TUI) to inspect checkpoints and **Rewind** the workspace to a previous state.
+
+![Zeal History pane showing a shadow Git checkpoint with Rewind action](docs/images/desktop-checkpoints.png)
+
+### 5. Terminal UI (`zeal`)
+
+Because the desktop app and TUI are thin clients of the same local `zeal-daemon`, you can attach `zeal` in any terminal to the exact same live session—with full transcript history, collapsed tool summaries, token/cost totals, and checkpoint IDs.
+
+![Zeal interactive ratatui TUI attached to the same live daemon session](docs/images/tui-session.png)
+
 ## 5-Minute Quickstart
 
 ### 1. Supported Systems & Prerequisites
