@@ -5,7 +5,7 @@ use crate::fake_login::{
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -159,8 +159,56 @@ where
     .expect("timed out waiting for event")
 }
 
+/// Captures all `tracing` events emitted in this test binary for leak assertions.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<String>>);
+
+impl LogCapture {
+    fn global() -> &'static Self {
+        static CAPTURE: OnceLock<LogCapture> = OnceLock::new();
+        CAPTURE.get_or_init(|| {
+            let capture = LogCapture::default();
+            let _ = tracing::subscriber::set_global_default(capture.clone());
+            capture
+        })
+    }
+
+    fn snapshot(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct FieldFmt<'a>(&'a mut String);
+
+impl tracing::field::Visit for FieldFmt<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = String::new();
+        event.record(&mut FieldFmt(&mut line));
+        line.push('\n');
+        self.0.lock().unwrap().push_str(&line);
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
 #[tokio::test]
 async fn login_success_phases_health_settings_and_no_secret_leaks() {
+    let logs = LogCapture::global();
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("fake.jsonl");
     let codex_state = dir.path().join("codex.state");
@@ -347,6 +395,26 @@ async fn login_success_phases_health_settings_and_no_secret_leaks() {
         assert!(
             !db_lossy.contains(secret),
             "secret `{secret}` leaked into SQLite database!"
+        );
+    }
+
+    let captured_logs = logs.snapshot();
+    assert!(
+        captured_logs.contains("provider sign-in flow finished"),
+        "expected tracing log for sign-in flow, got:\n{captured_logs}"
+    );
+    for secret in [
+        FAKE_CODEX_AUTH_URL,
+        FAKE_CODEX_DEVICE_URL,
+        FAKE_CODEX_USER_CODE,
+        FAKE_CLAUDE_AUTH_URL,
+        FAKE_EMAIL,
+        "auth.example.test",
+        "claude.example.test",
+    ] {
+        assert!(
+            !captured_logs.contains(secret),
+            "secret `{secret}` leaked into tracing logs!"
         );
     }
 

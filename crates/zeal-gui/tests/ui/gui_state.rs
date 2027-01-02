@@ -3896,6 +3896,82 @@ fn provider_login_keyboard_focus_stale_end_and_disconnect() {
     assert!(state.provider_login.codex.status.is_none());
     assert!(!state.provider_login.codex.started_here);
     assert!(state.provider_login.take_commands().is_empty());
+
+    // Settled panel actions never duplicate labels or emit two primary buttons.
+    use zeal_gui::provider_login::{PanelAction, settled_panel_actions};
+    use zeal_protocol::{CliAuthMethod, CliSignIn, ProviderLoginFailure};
+    let sign_ins = [
+        None,
+        Some(CliSignIn::Unknown),
+        Some(CliSignIn::SignedOut),
+        Some(CliSignIn::Expired),
+        Some(CliSignIn::SignedIn {
+            method: CliAuthMethod::Subscription,
+        }),
+    ];
+    let phases = [
+        ProviderLoginPhase::Unconfirmed,
+        ProviderLoginPhase::Cancelled,
+        ProviderLoginPhase::Failed {
+            reason: ProviderLoginFailure::CliFailed,
+        },
+        ProviderLoginPhase::Succeeded,
+    ];
+    for backend in [BackendKind::Claude, BackendKind::Codex] {
+        for sign_in in sign_ins {
+            for phase in phases {
+                for method in [
+                    ProviderLoginMethod::Browser,
+                    ProviderLoginMethod::DeviceCode,
+                ] {
+                    let st = ProviderLoginStatus {
+                        login_id: "l1".to_string(),
+                        backend,
+                        account: None,
+                        action: ProviderLoginAction::SignIn,
+                        method,
+                        phase,
+                        terminal_command: String::new(),
+                    };
+                    let actions = settled_panel_actions(backend, sign_in, Some(&st));
+                    let labels: Vec<&str> = actions.iter().map(|(a, _)| a.label()).collect();
+                    let unique: std::collections::HashSet<&str> = labels.iter().copied().collect();
+                    assert_eq!(
+                        labels.len(),
+                        unique.len(),
+                        "duplicate buttons for {backend:?} {sign_in:?} {phase:?} {method:?}: {labels:?}"
+                    );
+                    let primary_count = actions.iter().filter(|(_, primary)| *primary).count();
+                    assert!(
+                        primary_count <= 1,
+                        "multiple primary buttons for {backend:?} {sign_in:?} {phase:?} {method:?}: {actions:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        settled_panel_actions(
+            BackendKind::Claude,
+            Some(CliSignIn::Unknown),
+            Some(&status("u1", ProviderLoginPhase::Unconfirmed)),
+        ),
+        vec![
+            (PanelAction::CheckAgain, true),
+            (PanelAction::SignIn { again: false }, false),
+        ]
+    );
+    assert_eq!(
+        settled_panel_actions(
+            BackendKind::Codex,
+            Some(CliSignIn::SignedOut),
+            Some(&status("c1", ProviderLoginPhase::Cancelled)),
+        ),
+        vec![
+            (PanelAction::TryAgain(ProviderLoginMethod::Browser), true),
+            (PanelAction::UseDeviceCode, false),
+        ]
+    );
 }
 
 #[test]
