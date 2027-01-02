@@ -706,6 +706,14 @@ fn parse_inline_link(input: &str, start: usize) -> Option<(String, String, usize
 }
 
 fn parse_inline_spans(input: &str, refs: Option<References<'_>>) -> Vec<InlineSpan> {
+    parse_inline_spans_inner(input, refs, None)
+}
+
+fn parse_inline_spans_inner(
+    input: &str,
+    refs: Option<References<'_>>,
+    emphasis: Option<bool>,
+) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
     let mut buf = String::new();
     let mut iter = input.char_indices().peekable();
@@ -729,7 +737,7 @@ fn parse_inline_spans(input: &str, refs: Option<References<'_>>) -> Vec<InlineSp
             }
             let content_start = idx + tick_len;
             if let Some(close_idx) = find_closing_ticks(input, content_start, tick_len) {
-                flush_text(&mut buf, &mut spans);
+                flush_text(&mut buf, &mut spans, emphasis);
                 let mut inner = &input[content_start..close_idx];
                 if tick_len > 1
                     && inner.len() >= 2
@@ -763,22 +771,22 @@ fn parse_inline_spans(input: &str, refs: Option<References<'_>>) -> Vec<InlineSp
         if ch == '['
             && let Some((label, url, next_idx)) = parse_inline_link(input, idx)
         {
-            flush_text(&mut buf, &mut spans);
+            flush_text(&mut buf, &mut spans, emphasis);
             if let Some(link) = actionable_link(label.clone(), &url) {
                 spans.push(link);
             } else if refs.is_some_and(|r| r.local) && file_reference(&url).is_some() {
                 spans.push(InlineSpan::Link { label, url });
             } else if is_safe_markdown_url(&url) {
                 // Relative, mail and credentialed targets stay visible and inert.
-                spans.push(InlineSpan::Text(format!("{label} ({url})")));
+                push_emphasized(&mut spans, format!("{label} ({url})"), emphasis);
             } else {
-                spans.push(InlineSpan::Text(label));
+                push_emphasized(&mut spans, label, emphasis);
             }
             advance_to(&mut iter, next_idx);
             continue;
         }
 
-        if ch == '*' {
+        if emphasis.is_none() && ch == '*' {
             let mut star_len = 1usize;
             while let Some(&(_, '*')) = iter.peek() {
                 if star_len < 3 {
@@ -797,18 +805,8 @@ fn parse_inline_spans(input: &str, refs: Option<References<'_>>) -> Vec<InlineSp
                 let delim = &input[idx..content_start];
                 if let Some(close_idx) = find_closing_emphasis(input, content_start, delim) {
                     let inner = &input[content_start..close_idx];
-                    flush_text(&mut buf, &mut spans);
-                    // `**[label](url)**` stays a link.
-                    if let Some((label, url, end)) = parse_inline_link(inner, 0)
-                        && end == inner.len()
-                        && let Some(link) = actionable_link(label, &url)
-                    {
-                        spans.push(link);
-                    } else if star_len >= 2 {
-                        spans.push(InlineSpan::Bold(inner.to_string()));
-                    } else {
-                        spans.push(InlineSpan::Italic(inner.to_string()));
-                    }
+                    flush_text(&mut buf, &mut spans, emphasis);
+                    spans.extend(parse_inline_spans_inner(inner, refs, Some(star_len >= 2)));
                     advance_to(&mut iter, close_idx + star_len);
                     continue;
                 }
@@ -840,7 +838,7 @@ fn parse_inline_spans(input: &str, refs: Option<References<'_>>) -> Vec<InlineSp
             if !word.contains(['[', ']', '`'])
                 && let Some(url) = r.link(word, prefix)
             {
-                flush_text(&mut buf, &mut spans);
+                flush_text(&mut buf, &mut spans, emphasis);
                 spans.push(InlineSpan::Link {
                     label: word.into(),
                     url,
@@ -852,13 +850,21 @@ fn parse_inline_spans(input: &str, refs: Option<References<'_>>) -> Vec<InlineSp
         buf.push(ch);
     }
 
-    flush_text(&mut buf, &mut spans);
+    flush_text(&mut buf, &mut spans, emphasis);
     spans
 }
 
-fn flush_text(buf: &mut String, spans: &mut Vec<InlineSpan>) {
+fn push_emphasized(spans: &mut Vec<InlineSpan>, text: String, emphasis: Option<bool>) {
+    match emphasis {
+        None => spans.push(InlineSpan::Text(text)),
+        Some(true) => spans.push(InlineSpan::Bold(text)),
+        Some(false) => spans.push(InlineSpan::Italic(text)),
+    }
+}
+
+fn flush_text(buf: &mut String, spans: &mut Vec<InlineSpan>, emphasis: Option<bool>) {
     if !buf.is_empty() {
-        spans.push(InlineSpan::Text(std::mem::take(buf)));
+        push_emphasized(spans, std::mem::take(buf), emphasis);
     }
 }
 
@@ -1027,13 +1033,32 @@ fn main() {
             )])]
         );
 
-        // Bold containing inline code with `**` must not break early.
+        // Bold containing inline code with `**` must not break early and parses code without backticks.
         let bc = parse_streaming_markdown("**run `a ** b` now**");
         assert_eq!(
             bc,
-            vec![MarkdownBlock::Paragraph(vec![InlineSpan::Bold(
-                "run `a ** b` now".to_string()
-            )])]
+            vec![MarkdownBlock::Paragraph(vec![
+                InlineSpan::Bold("run ".to_string()),
+                InlineSpan::Code("a ** b".to_string()),
+                InlineSpan::Bold(" now".to_string()),
+            ])]
+        );
+
+        // Bold and italic inline code in list items render without literal backticks.
+        let list_code = parse_streaming_markdown(
+            "- **`GET /v1/health`** returns `200 OK` and *`POST /v1/items`* with **``a `b` c``**",
+        );
+        assert_eq!(
+            list_code,
+            vec![MarkdownBlock::BulletItem(vec![
+                InlineSpan::Code("GET /v1/health".to_string()),
+                InlineSpan::Text(" returns ".to_string()),
+                InlineSpan::Code("200 OK".to_string()),
+                InlineSpan::Text(" and ".to_string()),
+                InlineSpan::Code("POST /v1/items".to_string()),
+                InlineSpan::Text(" with ".to_string()),
+                InlineSpan::Code("a `b` c".to_string()),
+            ])]
         );
 
         // Closing fence indented > 3 spaces must remain inside the code block.

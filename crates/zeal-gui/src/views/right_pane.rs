@@ -26,9 +26,9 @@ use crate::views::{
 use crate::zeal_mark::ZealMark;
 use gpui::{
     Animation, AnimationExt, BoxShadow, ClipboardItem, Context, CursorStyle, FontWeight,
-    IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement,
-    ScrollDelta, Styled, StyledText, canvas, deferred, div, point, prelude::*, px, rgba,
-    uniform_list,
+    IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
+    ParentElement, ScrollDelta, Styled, StyledText, canvas, deferred, div, point, prelude::*, px,
+    rgba, uniform_list,
 };
 use zeal_protocol::PullChecksState;
 use zeal_protocol::{
@@ -1765,6 +1765,8 @@ fn render_side_chat_tab(
                         div()
                             .id(("side-quote-preview", tab_id))
                             .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .px_2p5()
                             .py_1p5()
                             .rounded(px(radius::ROW))
@@ -1780,31 +1782,46 @@ fn render_side_chat_tab(
                             .gap_1()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(font_size::CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .truncate()
+                                            .child("Quoted (data only)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
                                             .flex()
                                             .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .text_size(px(font_size::CAPTION))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_secondary,
-                                                    ))
-                                                    .child("Quoted context (data only)"),
-                                            )
+                                            .gap_1()
                                             .when_some(source_seq, |row, _seq| {
                                                 row.child(
                                                     div()
                                                         .id(("side-back-to-source", tab_id))
+                                                        .tab_index(0)
                                                         .cursor_pointer()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
                                                         .px_1()
                                                         .rounded(px(radius::TRIGGER))
+                                                        .border_1()
+                                                        .border_color(ThemeTokens::color(0x0000_0000))
+                                                        .focus(|s| {
+                                                            s.border_color(ThemeTokens::color(
+                                                                tokens.border_focus,
+                                                            ))
+                                                            .bg(ThemeTokens::color(tokens.bg_pill))
+                                                        })
                                                         .text_size(px(font_size::CAPTION))
                                                         .text_color(ThemeTokens::color(
                                                             tokens.accent_text,
@@ -1817,6 +1834,21 @@ fn render_side_chat_tab(
                                                             tokens,
                                                         ))
                                                         .child("Back to source")
+                                                        .on_key_down(cx.listener(
+                                                            move |app, ev: &KeyDownEvent, _w, cx| {
+                                                                if ev.keystroke.key == "enter"
+                                                                    || ev.keystroke.key == "space"
+                                                                {
+                                                                    cx.stop_propagation();
+                                                                    let _ = app
+                                                                        .state
+                                                                        .return_side_tab_to_source(
+                                                                            tab_id,
+                                                                        );
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
                                                         .on_click(cx.listener(
                                                             move |app, _ev, _w, cx| {
                                                                 cx.stop_propagation();
@@ -1829,33 +1861,76 @@ fn render_side_chat_tab(
                                                             },
                                                         )),
                                                 )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("remove-side-quote", tab_id))
-                                            .cursor_pointer()
-                                            .p_0p5()
-                                            .rounded_full()
-                                            .hover(|s| s.bg(ThemeTokens::color(tokens.bg_pill)))
-                                            .tooltip(text_tooltip("Remove quoted excerpt", tokens))
-                                            .child(lucide_icon(Icon::X, 10.5, tokens.text_muted))
-                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(side) =
-                                                    app.state.right_pane.side_mut(tab_id)
-                                                {
-                                                    side.quote = None;
-                                                    side.source_notice = None;
-                                                }
-                                                cx.notify();
-                                            })),
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(("remove-side-quote", tab_id))
+                                                    .tab_index(0)
+                                                    .cursor_pointer()
+                                                    .flex_shrink_0()
+                                                    .p_0p5()
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(ThemeTokens::color(0x0000_0000))
+                                                    .focus(|s| {
+                                                        s.border_color(ThemeTokens::color(
+                                                            tokens.border_focus,
+                                                        ))
+                                                        .bg(ThemeTokens::color(tokens.bg_pill))
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(ThemeTokens::color(tokens.bg_pill))
+                                                    })
+                                                    .tooltip(text_tooltip(
+                                                        "Remove quoted excerpt",
+                                                        tokens,
+                                                    ))
+                                                    .child(lucide_icon(
+                                                        Icon::X,
+                                                        10.5,
+                                                        tokens.text_muted,
+                                                    ))
+                                                    .on_key_down(cx.listener(
+                                                        move |app, ev: &KeyDownEvent, _w, cx| {
+                                                            if ev.keystroke.key == "enter"
+                                                                || ev.keystroke.key == "space"
+                                                            {
+                                                                cx.stop_propagation();
+                                                                if let Some(side) = app
+                                                                    .state
+                                                                    .right_pane
+                                                                    .side_mut(tab_id)
+                                                                {
+                                                                    side.quote = None;
+                                                                    side.source_notice = None;
+                                                                }
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |app, _ev, _w, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Some(side) = app
+                                                                .state
+                                                                .right_pane
+                                                                .side_mut(tab_id)
+                                                            {
+                                                                side.quote = None;
+                                                                side.source_notice = None;
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
-                                    .max_w_full()
-                                    .truncate()
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_h(px(34.0))
+                                    .overflow_hidden()
                                     .text_xs()
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(short),

@@ -2461,6 +2461,41 @@ fn activity_priority_hiding_cost_label_and_session_switch_reset() {
         } if label == "Est. cost $0.84"
     )));
 
+    // Multi-step turn usage updates accumulate session cost to match TurnSummary instead of overwriting.
+    state.apply_event(env(
+        "s1",
+        5,
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(82_000),
+            cached_tokens: None,
+            output_tokens: Some(2_000),
+            cost_micros: Some(10_000),
+            context_window_tokens: None,
+        },
+    ));
+    state.apply_event(env(
+        "s1",
+        6,
+        ServerEvent::UsageUpdated {
+            input_tokens: Some(84_000),
+            cached_tokens: None,
+            output_tokens: Some(2_000),
+            cost_micros: Some(20_000),
+            context_window_tokens: None,
+        },
+    ));
+    let summed_rows = state.activity_rows();
+    assert!(
+        summed_rows.iter().any(|r| matches!(
+            r,
+            ActivityRow::ContextAndUsage {
+                estimated_cost_label: Some(label),
+                ..
+            } if label == "Est. cost $0.87"
+        )),
+        "expected accumulated session cost $0.87, got {summed_rows:?}"
+    );
+
     // Keep Activity pinned across session switch; session-scoped evidence resets immediately.
     state.activity.open = true;
     state.activity.pinned = true;
