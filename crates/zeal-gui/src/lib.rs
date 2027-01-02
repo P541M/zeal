@@ -175,6 +175,7 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), GuiError> {
                     ..Default::default()
                 },
                 |window, cx| {
+                    backdrop::install_window_system_menu(window);
                     let tokens = ThemeTokens::for_mode(opts.theme_mode, opts.surface_style);
                     let reduced = opts.reduced_motion;
                     let error = open_err_cb.clone();

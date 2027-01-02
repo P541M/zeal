@@ -882,7 +882,10 @@ pub fn run_startup_error_window(
                     }),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| StartupErrorView::new(report, paths, window, cx)),
+                |window, cx| {
+                    crate::backdrop::install_window_system_menu(window);
+                    cx.new(|cx| StartupErrorView::new(report, paths, window, cx))
+                },
             );
             if let Err(err) = result {
                 if let Ok(mut guard) = open_err_cb.lock() {
