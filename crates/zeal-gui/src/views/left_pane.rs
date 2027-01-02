@@ -871,11 +871,19 @@ pub(crate) fn render_left_pane(
 
         let header = div()
             .id("left-tasks-header")
+            .tab_index(0)
             .cursor_pointer()
             .w_full()
+            .min_w_0()
             .h(px(row_h))
             .px_2p5()
             .rounded(px(radius::ROW))
+            .border_1()
+            .border_color(ThemeTokens::color(0x0000_0000))
+            .focus(|s| {
+                s.border_color(ThemeTokens::color(tokens.border_focus))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+            })
             .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
             .flex()
             .items_center()
@@ -884,10 +892,11 @@ pub(crate) fn render_left_pane(
             .tooltip(text_tooltip(header_tooltip, tokens))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .min_w_0()
                     .child(lucide_icon(
                         if collapsed {
                             Icon::ChevronRight
@@ -899,6 +908,7 @@ pub(crate) fn render_left_pane(
                     ))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .text_size(px(font_size::SECTION_HEADER))
                             .font_weight(FontWeight::MEDIUM)
@@ -908,6 +918,14 @@ pub(crate) fn render_left_pane(
                     ),
             )
             .child(summary_el)
+            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _w, cx| {
+                if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                    cx.stop_propagation();
+                    app.state.left_pane.tasks_section_collapsed =
+                        !app.state.left_pane.tasks_section_collapsed;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(|app, _ev, _w, cx| {
                 app.state.left_pane.tasks_section_collapsed =
                     !app.state.left_pane.tasks_section_collapsed;
@@ -1012,13 +1030,25 @@ pub(crate) fn render_left_pane(
                                         .items_center()
                                         .gap_1()
                                         .when_some(attach_sid, |row, sid| {
+                                            let key_sid = sid.clone();
                                             row.child(
                                                 div()
                                                     .id(keyed_element_id("task-attach", &task.id))
+                                                    .tab_index(0)
                                                     .cursor_pointer()
                                                     .px_1p5()
                                                     .py_0p5()
                                                     .rounded(px(radius::KEYCAP))
+                                                    .border_1()
+                                                    .border_color(ThemeTokens::color(0x0000_0000))
+                                                    .focus(|s| {
+                                                        s.border_color(ThemeTokens::color(
+                                                            tokens.border_focus,
+                                                        ))
+                                                        .bg(ThemeTokens::color(
+                                                            tokens.surface_active_item,
+                                                        ))
+                                                    })
                                                     .hover(|s| {
                                                         s.bg(ThemeTokens::color(
                                                             tokens.surface_active_item,
@@ -1033,6 +1063,19 @@ pub(crate) fn render_left_pane(
                                                         tokens.text_secondary,
                                                     ))
                                                     .child("Open")
+                                                    .on_key_down(cx.listener(
+                                                        move |app, ev: &KeyDownEvent, _w, cx| {
+                                                            if ev.keystroke.key == "enter"
+                                                                || ev.keystroke.key == "space"
+                                                            {
+                                                                cx.stop_propagation();
+                                                                app.switch_to_session(
+                                                                    key_sid.clone(),
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
                                                     .on_click(cx.listener(
                                                         move |app, _ev, _w, cx| {
                                                             app.switch_to_session(sid.clone(), cx);
@@ -1041,12 +1084,24 @@ pub(crate) fn render_left_pane(
                                             )
                                         })
                                         .when(can_cancel, |row| {
+                                            let key_task_id = task_id.clone();
                                             row.child(
                                                 div()
                                                     .id(keyed_element_id("task-cancel", &task.id))
+                                                    .tab_index(0)
                                                     .cursor_pointer()
                                                     .p_0p5()
                                                     .rounded(px(radius::KEYCAP))
+                                                    .border_1()
+                                                    .border_color(ThemeTokens::color(0x0000_0000))
+                                                    .focus(|s| {
+                                                        s.border_color(ThemeTokens::color(
+                                                            tokens.border_focus,
+                                                        ))
+                                                        .bg(ThemeTokens::color(
+                                                            tokens.surface_active_item,
+                                                        ))
+                                                    })
                                                     .hover(|s| {
                                                         s.bg(ThemeTokens::color(
                                                             tokens.surface_active_item,
@@ -1063,6 +1118,21 @@ pub(crate) fn render_left_pane(
                                                         Icon::X,
                                                         12.0,
                                                         tokens.danger,
+                                                    ))
+                                                    .on_key_down(cx.listener(
+                                                        move |app, ev: &KeyDownEvent, _w, cx| {
+                                                            if ev.keystroke.key == "enter"
+                                                                || ev.keystroke.key == "space"
+                                                            {
+                                                                cx.stop_propagation();
+                                                                app.send(
+                                                                    LeftPaneState::build_cancel_task_command(
+                                                                        &key_task_id,
+                                                                    ),
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        },
                                                     ))
                                                     .on_click(cx.listener(
                                                         move |app, _ev, _w, cx| {
@@ -1114,14 +1184,28 @@ pub(crate) fn render_left_pane(
                 tasks_list = tasks_list.child(
                     div()
                         .id("left-tasks-show-more")
+                        .tab_index(0)
                         .cursor_pointer()
                         .px_2p5()
                         .py_1()
                         .rounded(px(radius::ROW))
+                        .border_1()
+                        .border_color(ThemeTokens::color(0x0000_0000))
+                        .focus(|s| {
+                            s.border_color(ThemeTokens::color(tokens.border_focus))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
                         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(label)
+                        .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _w, cx| {
+                            if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                cx.stop_propagation();
+                                app.state.left_pane.reveal_more_tasks();
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.left_pane.reveal_more_tasks();
                             cx.notify();
@@ -1133,14 +1217,28 @@ pub(crate) fn render_left_pane(
                 tasks_list = tasks_list.child(
                     div()
                         .id("left-tasks-show-less")
+                        .tab_index(0)
                         .cursor_pointer()
                         .px_2p5()
                         .py_1()
                         .rounded(px(radius::ROW))
+                        .border_1()
+                        .border_color(ThemeTokens::color(0x0000_0000))
+                        .focus(|s| {
+                            s.border_color(ThemeTokens::color(tokens.border_focus))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
                         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child("Show fewer tasks")
+                        .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _w, cx| {
+                            if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                cx.stop_propagation();
+                                app.state.left_pane.reset_task_limit();
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.left_pane.reset_task_limit();
                             cx.notify();
@@ -1241,16 +1339,29 @@ pub(crate) fn render_left_pane(
                                         .items_center()
                                         .gap_1()
                                         .text_xs()
-                                        .child(
+                                        .child({
+                                            let key_open_sid = open_sid.clone();
+                                            let key_open_aid = open_aid.clone();
                                             div()
                                                 .id(keyed_element_id(
                                                     "subagent-open",
                                                     &agent.agent_id,
                                                 ))
+                                                .tab_index(0)
                                                 .cursor_pointer()
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded(px(radius::KEYCAP))
+                                                .border_1()
+                                                .border_color(ThemeTokens::color(0x0000_0000))
+                                                .focus(|s| {
+                                                    s.border_color(ThemeTokens::color(
+                                                        tokens.border_focus,
+                                                    ))
+                                                    .bg(ThemeTokens::color(
+                                                        tokens.surface_active_item,
+                                                    ))
+                                                })
                                                 .hover(|s| {
                                                     s.bg(ThemeTokens::color(
                                                         tokens.surface_active_item,
@@ -1264,6 +1375,33 @@ pub(crate) fn render_left_pane(
                                                     tokens.text_secondary,
                                                 ))
                                                 .child("Open")
+                                                .on_key_down(cx.listener(
+                                                    move |app, ev: &KeyDownEvent, _w, cx| {
+                                                        if ev.keystroke.key == "enter"
+                                                            || ev.keystroke.key == "space"
+                                                        {
+                                                            cx.stop_propagation();
+                                                            if app
+                                                                .state
+                                                                .active_session_id
+                                                                .as_deref()
+                                                                == Some(key_open_sid.as_str())
+                                                            {
+                                                                app.state.open_agent_detail(
+                                                                    &key_open_aid,
+                                                                );
+                                                                cx.notify();
+                                                            } else {
+                                                                app.switch_to_session(
+                                                                    key_open_sid.clone(),
+                                                                    cx,
+                                                                );
+                                                                app.state.focused_agent_id =
+                                                                    Some(key_open_aid.clone());
+                                                            }
+                                                        }
+                                                    },
+                                                ))
                                                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                                                     if app.state.active_session_id.as_deref()
                                                         == Some(open_sid.as_str())
@@ -1275,19 +1413,32 @@ pub(crate) fn render_left_pane(
                                                         app.state.focused_agent_id =
                                                             Some(open_aid.clone());
                                                     }
-                                                })),
-                                        )
+                                                }))
+                                        })
                                         .when(is_running(agent), |row| {
+                                            let key_stop_sid = stop_sid.clone();
+                                            let key_stop_aid = stop_aid.clone();
                                             row.child(
                                                 div()
                                                     .id(keyed_element_id(
                                                         "subagent-stop",
                                                         &agent.agent_id,
                                                     ))
+                                                    .tab_index(0)
                                                     .cursor_pointer()
                                                     .px_1p5()
                                                     .py_0p5()
                                                     .rounded(px(radius::KEYCAP))
+                                                    .border_1()
+                                                    .border_color(ThemeTokens::color(0x0000_0000))
+                                                    .focus(|s| {
+                                                        s.border_color(ThemeTokens::color(
+                                                            tokens.border_focus,
+                                                        ))
+                                                        .bg(ThemeTokens::color(
+                                                            tokens.surface_active_item,
+                                                        ))
+                                                    })
                                                     .hover(|s| {
                                                         s.bg(ThemeTokens::color(
                                                             tokens.surface_active_item,
@@ -1296,6 +1447,24 @@ pub(crate) fn render_left_pane(
                                                     .tooltip(text_tooltip("Stop subagent", tokens))
                                                     .text_color(ThemeTokens::color(tokens.danger))
                                                     .child("Stop")
+                                                    .on_key_down(cx.listener(
+                                                        move |app, ev: &KeyDownEvent, _w, cx| {
+                                                            if ev.keystroke.key == "enter"
+                                                                || ev.keystroke.key == "space"
+                                                            {
+                                                                cx.stop_propagation();
+                                                                app.state.request_confirmation(
+                                                                    PendingConfirmation::StopAgent {
+                                                                        session_id: key_stop_sid
+                                                                            .clone(),
+                                                                        agent_id: key_stop_aid
+                                                                            .clone(),
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
                                                     .on_click(cx.listener(
                                                         move |app, _ev, _w, cx| {
                                                             app.state.request_confirmation(
@@ -1335,14 +1504,28 @@ pub(crate) fn render_left_pane(
                 tasks_list = tasks_list.child(
                     div()
                         .id("left-subagents-show-more")
+                        .tab_index(0)
                         .cursor_pointer()
                         .px_2p5()
                         .py_1()
                         .rounded(px(radius::ROW))
+                        .border_1()
+                        .border_color(ThemeTokens::color(0x0000_0000))
+                        .focus(|s| {
+                            s.border_color(ThemeTokens::color(tokens.border_focus))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
                         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(label)
+                        .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _w, cx| {
+                            if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                cx.stop_propagation();
+                                app.state.left_pane.reveal_more_subagents();
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.left_pane.reveal_more_subagents();
                             cx.notify();
@@ -1354,14 +1537,28 @@ pub(crate) fn render_left_pane(
                 tasks_list = tasks_list.child(
                     div()
                         .id("left-subagents-show-less")
+                        .tab_index(0)
                         .cursor_pointer()
                         .px_2p5()
                         .py_1()
                         .rounded(px(radius::ROW))
+                        .border_1()
+                        .border_color(ThemeTokens::color(0x0000_0000))
+                        .focus(|s| {
+                            s.border_color(ThemeTokens::color(tokens.border_focus))
+                                .bg(ThemeTokens::color(tokens.surface_subtle))
+                        })
                         .hover(|s| s.bg(ThemeTokens::color(tokens.surface_subtle)))
                         .text_xs()
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .child("Show fewer subagents")
+                        .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _w, cx| {
+                            if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                                cx.stop_propagation();
+                                app.state.left_pane.reset_subagent_limit();
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(|app, _ev, _w, cx| {
                             app.state.left_pane.reset_subagent_limit();
                             cx.notify();

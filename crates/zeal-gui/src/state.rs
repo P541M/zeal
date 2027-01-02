@@ -10632,7 +10632,8 @@ impl GuiState {
                     self.context_gauge.output_tokens = v;
                 }
                 if let Some(v) = cost_micros {
-                    self.context_gauge.cost_micros = v;
+                    self.context_gauge.cost_micros =
+                        self.context_gauge.cost_micros.saturating_add(v);
                 }
             }
             ServerEvent::ModelReported { report } => {
