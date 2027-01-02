@@ -1296,7 +1296,7 @@ fn render_tool_cell(
         RightPaneTab::Pull => render_pull_tab(app, tab_id, tokens, cx).into_any_element(),
         RightPaneTab::Checkpoints => render_checkpoints_tab(app, tokens, cx).into_any_element(),
         RightPaneTab::Terminal => render_terminal_tab(app, tab_id, tokens, cx).into_any_element(),
-        RightPaneTab::Browser => render_browser_tab(app, tokens, cx).into_any_element(),
+        RightPaneTab::Browser => render_browser_tab(app, cell_width, tokens, cx).into_any_element(),
     }
 }
 

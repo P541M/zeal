@@ -26,10 +26,33 @@ const POINTER_INTERVAL: Duration = Duration::from_millis(40);
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 /// Pixels of a page that one line of a mouse wheel scrolls.
 const WHEEL_LINE_PX: f32 = 40.0;
-/// Pane width under which the toolbar has no room for every button during a takeover.
-const CROWDED_TOOLBAR_PX: u32 = 360;
+/// Toolbar width under which Console and Network move into the overflow menu during a takeover.
+const CROWDED_TOOLBAR_PX: f32 = 380.0;
+/// Toolbar width under which Console and Network move into the overflow menu without a takeover.
+const NARROW_TOOLBAR_PX: f32 = 280.0;
+/// Toolbar width under which the takeover pill uses the compact "Resume" label.
+const COMPACT_RESUME_PX: f32 = 300.0;
 /// Size of the ring around the point that the agent clicked last.
 const CLICK_MARK_PX: f32 = 18.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ToolbarLayout {
+    show_log_buttons: bool,
+    compact_resume: bool,
+}
+
+fn toolbar_layout(width: f32, taken_over: bool) -> ToolbarLayout {
+    let show_log_buttons = if taken_over {
+        width >= CROWDED_TOOLBAR_PX
+    } else {
+        width >= NARROW_TOOLBAR_PX
+    };
+    let compact_resume = taken_over && width < COMPACT_RESUME_PX;
+    ToolbarLayout {
+        show_log_buttons,
+        compact_resume,
+    }
+}
 
 /// What the view keeps about the picture on screen and the pointer over it.
 #[derive(Default)]
@@ -324,11 +347,11 @@ impl ZealGuiApp {
     }
 }
 
-/// A compact icon button with visual-center alignment and tooltip.
+/// A compact icon button with visual-center alignment and optional tooltip.
 fn tool_icon_button(
     id: &'static str,
     icon: Icon,
-    label: &'static str,
+    label: Option<&'static str>,
     selected: bool,
     enabled: bool,
     count: Option<usize>,
@@ -362,7 +385,7 @@ fn tool_icon_button(
                 }))
             })
         })
-        .tooltip(text_tooltip(label, tokens))
+        .when_some(label, |b, tip| b.tooltip(text_tooltip(tip, tokens)))
         .child(lucide_icon(icon, 13.0, icon_color))
         .when_some(count.filter(|n| *n > 0), |b, n| {
             b.child(
@@ -391,7 +414,7 @@ fn nav_button(
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
-    tool_icon_button(id, icon, label, false, enabled, None, tokens).when(enabled, |button| {
+    tool_icon_button(id, icon, Some(label), false, enabled, None, tokens).when(enabled, |button| {
         button.on_click(cx.listener(move |app, _ev, _w, _cx| {
             app.send_page_input(input.clone());
         }))
@@ -446,6 +469,7 @@ fn overflow_menu_row(
 
 fn url_bar(
     app: &ZealGuiApp,
+    compact: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -458,7 +482,7 @@ fn url_bar(
         .flex_1()
         .min_w_0()
         .h(px(28.0))
-        .px_2p5()
+        .px(px(if compact { 6.0 } else { 10.0 }))
         .rounded_full()
         .bg(ThemeTokens::color(tokens.surface_input_subtle))
         .border_1()
@@ -500,6 +524,7 @@ fn url_bar(
 
 pub(crate) fn render_browser_tab(
     app: &ZealGuiApp,
+    cell_width: f32,
     tokens: &ThemeTokens,
     cx: &mut Context<ZealGuiApp>,
 ) -> impl IntoElement {
@@ -519,8 +544,11 @@ pub(crate) fn render_browser_tab(
     let overflow_open = view.overflow_open;
     let console_count = view.console.len();
     let network_count = view.requests.len();
+    let layout = toolbar_layout(cell_width, taken_over);
 
     let mut toolbar = div()
+        .w_full()
+        .min_w_0()
         .flex()
         .items_center()
         .gap_1()
@@ -548,7 +576,7 @@ pub(crate) fn render_browser_tab(
             tool_icon_button(
                 "browser-reload",
                 Icon::RotateCcw,
-                "Reload",
+                Some("Reload"),
                 false,
                 can_reload,
                 None,
@@ -563,26 +591,32 @@ pub(crate) fn render_browser_tab(
                 }))
             }),
         )
-        .child(url_bar(app, tokens, cx));
+        .child(url_bar(app, layout.compact_resume, tokens, cx));
 
     if taken_over {
         let tip = "The agent can't use this page while you do. Click or press Escape twice to let it continue.";
+        let label = if layout.compact_resume {
+            "Resume"
+        } else {
+            "Resume agent"
+        };
         toolbar = toolbar.child(
             div()
                 .id("browser-control")
                 .cursor_pointer()
                 .flex_shrink_0()
                 .h(px(26.0))
-                .px_2p5()
+                .px(px(if layout.compact_resume { 8.0 } else { 10.0 }))
                 .rounded_full()
                 .flex()
                 .items_center()
+                .whitespace_nowrap()
                 .text_xs()
                 .bg(ThemeTokens::color(tokens.accent_soft))
                 .text_color(ThemeTokens::color(tokens.accent_text))
                 .hover(|s| s.bg(ThemeTokens::color(tokens.accent_soft)))
                 .tooltip(text_tooltip(tip, tokens))
-                .child("Resume agent")
+                .child(label)
                 .on_click(cx.listener(|app, _ev, _w, cx| {
                     app.state.right_pane.browser.overflow_open = false;
                     if let Some(command) = app.state.give_back_command() {
@@ -593,19 +627,14 @@ pub(crate) fn render_browser_tab(
         );
     }
 
-    // Both are in the overflow menu too, which must stay in view beside "Resume agent".
-    let crowded = taken_over
-        && app
-            .browser_surface
-            .measured
-            .is_some_and(|(width, _, _)| width < CROWDED_TOOLBAR_PX);
-    if !crowded {
+    // Console and Network are in the overflow menu too, which must stay in view at narrow widths.
+    if layout.show_log_buttons {
         toolbar = toolbar
             .child(
                 tool_icon_button(
                     "browser-tab-console",
                     Icon::SquareTerminal,
-                    "Console",
+                    Some("Console"),
                     sub_tab == BrowserSubTab::Console,
                     true,
                     Some(console_count),
@@ -626,7 +655,7 @@ pub(crate) fn render_browser_tab(
                 tool_icon_button(
                     "browser-tab-network",
                     Icon::Activity,
-                    "Network",
+                    Some("Network"),
                     sub_tab == BrowserSubTab::Network,
                     true,
                     Some(network_count),
@@ -649,7 +678,7 @@ pub(crate) fn render_browser_tab(
         tool_icon_button(
             "browser-overflow",
             Icon::Ellipsis,
-            "More browser actions",
+            (!overflow_open).then_some("More browser actions"),
             overflow_open,
             true,
             None,
@@ -1178,5 +1207,47 @@ mod tests {
         sent.extend(wheel.take(last + wheel.wait(last)));
         assert_eq!(sent, [120, 360]);
         assert_eq!(wheel.take(last), None);
+    }
+
+    #[test]
+    fn narrow_toolbar_compacts_takeover_pill_and_hides_log_buttons() {
+        // 900 px window with both panes open yields a 240 px right pane.
+        assert_eq!(
+            toolbar_layout(240.0, true),
+            ToolbarLayout {
+                show_log_buttons: false,
+                compact_resume: true,
+            }
+        );
+        assert_eq!(
+            toolbar_layout(240.0, false),
+            ToolbarLayout {
+                show_log_buttons: false,
+                compact_resume: false,
+            }
+        );
+        // 1000 px window with both panes open yields a 316 px right pane.
+        assert_eq!(
+            toolbar_layout(316.0, true),
+            ToolbarLayout {
+                show_log_buttons: false,
+                compact_resume: false,
+            }
+        );
+        assert_eq!(
+            toolbar_layout(316.0, false),
+            ToolbarLayout {
+                show_log_buttons: true,
+                compact_resume: false,
+            }
+        );
+        // Wide right pane keeps all toolbar controls visible.
+        assert_eq!(
+            toolbar_layout(420.0, true),
+            ToolbarLayout {
+                show_log_buttons: true,
+                compact_resume: false,
+            }
+        );
     }
 }
