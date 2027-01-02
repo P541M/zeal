@@ -3634,6 +3634,16 @@ fn render_work_row(
         || "Worked".to_string(),
         |ms| format!("Worked for {}", crate::state::format_duration_ms(ms)),
     );
+    let focused = app.state.focused_message_action
+        == Some(crate::state::MessageActionFocus {
+            block_idx: summary_idx,
+            action: MessageActionKind::ToggleWork,
+        });
+    let fg = if focused {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
     div().flex().child(
         div()
             .id(("work-toggle", summary_idx))
@@ -3648,10 +3658,17 @@ fn render_work_row(
             .py_1()
             .rounded_md()
             .border_1()
-            .border_color(gpui::transparent_black())
+            .border_color(if focused {
+                ThemeTokens::color(tokens.border_focus)
+            } else {
+                gpui::rgba(0x0000_0000)
+            })
+            .when(focused, |el| {
+                el.bg(ThemeTokens::color(tokens.surface_subtle))
+            })
             .focus(|s| s.border_color(ThemeTokens::color(tokens.border_focus)))
             .text_xs()
-            .text_color(ThemeTokens::color(tokens.text_secondary))
+            .text_color(ThemeTokens::color(fg))
             .hover(|s| s.text_color(ThemeTokens::color(tokens.text_primary)))
             .on_click(cx.listener(move |app, _ev, _w, cx| {
                 app.state.toggle_work(summary_idx);
@@ -3665,7 +3682,7 @@ fn render_work_row(
                     Icon::ChevronRight
                 },
                 12.0,
-                tokens.text_secondary,
+                fg,
             )),
     )
 }

@@ -5693,6 +5693,10 @@ impl ZealGuiApp {
                     }
                     "enter" | "space" if !event.is_held && !primary_mod && !ks.modifiers.alt => {
                         match focused.action {
+                            crate::state::MessageActionKind::ToggleWork => {
+                                self.state.toggle_work(focused.block_idx);
+                                cx.notify();
+                            }
                             crate::state::MessageActionKind::Link(n) => {
                                 if let Some(url) =
                                     self.state.message_links(focused.block_idx).get(n)
@@ -5739,7 +5743,10 @@ impl ZealGuiApp {
                         }
                         return;
                     }
-                    k if k.eq_ignore_ascii_case("c") && !ks.modifiers.alt => {
+                    k if k.eq_ignore_ascii_case("c")
+                        && !ks.modifiers.alt
+                        && focused.action != crate::state::MessageActionKind::ToggleWork =>
+                    {
                         self.copy_message_at(focused.block_idx, cx);
                         return;
                     }
