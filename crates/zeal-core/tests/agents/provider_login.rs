@@ -3,7 +3,7 @@ use crate::fake_login::{
     FAKE_EMAIL, claude_program, codex_program,
 };
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2649,6 +2649,28 @@ async fn account_folder_save_rules_reject_unsafe_paths() {
     engine.shutdown().await;
 }
 
+/// Writes a script that runs `program` with its arguments, since `[claude]` names only a
+/// program.
+fn claude_script(path: &Path, program: &CliProgram) -> PathBuf {
+    let command: String = std::iter::once(program.binary.to_string_lossy().into_owned())
+        .chain(program.extra_args.iter().cloned())
+        .map(|arg| format!("\"{arg}\" "))
+        .collect();
+    #[cfg(windows)]
+    {
+        let path = path.with_extension("cmd");
+        std::fs::write(&path, format!("@{command}%*\r\n")).expect("script");
+        path
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, format!("#!/bin/sh\nexec {command}\"$@\"\n")).expect("script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path.to_path_buf()
+    }
+}
+
 #[tokio::test]
 async fn claude_binary_setting_controls_provider_probes_sign_in_and_updates() {
     let dir = TempDir::new().unwrap();
@@ -2734,8 +2756,8 @@ async fn claude_binary_setting_controls_provider_probes_sign_in_and_updates() {
         "custom [claude] binary should not offer a generic install"
     );
 
-    // 2) Pointing [claude] binary + extra_args at our fake CLI must invalidate cache,
-    //    run the configured binary, and report its account and models.
+    // 2) Pointing [claude] binary at our fake CLI must invalidate cache, run the
+    //    configured binary, and report its account and models.
     let log = dir.path().join("fake-claude.log");
     let models_file = dir.path().join("claude-models.json");
     std::fs::write(
@@ -2748,21 +2770,13 @@ async fn claude_binary_setting_controls_provider_probes_sign_in_and_updates() {
         &log,
         &[("models", models_file.to_string_lossy().into_owned())],
     );
-    let extra_args_toml = toml::Value::Array(
-        fake_claude
-            .extra_args
-            .iter()
-            .cloned()
-            .map(toml::Value::String)
-            .collect(),
-    );
+    let script = claude_script(&dir.path().join("fake claude"), &fake_claude);
     let updated_toml = format!(
         "{DEAD_LLM}\
          [providers]\ndisabled = [\"acp/agy\"]\n\
-         [claude]\nbinary = {}\nextra_args = {}\n\
+         [claude]\nbinary = {}\n\
          [codex]\nbinary = {}\n",
-        toml::Value::String(fake_claude.binary.to_string_lossy().into_owned()),
-        extra_args_toml,
+        toml::Value::String(script.to_string_lossy().into_owned()),
         toml::Value::String(missing_codex.to_string_lossy().into_owned()),
     );
     let update_out = engine
@@ -2819,7 +2833,7 @@ async fn claude_binary_setting_controls_provider_probes_sign_in_and_updates() {
     let CommandOutcome::Direct(ServerEvent::ProviderLoginUpdated { status }) = sign_out_res else {
         panic!("expected ProviderLoginUpdated, got {sign_out_res:?}");
     };
-    let expected_bin = fake_claude.binary.to_string_lossy();
+    let expected_bin = script.to_string_lossy();
     assert!(
         status.terminal_command.contains(expected_bin.as_ref()),
         "expected custom [claude] binary in terminal_command, got {:?}",

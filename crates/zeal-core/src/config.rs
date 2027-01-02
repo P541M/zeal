@@ -138,9 +138,8 @@ impl Default for LlmConfig {
 #[serde(default)]
 pub struct ClaudeSettings {
     /// Path or binary name for `claude` (defaults to `"claude"` on PATH).
+    // No `extra_args`: Claude Code flags could switch off the permission prompts (D6).
     pub binary: Option<String>,
-    /// Extra CLI arguments passed to `claude`.
-    pub extra_args: Vec<String>,
 }
 
 /// Optional configuration for the Codex CLI adapter.

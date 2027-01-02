@@ -478,7 +478,7 @@ impl SignInService {
                 let binary = cfg.cli_binary(BackendKind::Claude)?;
                 Some(CliProgram {
                     binary: PathBuf::from(binary),
-                    extra_args: cfg.claude.extra_args.clone(),
+                    extra_args: Vec::new(),
                 })
             }
             BackendKind::Codex => {
