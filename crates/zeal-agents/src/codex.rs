@@ -116,6 +116,56 @@ pub fn parse_model_list_page(result: &Value) -> Option<(Vec<AdvertisedModel>, Op
     Some((models, next_cursor))
 }
 
+/// Codex settings that `[codex] extra_args` may change with `-c`. They only choose the
+/// model and how it answers.
+const SAFE_CONFIG_KEYS: &[&str] = &[
+    "model",
+    "model_auto_compact_token_limit",
+    "model_context_window",
+    "model_provider",
+    "model_reasoning_effort",
+    "model_reasoning_summary",
+    "model_verbosity",
+    "service_tier",
+];
+
+/// Accepts only `--strict-config` and `-c` with one of [`SAFE_CONFIG_KEYS`] (D6).
+///
+/// Zeal sends its own approval policy and sandbox for each thread, but other settings
+/// still get around its permission prompts: `approvals_reviewer` lets Codex answer them,
+/// `mcp_servers`, `hooks` and `notify` start programs, and `--listen` opens a second
+/// control channel. New Codex releases add more, so this is a list of what is allowed.
+pub fn check_extra_args(extra_args: &[String]) -> Result<(), AgentError> {
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--strict-config" {
+            continue;
+        }
+        let setting = if arg == "-c" || arg == "--config" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--config=").or_else(|| {
+                arg.strip_prefix("-c")
+                    .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+            })
+        };
+        let key = setting
+            .and_then(|setting| setting.split_once('='))
+            .map(|(key, _)| key.trim());
+        if key.is_some_and(|key| SAFE_CONFIG_KEYS.contains(&key)) {
+            continue;
+        }
+        // Without the value, which can be a secret.
+        let name = key.unwrap_or_else(|| arg.split('=').next().unwrap_or_default());
+        return Err(AgentError::SpawnFailed(format!(
+            "'{name}' is not allowed in [codex] extra_args, because it could bypass Zeal's \
+             permission prompts. Allowed: --strict-config, and -c with {}",
+            SAFE_CONFIG_KEYS.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// Configuration for [`CodexBackend`].
 #[derive(Debug, Clone)]
 pub struct CodexConfig {
@@ -155,43 +205,14 @@ impl CodexBackend {
 
     /// Builds the CLI argument vector for spawning `codex app-server`.
     ///
-    /// Never passes bypass flags or `approvalPolicy: "never"`.
+    /// Never passes bypass flags or `approvalPolicy: "never"`, and fails on extra
+    /// arguments that [`check_extra_args`] refuses.
     pub fn build_args(&self, req: &BackendTurnRequest) -> Result<Vec<String>, AgentError> {
+        check_extra_args(&self.config.extra_args)?;
         let mut args = vec!["app-server".to_string()];
+        args.extend(self.config.extra_args.iter().cloned());
         if req.project_config_trusted {
-            for extra in &self.config.extra_args {
-                args.push(extra.clone());
-            }
             return Ok(args);
-        }
-
-        let mut iter = self.config.extra_args.iter().peekable();
-        while let Some(arg) = iter.next() {
-            if arg == "-c" || arg == "--config" {
-                if let Some(val) = iter.peek()
-                    && is_projects_override(val)
-                {
-                    let _ = iter.next();
-                    continue;
-                }
-                args.push(arg.clone());
-                if let Some(val) = iter.next() {
-                    args.push(val.clone());
-                }
-                continue;
-            }
-            if let Some(val) = arg
-                .strip_prefix("--config=")
-                .or_else(|| arg.strip_prefix("-c="))
-                .or_else(|| {
-                    arg.strip_prefix("-c")
-                        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
-                })
-                && is_projects_override(val)
-            {
-                continue;
-            }
-            args.push(arg.clone());
         }
 
         let override_expr = build_untrusted_projects_override(&req.workspace_root)?;
@@ -1217,14 +1238,6 @@ async fn best_effort_decline<W: AsyncWrite + Unpin>(writer: &mut W, req_id: &Val
         "result": { "decision": "decline" },
     });
     crate::best_effort_write_json_line(writer, &decline, "Codex").await;
-}
-
-fn is_projects_override(value: &str) -> bool {
-    let trimmed = value.trim_start();
-    let unquoted = trimmed.trim_start_matches(['"', '\'']);
-    unquoted.strip_prefix("projects").is_some_and(|rest| {
-        rest.starts_with(['=', '.', '"', '\'']) || rest.starts_with(char::is_whitespace)
-    })
 }
 
 fn build_untrusted_projects_override(

@@ -70,7 +70,8 @@ Child processes keep the daemon's `PATH` (installers and updaters without relati
 
 - **D18 (Privileged Control Plane):** `StartProviderLogin`, `GetProviderLoginPrompt`, `CancelProviderLogin`, `SignOutProvider`, `CheckCliUpdates`, and `StartProviderSetup` are privileged commands rejected from any descendant of a daemon-spawned child process.
 - **Owner-only prompt delivery:** `ProviderLoginUpdated` broadcasts carry no URL or device code. `ProviderLoginPrompt` (carrying `SecretText` URL and optional device code) is delivered only as a direct reply to the connection that started the login.
-- **Trusted executable:** Binaries come only from global config (`[claude] binary` or `[codex] binary`) and are resolved outside every workspace and worktree that Zeal knows (`resolve_outside_workspaces`), running with `config_dir` as working directory and `ZEAL_*` scrubbed.
+- **Trusted executable:** Binaries come only from global config (`[claude] binary` or `[codex] binary`) and are resolved outside every workspace and worktree that Zeal knows (`resolve_outside_workspaces`), running with `config_dir` as working directory and `ZEAL_*` scrubbed. Turns refuse a relative path or a program inside their workspace.
+- **Codex arguments (D6):** `[codex] extra_args` accepts only `--strict-config` and `-c` with `model`, `model_auto_compact_token_limit`, `model_context_window`, `model_provider`, `model_reasoning_effort`, `model_reasoning_summary`, `model_verbosity` or `service_tier`. Other Codex arguments could bypass the permission prompts, such as `-c approvals_reviewer=...`, `-c mcp_servers...` or `--listen`. With any of them a turn fails and names the argument, and sign-in and status checks drop the whole list.
 - **No persistence or log leaks:** Login events are never written to SQLite, raw CLI output and RPC errors are never captured into protocol errors or logs, and `SecretText` redacts `Debug` output.
 
 ## Manual Browser Smoke Check (Pre-Merge Gate G1)

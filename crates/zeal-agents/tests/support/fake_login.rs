@@ -224,6 +224,7 @@ fn serve() {
                 "is_claude_login": is_claude_login,
                 "is_claude_logout": is_claude_logout,
                 "is_claude_models": is_claude_models,
+                "codex_args": args.iter().skip_while(|a| *a != "app-server").skip(1).collect::<Vec<_>>(),
                 "safe_mode": args.iter().any(|a| a == "--safe-mode"),
             }),
         );
