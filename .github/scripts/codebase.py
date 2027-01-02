@@ -274,6 +274,8 @@ def inventory(out, paths, rust, src):
         elif p.endswith("/Cargo.toml"):
             role = f"Package and target declarations for {file.parent.name}"
             related.add("Cargo.toml")
+        elif p.endswith(".png"):
+            role = "Documentation screenshot"
         elif p.startswith("docs/"):
             role = file.read_text("utf8").splitlines()[0].lstrip("# ")
         elif p.endswith(".ttf"):
