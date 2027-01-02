@@ -527,6 +527,15 @@ where
                         elapsed_ms = proto_started.elapsed().as_millis() as u64,
                         "codex thread acknowledged"
                     );
+                    // Codex before 0.115 reports no reviewer. Every later version does.
+                    if let Some(reviewer) = result.get("approvalsReviewer")
+                        && reviewer.as_str() != Some("user")
+                    {
+                        return Err(AgentError::Protocol(format!(
+                            "Codex would send approvals to {reviewer} instead of Zeal, so the turn \
+                             was stopped. A managed Codex policy may require that reviewer."
+                        )));
+                    }
                     let tid = result
                         .pointer("/thread/id")
                         .and_then(Value::as_str)
@@ -696,6 +705,17 @@ where
         // Handle notifications (has `method`, no `id`).
         if let Some(m) = method {
             let params = msg.get("params").unwrap_or(&Value::Null);
+            // Codex is answering an approval itself, for example through a per-app reviewer.
+            if m.starts_with("item/autoApprovalReview/") {
+                if let Some(tid) = active_thread_id.as_deref() {
+                    best_effort_interrupt(&mut writer, tid, active_turn_id.as_deref()).await;
+                }
+                return Err(AgentError::Protocol(
+                    "Codex reviewed an approval itself instead of asking Zeal, so the turn was \
+                     stopped. Check approvals_reviewer in your Codex config."
+                        .into(),
+                ));
+            }
             // A resumed thread can report the previous turn's usage during startup.
             if m == "thread/tokenUsage/updated" {
                 let turn_id = params.get("turnId").and_then(Value::as_str);
@@ -1311,12 +1331,17 @@ fn format_toml_key(s: &str) -> String {
     out
 }
 
+/// Keeps approvals with Zeal's broker (D6) whatever the user's own Codex config says.
+/// `approvalsReviewer` exists since Codex 0.115. Older versions ignore it, and the releases just
+/// before it sent approvals to Codex's reviewer through the `guardian_approval` feature instead.
 fn build_thread_request(req: &BackendTurnRequest) -> Value {
     if let Some(ext_id) = req.external_session_id.as_deref().filter(|s| !s.is_empty()) {
         let mut params = json!({
             "threadId": ext_id,
             "excludeTurns": true,
             "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "config": { "features.guardian_approval": false },
             "sandbox": "read-only",
         });
         if let Some(model) = req.model.as_deref().filter(|s| !s.is_empty()) {
@@ -1343,6 +1368,8 @@ fn build_thread_request(req: &BackendTurnRequest) -> Value {
         let mut params = json!({
             "cwd": req.workspace_root.to_string_lossy(),
             "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "config": { "features.guardian_approval": false },
             "sandbox": "read-only",
         });
         if let Some(model) = req.model.as_deref().filter(|s| !s.is_empty()) {
@@ -1372,6 +1399,8 @@ fn build_turn_start_request(tid: &str, req: &BackendTurnRequest) -> Value {
     let mut params = json!({
         "threadId": tid,
         "input": [{ "type": "text", "text": req.prompt }],
+        // Without this, Codex may pick its own reviewer when `model` changes the thread's model.
+        "approvalsReviewer": "user",
     });
     if let Some(model) = req.model.as_deref().filter(|s| !s.is_empty()) {
         params["model"] = json!(model);
