@@ -407,6 +407,99 @@ impl ProviderLoginState {
     }
 }
 
+/// An action button shown in the desktop sign-in panel once a flow is idle or finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelAction {
+    /// Retries the failed or cancelled sign-in with its original method.
+    TryAgain(ProviderLoginMethod),
+    /// Starts a browser sign-in (`"Sign in"` or `"Sign in again"`).
+    SignIn { again: bool },
+    /// Starts a Codex device-code sign-in (`"Use a device code"`).
+    UseDeviceCode,
+    /// Re-runs `CheckProviderHealth` (`"Check again"`).
+    CheckAgain,
+    /// Starts a browser reconnect while already signed in (`"Reconnect"`).
+    Reconnect,
+    /// Opens the inline sign-out confirmation (`"Sign out"`).
+    SignOut,
+}
+
+impl PanelAction {
+    /// Button text rendered in the desktop sign-in panel.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TryAgain(_) => "Try again",
+            Self::SignIn { again: true } => "Sign in again",
+            Self::SignIn { again: false } => "Sign in",
+            Self::UseDeviceCode => "Use a device code",
+            Self::CheckAgain => "Check again",
+            Self::Reconnect => "Reconnect",
+            Self::SignOut => "Sign out",
+        }
+    }
+}
+
+/// Returns the non-active action buttons `(action, is_primary)` for the desktop sign-in panel.
+///
+/// Guarantees no duplicate buttons and at most one primary button per state.
+#[must_use]
+pub fn settled_panel_actions(
+    backend: BackendKind,
+    sign_in: Option<CliSignIn>,
+    status: Option<&ProviderLoginStatus>,
+) -> Vec<(PanelAction, bool)> {
+    let is_codex = backend == BackendKind::Codex;
+    let is_signed_in = matches!(sign_in, Some(CliSignIn::SignedIn { .. }));
+
+    if let Some(status) = status
+        && status.action == ProviderLoginAction::SignIn
+    {
+        match status.phase {
+            ProviderLoginPhase::Unconfirmed => {
+                let mut actions = vec![(PanelAction::CheckAgain, true)];
+                if is_signed_in {
+                    actions.push((PanelAction::SignOut, false));
+                } else {
+                    actions.push((PanelAction::SignIn { again: false }, false));
+                }
+                return actions;
+            }
+            ProviderLoginPhase::Cancelled | ProviderLoginPhase::Failed { .. } => {
+                let mut actions = vec![(PanelAction::TryAgain(status.method), true)];
+                if is_signed_in {
+                    actions.push((PanelAction::SignOut, false));
+                } else if is_codex && status.method == ProviderLoginMethod::Browser {
+                    actions.push((PanelAction::UseDeviceCode, false));
+                } else if is_codex && status.method == ProviderLoginMethod::DeviceCode {
+                    actions.push((PanelAction::SignIn { again: false }, false));
+                }
+                return actions;
+            }
+            _ => {}
+        }
+    }
+
+    match sign_in {
+        Some(CliSignIn::SignedIn { .. }) => vec![
+            (PanelAction::Reconnect, false),
+            (PanelAction::SignOut, false),
+        ],
+        Some(CliSignIn::Expired) => vec![(PanelAction::SignIn { again: true }, true)],
+        Some(CliSignIn::SignedOut) => {
+            let mut actions = vec![(PanelAction::SignIn { again: false }, true)];
+            if is_codex {
+                actions.push((PanelAction::UseDeviceCode, false));
+            }
+            actions
+        }
+        Some(CliSignIn::Unknown) | None => vec![
+            (PanelAction::SignIn { again: false }, true),
+            (PanelAction::CheckAgain, false),
+        ],
+    }
+}
+
 /// Returns `true` if `phase` is still in progress.
 #[must_use]
 pub const fn is_active_phase(phase: ProviderLoginPhase) -> bool {
