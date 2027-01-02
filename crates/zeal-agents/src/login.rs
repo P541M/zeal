@@ -153,17 +153,25 @@ impl std::fmt::Debug for LoginContext {
 pub fn terminal_command(
     backend: BackendKind,
     method: ProviderLoginMethod,
-    custom_codex_binary: Option<&str>,
+    custom_binary: Option<&str>,
     config_dir: Option<&Path>,
 ) -> String {
     let base = match backend {
-        BackendKind::Claude => "claude auth login".to_string(),
+        BackendKind::Claude => {
+            let custom = custom_binary
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("claude"));
+            match custom {
+                Some(bin) => format!("{} auth login", quote_program_for_shell(bin)),
+                None => "claude auth login".to_string(),
+            }
+        }
         BackendKind::Codex => {
             let sub = match method {
                 ProviderLoginMethod::Browser => "login",
                 ProviderLoginMethod::DeviceCode => "login --device-auth",
             };
-            let custom = custom_codex_binary
+            let custom = custom_binary
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("codex"));
             match custom {
@@ -225,13 +233,21 @@ pub(crate) fn quote_argument(argument: &str) -> String {
 #[must_use]
 pub fn logout_terminal_command(
     backend: BackendKind,
-    custom_codex_binary: Option<&str>,
+    custom_binary: Option<&str>,
     config_dir: Option<&Path>,
 ) -> String {
     let base = match backend {
-        BackendKind::Claude => "claude auth logout".to_string(),
+        BackendKind::Claude => {
+            let custom = custom_binary
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("claude"));
+            match custom {
+                Some(bin) => format!("{} auth logout", quote_program_for_shell(bin)),
+                None => "claude auth logout".to_string(),
+            }
+        }
         BackendKind::Codex => {
-            let custom = custom_codex_binary
+            let custom = custom_binary
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("codex"));
             match custom {

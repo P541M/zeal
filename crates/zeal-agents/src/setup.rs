@@ -163,7 +163,7 @@ pub fn plan(
     let latest = format!("{package}@latest");
     match resolved {
         None => {
-            // Installing elsewhere would not fix a wrong `[codex] binary`.
+            // Installing elsewhere would not fix a wrong `[claude]` or `[codex] binary`.
             let default = if claude { "claude" } else { "codex" };
             if !configured
                 .to_str()

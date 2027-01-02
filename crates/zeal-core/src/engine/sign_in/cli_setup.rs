@@ -108,13 +108,7 @@ impl SignInService {
         ctx: &LoginContext,
     ) -> Option<SetupPlan> {
         let program = self.program_for(backend)?;
-        let configured = match backend {
-            BackendKind::Codex => PathBuf::from(
-                self.custom_codex_binary()
-                    .unwrap_or_else(|| "codex".to_string()),
-            ),
-            _ => PathBuf::from("claude"),
-        };
+        let configured = PathBuf::from(self.live_config.current().cli_binary(backend)?);
         let version = self.lock_state().versions.get(&backend).cloned();
         let roots = ctx.excluded_roots.clone();
         let installer = self.hooks().installer.clone();
@@ -237,9 +231,9 @@ impl SignInService {
                 .finish_setup(started, plan, program.clone(), ctx, before, cancel)
                 .await;
             drop(guard);
-            // `[codex]` changed meanwhile, so the wrong program was checked.
+            // `[claude]` or `[codex]` changed meanwhile, so the wrong program was checked.
             if service.program_for(backend) != Some(program) {
-                service.codex_changed(settings_change.clone());
+                service.cli_settings_changed(backend, settings_change.clone());
             }
             service
                 .broadcast_sign_in_changed(settings_change, true)

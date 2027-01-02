@@ -159,6 +159,48 @@ impl CliLocks {
     }
 }
 
+/// Runs each turn with the current `[claude]` settings.
+struct ConfiguredClaude {
+    config: LiveConfig,
+    base: ClaudeCodeConfig,
+}
+
+impl AgentBackend for ConfiguredClaude {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Claude
+    }
+
+    fn for_config_dir(&self, dir: &Path) -> Option<Arc<dyn AgentBackend>> {
+        let mut base = self.base.clone();
+        base.config_dir = Some(dir.to_path_buf());
+        Some(Arc::new(Self {
+            config: self.config.clone(),
+            base,
+        }))
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        req: BackendTurnRequest,
+        event_tx: mpsc::Sender<BackendEvent>,
+        on_permission: PermissionCallback,
+        on_spawn: Option<ChildPidCallback>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let settings = self.config.current().claude.clone();
+        let mut config = self.base.clone();
+        if let Some(binary) = settings.binary.filter(|binary| !binary.trim().is_empty()) {
+            config.binary = PathBuf::from(binary);
+        }
+        config.extra_args.extend(settings.extra_args);
+        Box::pin(async move {
+            ClaudeCodeBackend::new(config)
+                .run_turn(req, event_tx, on_permission, on_spawn, cancel)
+                .await
+        })
+    }
+}
+
 /// Runs each turn with the current `[codex]` settings.
 struct ConfiguredCodex {
     config: LiveConfig,
@@ -225,7 +267,8 @@ impl BackendRegistry {
 
     /// Creates a registry pre-populated with [`NativeAgentBackend`],
     /// [`ClaudeCodeBackend`], [`CodexBackend`], and [`EchoBackend`]. They follow changes of
-    /// `config`, whose `[codex]` section applies on top of `codex_config`.
+    /// `config`, whose `[claude]` and `[codex]` sections apply on top of `claude_config`
+    /// and `codex_config`.
     #[must_use]
     pub fn default_all(
         store: Arc<EventStore>,
@@ -243,7 +286,10 @@ impl BackendRegistry {
                 .with_live_config(config.clone(), Arc::clone(&reg.plugin_skills))
                 .with_symbol_indexes(Arc::clone(&reg.symbol_indexes)),
         ));
-        reg.register(Arc::new(ClaudeCodeBackend::new(claude_config)));
+        reg.register(Arc::new(ConfiguredClaude {
+            config: config.clone(),
+            base: claude_config,
+        }));
         reg.register(Arc::new(ConfiguredCodex {
             config: config.clone(),
             base: codex_config,

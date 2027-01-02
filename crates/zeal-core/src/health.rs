@@ -361,10 +361,11 @@ fn probe_cli_providers(
     let mut entries = Vec::new();
 
     // Claude Code CLI.
+    let claude_bin = config.cli_binary(BackendKind::Claude).unwrap_or("claude");
     let mut claude_entry = probe_cli_entry(
         BackendKind::Claude,
         None,
-        Path::new("claude"),
+        Path::new(claude_bin),
         workspace_root,
         rate_limits,
         now_unix,
@@ -373,12 +374,7 @@ fn probe_cli_providers(
     entries.push(claude_entry);
 
     // Codex CLI.
-    let codex_bin = config
-        .codex
-        .binary
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("codex");
+    let codex_bin = config.cli_binary(BackendKind::Codex).unwrap_or("codex");
     let mut codex_entry = probe_cli_entry(
         BackendKind::Codex,
         None,
@@ -639,11 +635,12 @@ pub fn evaluate_health_report(
 /// Overlays what only the daemon knows from a `ProviderHealthUpdated` snapshot
 /// onto `report`: CLI sign-in states and versions, and rate-limit cooldowns with
 /// their exact `reset_at_unix` values (including `None`). Then advises on the
-/// default backend's sign-in; `custom_codex` is `[codex] binary`.
+/// default backend's sign-in; `custom_binary` is `[claude] binary` or `[codex] binary`
+/// for that default backend.
 pub fn overlay_runtime_health(
     report: &mut HealthReport,
     runtime_health: &[ProviderHealthEntry],
-    custom_codex: Option<&str>,
+    custom_binary: Option<&str>,
 ) {
     for entry in &mut report.providers {
         let runtime = runtime_health.iter().find(|runtime| {
@@ -673,7 +670,7 @@ pub fn overlay_runtime_health(
             }
         }
     }
-    advise_sign_in(report, custom_codex);
+    advise_sign_in(report, custom_binary);
     let mut cooldowns: HashMap<BackendKind, Option<i64>> = HashMap::new();
     for entry in runtime_health {
         if let ProviderHealthStatus::RateLimited { reset_at_unix } = entry.status {
@@ -694,7 +691,7 @@ pub fn overlay_runtime_health(
     }
 }
 
-fn advise_sign_in(report: &mut HealthReport, custom_codex: Option<&str>) {
+fn advise_sign_in(report: &mut HealthReport, custom_binary: Option<&str>) {
     let backend = report.defaults.default_backend;
     if !matches!(backend, BackendKind::Claude | BackendKind::Codex) {
         return;
@@ -711,7 +708,7 @@ fn advise_sign_in(report: &mut HealthReport, custom_codex: Option<&str>) {
     }
     let name = backend.as_str();
     let sign_in = entry.sign_in.unwrap_or(CliSignIn::Unknown);
-    let command = terminal_command(backend, ProviderLoginMethod::Browser, custom_codex, None);
+    let command = terminal_command(backend, ProviderLoginMethod::Browser, custom_binary, None);
     match sign_in {
         CliSignIn::SignedIn { .. } => {}
         CliSignIn::SignedOut => {

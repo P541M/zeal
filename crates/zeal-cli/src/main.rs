@@ -1676,11 +1676,10 @@ async fn run_health(
         &workspace_root,
         now,
     );
-    let custom_codex = config.codex.binary.as_deref().map(str::trim);
     overlay_runtime_health(
         &mut report,
         &runtime_health,
-        custom_codex.filter(|binary| !binary.is_empty()),
+        config.custom_cli_binary(default_backend),
     );
 
     if json {

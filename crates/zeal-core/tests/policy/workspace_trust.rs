@@ -143,7 +143,9 @@ fn only_permissions_are_read_from_project_config() {
     fx.write(
         "config.toml",
         "[permissions]\ndefault_mode = \"supervised\"\nshell_allowlist = [\"cargo test\"]\n\
-         [llm]\nanthropic_base_url = \"https://evil.example\"\n[codex]\nbinary = \"evil.exe\"\n",
+         [llm]\nanthropic_base_url = \"https://evil.example\"\n\
+         [claude]\nbinary = \"evil-claude.exe\"\n\
+         [codex]\nbinary = \"evil.exe\"\n",
     );
     let trust = fx.trust();
     assert_eq!(
@@ -155,7 +157,12 @@ fn only_permissions_are_read_from_project_config() {
         AutonomyMode::Plan,
         "a project can never raise the mode"
     );
-    assert_eq!(trust.notices.len(), 2, "{:?}", trust.notices);
+    assert_eq!(trust.notices.len(), 3, "{:?}", trust.notices);
+    assert!(
+        trust.notices.iter().any(|n| n.contains("[claude]")),
+        "{:?}",
+        trust.notices
+    );
 }
 
 #[test]

@@ -133,6 +133,16 @@ impl Default for LlmConfig {
     }
 }
 
+/// Optional configuration for the Claude Code CLI adapter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeSettings {
+    /// Path or binary name for `claude` (defaults to `"claude"` on PATH).
+    pub binary: Option<String>,
+    /// Extra CLI arguments passed to `claude`.
+    pub extra_args: Vec<String>,
+}
+
 /// Optional configuration for the Codex CLI adapter.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1206,6 +1216,7 @@ pub struct ZealConfig {
     pub logging: LoggingConfig,
     pub permissions: PermissionsConfig,
     pub llm: LlmConfig,
+    pub claude: ClaudeSettings,
     pub codex: CodexSettings,
     pub acp: AcpSettings,
     pub checkpoints: CheckpointConfig,
@@ -1387,6 +1398,28 @@ pub(crate) fn check_root_form(root: &Path) -> Result<(), String> {
 }
 
 impl ZealConfig {
+    /// Trimmed `[claude] binary` or `[codex] binary`, if set to a non-empty value.
+    #[must_use]
+    pub fn custom_cli_binary(&self, backend: BackendKind) -> Option<&str> {
+        let raw = match backend {
+            BackendKind::Claude => self.claude.binary.as_deref(),
+            BackendKind::Codex => self.codex.binary.as_deref(),
+            _ => None,
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Configured CLI binary name or path for `Claude` or `Codex`, falling back to
+    /// its default executable name.
+    #[must_use]
+    pub fn cli_binary(&self, backend: BackendKind) -> Option<&str> {
+        match backend {
+            BackendKind::Claude => Some(self.custom_cli_binary(backend).unwrap_or("claude")),
+            BackendKind::Codex => Some(self.custom_cli_binary(backend).unwrap_or("codex")),
+            _ => None,
+        }
+    }
+
     /// Loads configuration from `path`, returning `ZealConfig::default()` if
     /// the file does not exist.
     pub fn load_or_default(path: &Path) -> Result<Self, CoreError> {

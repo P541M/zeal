@@ -473,19 +473,17 @@ impl SignInService {
                 binary: PathBuf::from("agy"),
                 extra_args: Vec::new(),
             }),
-            BackendKind::Claude => Some(CliProgram {
-                binary: PathBuf::from("claude"),
-                extra_args: Vec::new(),
-            }),
+            BackendKind::Claude => {
+                let cfg = self.live_config.current();
+                let binary = cfg.cli_binary(BackendKind::Claude)?;
+                Some(CliProgram {
+                    binary: PathBuf::from(binary),
+                    extra_args: cfg.claude.extra_args.clone(),
+                })
+            }
             BackendKind::Codex => {
                 let cfg = self.live_config.current();
-                let binary = cfg
-                    .codex
-                    .binary
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("codex");
+                let binary = cfg.cli_binary(BackendKind::Codex)?;
                 Some(CliProgram {
                     binary: PathBuf::from(binary),
                     extra_args: cfg.codex.extra_args.clone(),
@@ -495,14 +493,10 @@ impl SignInService {
         }
     }
 
-    fn custom_codex_binary(&self) -> Option<String> {
+    fn custom_cli_binary(&self, backend: BackendKind) -> Option<String> {
         self.live_config
             .current()
-            .codex
-            .binary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .custom_cli_binary(backend)
             .map(str::to_string)
     }
 
@@ -661,27 +655,35 @@ impl SignInService {
         }
     }
 
-    /// Invalidates cached Codex sign-in and models after `[codex]` settings changed,
-    /// broadcasts the cleared list, and starts fresh probes for the default and all
-    /// configured Codex accounts.
-    pub(super) fn codex_changed(self: &Arc<Self>, settings_change: Option<SettingsChange>) {
+    /// Invalidates cached CLI sign-in and models after `[claude]` or `[codex]`
+    /// settings changed, broadcasts the cleared list, and starts fresh probes for
+    /// the default and all configured accounts of `backend`.
+    pub(super) fn cli_settings_changed(
+        self: &Arc<Self>,
+        backend: BackendKind,
+        settings_change: Option<SettingsChange>,
+    ) {
         let configured: Vec<String> = self
             .live_config
             .current()
             .accounts
-            .codex
-            .values()
-            .map(|dir| dir.to_string_lossy().into_owned())
-            .collect();
+            .for_backend(backend)
+            .map(|accounts| {
+                accounts
+                    .values()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
         {
             let mut guard = self.lock_state();
             let mut keys: HashSet<AccountKey> = HashSet::new();
-            keys.insert((BackendKind::Codex, None));
+            keys.insert((backend, None));
             for dir in &configured {
-                keys.insert((BackendKind::Codex, Some(dir.clone())));
+                keys.insert((backend, Some(dir.clone())));
             }
             for key in guard.cache.keys().chain(guard.models.keys()) {
-                if key.0 == BackendKind::Codex {
+                if key.0 == backend {
                     keys.insert(key.clone());
                 }
             }
@@ -691,14 +693,14 @@ impl SignInService {
                 guard.models.remove(&key);
                 guard.accounts.remove(&key);
             }
-            guard.versions.remove(&BackendKind::Codex);
-            guard.setup.plans.remove(&BackendKind::Codex);
-            guard.setup.incompatible.remove(&BackendKind::Codex);
+            guard.versions.remove(&backend);
+            guard.setup.plans.remove(&backend);
+            guard.setup.incompatible.remove(&backend);
             self.send_models(&guard);
         }
-        self.spawn_probe(BackendKind::Codex, None, settings_change.clone());
+        self.spawn_probe(backend, None, settings_change.clone());
         for dir in configured {
-            self.spawn_probe(BackendKind::Codex, Some(dir), settings_change.clone());
+            self.spawn_probe(backend, Some(dir), settings_change.clone());
         }
     }
 
@@ -980,13 +982,11 @@ impl SignInService {
             }
             self.validate_configured_account(backend, dir, &workspaces)?;
         }
-        let custom_codex = (backend == BackendKind::Codex)
-            .then(|| self.custom_codex_binary())
-            .flatten();
+        let custom_binary = self.custom_cli_binary(backend);
         let fallback_cmd = terminal_command(
             backend,
             method,
-            custom_codex.as_deref(),
+            custom_binary.as_deref(),
             account.as_deref().map(Path::new),
         );
         let key = (backend, account.clone());
@@ -1202,12 +1202,10 @@ impl SignInService {
             }
             self.validate_configured_account(backend, dir, &workspaces)?;
         }
-        let custom_codex = (backend == BackendKind::Codex)
-            .then(|| self.custom_codex_binary())
-            .flatten();
+        let custom_binary = self.custom_cli_binary(backend);
         let fallback_cmd = logout_terminal_command(
             backend,
-            custom_codex.as_deref(),
+            custom_binary.as_deref(),
             account.as_deref().map(Path::new),
         );
         let key = (backend, account.clone());
