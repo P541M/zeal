@@ -1846,45 +1846,45 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `assets/brand/motion/README.md` | README | — | — |
 | `assets/brand/motion/breath.gif` | breath | — | — |
 | `assets/brand/motion/relay.gif` | relay | — | — |
-| `assets/brand/motion/windows/agent.png` | agent | — | — |
-| `assets/brand/motion/windows/api.png` | api | — | — |
+| `assets/brand/motion/windows/agent.png` | Documentation screenshot | — | — |
+| `assets/brand/motion/windows/api.png` | Documentation screenshot | — | — |
 | `assets/brand/motion/windows/intro.gif` | intro | — | — |
-| `assets/brand/motion/windows/loading.png` | loading | — | — |
+| `assets/brand/motion/windows/loading.png` | Documentation screenshot | — | — |
 | `assets/brand/motion/windows/sidebar-activity.mp4` | sidebar-activity | — | — |
-| `assets/brand/motion/windows/welcome.png` | welcome | — | — |
+| `assets/brand/motion/windows/welcome.png` | Documentation screenshot | — | — |
 | `assets/brand/motion/zeal-launch-v2.mp4` | zeal-launch-v2 | — | — |
 | `assets/brand/motion/zeal-motion.html` | zeal-motion | — | — |
-| `assets/brand/zeal-icon-512.png` | App icon raster installed by the Linux packages | — | — |
+| `assets/brand/zeal-icon-512.png` | Documentation screenshot | — | — |
 | `assets/brand/zeal-icon-small.svg` | App icon variant for 32 px and below | — | — |
 | `assets/brand/zeal-icon.svg` | App icon source: white mark on a violet tile | — | — |
 | `assets/brand/zeal-mark-light.svg` | Light mark for dark backgrounds | — | — |
 | `assets/brand/zeal-mark.svg` | Dark mark, the logo source embedded by the desktop app | — | — |
 | `assets/brand/zeal.icns` | macOS app bundle icon | — | — |
 | `assets/brand/zeal.ico` | Windows executable and installer icon | — | — |
-| `assets/screenshots/settings/196-agent-behavior.png` | 196-agent-behavior | — | — |
-| `assets/screenshots/settings/196-context-memory.png` | 196-context-memory | — | — |
-| `assets/screenshots/settings/196-github.png` | 196-github | — | — |
-| `assets/screenshots/settings/196-light-providers.png` | 196-light-providers | — | — |
-| `assets/screenshots/settings/196-permissions.png` | 196-permissions | — | — |
-| `assets/screenshots/settings/196-plugins.png` | 196-plugins | — | — |
-| `assets/screenshots/settings/196-providers.png` | 196-providers | — | — |
-| `assets/screenshots/settings/197-about.png` | 197-about | — | — |
-| `assets/screenshots/settings/197-data-storage.png` | 197-data-storage | — | — |
-| `assets/screenshots/settings/197-files-diffs.png` | 197-files-diffs | — | — |
-| `assets/screenshots/settings/197-history.png` | 197-history | — | — |
-| `assets/screenshots/settings/197-light-about.png` | 197-light-about | — | — |
-| `assets/screenshots/settings/197-projects.png` | 197-projects | — | — |
-| `assets/screenshots/settings/197-search-nested.png` | 197-search-nested | — | — |
-| `assets/screenshots/settings/197-terminal.png` | 197-terminal | — | — |
-| `assets/screenshots/settings/after.png` | after | — | — |
-| `assets/screenshots/settings/before-appearance.png` | before-appearance | — | — |
-| `assets/screenshots/settings/before.png` | before | — | — |
-| `assets/screenshots/settings/dark-appearance.png` | dark-appearance | — | — |
-| `assets/screenshots/settings/delivery.png` | delivery | — | — |
-| `assets/screenshots/settings/final-profile.png` | final-profile | — | — |
-| `assets/screenshots/settings/final-shortcuts.png` | final-shortcuts | — | — |
-| `assets/screenshots/settings/light.png` | light | — | — |
-| `assets/screenshots/settings/search.png` | search | — | — |
+| `assets/screenshots/settings/196-agent-behavior.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/196-context-memory.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/196-github.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/196-light-providers.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/196-permissions.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/196-plugins.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/196-providers.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/197-about.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/197-data-storage.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/197-files-diffs.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/197-history.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/197-light-about.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/197-projects.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/197-search-nested.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/197-terminal.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/after.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/before-appearance.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/before.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/dark-appearance.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/delivery.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/final-profile.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/final-shortcuts.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/light.png` | Documentation screenshot | — | — |
+| `assets/screenshots/settings/search.png` | Documentation screenshot | — | — |
 | `compat/xattr/Cargo.toml` | Package and target declarations for xattr | — | `Cargo.toml` |
 | `compat/xattr/src/lib.rs` | Forward zed-async-tar's only xattr operation until it supports xattr 1 | — | — |
 
@@ -2392,6 +2392,12 @@ Paths are exact. Rust source rows list visible declarations and candidate consum
 | `docs/UI_STYLE.md` | Zeal UI style guide | — | — |
 | `docs/VALIDATION_E2E.md` | End-to-End Validation Report (Issue #88) | — | — |
 | `docs/WINDOWS_PACKAGE_MANAGERS.md` | Windows Package Managers (Winget & Scoop) | — | — |
+| `docs/images/desktop-activity.png` | Documentation screenshot | — | — |
+| `docs/images/desktop-checkpoints.png` | Documentation screenshot | — | — |
+| `docs/images/desktop-onboarding.png` | Documentation screenshot | — | — |
+| `docs/images/desktop-permission.png` | Documentation screenshot | — | — |
+| `docs/images/desktop-prompt-diff.png` | Documentation screenshot | — | — |
+| `docs/images/tui-session.png` | Documentation screenshot | — | — |
 | `docs/superpowers/plans/2026-12-23-phase-0-workspace-and-daemon-ipc.md` | Phase 0 — Workspace Skeleton & Daemon IPC Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-23-phase-1a-tui-broker-claude.md` | Phase 1A — Daily-Driver TUI, Permission Broker & Claude Code Adapter Implementation Plan | — | — |
 | `docs/superpowers/plans/2026-12-23-phase-1b-native-agent-and-codex.md` | Phase 1B — Native Rust Agent & Codex CLI Adapter Implementation Plan | — | — |
