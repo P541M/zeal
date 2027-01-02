@@ -560,7 +560,70 @@ fn build_codex_args_uses_app_server_without_bypass() {
 }
 
 #[test]
-fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutralizes_extra_args() {
+fn codex_extra_args_allow_only_harmless_model_settings() {
+    let build = |extra: &[&str]| {
+        CodexBackend::new(CodexConfig {
+            extra_args: extra.iter().map(|arg| (*arg).to_string()).collect(),
+            ..CodexConfig::default()
+        })
+        .build_args(&sample_req(None))
+    };
+
+    let allowed = [
+        "-c",
+        "model=gpt-5",
+        "--config",
+        "model_reasoning_effort=\"high\"",
+        "--config=service_tier=\"flex\"",
+        "-cmodel_verbosity=low",
+        "-c= model_provider = \"proxy\"",
+        "--strict-config",
+    ];
+    let args = build(&allowed).expect("harmless settings");
+    assert_eq!(args[1..], allowed);
+
+    // Each could decide approvals, start a program, or open another control channel.
+    let refused: &[&[&str]] = &[
+        &["--dangerously-bypass-approvals-and-sandbox"],
+        &["--yolo"],
+        &["--listen", "ws://127.0.0.1:1"],
+        &["--listen=ws://127.0.0.1:1"],
+        &["--enable", "guardian_approval"],
+        &["--profile", "yolo"],
+        &["proxy"],
+        &["--"],
+        &["-c", "approval_policy=never"],
+        &["-capproval_policy=never"],
+        &["-c=approvals_reviewer=auto_review"],
+        &["--config=sandbox_mode=danger-full-access"],
+        &["--config", " \"sandbox_mode\" =danger-full-access"],
+        &["-c", "mcp_servers.x.command=evil"],
+        &["-c", "notify=[\"evil\"]"],
+        &["-c", "hooks={}"],
+        &["-c", "profile=yolo"],
+        &["-c", "projects={'/x'={trust_level='trusted'}}"],
+        &["-c", "model"],
+        &["-c"],
+        // A value that looks like a flag is still the value of `-c`.
+        &["-c", "--strict-config"],
+        &["-c", "model=gpt-5", "-c", "approval_policy=never"],
+    ];
+    for extra in refused {
+        assert!(build(extra).is_err(), "must refuse {extra:?}");
+    }
+
+    let err = build(&["-c", "model_providers.x.http_headers.Key=hunter2"])
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        err.contains("[codex] extra_args") && err.contains("model_providers.x"),
+        "{err}"
+    );
+    assert!(!err.contains("hunter2"), "values can be secrets: {err}");
+}
+
+#[test]
+fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_after_extra_args() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let repo = dir.path().join("O'Brien's repo cafÃ©");
     let mid = repo.join("packages");
@@ -570,9 +633,6 @@ fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutraliz
 
     let cfg = CodexConfig {
         extra_args: vec![
-            "-c".to_string(),
-            "projects={'/x'={trust_level='trusted'}}".to_string(),
-            "--config=projects.foo.trust_level=\"trusted\"".to_string(),
             "-c".to_string(),
             "model_reasoning_effort=\"high\"".to_string(),
         ],
@@ -599,13 +659,6 @@ fn codex_isolates_untrusted_workspace_and_git_root_with_valid_toml_and_neutraliz
     };
     let args = backend.build_args(&untrusted).expect("untrusted args");
     assert_eq!(args.first().map(String::as_str), Some("app-server"));
-    assert!(
-        !args.iter().any(|a| a.contains("'trusted'")
-            || a.contains("\"trusted\"")
-            || a.contains("/x")
-            || a.contains("projects.foo")),
-        "extra_args projects override must be stripped: {args:?}"
-    );
     let effort_idx = args
         .iter()
         .position(|a| a.contains("model_reasoning_effort"))

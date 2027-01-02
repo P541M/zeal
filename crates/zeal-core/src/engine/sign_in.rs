@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 use zeal_agents::ChildPidCallback;
+use zeal_agents::codex::check_extra_args;
 use zeal_agents::login::{
     CliProbe, CliProgram, LoginContext, LoginOutcome, LoginProgress, LoginPrompt, ModelListError,
     logout_terminal_command, probe_cli, sign_in, sign_out, terminal_command,
@@ -484,9 +485,14 @@ impl SignInService {
             BackendKind::Codex => {
                 let cfg = self.live_config.current();
                 let binary = cfg.cli_binary(BackendKind::Codex)?;
+                // Turns fail on refused arguments and say why. Sign-in works without them.
+                let extra_args = match check_extra_args(&cfg.codex.extra_args) {
+                    Ok(()) => cfg.codex.extra_args.clone(),
+                    Err(_) => Vec::new(),
+                };
                 Some(CliProgram {
                     binary: PathBuf::from(binary),
-                    extra_args: cfg.codex.extra_args.clone(),
+                    extra_args,
                 })
             }
             _ => None,

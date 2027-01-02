@@ -148,7 +148,8 @@ pub struct ClaudeSettings {
 pub struct CodexSettings {
     /// Path or binary name for `codex` (defaults to `"codex"` on PATH).
     pub binary: Option<String>,
-    /// Extra CLI arguments appended after `app-server`.
+    /// Extra CLI arguments appended after `app-server`. Turns fail on any that
+    /// `zeal_agents::codex::check_extra_args` refuses (D6).
     pub extra_args: Vec<String>,
 }
 

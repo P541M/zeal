@@ -1142,7 +1142,7 @@ async fn codex_model_discovery_account_switch_and_settings_invalidation() {
     else {
         panic!("expected SettingsSnapshot");
     };
-    let updated_toml = format!("{DEAD_LLM}[codex]\nextra_args = [\"--profile\", \"alt\"]\n");
+    let updated_toml = format!("{DEAD_LLM}[codex]\nextra_args = [\"-c\", \"model=alt\"]\n");
     let _ = engine
         .handle_command_from_caller(
             ClientCommand::UpdateSettings {
@@ -2649,9 +2649,9 @@ async fn account_folder_save_rules_reject_unsafe_paths() {
     engine.shutdown().await;
 }
 
-/// Writes a script that runs `program` with its arguments, since `[claude]` names only a
-/// program.
-fn claude_script(path: &Path, program: &CliProgram) -> PathBuf {
+/// Writes a script that runs `program` with its arguments, since the settings name
+/// only a program.
+fn cli_script(path: &Path, program: &CliProgram) -> PathBuf {
     let command: String = std::iter::once(program.binary.to_string_lossy().into_owned())
         .chain(program.extra_args.iter().cloned())
         .map(|arg| format!("\"{arg}\" "))
@@ -2770,14 +2770,19 @@ async fn claude_binary_setting_controls_provider_probes_sign_in_and_updates() {
         &log,
         &[("models", models_file.to_string_lossy().into_owned())],
     );
-    let script = claude_script(&dir.path().join("fake claude"), &fake_claude);
+    let script = cli_script(&dir.path().join("fake claude"), &fake_claude);
+    // Probes drop the `[codex] extra_args` that turns refuse.
+    let codex_log = dir.path().join("fake-codex.log");
+    let mut fake_codex = codex_program("codex_signed_in", &codex_log, &[]);
+    fake_codex.extra_args.push("--".to_string());
+    let codex_script = cli_script(&dir.path().join("fake codex"), &fake_codex);
     let updated_toml = format!(
         "{DEAD_LLM}\
          [providers]\ndisabled = [\"acp/agy\"]\n\
          [claude]\nbinary = {}\n\
-         [codex]\nbinary = {}\n",
+         [codex]\nbinary = {}\nextra_args = [\"-c\", \"approvals_reviewer=auto_review\"]\n",
         toml::Value::String(script.to_string_lossy().into_owned()),
-        toml::Value::String(missing_codex.to_string_lossy().into_owned()),
+        toml::Value::String(codex_script.to_string_lossy().into_owned()),
     );
     let update_out = engine
         .handle_command_from_caller(
@@ -2802,10 +2807,22 @@ async fn claude_binary_setting_controls_provider_probes_sign_in_and_updates() {
                 if providers.iter().any(|p| {
                     p.backend == BackendKind::Claude
                         && matches!(&p.catalog, ModelCatalog::Live { models } if models.iter().any(|m| m.id == "claude-fake-custom"))
+                }) && providers.iter().any(|p| {
+                    p.backend == BackendKind::Codex && matches!(&p.catalog, ModelCatalog::Empty)
                 })
         )
     })
     .await;
+
+    let codex_logged = fake_login::read_log(&codex_log);
+    let codex_started: Vec<_> = codex_logged
+        .iter()
+        .filter(|entry| entry["event"] == "started")
+        .collect();
+    assert!(!codex_started.is_empty());
+    for entry in codex_started {
+        assert_eq!(entry["codex_args"], serde_json::json!([]), "{entry}");
+    }
 
     let logged = fake_login::read_log(&log);
     assert!(
